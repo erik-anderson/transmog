@@ -151,6 +151,7 @@ async fn client_eof_bounds_shutdown_even_with_an_inflight_desktop_operation() {
     let access = AccessManager::open(None).unwrap();
     let (_, key) = access
         .create(GrantInput {
+            workspace_ids: std::collections::BTreeSet::new(),
             name: "Owned lifecycle test".into(),
             permissions: [Permission::Inspect].into(),
             scope: Scope::All,

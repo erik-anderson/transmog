@@ -7,7 +7,8 @@ import {
 } from "../rendering.js";
 import "../script-diagnostics/script-diagnostics.js";
 import type { DebugSessionInfo } from "../debugger-workspace/models.js";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { UnlistenFn } from "@tauri-apps/api/event";
+import { listenInWindow } from "../native-events.js";
 import {
   errorEvidence,
   type DeveloperEvidence,
@@ -666,7 +667,7 @@ export class ScriptEditor extends WorkspaceElement {
     }
   }
   private async watchDebugger(): Promise<void> {
-    const unlisten = await listen<{ session: string; exceptions: string }>(
+    const unlisten = await listenInWindow<{ session: string; exceptions: string }>(
       "debugger-restart",
       (event) => {
         if (this.debugSessions.has(event.payload.session)) {

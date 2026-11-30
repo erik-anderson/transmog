@@ -2,10 +2,17 @@
   <div class="shell" data-lifecycle="{{lifecycleKind}}">
     <response-set-page-picker w-ref="{responseSetPagePicker}" @preview-page-status="{onPreviewPageStatus(e)}" @page-traffic-request="{previewGoToTraffic()}"></response-set-page-picker>
     <header class="topbar">
-      <div class="brand" aria-label="Transmog">
+      <if condition="viewerMode"><div class="brand" aria-label="Transmog">
         <img class="brand-mark" src="/transmog-icon.svg" alt="">
         <span>Transmog</span>
-      </div>
+      </div></if>
+      <if condition="!viewerMode">
+        <button type="button" class="brand workspace-switcher" w-ref="{workspaceButton}" ?data-library="{{workspaceHasLibrary}}" aria-label="{{workspaceButtonLabel}}" title="{{workspaceButtonLabel}} (Ctrl+Alt+W)" aria-keyshortcuts="Control+Alt+W" popovertarget="workspace-list">
+          <img class="brand-mark" src="/transmog-icon.svg" alt="">
+          <span class="workspace-name">{{workspaceName}}</span>
+          <svg class="workspace-chevron" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m3.5 6 4.5 4 4.5-4"></path></svg>
+        </button>
+      </if>
       <span class="top-spacer"></span>
       <div class="connection-status">
       <converter-host></converter-host>
@@ -15,13 +22,13 @@
       <if condition="!viewerMode"><div class="listener-status status" data-lifecycle="{{lifecycleKind}}" aria-live="polite">
         <span class="status-dot" aria-hidden="true"></span>
         <strong>{{lifecycleLabel}}</strong><span class="inspection-scope">{{processScopeLabel}}</span><span class="https-mode" ?hidden="{{!httpsModeLabel}}">{{httpsModeLabel}}</span>
-        <button type="button" class="listener-copy" aria-label="Copy proxy address" title="Copy proxy address" @click="{copyListener()}"><span class="listener-address">{{listener}}</span><svg class="listener-copy-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 5.5h8v8h-8zM2.5 10.5v-8h8"></path></svg></button><button type="button" class="secondary status-tools" aria-label="{{routingLabel}}, routing and status" title="Proxy routing and status" popovertarget="proxy-status-tools">{{routingLabel}}</button>
+        <button type="button" class="listener-copy" aria-label="Copy proxy address" title="Copy proxy address" @click="{copyListener()}"><span class="listener-address">{{listener}}</span><svg class="listener-copy-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 5.5h8v8h-8zM2.5 10.5v-8h8"></path></svg></button><button type="button" class="secondary status-tools" w-ref="{routingButton}" aria-label="{{routingLabel}}, routing and status" title="Proxy routing and status" popovertarget="proxy-status-tools">{{routingLabel}}</button>
       </div>
       </if><if condition="viewerMode"><strong class="viewer-mode-label">Capture viewer</strong><session-review></session-review></if>
       </div>
       <if condition="!viewerMode">
       <div class="top-actions">
-        <button type="button" class="secondary update-toggle" ?hidden="{{!updateToolbarVisible}}" @click="{openAbout()}">{{updateToolbarLabel}}</button>
+        <button type="button" class="secondary update-toggle" ?hidden="{{!updateToolbarVisible}}" aria-label="{{updateToolbarLabel}}" title="{{updateToolbarLabel}}" @click="{openAbout()}"><span class="update-full">{{updateToolbarLabel}}</span><span class="update-compact" aria-hidden="true">Updates</span></button>
         <proxy-toggle lifecycle="{{lifecycleKind}}" pending="{{proxyPending}}" ?ready="{{proxyReady && !routingSavePending && !settingsBusy}}" @toggle-proxy="{toggleProxy()}"></proxy-toggle>
       </div>
       </if><if condition="viewerMode"><button type="button" class="secondary" @click="{openMainWindow()}">Open main window</button></if>
@@ -69,7 +76,7 @@
       </nav>
 
       <main w-ref="{workspaceContent}" tabindex="-1">
-        <traffic-workspace ?viewer-mode="{{viewerMode}}" w-ref="{traffic}" view="{{activeView}}" lifecycle="{{lifecycleKind}}" pending="{{proxyPending}}" :preferences="{{workspace}}" :autoresponseState="{{autoresponseState}}" :autoresponsePending="{{autoresponsePending}}"></traffic-workspace>
+        <traffic-workspace ?viewer-mode="{{viewerMode}}" ?workspace-named="{{workspaceNamed}}" w-ref="{traffic}" view="{{activeView}}" lifecycle="{{lifecycleKind}}" pending="{{proxyPending}}" :preferences="{{workspace}}" :autoresponseState="{{autoresponseState}}" :autoresponsePending="{{autoresponsePending}}" :workspaceResumeCapture="{{workspaceResumeCapture}}" :workspaceActionBusy="{{workspaceBusy}}" @open-workspace-switcher="{showWorkspaceSwitcher()}" @save-named-workspace="{showWorkspaceDialog('name')}" @save-workspace-capture="{saveCaptureFromFiles(e)}" @resume-workspace-capture="{onResumeWorkspaceCapture(e)}"></traffic-workspace>
         <if condition="!viewerMode && loadedWorkspaces.breakpoints"><breakpoint-workspace view="{{activeView}}" theme="{{theme}}"></breakpoint-workspace></if>
         <if condition="!viewerMode && loadedWorkspaces.automation"><automation-workspace :previewReportSetId="{{capturedPreviewState.controller.previewReportSetId}}" :previewReportAvailable="{{capturedPreviewState.controller.previewReportAvailable}}" :enabledScriptCount="{{enabledScriptCount}}" w-ref="{automation}" view="{{activeView}}" theme="{{theme}}" :selection="{{selection}}" :autoresponseState="{{autoresponseState}}" :autoresponsePending="{{autoresponsePending}}" :preferences="{{workspace}}" :preferencesReady="{{workspaceLoaded}}"></automation-workspace></if>
         <if condition="loadedWorkspaces.composer"><composer-workspace w-ref="{composer}" view="{{activeView}}" theme="{{theme}}"></composer-workspace></if>
@@ -82,6 +89,105 @@
       <if condition="debuggerDocked"><if condition="debuggerPlacement == 'right'"><pane-divider class="debugger-divider" basis="previous" orientation="vertical" label="Resize debugger" value="{{debuggerSplit}}" initial="40" @pane-resize="{resizeDebugger(e)}"></pane-divider></if><if condition="debuggerPlacement == 'bottom'"><pane-divider class="debugger-divider" basis="previous" orientation="horizontal" label="Resize debugger" value="{{debuggerSplit}}" initial="40" @pane-resize="{resizeDebugger(e)}"></pane-divider></if><debugger-workspace w-ref="{debuggerDock}" class="debugger-dock"></debugger-workspace></if>
     </div>
 
+    <if condition="!viewerMode">
+      <div class="table-popover workspace-list" id="workspace-list" w-ref="{workspacePopover}" popover="auto" @beforetoggle="{workspacePopoverChanging(e)}" @toggle="{workspacePopoverToggled(e)}" @keydown="{workspaceListKey(e)}">
+        <header class="workspace-list-head"><h2>Workspaces</h2></header>
+        <if condition="workspaceHasLibrary">
+          <div class="workspace-search">
+            <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="6.75" cy="6.75" r="4.25"></circle><path d="m10 10 3.5 3.5"></path></svg>
+            <input type="search" autofocus w-ref="{workspaceSearch}" placeholder="Find a workspace" aria-label="Find a workspace" @input="{searchWorkspaces(e)}">
+          </div>
+          <div class="workspace-results">
+            <for each="group in workspaceGroups"><section key="{{group.title}}" aria-label="{{group.title}}">
+              <h3>{{group.title}}</h3>
+              <for each="row in group.rows"><div key="{{row.workspaceId}}" class="workspace-entry">
+                <button type="button" class="workspace-choice" data-workspace-id="{{row.workspaceId}}" title="{{row.label}}" aria-current="{{row.currentLabel}}" @click="{chooseWorkspace(row.workspaceId, false)}">
+                  <span>{{row.label}}</span><if condition="row.detail"><small>{{row.detail}}</small></if>
+                </button>
+                <if condition="row.name"><button type="button" class="workspace-more" data-workspace-id="{{row.workspaceId}}" title="{{row.actionsLabel}}" aria-label="{{row.actionsLabel}}" aria-expanded="{{row.actionsExpanded}}" @click="{toggleWorkspaceActions(row.workspaceId)}"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="3" cy="8" r="1.35"></circle><circle cx="8" cy="8" r="1.35"></circle><circle cx="13" cy="8" r="1.35"></circle></svg></button></if>
+                <if condition="row.actionsOpen"><div class="workspace-entry-actions">
+                  <if condition="row.canOpenSeparate"><button type="button" class="secondary" @click="{chooseWorkspace(row.workspaceId, true)}">Open in new window</button></if>
+                  <button type="button" class="secondary" ?disabled="{{workspaceBusy}}" @click="{pinNamedWorkspace(row.workspaceId, row.pinned)}">{{row.pinLabel}}</button>
+                  <button type="button" class="secondary" @click="{showWorkspaceDialog('duplicate', row.workspaceId)}">Duplicate setup…</button>
+                  <if condition="row.current"><button type="button" class="secondary" @click="{showWorkspaceDialog('name')}">Rename…</button></if>
+                  <if condition="row.state == 'closed'"><button type="button" class="secondary" @click="{showWorkspaceDialog('rename', row.workspaceId)}">Rename…</button></if>
+                  <if condition="row.current">
+                    <button type="button" class="secondary" ?disabled="{{workspaceBusy}}" @click="{shareCurrentWorkspace()}">Share as case…</button>
+                    <button type="button" class="secondary workspace-close-setting" aria-pressed="{{workspaceKeepTraffic}}" aria-disabled="{{workspaceBusy}}" aria-describedby="workspace-retention-help" @click="{toggleWorkspaceTrafficSetting(true)}">Keep traffic between launches<small aria-hidden="true"><if condition="workspaceKeepTraffic">On</if><if condition="!workspaceKeepTraffic">Off</if></small></button>
+                    <p id="workspace-retention-help">Keeps an unencrypted local copy of live and imported traffic. Turn off to remove the automatic copy.</p>
+                    <if condition="!workspaceKeepTraffic"><button type="button" class="secondary workspace-close-setting" aria-pressed="{{workspaceAskToSaveOnClose}}" aria-disabled="{{workspaceBusy}}" @click="{toggleWorkspaceTrafficSetting(false)}">Ask to save traffic on close<small aria-hidden="true"><if condition="workspaceAskToSaveOnClose">On</if><if condition="!workspaceAskToSaveOnClose">Off</if></small></button></if>
+                  </if>
+                  <button type="button" class="secondary" @click="{showWorkspaceFolder(row.workspaceId)}">Show in Explorer</button>
+                  <if condition="row.state == 'closed'"><button type="button" class="secondary" ?disabled="{{workspaceBusy}}" @click="{setWorkspaceArchived(row.workspaceId, true)}">Archive</button></if>
+                </div></if>
+              </div></for>
+            </section></for>
+            <if condition="!workspaceGroups.length && !workspaceShowArchived"><p class="workspace-empty" role="status">No matching workspaces</p></if>
+            <if condition="workspaceHasArchived">
+              <button type="button" class="secondary workspace-archive-toggle" aria-expanded="{{workspaceShowArchived}}" @click="{toggleArchivedWorkspaces()}">Archived workspaces</button>
+              <if condition="workspaceShowArchived"><section aria-label="Archived workspaces">
+                <for each="row in workspaceArchivedRows"><div key="{{row.workspaceId}}" class="workspace-entry">
+                  <div class="workspace-archived-label"><span>{{row.label}}</span><if condition="row.detail"><small>{{row.detail}}</small></if></div>
+                  <button type="button" class="secondary" aria-label="Restore {{row.label}} {{row.detail}}" ?disabled="{{workspaceBusy}}" @click="{setWorkspaceArchived(row.workspaceId, false)}">Restore</button>
+                </div></for>
+                <if condition="!workspaceArchivedRows.length"><p class="workspace-empty" role="status">No matching archived workspaces</p></if>
+              </section></if>
+            </if>
+          </div>
+        </if>
+        <footer class="workspace-commands">
+          <if condition="!workspaceNamed"><button type="button" @click="{showWorkspaceDialog('name')}">Save as workspace…</button></if>
+          <if condition="workspaceHasLibrary"><button type="button" @click="{showWorkspaceDialog('new')}">New workspace…</button></if>
+          <if condition="workspaceNamed"><button type="button" @click="{showWorkspaceDialog('capture')}">Saved captures…</button></if>
+        </footer>
+        <p class="workspace-feedback" role="status">{{workspaceError}}</p>
+        <p class="workspace-feedback" role="status">{{workspaceRetentionError}}</p>
+        <p class="workspace-library-notice" role="status">{{workspaceLibraryNotice}}</p>
+      </div>
+      <dialog class="workspace-dialog" w-ref="{workspaceDialog}" aria-labelledby="workspace-dialog-title" @cancel="{cancelWorkspaceDialog(e)}">
+        <h2 id="workspace-dialog-title" tabindex="-1">{{workspaceDialogTitle}}</h2>
+        <if condition="workspaceDialogInclude"><p class="workspace-dialog-help">Keep this setup, including enabled extensions and response rules. You can also save a copy of the current traffic.</p></if>
+        <if condition="workspaceDialogMode == 'capture'">
+          <h3>Open a saved capture</h3>
+          <if condition="keptCaptures.length > 1"><input class="workspace-capture-search" type="search" placeholder="Find a saved capture" aria-label="Find a saved capture" @input="{searchKeptCaptures(e)}"></if>
+          <div class="workspace-capture-list">
+            <for each="capture in matchingCaptures"><div class="workspace-capture-row" key="{{capture.name}}">
+              <button type="button" class="secondary workspace-open-capture" ?disabled="{{workspaceBusy}}" @click="{openKeptCapture(capture.name)}"><span>{{capture.name}}</span><small>{{capture.detail}}</small></button>
+              <button type="button" class="secondary" aria-label="Share {{capture.name}} as case…" aria-disabled="{{workspaceBusy}}" @click="{shareKeptCapture(capture.name)}">Share as case…</button>
+            </div></for>
+            <if condition="workspaceCapturesLoading"><p role="status">Loading saved captures…</p></if>
+            <if condition="!workspaceCapturesLoading && !workspaceCapturesError && !keptCaptures.length"><p>No saved captures yet</p></if>
+            <if condition="keptCaptures.length && !matchingCaptures.length"><p>No matching captures</p></if>
+          </div>
+          <p class="workspace-feedback" role="status">{{workspaceCapturesError}}</p>
+        </if>
+        <form @submit="{submitWorkspaceDialog(e)}">
+          <if condition="workspaceDialogMode == 'capture'"><h3>Save current traffic</h3></if>
+          <label>{{workspaceDialogInputLabel}}<input name="name" maxlength="100" required autocomplete="off" value="{{workspaceDialogValue}}" ?readonly="{{workspaceSavingCapture}}"></label>
+          <if condition="workspaceDialogMode == 'capture' || workspaceDialogMode == 'save-capture' || workspaceDialogInclude"><label>Traffic to keep
+            <select name="scope" ?disabled="{{workspaceSavingCapture}}" @change="{changeWorkspaceCaptureScope(e)}">
+              <for each="scope in workspaceDialogScopes"><option key="{{scope.value}}" value="{{scope.value}}">{{scope.label}}</option></for>
+            </select>
+          </label></if>
+          <output class="workspace-capture-notice">{{workspaceCaptureNotice}}</output>
+          <p class="workspace-feedback" role="status">{{workspaceDialogError}}</p>
+          <footer class="actions">
+            <button type="button" class="secondary" ?disabled="{{workspaceBusy}}" @click="{closeWorkspaceDialog()}"><if condition="workspaceDialogMode == 'capture'">Close</if><if condition="workspaceDialogMode != 'capture'">Cancel</if></button>
+            <if condition="workspaceDialogReviewRetry"><button type="button" class="secondary" ?disabled="{{workspaceBusy}}" @click="{retryWorkspaceCaptureReview()}">Review again</button></if>
+            <button type="submit" ?disabled="{{workspaceBusy || !workspaceDialogCanSave}}"><if condition="workspaceSavingCapture">Saving capture…</if><if condition="workspaceDialogReviewBusy">Reviewing traffic…</if><if condition="!workspaceSavingCapture && !workspaceDialogReviewBusy">{{workspaceDialogSaveLabel}}</if></button>
+          </footer>
+        </form>
+      </dialog>
+      <dialog class="workspace-dialog" w-ref="{systemProxyDialog}" aria-labelledby="system-proxy-workspace-title" @cancel="{cancelSystemProxyDialog(e)}">
+        <h2 id="system-proxy-workspace-title">Use as system proxy?</h2>
+        <p>{{systemProxyMessage}}</p>
+        <p class="workspace-feedback" role="status">{{systemProxyError}}</p>
+        <footer class="actions">
+          <button type="button" class="secondary" autofocus ?disabled="{{workspaceBusy}}" @click="{cancelSystemProxyDialog()}">Cancel</button>
+          <button type="button" ?disabled="{{workspaceBusy}}" @click="{useWorkspaceSystemProxy()}">Use as system proxy</button>
+        </footer>
+      </dialog>
+    </if>
     <footer class="app-footer" ?hidden="{{!diagnosticText}}">
       <output class="global-diagnostics" aria-live="polite">{{diagnosticText}}</output>
       <button type="button" class="secondary compact-button diagnostic-close" aria-label="Dismiss status message" @click="{dismissDiagnostic()}">×</button>
@@ -110,8 +216,9 @@
         <footer class="actions"><button type="submit">Continue</button><button type="button" class="secondary" @click="{cancelTracePassword()}">Cancel</button></footer>
       </form>
     <inspection-copy-menu></inspection-copy-menu></dialog>
-    <div id="proxy-status-tools" class="table-popover proxy-status-popover" popover="auto"><strong class="popover-title">{{lifecycleLabel}}</strong><p data-copy-text data-copy-surface tabindex="0" class="full-value">{{listener}}</p><p>{{processScopeLabel}}<span ?hidden="{{!httpsModeLabel}}"> · {{httpsModeLabel}}</span></p><p ?hidden="{{!unresolvedProcessLabel}}">{{unresolvedProcessLabel}}</p>
+    <div id="proxy-status-tools" class="table-popover proxy-status-popover" w-ref="{routingPopover}" popover="auto"><strong class="popover-title">{{lifecycleLabel}}</strong><p data-copy-text data-copy-surface tabindex="0" class="full-value">{{listener}}</p><p>{{processScopeLabel}}<span ?hidden="{{!httpsModeLabel}}"> · {{httpsModeLabel}}</span></p><p ?hidden="{{!unresolvedProcessLabel}}">{{unresolvedProcessLabel}}</p>
       <label>Routing for next start <select w-ref="{routingSelect}" ?disabled="{{routingSavePending || proxyPending || !proxyReady}}" @change="{changeRouting(e)}"><option value="system" ?selected="{{configureSystemProxy}}">System proxy</option><option value="manual" ?selected="{{!configureSystemProxy}}">Manual proxy</option></select></label>
+      <if condition="workspaceHasLibrary && lifecycleKind == 'running' && activeRoutingMode == 'manual'"><button type="button" @click="{prepareWorkspaceSystemProxy()}">Use as system proxy…</button></if>
       <if condition="activeRoutingMode == 'manual'"><p>Set the HTTP and HTTPS proxy in your app to the address above. <span ?hidden="{{!listenerOnAllInterfaces}}">From another device, use this computer’s LAN address and the same port.</span></p></if><if condition="!configureSystemProxy && activeRoutingMode != 'manual'"><p>Manual proxy leaves Windows proxy settings unchanged. Set the HTTP and HTTPS proxy in the app you want to inspect.</p></if>
       <button type="button" ?hidden="{{!tunnelStartAvailable}}" ?disabled="{{proxyPending || routingSavePending || !proxyReady || settingsBusy}}" @click="{startHttpsTunnels()}" popovertarget="proxy-status-tools" popovertargetaction="hide">Start with HTTPS tunnels</button><button type="button" @click="{refreshStatus()}" popovertarget="proxy-status-tools" popovertargetaction="hide">Refresh status</button><button type="button" @click="{openConnectionSettings()}" popovertarget="proxy-status-tools" popovertargetaction="hide">Connection settings</button></div>
   </div>

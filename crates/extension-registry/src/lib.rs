@@ -10,7 +10,7 @@ pub use reload::ReloadRequest;
 use serde::{Deserialize, Serialize};
 use std::{
     any::Any,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -85,6 +85,7 @@ pub trait InstanceResources: Any + Send + Sync {
     fn stop(&self);
 }
 struct Active {
+    workspace: Option<PathBuf>,
     info: Instance,
     owner: String,
     runner: Arc<Runner>,
@@ -130,16 +131,24 @@ struct Inner {
     state: Mutex<State>,
     reload_gate: Arc<tokio::sync::Mutex<()>>,
     bundled: BTreeMap<String, BundledExtension>,
+    bundle_conflicts: BTreeSet<String>,
     management_blocked: bool,
 }
-/// Cloneable registry shared by all windows; enable state and disable/uninstall are global.
+/// Cloneable registry with shared installations and optional workspace enable choices.
 #[derive(Clone)]
 pub struct Registry {
     inner: Arc<Inner>,
+    workspace: Option<Arc<WorkspaceEnablement>>,
+}
+
+struct WorkspaceEnablement {
+    path: PathBuf,
+    choices: Mutex<Option<BTreeMap<String, bool>>>,
 }
 impl Default for Registry {
     fn default() -> Self {
         Self {
+            workspace: None,
             inner: Arc::new(Inner {
                 root: None,
                 host: None,
@@ -147,6 +156,7 @@ impl Default for Registry {
                 state: Mutex::new(State::default()),
                 reload_gate: Arc::default(),
                 bundled: BTreeMap::new(),
+                bundle_conflicts: BTreeSet::new(),
                 management_blocked: false,
             }),
         }
@@ -169,8 +179,9 @@ impl Registry {
             Err(_)=>State{warning:Some("Extension settings could not be loaded. Restore the extension catalog before changing installations.".into()),..State::default()},
         };
         let management_blocked = state.warning.is_some();
-        let (state, bundled) = bundled::merge(state, resources);
+        let (state, bundled, bundle_conflicts) = bundled::merge(state, resources);
         Self {
+            workspace: None,
             inner: Arc::new(Inner {
                 root: Some(root),
                 host,
@@ -178,12 +189,63 @@ impl Registry {
                 state: Mutex::new(state),
                 reload_gate: Arc::default(),
                 bundled,
+                bundle_conflicts,
                 management_blocked,
             }),
         }
     }
-    /// Returns declaration summaries without reading code, developer folders or traffic.
-    pub fn status(&self) -> ExtensionStatus {
+    /// Shares package storage and workers while persisting enable choices separately.
+    #[must_use]
+    pub fn for_workspace(&self, path: PathBuf) -> Self {
+        let choices = match File::open(&path) {
+            Ok(file)
+                if file
+                    .metadata()
+                    .is_ok_and(|meta| meta.len() <= MAX_CATALOG_BYTES) =>
+            {
+                serde_json::from_reader(file.take(MAX_CATALOG_BYTES)).ok()
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(BTreeMap::new()),
+            _ => None,
+        };
+        Self {
+            inner: Arc::clone(&self.inner),
+            workspace: Some(Arc::new(WorkspaceEnablement {
+                path,
+                choices: Mutex::new(choices),
+            })),
+        }
+    }
+
+    fn enabled(&self, entry: &ExtensionEntry) -> bool {
+        if !self.can_enable(entry) {
+            return false;
+        }
+        self.workspace
+            .as_ref()
+            .map_or(entry.catalog.enabled, |workspace| {
+                !self.inner.management_blocked
+                    && workspace
+                        .choices
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_ref()
+                        .is_some_and(|choices| {
+                            choices
+                                .get(&entry.catalog.manifest.id)
+                                .copied()
+                                .unwrap_or(entry.catalog.enabled)
+                        })
+            })
+    }
+
+    fn can_enable(&self, entry: &ExtensionEntry) -> bool {
+        let id = &entry.catalog.manifest.id;
+        !self.inner.bundle_conflicts.contains(id)
+            && (entry.catalog.origin != Origin::Bundled || self.inner.bundled.contains_key(id))
+    }
+
+    fn catalog_status(&self) -> ExtensionStatus {
         let state = self
             .inner
             .state
@@ -194,6 +256,23 @@ impl Registry {
             warning: state.warning.clone(),
             management_blocked: self.inner.management_blocked,
         }
+    }
+    /// Returns declaration summaries without reading code, developer folders or traffic.
+    pub fn status(&self) -> ExtensionStatus {
+        let mut status = self.catalog_status();
+        for entry in &mut status.entries {
+            entry.catalog.enabled = self.enabled(entry);
+        }
+        if self.workspace.as_ref().is_some_and(|workspace| {
+            workspace
+                .choices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none()
+        }) {
+            status.warning.get_or_insert_with(|| "Workspace extension settings could not be read. Choose which extensions to enable again.".into());
+        }
+        status
     }
     /// Returns enabled contributions for native discovery, without copying package inventories.
     /// No sources, developer directories or traffic are read.
@@ -206,7 +285,7 @@ impl Registry {
         state
             .entries
             .iter()
-            .filter(|entry| entry.catalog.enabled)
+            .filter(|entry| self.enabled(entry))
             .flat_map(|entry| {
                 entry
                     .catalog
@@ -234,7 +313,7 @@ impl Registry {
                 let entry = state
                     .entries
                     .iter()
-                    .find(|entry| entry.catalog.enabled && entry.catalog.manifest.id == package)?;
+                    .find(|entry| self.enabled(entry) && entry.catalog.manifest.id == package)?;
                 let column = entry
                     .catalog
                     .manifest
@@ -255,7 +334,7 @@ impl Registry {
         state
             .entries
             .iter()
-            .filter(|entry| entry.catalog.enabled)
+            .filter(|entry| self.enabled(entry))
             .flat_map(|entry| {
                 entry
                     .catalog
@@ -371,12 +450,55 @@ impl Registry {
             .mutation
             .lock()
             .map_err(|_| invalid("Extension management is unavailable"))?;
-        let mut entries = self.status().entries;
-        let entry = entries
-            .iter_mut()
-            .find(|e| e.catalog.manifest.id == id)
+        let mut entries = self.catalog_status().entries;
+        let index = entries
+            .iter()
+            .position(|e| e.catalog.manifest.id == id)
             .ok_or_else(|| invalid("Extension is not installed"))?;
-        entry.catalog.enabled = enabled;
+        if enabled && !self.can_enable(&entries[index]) {
+            return Err(invalid(
+                "Resolve the bundled extension conflict before enabling this extension",
+            ));
+        }
+        if let Some(workspace) = &self.workspace {
+            if self.inner.management_blocked {
+                return Err(invalid("Extension management is unavailable"));
+            }
+            let parent = workspace
+                .path
+                .parent()
+                .ok_or_else(|| invalid("Extension settings path is invalid"))?;
+            std::fs::create_dir_all(parent)?;
+            {
+                let mut choices = workspace
+                    .choices
+                    .lock()
+                    .map_err(|_| invalid("Extension settings are unavailable"))?;
+                let mut next = choices.clone().unwrap_or_else(|| {
+                    entries
+                        .iter()
+                        .map(|entry| (entry.catalog.manifest.id.clone(), false))
+                        .collect()
+                });
+                next.insert(id.to_owned(), enabled);
+                let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+                serde_json::to_writer_pretty(&mut staged, &next)
+                    .map_err(|_| invalid("Extension settings could not be serialized"))?;
+                staged.as_file().sync_all()?;
+                staged
+                    .persist(&workspace.path)
+                    .map_err(|error| error.error)?;
+                *choices = Some(next);
+            }
+            if !enabled {
+                self.stop_matching(|active| {
+                    active.info.extension_id == id
+                        && active.workspace.as_ref() == Some(&workspace.path)
+                });
+            }
+            return Ok(());
+        }
+        entries[index].catalog.enabled = enabled;
         self.publish(entries)?;
         if !enabled {
             self.stop_extension(id);
@@ -392,7 +514,7 @@ impl Registry {
             .mutation
             .lock()
             .map_err(|_| invalid("Extension management is unavailable"))?;
-        let mut entries = self.status().entries;
+        let mut entries = self.catalog_status().entries;
         let entry = entries
             .iter_mut()
             .find(|e| e.catalog.manifest.id == id)
@@ -418,7 +540,7 @@ impl Registry {
             .mutation
             .lock()
             .map_err(|_| invalid("Extension management is unavailable"))?;
-        let mut entries = self.status().entries;
+        let mut entries = self.catalog_status().entries;
         let entry = entries
             .iter()
             .find(|e| e.catalog.manifest.id == id)
@@ -568,7 +690,7 @@ impl Registry {
                         !state
                             .entries
                             .iter()
-                            .any(|e| activation_current(e, &entry, &digest))
+                            .any(|e| self.enabled(e) && activation_current(e, &entry, &digest))
                     })
             },
             debug.map(|(session, _)| session),
@@ -589,6 +711,10 @@ impl Registry {
             declaration,
         };
         let active = Active {
+            workspace: self
+                .workspace
+                .as_ref()
+                .map(|workspace| workspace.path.clone()),
             info: info.clone(),
             owner: owner.into(),
             runner,
@@ -628,7 +754,7 @@ impl Registry {
         let Some(current) = state
             .entries
             .iter()
-            .find(|e| activation_current(e, entry, &active.info.digest))
+            .find(|e| self.enabled(e) && activation_current(e, entry, &active.info.digest))
         else {
             return Err(Failure::new(
                 transmog_extensions::FailureKind::Unavailable,
@@ -686,10 +812,13 @@ impl Registry {
         let Some(publication) = publication else {
             return Ok((false, guard()?));
         };
-        let mut entries = self.status().entries;
+        let mut entries = self.catalog_status().entries;
         let current = entries
             .iter_mut()
-            .find(|entry| activation_current(entry, &publication.expected, &info.digest))
+            .find(|entry| {
+                self.enabled(entry)
+                    && activation_current(entry, &publication.expected, &info.digest)
+            })
             .ok_or_else(|| invalid("Extension changed before its result was ready"))?;
         let changed = current.catalog.digest != info.digest;
         current.catalog.manifest = publication.manifest;
@@ -698,11 +827,10 @@ impl Registry {
             self.publish_if(entries, |state| {
                 if state.active.get(instance).is_some_and(|active| {
                     active.owner == owner && active.runner.has_validated_document()
-                }) && state
-                    .entries
-                    .iter()
-                    .any(|entry| activation_current(entry, &publication.expected, &info.digest))
-                {
+                }) && state.entries.iter().any(|entry| {
+                    self.enabled(entry)
+                        && activation_current(entry, &publication.expected, &info.digest)
+                }) {
                     guard()
                 } else {
                     Err(Error::AccessDenied)
@@ -747,7 +875,7 @@ impl Registry {
             state.active.get(instance).is_some_and(|active| {
                 active.owner == owner
                     && state.entries.iter().any(|entry| {
-                        entry.catalog.enabled
+                        self.enabled(entry)
                             && entry.catalog.origin == Origin::Development
                             && entry.catalog.manifest.id == active.info.extension_id
                     })
@@ -866,7 +994,7 @@ impl Registry {
                 "Repair the extension catalog before changing installations",
             ));
         }
-        let mut entries = self.status().entries;
+        let mut entries = self.catalog_status().entries;
         if let Some(index) = entries
             .iter()
             .position(|e| e.catalog.manifest.id == entry.catalog.manifest.id)
@@ -983,8 +1111,7 @@ fn management_failure(_: Error) -> Failure {
     )
 }
 fn activation_current(current: &ExtensionEntry, expected: &ExtensionEntry, digest: &str) -> bool {
-    current.catalog.enabled
-        && current.catalog.manifest.id == expected.catalog.manifest.id
+    current.catalog.manifest.id == expected.catalog.manifest.id
         && current.catalog.origin == expected.catalog.origin
         && current.directory == expected.directory
         && (current.catalog.digest == expected.catalog.digest

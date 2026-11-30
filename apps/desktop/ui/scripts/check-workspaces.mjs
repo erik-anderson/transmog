@@ -621,6 +621,10 @@ await page.addInitScript(
       state.emptyExample = state.sessions[0];
       state.sessions = [];
     }
+    const captureToShare = new URL(location.href).searchParams.get("share-capture");
+    if (captureToShare) {
+      state.openedTraces = [{ path: captureToShare, shareAsCase: true }];
+    }
     const ruleDiagnostics = () => {
       const rules = state.automation?.rules ?? [];
       const earlier = new Map();
@@ -830,6 +834,7 @@ await page.addInitScript(
     };
     let callbackId = 0;
     window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
       transformCallback(callback) {
         const id = ++callbackId;
         callbacks.set(id, callback);
@@ -966,6 +971,110 @@ await page.addInitScript(
               );
             return { key: state.mcpSavedKey ?? "tmk_fixture_secret_shown_once" };
           }
+          case "list_workspaces":
+            if (state.deferWorkspaceList) {
+              await new Promise((resolve, reject) => {
+                state.finishWorkspaceList = (error) => (error ? reject(error) : resolve());
+              });
+            }
+            return {
+              current: "unnamed",
+              askToSaveOnClose: state.workspaceAskToSaveOnClose ?? false,
+              keepTraffic: state.workspaceKeepTraffic ?? false,
+              retentionError: state.workspaceRetentionError ?? null,
+              latestCapture: state.workspaceLatestCapture ?? null,
+              workspaces: [
+                {
+                  workspaceId: "unnamed",
+                  name: state.unnamedWorkspaceName ?? "",
+                  pinned: false,
+                  folderName: "Unnamed",
+                  recentOrder: 0,
+                  archived: false,
+                  state: "inWindow",
+                  routing: state.lifecycle === "running" ? state.runtimeRoutingMode : null,
+                },
+                ...(state.namedWorkspaces ?? []),
+              ],
+            };
+          case "name_workspace":
+            (state.workspaceNameReviews ??= []).push(args.reviewId ?? null);
+            if (state.failWorkspaceNameAfterCapture && args.reviewId) {
+              return {
+                outcome: "captureSaved",
+                captureName: "Captured traffic.tmcap",
+                nameError: "Workspace metadata is busy.",
+              };
+            }
+            state.unnamedWorkspaceName = args.name;
+            return { outcome: "named" };
+          case "set_workspace_close_prompt":
+            state.workspaceAskToSaveOnClose = args.enabled;
+            return null;
+          case "set_workspace_traffic_retention":
+            state.workspaceKeepTraffic = args.enabled;
+            return null;
+          case "save_workspace_capture":
+            state.workspaceLastSave = { ...args };
+            state.workspaceLastSavedIds = state.exportReviews?.[args.reviewId]?.ids;
+            if (!state.workspaceLastSavedIds) throw new Error("Review the selection again.");
+            if (state.deferWorkspaceSave) {
+              await new Promise((resolve) => (state.releaseWorkspaceSave = resolve));
+            }
+            if (state.workspaceSaveError) throw new Error(state.workspaceSaveError);
+            state.workspaceLatestCapture = { name: args.name + ".tmcap", savedAtMs: Date.now() };
+            return state.workspaceLatestCapture.name;
+          case "open_workspace_capture":
+            if (state.deferWorkspaceCaptureOpen) {
+              await new Promise((resolve) => (state.releaseWorkspaceCaptureOpen = resolve));
+            }
+            if (state.workspaceOpenError) throw new Error(state.workspaceOpenError);
+            state.workspaceResumedCapture = args.name;
+            return `C:/captures/${args.name}`;
+          case "use_workspace_system_proxy": {
+            await new Promise((resolve, reject) => {
+              state.rejectSystemProxyChange = reject;
+            });
+            return null;
+          }
+          case "pin_workspace": {
+            if (state.deferWorkspacePin) {
+              await new Promise((resolve) => {
+                state.releaseWorkspacePin = resolve;
+              });
+            }
+            const row = state.namedWorkspaces?.find(
+              (item) => item.workspaceId === args.workspaceId,
+            );
+            if (row) row.pinned = args.pinned;
+            return null;
+          }
+          case "rename_closed_workspace": {
+            const row = state.namedWorkspaces.find((item) => item.workspaceId === args.workspaceId);
+            if (row?.state !== "closed") throw new Error("Close this workspace first.");
+            row.name = args.name;
+            return null;
+          }
+          case "set_workspace_archived": {
+            const row = state.namedWorkspaces.find((item) => item.workspaceId === args.workspaceId);
+            if (!row) throw new Error("Workspace is no longer available.");
+            if (args.archived && row.state !== "closed")
+              throw new Error("Close this workspace first.");
+            row.archived = args.archived;
+            return null;
+          }
+          case "workspace_captures":
+            return new Promise((resolve) => {
+              (state.workspaceCaptureReads ??= []).push(resolve);
+            });
+          case "open_workspace":
+            if (state.deferWorkspaceOpen) {
+              await new Promise((resolve) => {
+                state.releaseWorkspaceOpen = resolve;
+              });
+            }
+            state.workspaceOpen = { ...args };
+            return null;
           case "mcp_status":
           case "mcp_set_enabled":
           case "mcp_create_key":
@@ -1593,21 +1702,24 @@ await page.addInitScript(
             return structuredClone(state.update);
           case "install_update": {
             state.updateInstallCalls = (state.updateInstallCalls ?? 0) + 1;
+            if (state.updateInstallCanceled) return false;
             if (state.updateRestoreError) {
               state.update.phase = "ready";
               throw new Error("Fixture Windows proxy restoration failed");
             }
             state.updateInstallerStarted = true;
             state.updateReopen = args.reopen;
-            return;
+            return true;
           }
           case "record_frontend_diagnostic":
             if (settingsStartupFailure && args.code === "desktop-initialization-failed") return;
             throw new Error("Unexpected frontend diagnostic: " + args.message);
           case "take_opened_traces": {
-            const paths = state.openedTraces ?? [];
+            const files = (state.openedTraces ?? []).map((file) =>
+              typeof file === "string" ? { path: file, shareAsCase: false } : file,
+            );
             state.openedTraces = [];
-            return paths;
+            return files;
           }
           case "pick_trace_path":
             if (state.deferTracePicker)
@@ -1615,6 +1727,7 @@ await page.addInitScript(
             return state.pickedTrace ?? null;
           case "open_trace_viewer":
             state.openedViewer = structuredClone(args.paths);
+            state.viewerShareAsCase = args.shareAsCase;
             return "viewer-fixture";
           case "open_main_window":
             return;
@@ -2112,7 +2225,12 @@ await page.addInitScript(
             state.caseChoiceScopes.push(structuredClone(args.scope));
             const response = structuredClone(state.caseChoices ?? { choices: [], comparisons: [] });
             response.evidenceSelected = args.scope !== null || args.comparisonIds.length > 0;
-            response.requestCount = response.evidenceSelected ? 99 : 0;
+            response.requestCount =
+              args.scope?.kind === "all"
+                ? state.sessions.length
+                : response.evidenceSelected
+                  ? 99
+                  : 0;
             state.caseChoiceComparisons = structuredClone(args.comparisonIds);
             if (!response.evidenceSelected)
               response.choices = response.choices.map((c) => ({ ...c, relevance: "not-assessed" }));
@@ -2365,6 +2483,9 @@ await page.addInitScript(
             if (args.selection?.kind === "source")
               rows = rows.filter((r) => (r.traceId ?? null) === args.selection.traceId);
             if (args.selection?.kind === "filtered") rows = trafficRows(args.selection.query);
+            const selection = structuredClone(args.selection);
+            state.exportReviews ??= {};
+            state.exportReviews[id] = { selection, ids: rows.map((row) => row.id) };
             const result = {
               id,
               entries: rows.length,
@@ -2396,6 +2517,9 @@ await page.addInitScript(
             }
             return { id: "marker-fixture", unixMillis: 1800000000000 };
           case "trace_metadata_list":
+            if (state.workspaceImportMetadataError && state.traces?.length) {
+              throw new Error("The saved trace inventory is temporarily unavailable.");
+            }
             return structuredClone(state.traces ?? []);
           case "cancel_trace_import":
             state.importCanceled = true;
@@ -3803,6 +3927,7 @@ await page.addInitScript(
             return {
               ids,
               preservedWebSockets: state.sessions.filter(keep).length,
+              retentionError: state.clearRetentionError,
               bytes: state.clearBytes ?? 0,
               undoable: (state.clearBytes ?? 0) < 1000000000,
               undoSeconds:
@@ -5256,6 +5381,686 @@ try {
     assert.deepEqual(errors, []);
     await browser.close();
     process.stdout.write("Update cancellation and preference ownership verified.\n");
+    process.exit(0);
+  }
+  if (process.argv.includes("--named-workspaces-only")) {
+    await page.goto("https://workspace.test/");
+    await page.waitForFunction(() => document.querySelector("app-shell")?.traffic?.queryLoaded);
+    const logo = page.getByRole("button", { name: "Transmog workspace menu" });
+    await page.locator('tr[data-session-id="first"]').click();
+    await logo.click();
+    await page
+      .getByRole("button", { name: "Save as workspace…" })
+      .filter({ visible: true })
+      .waitFor();
+    assert.equal(await page.getByRole("searchbox", { name: "Find a workspace" }).count(), 0);
+    await page
+      .getByRole("button", { name: "Save as workspace…" })
+      .filter({ visible: true })
+      .click();
+    const saveSetup = page.getByRole("dialog", { name: "Save as workspace" });
+    await saveSetup.getByLabel("Workspace name").fill("Payments sandbox");
+    assert.equal(await saveSetup.getByLabel("Traffic to keep").inputValue(), "none");
+    await saveSetup.getByRole("button", { name: "Save workspace", exact: true }).waitFor();
+    await saveSetup.getByLabel("Traffic to keep").selectOption("selected");
+    await page.evaluate(() => (globalThis.__workspaceFixture.failWorkspaceNameAfterCapture = true));
+    await saveSetup.getByRole("button", { name: "Save workspace with 1 request" }).click();
+    await saveSetup.getByText("Saved “Captured traffic.tmcap”.").waitFor();
+    await saveSetup.getByText(/Workspace metadata is busy/).waitFor();
+    await page.screenshot({
+      path: resolve(root, "../../../target/ui-check/workspace-name-retry.png"),
+    });
+    await saveSetup.getByRole("button", { name: "Retry saving workspace name" }).click();
+    await saveSetup.waitFor({ state: "hidden" });
+    const nameReviews = await page.evaluate(
+      () => globalThis.__workspaceFixture.workspaceNameReviews,
+    );
+    assert.equal(nameReviews.length, 2);
+    assert.ok(nameReviews[0]);
+    assert.equal(nameReviews[1], null);
+    await page.evaluate(() => {
+      const fixture = globalThis.__workspaceFixture;
+      fixture.workspaceRetentionError = "The automatic copy could not be saved.";
+      fixture.emitNative("workspace-retention-changed");
+    });
+    await page
+      .locator(".global-diagnostics")
+      .filter({ hasText: "The automatic copy could not be saved." })
+      .waitFor();
+    await page.evaluate(() => {
+      globalThis.__workspaceFixture.workspaceRetentionError = null;
+      globalThis.__workspaceFixture.emitNative("workspace-retention-changed");
+    });
+    await page.waitForFunction(() => !document.querySelector("app-shell").workspaceRetentionError);
+    await page.evaluate(async () => {
+      globalThis.__workspaceFixture.unnamedWorkspaceName = "";
+      await document.querySelector("app-shell").refreshNamedWorkspaces();
+    });
+    await page.getByRole("grid", { name: "Traffic entries" }).focus();
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => {
+      globalThis.__workspaceFixture.namedWorkspaces = Array.from({ length: 36 }, (_, index) => ({
+        workspaceId: `workspace-${index}`,
+        name: `Checkout scenario ${index + 1}`,
+        pinned: false,
+        folderName: `Checkout scenario ${index + 1}-folder`,
+        recentOrder: index === 2 ? 42 : 0,
+        archived: false,
+        state: "closed",
+        routing: null,
+      }));
+      globalThis.__workspaceFixture.namedWorkspaces.push(
+        {
+          workspaceId: "payments",
+          name: "Payment gateway",
+          state: "background",
+          routing: "system",
+          port: 8877,
+          recording: true,
+        },
+        { workspaceId: "storefront", name: "Storefront staging", pinned: true, state: "closed" },
+        {
+          workspaceId: "mobile",
+          name: "Mobile checkout with slow connections and intermittent payment failures",
+          state: "inWindow",
+          routing: "manual",
+          port: 8878,
+        },
+      );
+    });
+    await page.setViewportSize({ width: 800, height: 600 });
+    await logo.click();
+    const search = page.getByRole("searchbox", { name: "Find a workspace" });
+    const list = page.locator("#workspace-list");
+    await list.getByRole("heading", { name: "Pinned" }).waitFor();
+    const recent = list.getByRole("region", { name: "Recent" });
+    assert.equal(
+      await recent.locator(".workspace-choice").nth(0).innerText(),
+      "Checkout scenario 3",
+    );
+    const footer = list.getByRole("button", { name: "New workspace…" });
+    const footerBeforeScroll = await footer.boundingBox();
+    await recent
+      .getByRole("button", { name: "Checkout scenario 36", exact: true })
+      .scrollIntoViewIfNeeded();
+    assert.deepEqual(await footer.boundingBox(), footerBeforeScroll);
+    const lastActions = list.getByRole("button", { name: "Actions for Checkout scenario 36" });
+    await lastActions.click();
+    const menuBottom = await list.getByRole("button", { name: "Show in Explorer" }).boundingBox();
+    const scroller = await list.locator(".workspace-results").boundingBox();
+    assert.ok(menuBottom.y + menuBottom.height <= scroller.y + scroller.height + 1);
+    await lastActions.press("Escape");
+    await search.focus();
+    await list.locator(".workspace-results").evaluate((results) => results.scrollTo(0, 0));
+    await page.screenshot({
+      path: resolve(root, "../../../target/ui-check/workspace-switcher-compact.png"),
+    });
+    await search.fill("no such workspace");
+    await list.getByText("No matching workspaces").waitFor();
+    await search.fill("scenario 36");
+    const more = page.getByRole("button", { name: "Actions for Checkout scenario 36" });
+    await more.click();
+    await list.getByRole("button", { name: "Pin", exact: true }).focus();
+    await page.keyboard.press("Escape");
+    assert.equal(await more.getAttribute("aria-expanded"), "false");
+    assert.equal(
+      await more.evaluate((button) => button === button.getRootNode().activeElement),
+      true,
+    );
+    await more.press("Enter");
+    await page.getByRole("button", { name: "Pin", exact: true }).click();
+    await page
+      .getByRole("region", { name: "Pinned" })
+      .getByRole("button", { name: "Checkout scenario 36", exact: true })
+      .waitFor();
+    await search.press("ArrowDown");
+    await page.keyboard.press("Enter");
+    assert.deepEqual(await page.evaluate(() => globalThis.__workspaceFixture.workspaceOpen), {
+      workspaceId: "workspace-35",
+      newWindow: false,
+    });
+    await logo.click();
+    await search.fill("scenario 35");
+    await page.getByRole("button", { name: "Actions for Checkout scenario 35" }).click();
+    await page.getByRole("button", { name: "Open in new window" }).click();
+    assert.deepEqual(await page.evaluate(() => globalThis.__workspaceFixture.workspaceOpen), {
+      workspaceId: "workspace-34",
+      newWindow: true,
+    });
+    await page.evaluate(() => {
+      globalThis.__workspaceFixture.deferWorkspaceOpen = true;
+    });
+    await logo.click();
+    await search.fill("scenario 34");
+    await page.getByRole("button", { name: "Checkout scenario 34", exact: true }).click();
+    await page.waitForFunction(() => Boolean(globalThis.__workspaceFixture.releaseWorkspaceOpen));
+    await page.keyboard.press("Escape");
+    await logo.click();
+    await search.fill("scenario 33");
+    await page.evaluate(() => globalThis.__workspaceFixture.releaseWorkspaceOpen());
+    await page.waitForFunction(() => !document.querySelector("app-shell").workspaceBusy);
+    assert.equal(await search.isVisible(), true);
+    assert.equal(await search.inputValue(), "scenario 33");
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => {
+      const fixture = globalThis.__workspaceFixture;
+      fixture.namedWorkspaces.push({
+        workspaceId: "same-name",
+        name: "Checkout scenario 35",
+        pinned: false,
+        folderName: "Checkout billing-copy",
+        recentOrder: 1,
+        archived: false,
+        state: "closed",
+      });
+      fixture.unnamedWorkspaceName = "Current workspace";
+    });
+    await logo.click();
+    await search.fill("scenario 35");
+    const duplicateActions = page.locator('.workspace-more[data-workspace-id="same-name"]');
+    await recent
+      .getByRole("button", { name: /Checkout scenario 35 Checkout billing-copy/ })
+      .waitFor();
+    await recent
+      .getByRole("button", { name: /Checkout scenario 35 Checkout scenario 35-folder/ })
+      .waitFor();
+    await duplicateActions.click();
+    await page.getByRole("button", { name: "Pin", exact: true }).click();
+    await page.waitForFunction(
+      () =>
+        document.querySelector("app-shell").shadowRoot.activeElement?.dataset.workspaceId ===
+        "same-name",
+    );
+    await page.evaluate(() => {
+      globalThis.__workspaceFixture.deferWorkspacePin = true;
+    });
+    await duplicateActions.click();
+    await page.getByRole("button", { name: "Unpin", exact: true }).click();
+    await page.waitForFunction(() => Boolean(globalThis.__workspaceFixture.releaseWorkspacePin));
+    await search.focus();
+    await page.evaluate(() => globalThis.__workspaceFixture.releaseWorkspacePin());
+    await page.waitForFunction(() => !document.querySelector("app-shell").workspaceBusy);
+    assert.equal(
+      await search.evaluate((input) => input.getRootNode().activeElement === input),
+      true,
+    );
+    await duplicateActions.click();
+    await list.getByRole("button", { name: "Rename…", exact: true }).click();
+    const rename = page.getByRole("dialog", { name: "Rename workspace" });
+    assert.equal(await rename.getByLabel("Workspace name").inputValue(), "Checkout scenario 35");
+    await rename.getByLabel("Workspace name").fill("Billing archive candidate");
+    await rename.getByRole("button", { name: "Rename workspace", exact: true }).click();
+    await rename.waitFor({ state: "hidden" });
+    await page.getByRole("button", { name: "Switch workspace · Current workspace" }).click();
+    await search.fill("billing archive");
+    await duplicateActions.click();
+    await list.getByRole("button", { name: "Archive", exact: true }).click();
+    const archived = list.getByRole("button", { name: "Archived workspaces" });
+    await archived.waitFor();
+    await list.getByText("Archived “Billing archive candidate”.").waitFor();
+    assert.equal(await duplicateActions.count(), 0);
+    await page.waitForFunction(() =>
+      document
+        .querySelector("app-shell")
+        .shadowRoot.activeElement?.matches(".workspace-archive-toggle"),
+    );
+    await page.keyboard.press("Enter");
+    await page.evaluate(async () => {
+      const workspace = globalThis.__workspaceFixture.namedWorkspaces.find(
+        (row) => row.workspaceId === "same-name",
+      );
+      workspace.state = "background";
+      workspace.recording = true;
+      await document.querySelector("app-shell").refreshNamedWorkspaces();
+    });
+    const recordingName = "Billing archive candidate In background · Recording";
+    await list
+      .getByRole("region", { name: "Archived workspaces" })
+      .getByRole("button", { name: `Restore ${recordingName}` })
+      .click();
+    await list.getByText("Restored “Billing archive candidate”.").waitFor();
+    await list
+      .getByRole("region", { name: "Open" })
+      .getByRole("button", { name: recordingName, exact: true })
+      .waitFor();
+    await page.waitForFunction(() =>
+      document
+        .querySelector("app-shell")
+        .shadowRoot.activeElement?.matches('.workspace-choice[data-workspace-id="same-name"]'),
+    );
+    await page.keyboard.press("Escape");
+
+    const showCaptures = async () => {
+      await page.getByRole("button", { name: "Switch workspace · Current workspace" }).click();
+      await page.getByRole("button", { name: "Saved captures…" }).click();
+    };
+    const captures = page.getByRole("dialog", { name: "Saved captures" });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.emulateMedia({ colorScheme: "dark" });
+    const namedLogo = page.getByRole("button", { name: "Switch workspace · Current workspace" });
+    await namedLogo.click();
+    await list.getByRole("heading", { name: "Pinned" }).waitFor();
+    await page.screenshot({
+      path: resolve(root, "../../../target/ui-check/workspace-switcher-wide.png"),
+    });
+    await page.emulateMedia({ forcedColors: "active" });
+    await page.setViewportSize({ width: 640, height: 360 });
+    assert.equal(await namedLogo.locator("svg").isVisible(), true);
+    const compactFooter = await footer.boundingBox();
+    assert.ok(compactFooter.y + compactFooter.height <= 360);
+    assert.ok((await search.boundingBox()).y >= 0);
+    await search.press("Escape");
+    assert.equal(
+      await namedLogo.evaluate((button) => button === button.getRootNode().activeElement),
+      true,
+    );
+    await page.emulateMedia({ forcedColors: "none", colorScheme: "light" });
+    await showCaptures();
+    await page.waitForFunction(
+      () => globalThis.__workspaceFixture.workspaceCaptureReads?.length === 1,
+    );
+    await captures.getByText("Loading saved captures…").waitFor();
+    assert.equal(await captures.getByText("No saved captures yet").count(), 0);
+    await page.keyboard.press("Escape");
+    await captures.waitFor({ state: "hidden" });
+    await showCaptures();
+    await page.waitForFunction(
+      () => globalThis.__workspaceFixture.workspaceCaptureReads?.length === 2,
+    );
+    await page.evaluate(() =>
+      globalThis.__workspaceFixture.workspaceCaptureReads[1]([
+        { name: "Current.tmcap", savedAtMs: 1_761_000_000_000, sizeBytes: 1024 },
+        { name: "Archive.tmcap", savedAtMs: null, sizeBytes: 384 },
+      ]),
+    );
+    const openCurrentCapture = captures.getByRole("button", { name: /^Current\.tmcap / });
+    await openCurrentCapture.waitFor();
+    const firstCapture = captures.locator(".workspace-capture-list button").first();
+    assert.match(await firstCapture.innerText(), /Current\.tmcap\s+.+ · 1\.0 KB/);
+    await captures
+      .getByRole("button", { name: /Archive\.tmcap Save time unavailable · 384 B/ })
+      .waitFor();
+    await page.evaluate(async () => {
+      globalThis.__workspaceFixture.workspaceCaptureReads[0]([
+        { name: "Previous.tmcap", savedAtMs: 1_760_000_000_000, sizeBytes: 384 },
+      ]);
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    assert.equal(await openCurrentCapture.isVisible(), true);
+    assert.equal(await captures.getByRole("button", { name: "Previous.tmcap" }).count(), 0);
+    await page.setViewportSize({ width: 800, height: 600 });
+    await page.screenshot({
+      path: resolve(root, "../../../target/ui-check/workspace-saved-captures.png"),
+    });
+    const shareCapture = captures.getByRole("button", { name: "Share Current.tmcap as case…" });
+    await shareCapture.press("Enter");
+    await page.waitForFunction(() => globalThis.__workspaceFixture.viewerShareAsCase === true);
+    assert.deepEqual(await page.evaluate(() => globalThis.__workspaceFixture.openedViewer), [
+      "C:/captures/Current.tmcap",
+    ]);
+    assert.equal(await captures.isVisible(), true);
+    assert.equal(
+      await shareCapture.evaluate((button) => button === button.getRootNode().activeElement),
+      true,
+    );
+    await openCurrentCapture.click();
+    const captureDestination = page.getByRole("dialog", { name: "Open saved traffic" });
+    await captureDestination.getByText("Current.tmcap").waitFor();
+    await captureDestination.getByRole("button", { name: "Cancel" }).click();
+    const files = page.getByRole("button", { name: "Files", exact: true });
+    const showSaveCapture = async () => {
+      await files.click();
+      await page.getByRole("button", { name: "Save capture to workspace…" }).click();
+    };
+    const saveCapture = page.getByRole("dialog", { name: "Save capture to workspace" });
+    const scope = saveCapture.getByLabel("Traffic to keep");
+    const filter = page.getByRole("searchbox", { name: "Filter or search traffic" });
+    await filter.fill("first");
+    await page.waitForFunction(
+      () => document.querySelector("app-shell").traffic.totalMatched === 1,
+    );
+    await page.evaluate(() => {
+      globalThis.__workspaceFixture.deferExportReview = true;
+    });
+    await showSaveCapture();
+    assert.equal(await scope.inputValue(), "filtered");
+    const reviewing = saveCapture.getByRole("button", { name: "Reviewing traffic…" });
+    await reviewing.waitFor();
+    assert.equal(await reviewing.isEnabled(), false);
+    await page.waitForFunction(() => Boolean(globalThis.__workspaceFixture.releaseExportReview));
+    const retained = await page.evaluate(() => globalThis.__workspaceFixture.sessions.length);
+    const allRequests = saveCapture.getByRole("button", { name: `Save ${retained} requests` });
+    await scope.selectOption("all");
+    await allRequests.waitFor();
+    await page.evaluate(async () => {
+      globalThis.__workspaceFixture.releaseExportReview();
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    assert.equal(
+      await allRequests.isEnabled(),
+      true,
+      "An obsolete filter review replaced all traffic",
+    );
+    await page.keyboard.press("Escape");
+    await saveCapture.waitFor({ state: "hidden" });
+    await filter.fill("");
+    await page.waitForFunction(
+      (count) => document.querySelector("app-shell").traffic.totalMatched === count,
+      retained,
+    );
+    const incident = await page.evaluate(async () => {
+      const fixture = globalThis.__workspaceFixture;
+      const traffic = document.querySelector("app-shell").traffic;
+      fixture.sessions[0].traceId = "checkout";
+      const window = {
+        traceId: "checkout",
+        markerId: null,
+        beforeSeconds: 0,
+        afterSeconds: 0,
+        relevantHostsOnly: false,
+      };
+      await traffic.onIncidentWindow(
+        new CustomEvent("incident-window-request", {
+          detail: { window, label: "Checkout incident" },
+        }),
+      );
+      return window;
+    });
+    await showSaveCapture();
+    assert.equal(await scope.inputValue(), "filtered");
+    assert.equal(
+      await scope.locator('option[value="filtered"]').textContent(),
+      "Current incident window",
+    );
+    await saveCapture.getByRole("button", { name: "Save 1 request", exact: true }).waitFor();
+    assert.deepEqual(
+      await page.evaluate(
+        () => globalThis.__workspaceFixture.lastReviewSelection.query.incidentWindow,
+      ),
+      incident,
+    );
+    await page.screenshot({
+      path: resolve(root, "../../../target/ui-check/workspace-save-incident.png"),
+    });
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => delete globalThis.__workspaceFixture.sessions[0].traceId);
+    await page.getByRole("button", { name: "Clear time filter" }).click();
+    await page.waitForFunction(
+      (count) => document.querySelector("app-shell").traffic.totalMatched === count,
+      retained,
+    );
+    await showSaveCapture();
+    await saveCapture.getByLabel("Capture name").fill("Checkout checkpoint");
+    assert.equal(await scope.inputValue(), "all");
+    await allRequests.waitFor();
+    await page.evaluate(() => {
+      const fixture = globalThis.__workspaceFixture;
+      fixture.sessions.push({ ...fixture.sessions[0], id: "new-after-review" });
+    });
+    await allRequests.click();
+    await saveCapture.waitFor({ state: "hidden" });
+    const allSaved = await page.evaluate(() => {
+      const fixture = globalThis.__workspaceFixture;
+      fixture.sessions.pop();
+      return {
+        name: fixture.workspaceLastSave.name,
+        selection: fixture.exportReviews[fixture.workspaceLastSave.reviewId].selection,
+        ids: fixture.workspaceLastSavedIds,
+        retainedIds: fixture.sessions.map((row) => row.id),
+      };
+    });
+    assert.equal(allSaved.name, "Checkout checkpoint");
+    assert.equal(allSaved.selection, null);
+    assert.deepEqual(allSaved.ids, allSaved.retainedIds);
+    assert.equal(
+      await files.evaluate((button) => button === button.getRootNode().activeElement),
+      true,
+    );
+    const selectedIds = await page.evaluate(() => {
+      const fixture = globalThis.__workspaceFixture;
+      const traffic = document.querySelector("app-shell").traffic;
+      const ids = fixture.sessions.slice(0, 2).map((row) => row.id);
+      traffic.trafficSelection.ids = new Set(ids);
+      fixture.deferWorkspaceSave = true;
+      fixture.workspaceSaveError = "The selected request was removed.";
+      return ids;
+    });
+    await showSaveCapture();
+    await saveCapture.getByLabel("Capture name").fill("Selected checkpoint");
+    assert.equal(await scope.inputValue(), "selected");
+    await page.evaluate(() =>
+      document.querySelector("app-shell").traffic.trafficSelection.ids.clear(),
+    );
+    await saveCapture.getByRole("button", { name: "Save 2 requests", exact: true }).click();
+    await saveCapture.getByRole("button", { name: "Saving capture…" }).waitFor();
+    assert.equal(await saveCapture.getByLabel("Capture name").isEditable(), false);
+    assert.equal(await saveCapture.getByLabel("Traffic to keep").isEnabled(), false);
+    await page.evaluate(() => {
+      const fixture = globalThis.__workspaceFixture;
+      fixture.deferWorkspaceSave = false;
+      fixture.releaseWorkspaceSave();
+    });
+    await saveCapture.getByText("The selected request was removed.").waitFor();
+    assert.deepEqual(
+      await page.evaluate(() => {
+        const fixture = globalThis.__workspaceFixture;
+        return [fixture.workspaceLastSave.name, fixture.workspaceLastSavedIds];
+      }),
+      ["Selected checkpoint", selectedIds],
+    );
+    assert.equal(await saveCapture.getByLabel("Capture name").inputValue(), "Selected checkpoint");
+    await saveCapture.getByRole("button", { name: "Review again", exact: true }).click();
+    await saveCapture.getByRole("button", { name: "Save 2 requests", exact: true }).waitFor();
+    await page.keyboard.press("Escape");
+    await namedLogo.click();
+    await list.getByRole("button", { name: "Actions for Current workspace" }).click();
+    await list.getByRole("button", { name: "Share as case…" }).click();
+    const currentCase = page.getByRole("dialog", { name: "Save case" });
+    await currentCase.getByText(`${retained} included requests.`).waitFor();
+    assert.equal(await currentCase.getByLabel("Traffic to include").inputValue(), "all");
+    await page.keyboard.press("Escape");
+    assert.equal(
+      await namedLogo.evaluate((button) => button === button.getRootNode().activeElement),
+      true,
+    );
+    await namedLogo.click();
+    await list.getByRole("button", { name: "Actions for Current workspace" }).click();
+    const closePrompt = list.getByRole("button", { name: "Ask to save traffic on close" });
+    assert.equal(await closePrompt.getAttribute("aria-pressed"), "false");
+    await closePrompt.click();
+    await list
+      .getByRole("button", { name: "Ask to save traffic on close", pressed: true })
+      .waitFor();
+    const keepTraffic = list.getByRole("button", { name: "Keep traffic between launches" });
+    await keepTraffic.focus();
+    await page.keyboard.press("Space");
+    await list
+      .getByRole("button", { name: "Keep traffic between launches", pressed: true })
+      .waitFor();
+    await closePrompt.waitFor({ state: "hidden" });
+    await keepTraffic.click();
+    await list
+      .getByRole("button", { name: "Ask to save traffic on close", pressed: true })
+      .waitFor();
+    await search.press("Escape");
+    await page.evaluate(async () => {
+      globalThis.__workspaceFixture.sessions = [];
+      await document.querySelector("app-shell").traffic.refreshSessions(undefined, true);
+    });
+    const resume = page.getByRole("button", { name: "Resume latest capture" });
+    await resume.waitFor();
+    await page.setViewportSize({ width: 640, height: 480 });
+    const listenerStatus = page.locator(".topbar .listener-status");
+    const statusBounds = await listenerStatus.boundingBox();
+    for (const selector of ["strong", ".listener-copy", ".status-tools"]) {
+      const part = await listenerStatus.locator(selector).boundingBox();
+      assert.ok(
+        part &&
+          part.width > 0 &&
+          part.x >= statusBounds.x &&
+          part.x + part.width <= statusBounds.x + statusBounds.width,
+        `Compact workspace header keeps ${selector} inside the connection status.`,
+      );
+    }
+    await listenerStatus.getByRole("button", { name: /routing and status/ }).click();
+    const scopeDetails = page.locator("#proxy-status-tools p").filter({ hasText: "All processes" });
+    await scopeDetails.waitFor();
+    assert.equal(await scopeDetails.innerText(), "All processes");
+    await page.keyboard.press("Escape");
+    const resumeBounds = await resume.boundingBox();
+    assert.ok(resumeBounds.x >= 0 && resumeBounds.x + resumeBounds.width <= 640);
+    assert.match(
+      await page.locator(".traffic-resume span").textContent(),
+      /Checkout checkpoint\.tmcap · .+/,
+    );
+    await page.screenshot({
+      path: resolve(root, "../../../target/ui-check/workspace-resume-compact.png"),
+    });
+    await page.evaluate(() => {
+      const fixture = globalThis.__workspaceFixture;
+      fixture.workspaceOpenError = "The saved capture is no longer available.";
+      fixture.lastWorkspaceCapture = fixture.workspaceLatestCapture;
+      fixture.workspaceLatestCapture = null;
+    });
+    await resume.click();
+    const missing = page.getByRole("alertdialog", { name: "Could not open saved capture" });
+    await missing.getByText(/The saved capture is no longer available/).waitFor();
+    await missing.getByRole("button", { name: "Close", exact: true }).click();
+    await resume.waitFor({ state: "hidden" });
+    assert.equal(
+      await files.evaluate((button) => button === button.getRootNode().activeElement),
+      true,
+    );
+    await page.evaluate(async () => {
+      const fixture = globalThis.__workspaceFixture;
+      fixture.workspaceLatestCapture = fixture.lastWorkspaceCapture;
+      fixture.workspaceOpenError = null;
+      fixture.lastImport = null;
+      fixture.deferWorkspaceCaptureOpen = true;
+      await document.querySelector("app-shell").refreshNamedWorkspaces();
+    });
+    await resume.click();
+    await page.waitForFunction(() => globalThis.__workspaceFixture.releaseWorkspaceCaptureOpen);
+    await page.locator('a[data-view="composer"]').click();
+    await page.waitForFunction(() => document.querySelector("app-shell").activeView === "composer");
+    await page.evaluate(() => {
+      const fixture = globalThis.__workspaceFixture;
+      fixture.deferWorkspaceCaptureOpen = false;
+      fixture.releaseWorkspaceCaptureOpen();
+    });
+    await page.waitForFunction(() => !document.querySelector("app-shell").workspaceBusy);
+    assert.deepEqual(
+      await page.evaluate(() => [
+        document.querySelector("app-shell").activeView,
+        globalThis.__workspaceFixture.lastImport,
+      ]),
+      ["composer", null],
+    );
+    await page.locator('a[data-view="traffic"]').click();
+    await page.evaluate(() => {
+      globalThis.__workspaceFixture.workspaceImportMetadataError = true;
+    });
+    await resume.click();
+    await page.getByText("Imported 1 entry from Checkout checkpoint.tmcap.").waitFor();
+    assert.equal(
+      await page.evaluate(() => globalThis.__workspaceFixture.workspaceResumedCapture),
+      "Checkout checkpoint.tmcap",
+    );
+    await resume.waitFor({ state: "hidden" });
+    await page.waitForFunction(() =>
+      document
+        .querySelector("app-shell")
+        .traffic.traceMetadataRows.some((trace) => trace.name === "Checkout checkpoint.tmcap"),
+    );
+    await page.evaluate(() => {
+      globalThis.__workspaceFixture.workspaceImportMetadataError = false;
+    });
+    await page.setViewportSize({ width: 800, height: 600 });
+    await page.evaluate(async () => {
+      const fixture = globalThis.__workspaceFixture;
+      fixture.lifecycle = "running";
+      fixture.runtimeRoutingMode = "manual";
+      await document.querySelector("app-shell").refreshStatus();
+      fixture.deferWorkspaceList = true;
+    });
+    const routing = page.getByRole("button", { name: "Manual proxy, routing and status" });
+    const prepareRouting = async () => {
+      await routing.click();
+      await page.getByRole("button", { name: "Use as system proxy…" }).click();
+      await page.waitForFunction(() => globalThis.__workspaceFixture.finishWorkspaceList);
+    };
+    const confirmRouting = page.getByRole("dialog", { name: "Use as system proxy?" });
+    await prepareRouting();
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => {
+      const fixture = globalThis.__workspaceFixture;
+      fixture.finishCanceledWorkspaceList = fixture.finishWorkspaceList;
+      fixture.finishWorkspaceList = null;
+    });
+    await prepareRouting();
+    await page.evaluate(async () => {
+      const fixture = globalThis.__workspaceFixture;
+      fixture.finishCanceledWorkspaceList();
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    assert.equal(await confirmRouting.isVisible(), false);
+
+    await page.evaluate(() => {
+      const fixture = globalThis.__workspaceFixture;
+      fixture.finishWorkspaceList();
+      fixture.finishWorkspaceList = null;
+    });
+    await confirmRouting.getByText(/Payment gateway will keep its listener/).waitFor();
+    await page.keyboard.press("Control+Alt+w");
+    assert.equal(await list.isVisible(), false);
+    await confirmRouting.getByRole("button", { name: "Use as system proxy", exact: true }).click();
+    await page.waitForFunction(() => globalThis.__workspaceFixture.rejectSystemProxyChange);
+    await page.keyboard.press("Escape");
+    assert.equal(await confirmRouting.isVisible(), true);
+    await page.evaluate(() =>
+      globalThis.__workspaceFixture.rejectSystemProxyChange("Windows rejected the routing change."),
+    );
+    await confirmRouting.getByText("Windows rejected the routing change.").waitFor();
+    await page.keyboard.press("Escape");
+    await confirmRouting.waitFor({ state: "hidden" });
+    assert.equal(
+      await routing.evaluate((button) => button === button.getRootNode().activeElement),
+      true,
+    );
+
+    await namedLogo.click();
+    await page.waitForFunction(() => globalThis.__workspaceFixture.finishWorkspaceList);
+    await list.getByRole("button", { name: "Saved captures…" }).click();
+    await captures.getByText("Loading saved captures…").waitFor();
+    await page.evaluate(async () => {
+      globalThis.__workspaceFixture.finishWorkspaceList("The workspace library is unavailable.");
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    assert.equal(await captures.getByText("The workspace library is unavailable.").count(), 0);
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => {
+      globalThis.__workspaceFixture.clearRetentionError = "The destination is full.";
+    });
+    await page.getByRole("button", { name: "Clear all", exact: true }).click();
+    await page
+      .getByText(/The automatic copy still contains earlier traffic.*The destination is full/)
+      .waitFor();
+    await page.goto(
+      "https://workspace.test/?viewer&empty&share-capture=" +
+        encodeURIComponent("C:/captures/Current.tmcap"),
+    );
+    const sharedCapture = page.getByRole("dialog", { name: "Save case" });
+    await sharedCapture.getByText("1 included request.").waitFor();
+    assert.equal(await sharedCapture.getByLabel("Traffic to include").inputValue(), "all");
+    assert.deepEqual(await sharedCapture.getByRole("option").allTextContents(), ["Current.tmcap"]);
+    await page.keyboard.press("Escape");
+    await sharedCapture.waitFor({ state: "hidden" });
+    await page.getByText("Imported 1 entry from Current.tmcap.").waitFor();
+    assert.deepEqual(errors, []);
+    await browser.close();
+    process.stdout.write(
+      "Workspace opt-in, search, pins, capture saving and sharing, close preference, windows, routing and dialog ownership verified.\n",
+    );
     process.exit(0);
   }
   if (process.argv.includes("--mcp-only")) {
@@ -9938,6 +10743,26 @@ try {
   const draftDialog = page.getByRole("dialog", { name: "Unsaved work" });
   await draftDialog.getByRole("button", { name: "Keep working", exact: true }).click();
   assert.equal(await page.evaluate(() => globalThis.__workspaceFixture.updateInstallCalls), 1);
+  await page.evaluate(() => {
+    globalThis.__workspaceFixture.updateInstallCanceled = true;
+  });
+  await updatePanel.getByRole("button", { name: "Install and reopen", exact: true }).click();
+  await draftDialog.getByRole("button", { name: "Discard drafts and update", exact: true }).click();
+  await page.waitForFunction(() => {
+    const { updates } = document.querySelector("app-shell");
+    return globalThis.__workspaceFixture.updateInstallCalls === 2 && !updates.updateBusy;
+  });
+  assert.equal(
+    await page.evaluate(() => document.querySelector("app-shell").updates.updateError),
+    "",
+  );
+  assert.equal(
+    await page.evaluate(() => Boolean(globalThis.__workspaceFixture.updateInstallerStarted)),
+    false,
+  );
+  await page.evaluate(() => {
+    globalThis.__workspaceFixture.updateInstallCanceled = false;
+  });
   await updatePanel.getByRole("button", { name: "Install and reopen", exact: true }).click();
   await draftDialog.getByRole("button", { name: "Discard drafts and update", exact: true }).click();
   await page.waitForFunction(() => globalThis.__workspaceFixture.updateInstallerStarted);

@@ -197,7 +197,13 @@ fn bundled_id_collision_preserves_user_files_and_allows_explicit_uninstall_recov
         &AtomicBool::new(false),
     )
     .unwrap();
-    Registry::load(store.clone(), None).install(&file).unwrap();
+    let before_bundle = Registry::load(store.clone(), None);
+    before_bundle.install(&file).unwrap();
+    let choices = root.path().join("workspace/extensions.json");
+    before_bundle
+        .for_workspace(choices.clone())
+        .set_enabled("example.bundled", true)
+        .unwrap();
     let resource = BundledExtension {
         previous_ids: &[],
         manifest: metadata("1.0.0"),
@@ -211,6 +217,9 @@ fn bundled_id_collision_preserves_user_files_and_allows_explicit_uninstall_recov
         Origin::Installed
     );
     assert!(!registry.status().entries[0].catalog.enabled);
+    let workspace = registry.for_workspace(choices);
+    assert!(!workspace.status().entries[0].catalog.enabled);
+    assert!(workspace.set_enabled("example.bundled", true).is_err());
     assert!(file.is_file());
     registry.uninstall("example.bundled").unwrap();
     assert!(file.is_file());

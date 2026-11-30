@@ -279,10 +279,16 @@ export class AppUpdates extends WebUIElement {
     this.apply({
       ...this.updateState,
       phase: "installing",
-      message: "Stopping capture and restoring Windows settings before installation…",
+      message: "Preparing to install the update…",
     });
     try {
-      await invoke("install_update", { reopen });
+      const started = await invoke<boolean>("install_update", { reopen });
+      if (!started) {
+        const status = await invoke<UpdateStatus>("update_status");
+        if (generation === this.generation && this.isConnected) {
+          this.apply(status, preferenceRevision);
+        }
+      }
     } catch (error: unknown) {
       const status = await invoke<UpdateStatus>("update_status").catch(() => ({
         ...this.updateState,

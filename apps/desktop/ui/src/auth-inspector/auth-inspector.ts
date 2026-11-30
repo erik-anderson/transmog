@@ -2,7 +2,8 @@ import { WebUIElement, attr, observable } from "@microsoft/webui-framework";
 import { captureFocus, captureRenderScope } from "../rendering.js";
 import type { ConverterText } from "../converter-selection.js";
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { UnlistenFn } from "@tauri-apps/api/event";
+import { listenInWindow } from "../native-events.js";
 import type {
   AuthField,
   AuthFinding,
@@ -178,7 +179,7 @@ export class AuthInspector extends WebUIElement {
     this.ready = true;
     document.addEventListener("visibilitychange", this.visibility);
     const listener = ++this.nativeListener;
-    void listen("visualizers-suspended", () => {
+    void listenInWindow("visualizers-suspended", () => {
       this.suspended = true;
       this.stop();
       this.key = "";

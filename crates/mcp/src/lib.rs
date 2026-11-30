@@ -7,6 +7,9 @@ mod transport;
 pub use transport::{CallFuture, Endpoint, Handler, LocalClient, LocalServer};
 mod catalog;
 mod help;
+#[cfg(any(feature = "desktop", feature = "connector", test))]
+pub use catalog::validate_tool_input;
+pub use catalog::workspace_control_tool;
 pub use catalog::{ToolSpec, tool_catalog};
 #[cfg(feature = "desktop")]
 mod application;

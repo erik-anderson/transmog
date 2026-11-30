@@ -57,6 +57,7 @@ struct Runtime {
 /// Shared operations for one main workspace. Runtime control handles never outlive this instance.
 pub struct AgentApplication {
     session_id: String,
+    workspace_id: std::sync::OnceLock<String>,
     private_listener: bool,
     parent: Option<std::sync::Weak<AgentApplication>>,
     own: std::sync::OnceLock<std::sync::Weak<AgentApplication>>,
@@ -89,10 +90,53 @@ impl AgentApplication {
         let mut nonce = [0_u8; 16];
         getrandom::fill(&mut nonce)
             .map_err(|_| invalid("A workspace generation could not be generated."))?;
-        let (changes, _) = tokio::sync::watch::channel(0);
+        Self::for_instance(
+            application,
+            access,
+            root,
+            host,
+            format!("{:032x}", u128::from_le_bytes(nonce)),
+            tokio::sync::watch::channel(0).0,
+        )
+    }
+
+    /// Creates a workspace adapter under this endpoint's generation and change feed.
+    ///
+    /// # Errors
+    /// Returns a storage or rule recovery failure.
+    pub fn for_workspace(
+        &self,
+        application: Application,
+        root: PathBuf,
+        host: Arc<dyn ProxyHost>,
+        workspace_id: String,
+    ) -> Result<Arc<Self>, Error> {
+        let adapter = Self::for_instance(
+            application,
+            self.access.clone(),
+            root,
+            host,
+            self.instance_id.clone(),
+            self.changes.clone(),
+        )?;
+        adapter.bind_workspace(workspace_id);
+        Ok(adapter)
+    }
+
+    fn for_instance(
+        application: Application,
+        access: AccessManager,
+        root: PathBuf,
+        host: Arc<dyn ProxyHost>,
+        instance_id: String,
+        changes: tokio::sync::watch::Sender<u64>,
+    ) -> Result<Arc<Self>, Error> {
+        std::fs::create_dir_all(&root)
+            .map_err(|_| invalid("Workspace agent storage could not be created."))?;
         let result = Arc::new(Self {
             _session_directory: None,
             session_id: "main".into(),
+            workspace_id: std::sync::OnceLock::new(),
             private_listener: false,
             parent: None,
             own: std::sync::OnceLock::new(),
@@ -103,7 +147,7 @@ impl AgentApplication {
             application,
             access,
             root,
-            instance_id: format!("{:032x}", u128::from_le_bytes(nonce)),
+            instance_id,
             host,
             operations: Arc::default(),
             runtime: Mutex::new(Runtime::default()),
@@ -116,6 +160,65 @@ impl AgentApplication {
             }
         }
         Ok(result)
+    }
+
+    /// Associates this adapter with a durable desktop workspace before serving it.
+    pub fn bind_workspace(&self, id: String) {
+        let _ = self.workspace_id.set(id);
+    }
+
+    fn authorized_parent(&self, grant: &Grant) -> Option<Arc<Self>> {
+        self.parent
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .filter(|parent| parent.workspace_allowed(grant))
+    }
+
+    fn workspace_allowed(&self, grant: &Grant) -> bool {
+        self.workspace_id
+            .get()
+            .is_none_or(|id| grant.workspace_ids.contains(id))
+    }
+
+    /// Revalidates an authenticated grant before routing work outside this adapter.
+    ///
+    /// # Errors
+    /// Returns an authorization error if access expired, changed, or was revoked.
+    pub fn check_current_grant(&self, grant: &Grant) -> Result<(), Error> {
+        if self
+            .access
+            .session_authority(&grant.id)
+            .is_none_or(|current| current.revision != grant.revision)
+        {
+            return Err(denied(
+                "Access changed while this operation was running. Reconnect.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns whether a private inspection session belongs to this key and adapter.
+    pub fn has_private_session(&self, grant: &Grant, session_id: &str) -> bool {
+        self.session_record_current(grant, session_id).is_ok()
+    }
+
+    /// Releases one agent's live control leases while preserving the workspace listener.
+    ///
+    /// # Errors
+    /// Returns a rule or controller cleanup failure.
+    pub async fn detach(&self, grant: &Grant) -> Result<(), Error> {
+        let _operation = self.operations.lock().await;
+        let ids = self
+            .lock()
+            .controls
+            .values()
+            .filter(|control| control.grant_id == grant.id)
+            .map(|control| control.id.clone())
+            .collect::<Vec<_>>();
+        for id in ids {
+            self.end_control(&id).await?;
+        }
+        Ok(())
     }
 
     /// Stable identity for this main workspace's current lifetime.
@@ -197,8 +300,8 @@ impl AgentApplication {
     }
 
     /// Metadata for reviewing temporary changes in the trusted desktop UI.
-    pub fn temporary_rules(&self) -> Value {
-        json!(self.application.automation_status().rules.into_iter().filter(|rule|rule.id.starts_with("mcp-")).map(|rule|json!({"id":rule.id,"revision":rule.revision,"name":rule.display_name.unwrap_or_else(||"Agent rule".into()),"enabled":rule.enabled})).collect::<Vec<_>>())
+    pub fn temporary_rules(application: &Application) -> Value {
+        json!(application.automation_status().rules.into_iter().filter(|rule|rule.id.starts_with("mcp-")).map(|rule|json!({"id":rule.id,"revision":rule.revision,"name":rule.display_name.unwrap_or_else(||"Agent rule".into()),"enabled":rule.enabled})).collect::<Vec<_>>())
     }
 
     /// Ends leases invalidated by a trusted key-management action.
@@ -301,15 +404,7 @@ impl AgentApplication {
         if target.session_id != "main" {
             root.session_record_current(&grant, &target.session_id)?;
         }
-        if root
-            .access
-            .session_authority(&grant.id)
-            .is_none_or(|current| current.revision != grant.revision)
-        {
-            return Err(denied(
-                "Access changed while this operation was running. Reconnect.",
-            ));
-        }
+        root.check_current_grant(&grant)?;
         if sessions::inspection_tool(operation) || (recording && target.private_listener) {
             result["sessionId"] = json!(target.session_id);
         }
@@ -391,6 +486,11 @@ impl AgentApplication {
             }
         }
         self.cleanup().await?;
+        if crate::workspace_control_tool(operation)
+            || matches!(operation, "transmog_rule_prepare" | "transmog_rule_update")
+        {
+            self.check_current_grant(&grant)?;
+        }
         let grant = if recording_tool(operation) {
             self.access
                 .session_authority(&grant.id)
@@ -837,7 +937,7 @@ impl AgentApplication {
             .into_iter()
             .map(|rule| (self.session_id.clone(), rule))
             .collect::<Vec<_>>();
-        if let Some(parent) = self.parent.as_ref().and_then(std::sync::Weak::upgrade) {
+        if let Some(parent) = self.authorized_parent(grant) {
             rules.extend(
                 parent
                     .application
@@ -895,7 +995,7 @@ impl AgentApplication {
             .rules
             .iter()
             .any(|rule| rule.id == id)
-            && let Some(parent) = self.parent.as_ref().and_then(std::sync::Weak::upgrade)
+            && let Some(parent) = self.authorized_parent(grant)
         {
             return parent.read_rule(grant, id);
         }
@@ -1501,10 +1601,18 @@ fn hide_bodies(detail: &mut Value) {
     }
 }
 fn validate_arguments(operation: &str, input: &Value) -> Result<(), Error> {
-    let spec = crate::tool_catalog()
+    let mut spec = crate::tool_catalog()
         .into_iter()
         .find(|tool| tool.name == operation)
         .ok_or_else(|| invalid("Unknown Transmog tool."))?;
+    // The single-workspace adapter can be called directly by internal hosts.
+    // Desktop MCP validates the public target before selecting this adapter.
+    if (crate::workspace_control_tool(operation) || recording_tool(operation))
+        && input.get("sessionId").is_none()
+        && let Some(required) = spec.schema["required"].as_array_mut()
+    {
+        required.retain(|field| field != "sessionId");
+    }
     crate::catalog::validation::validate(&spec.schema, input)
 }
 

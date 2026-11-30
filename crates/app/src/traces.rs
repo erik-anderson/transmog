@@ -69,13 +69,26 @@ pub struct TraceImportRequest {
 pub struct PreparedTraceImport {
     request: TraceImportRequest,
     reader: SourceReader,
+    options: ImportOptions,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ImportOptions {
     index_limit: Option<u64>,
+    require_sealed_native: bool,
 }
 impl PreparedTraceImport {
     /// Bounds this import's combined source metadata and evidence index before publication.
     #[must_use]
     pub fn with_index_limit(mut self, bytes: u64) -> Self {
-        self.index_limit = Some(bytes);
+        self.options.index_limit = Some(bytes);
+        self
+    }
+
+    /// Requires a complete native capture before publishing any recovered evidence.
+    #[must_use]
+    pub const fn require_sealed_native(mut self) -> Self {
+        self.options.require_sealed_native = true;
         self
     }
     pub(crate) fn open(mut request: TraceImportRequest) -> Result<Self, AppError> {
@@ -83,6 +96,15 @@ impl PreparedTraceImport {
             .map_err(|_| invalid("Trace path could not be resolved"))?;
         let file = File::open(&request.path)
             .map_err(|_| invalid("The selected trace file is unreadable"))?;
+        Self::from_file(request, file)
+    }
+
+    /// Prepares a capture from an already-open file. The request path identifies the
+    /// source in trace metadata and is never reopened.
+    ///
+    /// # Errors
+    /// Rejects unreadable, unsupported or oversized files.
+    pub fn from_file(request: TraceImportRequest, file: File) -> Result<Self, AppError> {
         let metadata = file
             .metadata()
             .map_err(|_| invalid("The selected trace file is unreadable"))?;
@@ -99,7 +121,7 @@ impl PreparedTraceImport {
         Ok(Self {
             request,
             reader,
-            index_limit: None,
+            options: ImportOptions::default(),
         })
     }
 }
@@ -276,6 +298,7 @@ impl Drop for ImportOperation {
 pub(crate) struct TraceRegistry {
     publication: Arc<Mutex<()>>,
     state: Arc<Mutex<State>>,
+    pub(crate) source_changes: tokio::sync::watch::Sender<()>,
 }
 impl TraceRegistry {
     pub(crate) fn group_ids(&self) -> Vec<String> {
@@ -468,7 +491,7 @@ impl TraceRegistry {
         source.request.password = password;
         self.import_opened(
             source.request,
-            Some((source.reader, source.index_limit)),
+            Some((source.reader, source.options)),
             service,
             store,
             progress,
@@ -479,7 +502,7 @@ impl TraceRegistry {
     async fn import_opened(
         &self,
         request: TraceImportRequest,
-        reader: Option<(SourceReader, Option<u64>)>,
+        reader: Option<(SourceReader, ImportOptions)>,
         service: ApplicationSessionService,
         store: BodyStore,
         progress: Arc<dyn Fn(TraceImportProgress) + Send + Sync>,
@@ -506,7 +529,7 @@ impl TraceRegistry {
             id: request.operation_id.clone(),
         };
         let result = tokio::task::spawn_blocking(move || {
-            if let Some((reader, limit)) = reader {
+            if let Some((reader, options)) = reader {
                 let (imported, trace, _) = Self::read_source(
                     &request,
                     reader,
@@ -514,13 +537,11 @@ impl TraceRegistry {
                     &canceled,
                     progress.as_ref(),
                 )?;
-                if let Some(limit) = limit {
-                    let metadata = std::iter::once(&trace)
-                        .chain(imported.sources.values())
-                        .try_fold(0usize, |sum, source| {
-                            trace_metadata_bytes(source).map(|bytes| sum.saturating_add(bytes))
-                        })
-                        .map_err(|_| invalid("Invalid trace source metadata"))?;
+                if options.require_sealed_native {
+                    imported.check_workspace_checkpoint()?;
+                }
+                if let Some(limit) = options.index_limit {
+                    let metadata = import_metadata_bytes(&imported, &trace)?;
                     if u64::try_from(imported.index_bytes.saturating_add(metadata))
                         .unwrap_or(u64::MAX)
                         > limit
@@ -649,6 +670,26 @@ impl TraceRegistry {
         Ok((imported, trace, bytes))
     }
 
+    /// Verifies that a staged checkpoint fits the same limits as a fresh restore.
+    pub(crate) fn validate_workspace_checkpoint(file: File, path: PathBuf) -> Result<(), AppError> {
+        let reader = SourceReader::new(file)
+            .map_err(|_| unavailable("The staged workspace checkpoint could not be read"))?;
+        let request = TraceImportRequest {
+            operation_id: "validate-workspace-checkpoint".into(),
+            path: path.clone(),
+            password: None,
+            max_file_bytes: u64::MAX,
+        };
+        let (imported, trace, _) =
+            Self::read_source(&request, reader, path, &AtomicBool::new(false), &|_| {})?;
+        imported.check_workspace_checkpoint()?;
+        check_import_capacity(
+            &State::default(),
+            &imported,
+            import_metadata_bytes(&imported, &trace)?,
+        )
+    }
+
     pub(crate) fn import_case_source(
         &self,
         reader: SourceReader,
@@ -752,35 +793,10 @@ impl TraceRegistry {
                 ));
             }
         }
-        let extra_metadata = std::iter::once(&trace)
-            .chain(imported.sources.values())
-            .try_fold(0usize, |total, source| {
-                trace_metadata_bytes(source).map(|bytes| total.saturating_add(bytes))
-            })
-            .map_err(|_| invalid("Invalid trace source metadata"))?;
+        let extra_metadata = import_metadata_bytes(&imported, &trace)?;
         {
             let state = self.lock();
-            if state
-                .index_bytes
-                .saturating_sub(state.stream_index_bytes)
-                .saturating_add(
-                    imported
-                        .index_bytes
-                        .saturating_sub(imported.stream_index_bytes),
-                )
-                > MAX_HEAD_BYTES * 2
-                || state.metadata_bytes.saturating_add(extra_metadata) > MAX_HEAD_BYTES
-                || state
-                    .metadata
-                    .len()
-                    .saturating_add(imported.sources.len())
-                    .saturating_add(1)
-                    > 10_000
-            {
-                return Err(invalid(
-                    "The viewer's combined trace index limit was reached",
-                ));
-            }
+            check_import_capacity(&state, &imported, extra_metadata)?;
             if state.metadata.contains_key(&trace.id)
                 || imported
                     .sources
@@ -848,6 +864,7 @@ impl TraceRegistry {
                 }
                 _ => invalid("The viewer's imported-entry limit was reached"),
             })?;
+        self.source_changes.send_replace(());
         Ok(TraceImportResult {
             trace,
             issues: imported.issues,
@@ -978,6 +995,7 @@ struct ImportedBody {
     complete: bool,
 }
 struct ImportData {
+    sealed_native: bool,
     native_loss: Arc<Vec<Value>>,
     source_keys: HashMap<String, String>,
     artifact: Option<SourceReader>,
@@ -993,6 +1011,59 @@ struct ImportData {
     context: Value,
     notes: Vec<String>,
     issues: Vec<String>,
+}
+
+impl ImportData {
+    fn check_workspace_checkpoint(&self) -> Result<(), AppError> {
+        if self.sealed_native {
+            Ok(())
+        } else {
+            Err(invalid(
+                "The automatic traffic copy is not a complete native capture.",
+            ))
+        }
+    }
+}
+
+fn import_metadata_bytes(
+    imported: &ImportData,
+    trace: &TraceMetadataView,
+) -> Result<usize, AppError> {
+    std::iter::once(trace)
+        .chain(imported.sources.values())
+        .try_fold(0usize, |total, source| {
+            trace_metadata_bytes(source).map(|bytes| total.saturating_add(bytes))
+        })
+        .map_err(|_| invalid("Invalid trace source metadata"))
+}
+
+fn check_import_capacity(
+    state: &State,
+    imported: &ImportData,
+    extra_metadata: usize,
+) -> Result<(), AppError> {
+    if state
+        .index_bytes
+        .saturating_sub(state.stream_index_bytes)
+        .saturating_add(
+            imported
+                .index_bytes
+                .saturating_sub(imported.stream_index_bytes),
+        )
+        > MAX_HEAD_BYTES * 2
+        || state.metadata_bytes.saturating_add(extra_metadata) > MAX_HEAD_BYTES
+        || state
+            .metadata
+            .len()
+            .saturating_add(imported.sources.len())
+            .saturating_add(1)
+            > 10_000
+    {
+        return Err(invalid(
+            "The viewer's combined trace index limit was reached",
+        ));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1021,6 +1092,7 @@ fn import_saz(
         )
         .map_err(AppError::from)?;
     let mut result = ImportData {
+        sealed_native: false,
         source_keys: HashMap::new(),
         artifact: None,
         format: "saz",
@@ -1962,6 +2034,7 @@ fn import_native(
     }
     transmog_capture::support::validate_context(&context).map_err(|e| invalid(&e.to_string()))?;
     let mut result = ImportData {
+        sealed_native: capture.sealed(),
         source_keys,
         artifact: None,
         format: "native",
@@ -3350,6 +3423,57 @@ mod tests {
     use transmog_capture::{CaptureRecord, CaptureWriter};
 
     #[tokio::test]
+    async fn workspace_saves_preserve_readable_prefixes_without_claiming_a_complete_body() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("prefix.tmcap");
+        native(&path, Some(b"prefix".to_vec()), 12);
+        let workspace = app(root.path());
+        workspace
+            .import_trace(request(path, "source"), Arc::new(|_| {}))
+            .await
+            .unwrap();
+        let saved = root.path().join("saved.tmcap");
+        let review = workspace.review_traffic_export(None).unwrap();
+        let result = workspace
+            .save_workspace_capture(saved.clone(), review.id)
+            .await
+            .unwrap();
+        assert_eq!(result.incomplete_bodies, 1);
+        workspace
+            .checkpoint_workspace_traffic(root.path())
+            .await
+            .unwrap();
+        for path in [
+            saved,
+            root.path().join(Application::WORKSPACE_TRAFFIC_CHECKPOINT),
+        ] {
+            let opened = app(&root.path().join("reader"));
+            opened
+                .import_trace(request(path, "reopen"), Arc::new(|_| {}))
+                .await
+                .unwrap();
+            let session = opened
+                .query_sessions(SessionQueryInput::default())
+                .unwrap()
+                .sessions
+                .remove(0);
+            let body = opened
+                .read_body_range(crate::BodyRangeRequest {
+                    session_id: session.id,
+                    boundary: "client-request".into(),
+                    offset: "0".into(),
+                    max_bytes: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(body.bytes, b"prefix");
+            assert_eq!(body.metadata.retained_bytes, 6);
+            assert_eq!(body.metadata.observed_bytes, 12);
+            assert_eq!(body.metadata.availability, crate::BodyAvailability::Lost);
+        }
+    }
+
+    #[tokio::test]
     async fn prepared_index_budget_rejects_before_publishing_any_capture_context() {
         let root = tempfile::tempdir().unwrap();
         let session = app(root.path());
@@ -3969,6 +4093,49 @@ mod tests {
                     .unwrap();
                 assert_eq!(body.display, expected);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_trace_preserves_a_destination_created_during_export() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.tmcap");
+        native(&source, Some(b"abc".to_vec()), 3);
+        let workspace = app(&root.path().join("original"));
+        workspace
+            .import_trace(request(source, "original"), Arc::new(|_| {}))
+            .await
+            .unwrap();
+        for (format, extension) in [
+            (crate::TraceSaveFormat::Native, "tmcap"),
+            (crate::TraceSaveFormat::Har, "har"),
+        ] {
+            let destination = root.path().join(format!("saved.{extension}"));
+            let competing_destination = destination.clone();
+            let failure = crate::trace_save::save(
+                workspace.clone(),
+                destination.clone(),
+                crate::TraceSaveOptions {
+                    format,
+                    ..Default::default()
+                },
+                crate::trace_save::DestinationPolicy::CreateNew,
+                crate::trace_save::SaveScope::Traffic,
+                Arc::new(move |event| {
+                    if event.phase == "finalizing" {
+                        let mut file = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&competing_destination)
+                            .unwrap();
+                        std::io::Write::write_all(&mut file, b"keep the other file").unwrap();
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(failure.category, crate::ErrorCategory::Conflict);
+            assert_eq!(std::fs::read(destination).unwrap(), b"keep the other file");
         }
     }
 

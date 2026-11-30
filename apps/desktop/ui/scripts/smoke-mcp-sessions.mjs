@@ -72,6 +72,7 @@ export async function smokeMcpSessions(cli, invoke, key, grantId, instanceId, sc
         name: grant.name,
         permissions: [...new Set([...grant.permissions, "load-captures", "prepare-changes"])],
         scope: { kind: "all" },
+        workspaceIds: grant.workspaceIds,
         omitSensitiveValues: false,
         expiresAt: null,
       },
@@ -115,7 +116,12 @@ export async function smokeMcpSessions(cli, invoke, key, grantId, instanceId, sc
         },
       }),
     );
-    const mainBefore = await cli(key, "transmog_traffic_list", { ...args, sessionId: "main" });
+    const connected = await cli(key, "transmog_connect", {});
+    const workspaceSessionId = connected.workspaceContext.attached.sessionId;
+    const mainBefore = await cli(key, "transmog_traffic_list", {
+      ...args,
+      sessionId: workspaceSessionId,
+    });
     sessionId = (
       await cli(key, "transmog_session_create", { ...args, name: "Native private investigation" })
     ).sessionId;
@@ -133,7 +139,8 @@ export async function smokeMcpSessions(cli, invoke, key, grantId, instanceId, sc
     const page = await cli(key, "transmog_traffic_list", input);
     assert.equal(page.totalMatched, 1);
     assert.deepEqual(
-      (await cli(key, "transmog_traffic_list", { ...args, sessionId: "main" })).sessions,
+      (await cli(key, "transmog_traffic_list", { ...args, sessionId: workspaceSessionId }))
+        .sessions,
       mainBefore.sessions,
     );
     const definition = {

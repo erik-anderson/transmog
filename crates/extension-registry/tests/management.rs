@@ -36,6 +36,34 @@ fn package_version(path: &std::path::Path, version: &str) {
     )
     .unwrap();
 }
+
+#[test]
+fn workspaces_persist_independent_enablement_for_one_installation() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("shared.tmext");
+    package(&source);
+    let store = root.path().join("installations");
+    let registry = Registry::load(store.clone(), None);
+    registry.install(&source).unwrap();
+    let choice = root.path().join("A/extensions.json");
+    let a = registry.for_workspace(choice.clone());
+    let b = registry.for_workspace(root.path().join("B/extensions.json"));
+    a.set_enabled("example.headers", false).unwrap();
+    assert_eq!(a.enabled_visualizers().len(), 0);
+    assert_eq!(b.enabled_visualizers().len(), 1);
+    let reopened = Registry::load(store, None).for_workspace(choice.clone());
+    assert!(!reopened.status().entries[0].catalog.enabled);
+    std::fs::write(&choice, b"{truncated").unwrap();
+    let damaged = registry.for_workspace(choice);
+    assert_eq!(damaged.enabled_visualizers().len(), 0);
+    assert!(damaged.status().warning.is_some());
+    assert_eq!(b.enabled_visualizers().len(), 1);
+    damaged.set_enabled("example.headers", true).unwrap();
+    assert_eq!(damaged.enabled_visualizers().len(), 1);
+    assert!(damaged.status().warning.is_none());
+    b.uninstall("example.headers").unwrap();
+    assert_eq!(a.status().entries.len(), 0);
+}
 #[test]
 fn exporting_disabled_content_is_editable_and_never_overwrites_existing_files() {
     let root = tempfile::tempdir().unwrap();

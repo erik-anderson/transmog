@@ -1,6 +1,5 @@
 //! Window-owned read-only comparison commands.
-use super::DesktopState;
-use tauri::{State, WebviewWindow};
+use tauri::WebviewWindow;
 use transmog_app::{
     AppError, ErrorCategory,
     comparison::{
@@ -13,10 +12,10 @@ use transmog_app::{
 pub(super) async fn compare_evidence(
     input: ComparisonRequest,
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<ComparisonResult, AppError> {
     let app = state.window_application(&window)?;
-    if window.label() != "main"
+    if !super::is_workbench(window.label())
         && [&input.left, &input.right].iter().any(|s| {
             matches!(
                 s,
@@ -41,7 +40,7 @@ pub(super) async fn comparison_fields(
     operation_id: String,
     page_id: String,
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<StructuredComparison, AppError> {
     state
         .window_application(&window)?
@@ -52,7 +51,7 @@ pub(super) async fn comparison_fields(
 pub(super) fn close_comparison(
     id: String,
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<(), AppError> {
     state.window_application(&window)?.close_comparison(&id);
     Ok(())
@@ -61,7 +60,7 @@ pub(super) fn close_comparison(
 pub(super) fn cancel_comparison(
     operation_id: String,
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<(), AppError> {
     state
         .window_application(&window)?
@@ -73,7 +72,7 @@ pub(super) fn comparison_page(
     id: String,
     offset: usize,
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<ComparisonPage, AppError> {
     state
         .window_application(&window)?
@@ -83,7 +82,7 @@ pub(super) fn comparison_page(
 pub(super) fn comparison_stale(
     id: String,
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<bool, AppError> {
     state.window_application(&window)?.comparison_stale(&id)
 }
@@ -93,7 +92,7 @@ pub(super) async fn comparison_bytes(
     section: String,
     offset: u64,
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<ComparisonBytes, AppError> {
     let app = state.window_application(&window)?;
     tokio::task::spawn_blocking(move || app.comparison_bytes(&id, &section, offset))
@@ -107,7 +106,7 @@ pub(super) async fn compare_captures(
     right: ComparisonScope,
     options: PairingOptions,
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<CaptureComparison, AppError> {
     state
         .window_application(&window)?
@@ -119,7 +118,7 @@ pub(super) async fn reopen_case_capture_comparison(
     id: String,
     operation_id: String,
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<CaptureComparison, AppError> {
     let app = state.window_application(&window)?;
     let input = super::portable_cases::resolve_case_comparison(id, window, state).await?;
@@ -145,7 +144,7 @@ pub(super) async fn capture_comparison_page(
     right: Option<String>,
     action: String,
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<CaptureComparison, AppError> {
     let app = state.window_application(&window)?;
     tokio::task::spawn_blocking(move || {
@@ -161,7 +160,7 @@ pub(super) fn capture_comparison_entries(
     search: String,
     offset: usize,
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<Vec<CaptureEntryChoice>, AppError> {
     state
         .window_application(&window)?
@@ -171,7 +170,7 @@ pub(super) fn capture_comparison_entries(
 pub(super) fn close_capture_comparison(
     id: String,
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<(), AppError> {
     state
         .window_application(&window)?

@@ -1,6 +1,7 @@
 //! Native update checks, verified staging, and session-scoped installation consent.
 
 use std::{
+    collections::BTreeMap,
     io::Read as _,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -150,7 +151,7 @@ struct Inner {
     candidate: Option<Update>,
     staged: Option<Vec<u8>>,
     reminder: ReminderStore,
-    close_channel: Option<Channel<()>>,
+    close_channels: BTreeMap<String, Channel<()>>,
 }
 
 pub(crate) struct UpdateCoordinator {
@@ -182,7 +183,7 @@ impl UpdateCoordinator {
                 candidate: None,
                 staged: None,
                 reminder,
-                close_channel: None,
+                close_channels: BTreeMap::new(),
             }),
             operation: tokio::sync::Mutex::new(()),
             cancelled: AtomicBool::new(false),
@@ -217,18 +218,26 @@ impl UpdateCoordinator {
         }
         Ok(inner.status.clone())
     }
-    pub(crate) fn watch_close(&self, channel: Channel<()>) {
-        self.inner.lock().unwrap().close_channel = Some(channel);
+    pub(crate) fn watch_close(&self, label: &str, channel: Channel<()>) {
+        self.inner
+            .lock()
+            .unwrap()
+            .close_channels
+            .insert(label.into(), channel);
+    }
+
+    pub(crate) fn forget_close(&self, label: &str) {
+        self.inner.lock().unwrap().close_channels.remove(label);
     }
 
     /// The frontend resolves drafts before acknowledging a normal close with a staged update.
-    pub(crate) fn request_scheduled_close(&self) -> bool {
+    pub(crate) fn request_scheduled_close(&self, label: &str) -> bool {
         let inner = self.inner.lock().unwrap();
         inner.status.scheduled
             && inner.staged.is_some()
             && inner
-                .close_channel
-                .as_ref()
+                .close_channels
+                .get(label)
                 .is_some_and(|channel| channel.send(()).is_ok())
     }
 
@@ -449,6 +458,11 @@ impl UpdateCoordinator {
         Ok(())
     }
 
+    /// Releases an installation reservation when the workbench stays open.
+    pub(crate) fn keep_staged(&self) {
+        self.inner.lock().unwrap().status.phase = "ready";
+    }
+
     /// Called only after asynchronous capture/proxy/host cleanup has succeeded.
     pub(crate) fn install(&self, reopen: bool) -> Result<(), String> {
         let mut inner = self.inner.lock().unwrap();
@@ -556,6 +570,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scheduled_close_only_notifies_the_registered_closing_workbench() {
+        use std::sync::mpsc;
+
+        let root = tempfile::tempdir().unwrap();
+        let coordinator = UpdateCoordinator::new(root.path().to_owned());
+        {
+            let mut inner = coordinator.inner.lock().unwrap();
+            inner.status.scheduled = true;
+            inner.staged = Some(vec![1]);
+        }
+        let (sent, received) = mpsc::channel();
+        for label in ["main", "other"] {
+            let sent = sent.clone();
+            coordinator.watch_close(
+                label,
+                tauri::ipc::Channel::new(move |_| {
+                    sent.send(label).unwrap();
+                    Ok(())
+                }),
+            );
+        }
+        assert!(coordinator.request_scheduled_close("main"));
+        assert_eq!(received.try_recv().unwrap(), "main");
+        coordinator.forget_close("main");
+        assert!(!coordinator.request_scheduled_close("main"));
+        assert!(coordinator.request_scheduled_close("other"));
+        assert_eq!(received.try_recv().unwrap(), "other");
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
     fn installed_channel_selects_the_matching_update_track() {
         assert_eq!(update_feed("Canary"), CANARY_UPDATE_FEED);
         assert_eq!(update_feed("Release"), STABLE_UPDATE_FEED);
@@ -640,5 +685,28 @@ mod tests {
         coordinator.inner.lock().unwrap().status.scheduled = true;
         assert!(!coordinator.cancel().scheduled);
         assert!(coordinator.ensure_ready().is_err());
+    }
+
+    #[test]
+    fn canceling_workbench_close_keeps_the_verified_update_ready() {
+        let root = tempfile::tempdir().unwrap();
+        let coordinator = UpdateCoordinator::new(root.path().to_owned());
+        {
+            let mut inner = coordinator.inner.lock().unwrap();
+            inner.status.phase = "ready";
+            inner.status.message = "The update is ready.".into();
+            inner.staged = Some(vec![1, 2, 3]);
+        }
+        coordinator.ensure_ready().unwrap();
+        assert_eq!(coordinator.status().phase, "installing");
+        coordinator.keep_staged();
+        let status = coordinator.status();
+        assert_eq!(status.phase, "ready");
+        assert_eq!(status.message, "The update is ready.");
+        assert_eq!(
+            coordinator.inner.lock().unwrap().staged,
+            Some(vec![1, 2, 3])
+        );
+        coordinator.ensure_ready().unwrap();
     }
 }

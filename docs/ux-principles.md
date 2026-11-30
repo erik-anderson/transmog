@@ -9,8 +9,18 @@ when changing the experience.
 ## Organize around the task
 
 - Keep collecting, filtering, selecting and inspecting traffic direct. Use a few
-  clearly named workspaces, compact collections and one selected-item properties
+  clearly named views, compact collections and one selected-item properties
   pane. Multiselection should reveal useful batch actions.
+- Offer named workspaces when someone wants to keep a setup. Keep workspace
+  switching and search in the app menu, and keep the navigation rail focused on
+  tasks inside the current workspace. Switching preserves drafts and running
+  captures. Opening a separate window or transferring system routing takes an
+  explicit action.
+- Keep a workspace's saved setup independently of traffic. Offer a direct
+  capture save command with a reviewed scope and request count. Prefer selected
+  requests, then the active filter, then all traffic. Offer automatic local
+  retention and the close prompt as workspace choices. Restoring traffic
+  leaves the listener stopped. Keep automatic copies distinct from named captures.
 - Keep **Start proxy** direct. Show the active routing mode beside the listener
   and let users choose and remember routing for the next new listener there.
   Manual routing gives the user a copyable address and keeps recovery from a
@@ -55,7 +65,7 @@ when changing the experience.
   save-and-activate action is appropriate when its label explains the effect and
   validation and persistence succeed before activation. Keep saving a draft
   available separately; saved, enabled, active and paused are different states.
-- Saved debugging workspaces keep one editable current collection and explicit
+- Saved response sets keep one editable current collection and explicit
   named milestones. Save the whole draft without navigation or per-item save
   prerequisites. Keep the applied live snapshot independent of current saves,
   named versions and durable demos; activation is always explicit.

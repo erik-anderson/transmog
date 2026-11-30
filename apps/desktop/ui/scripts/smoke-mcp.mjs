@@ -3,6 +3,33 @@ import { spawn } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { smokeMcpSessions } from "./smoke-mcp-sessions.mjs";
 
+// Do not print CLI stderr or credentials in native qualification evidence.
+export async function callNativeMcp(command, key, tool, input) {
+  const child = spawn(command, ["mcp", "call", tool], {
+    windowsHide: true,
+    env: { ...process.env, TRANSMOG_ACCESS_KEY: key },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let output = "";
+  child.stdout.on("data", (data) => {
+    output += data;
+    if (output.length > 2 * 1024 * 1024) child.kill();
+  });
+  child.stderr.resume();
+  const timer = setTimeout(() => child.kill(), 15000);
+  child.stdin.end(JSON.stringify(input));
+  try {
+    const code = await new Promise((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+    if (code !== 0) return { failed: true };
+    return JSON.parse(output);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // The owning PowerShell harness supplies an isolated user profile. Keys created
 // here are disposable test credentials; never print their values in evidence.
 export async function smokeMcp(call, evaluate, screenshotPath) {
@@ -12,38 +39,13 @@ export async function smokeMcp(call, evaluate, screenshotPath) {
     );
   const initial = await invoke("mcp_status");
   let grantId;
-  const cli = async (key, tool, input) => {
-    const child = spawn(initial.cliCommand, ["mcp", "call", tool], {
-      windowsHide: true,
-      env: { ...process.env, TRANSMOG_ACCESS_KEY: key },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    let output = "";
-    child.stdout.on("data", (data) => {
-      output += data;
-      if (output.length > 2 * 1024 * 1024) child.kill();
-    });
-    // Do not echo process stderr: failure evidence must not contain test keys.
-    child.stderr.resume();
-    const timer = setTimeout(() => child.kill(), 15000);
-    child.stdin.end(JSON.stringify(input));
-    try {
-      const code = await new Promise((resolve, reject) => {
-        child.once("error", reject);
-        child.once("exit", resolve);
-      });
-      if (code !== 0) return { failed: true };
-      return JSON.parse(output);
-    } finally {
-      clearTimeout(timer);
-    }
-  };
+  const cli = (key, tool, input) => callNativeMcp(initial.cliCommand, key, tool, input);
   try {
     await invoke("mcp_set_enabled", { enabled: true });
     const created = await evaluate(`(async()=>{
       const shell=document.querySelector('app-shell');await shell.activateView('settings');
       const settings=shell.settings;settings.showSettingsSection('integrations');
-      const panel=settings.querySelector('mcp-settings');await panel.ready;await panel.refresh();panel.create();
+      const panel=settings.querySelector('mcp-settings');await panel.ready;await panel.refresh();await panel.create();
       const form=panel.mcpForm;form.elements.namedItem('name').value='Native MCP collaboration';
       form.elements.namedItem('scope').value='hosts';form.elements.namedItem('hosts').value='example.test';
       form.elements.namedItem('edit-shared-rules').checked=true;panel.changed();
@@ -75,7 +77,7 @@ export async function smokeMcp(call, evaluate, screenshotPath) {
     );
     const rules = await cli(created.key, "transmog_rules_list", {
       instanceId: status.instanceId,
-      sessionId: "main",
+      sessionId: status.workspaceContext.attached.sessionId,
     });
     assert(Array.isArray(rules.rules), "An authenticated key could not read rules");
     assert.equal(

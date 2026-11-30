@@ -15,14 +15,20 @@ use transmog_app::{
 
 pub(super) struct Viewer {
     pub application: Application,
+    workspace_id: String,
     _root: Option<tempfile::TempDir>,
     pub review: Option<Arc<transmog_mcp::SessionReview>>,
 }
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct OpenedTrace {
+    path: PathBuf,
+    share_as_case: bool,
+}
 #[derive(Default)]
 pub(super) struct WindowWorkspaces {
-    main_open: Arc<tokio::sync::Mutex<()>>,
     pub viewers: Mutex<HashMap<String, Viewer>>,
-    pending: Mutex<HashMap<String, Vec<PathBuf>>>,
+    pending: Mutex<HashMap<String, Vec<OpenedTrace>>>,
 }
 impl WindowWorkspaces {
     pub fn review(&self, label: &str) -> Option<Arc<transmog_mcp::SessionReview>> {
@@ -34,12 +40,14 @@ impl WindowWorkspaces {
     }
     pub fn prepare_network_profile(
         &self,
+        workspace_id: &str,
         profile: transmog_app::NetworkProfileSnapshot,
     ) -> Result<Vec<Box<dyn FnOnce() + Send>>, AppError> {
         self.viewers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
+            .filter(|viewer| viewer.workspace_id == workspace_id)
             .map(|viewer| {
                 viewer
                     .application
@@ -47,10 +55,14 @@ impl WindowWorkspaces {
             })
             .collect()
     }
-    pub fn application(&self, main: &Application, label: &str) -> Result<Application, AppError> {
-        if label == "main" {
-            return Ok(main.clone());
-        }
+    pub(super) fn workspace_id(&self, label: &str) -> Option<String> {
+        self.viewers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(label)
+            .map(|viewer| viewer.workspace_id.clone())
+    }
+    pub fn application(&self, label: &str) -> Result<Application, AppError> {
         self.viewers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -58,15 +70,23 @@ impl WindowWorkspaces {
             .map(|viewer| viewer.application.clone())
             .ok_or_else(|| error("This capture window is no longer available"))
     }
-    pub fn queue(&self, label: &str, paths: Vec<PathBuf>) {
+    pub fn queue(&self, label: &str, paths: Vec<PathBuf>, share_as_case: bool) {
         let mut pending = self
             .pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let queue = pending.entry(label.into()).or_default();
-        queue.extend(paths.into_iter().take(16_usize.saturating_sub(queue.len())));
+        queue.extend(
+            paths
+                .into_iter()
+                .take(16_usize.saturating_sub(queue.len()))
+                .map(|path| OpenedTrace {
+                    path,
+                    share_as_case,
+                }),
+        );
     }
-    pub fn take(&self, label: &str) -> Vec<PathBuf> {
+    pub fn take(&self, label: &str) -> Vec<OpenedTrace> {
         self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -225,14 +245,37 @@ fn inherit_viewer_settings(viewer: &Application, source: &Application) -> Result
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep the viewer’s native registration and rollback in one lifecycle."
+)]
 pub(super) fn create_viewer(
     app: &tauri::AppHandle,
     paths: Vec<PathBuf>,
+    source_window: Option<&str>,
+    share_as_case: bool,
 ) -> Result<String, AppError> {
     let state = app.state::<DesktopState>();
     // Creation runs on the setup thread or an owned blocking worker. Serialize
     // with profile activation so no new viewer starts with a retired recipe.
     let _profile_operation = state.certificate_operation.blocking_lock();
+    let source_label = source_window
+        .map(str::to_owned)
+        .or_else(|| state.named.active_window());
+    let (source, workspace_id) = if let Some(label) = source_label {
+        (
+            state.application_for_label(&label)?,
+            state
+                .workspace_id_for_label(&label)
+                .ok_or_else(|| error("The source window is no longer available."))?,
+        )
+    } else {
+        (state.application.clone(), "unnamed".into())
+    };
+    let owner = state
+        .named
+        .loaded_application(&workspace_id)
+        .ok_or_else(|| error("The owning workbench is no longer available."))?;
     let mut viewers = state
         .workspaces
         .viewers
@@ -268,9 +311,9 @@ pub(super) fn create_viewer(
     let replay = replay
         .map_err(|_| error("Composer trust could not be initialized"))?
         .with_client_certificate_resolver(
-            state
-                .application
+            source
                 .client_certificates()
+                .or_else(|| owner.client_certificates())
                 .expect("desktop certificate controller")
                 .resolver(),
             format!("composer:{label}"),
@@ -280,14 +323,13 @@ pub(super) fn create_viewer(
         replay_executor: Some(Arc::new(replay)),
         body_store: Some(BodyStoreConfig::product_default(root.path().join("bodies"))),
         preview_worker_executable: super::packaged_preview_worker(),
-        extensions: Some(state.application.extensions()),
+        extensions: Some(source.extensions()),
         ..AppConfig::default()
     })?;
-    application.inherit_debugger_preferences(&state.application)?;
-    inherit_viewer_settings(&application, &state.application)?;
+    application.inherit_debugger_preferences(&source)?;
+    inherit_viewer_settings(&application, &source)?;
     application.prepare_replay_network_profile(
-        state
-            .application
+        source
             .product_state()
             .preferences
             .network_profiles
@@ -301,12 +343,13 @@ pub(super) fn create_viewer(
         label.clone(),
         Viewer {
             application,
+            workspace_id,
             _root: Some(root),
             review: None,
         },
     );
     drop(viewers);
-    state.workspaces.queue(&label, paths);
+    state.workspaces.queue(&label, paths, share_as_case);
     let result = WebviewWindowBuilder::new(
         app,
         &label,
@@ -370,6 +413,7 @@ pub(super) fn review_agent_session(
         label.clone(),
         Viewer {
             application: review.application(),
+            workspace_id: review.workspace_id().unwrap_or_else(|| "unnamed".into()),
             _root: None,
             review: Some(Arc::new(review)),
         },
@@ -421,14 +465,21 @@ pub(super) fn agent_review_command_allowed(command: &str) -> bool {
 pub(super) fn activate_files(app: &tauri::AppHandle, paths: Vec<PathBuf>) {
     // Shift-click and middle-click on the taskbar relaunch the executable.
     // Keep proxy ownership in this process and give that launch a fresh viewer.
-    if let Some(window) = app.get_webview_window("main").filter(|_| !paths.is_empty()) {
-        app.state::<DesktopState>().workspaces.queue("main", paths);
+    let state = app.state::<DesktopState>();
+    if let Some(window) = state
+        .named
+        .active_window()
+        .filter(|label| state.named.workbench_id_for_action(label).is_ok())
+        .and_then(|label| app.get_webview_window(&label))
+        .filter(|_| !paths.is_empty())
+    {
+        state.workspaces.queue(window.label(), paths, false);
         focus(&window);
-        let _ = window.emit("trace-open-request", ());
+        let _ = window.emit_to(window.label(), "trace-open-request", ());
     } else {
         let app = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            if let Err(error) = create_viewer(&app, paths) {
+            if let Err(error) = create_viewer(&app, paths, None, false) {
                 app.state::<DesktopState>().application.record_diagnostic(
                     transmog_app::DiagnosticLevel::Error,
                     "viewer",
@@ -445,21 +496,53 @@ fn focus(window: &WebviewWindow) {
     let _ = window.set_focus();
 }
 #[tauri::command]
-pub(super) async fn open_main_window(app: tauri::AppHandle) -> Result<(), String> {
+pub(super) async fn open_main_window(window: WebviewWindow) -> Result<(), String> {
+    open_workbench(window.app_handle().clone(), Some(window.label().to_owned())).await
+}
+
+pub(super) async fn open_workbench(
+    app: tauri::AppHandle,
+    source_window: Option<String>,
+) -> Result<(), String> {
     let agent_app = app.clone();
-    let operation = app.state::<DesktopState>().workspaces.main_open.clone();
-    let _operation = operation.lock().await;
+    let named = app.state::<DesktopState>().named.clone();
+    let _operation = named.opening.lock().await;
     // WebView2 window creation must not run in a synchronous IPC callback.
     tauri::async_runtime::spawn_blocking(move || {
-        if let Some(window) = app.get_webview_window("main") {
-            focus(&window);
+        let state = app.state::<DesktopState>();
+        if state.closing.load(Ordering::Acquire) {
+            return Err("Transmog is closing for an update.".to_owned());
+        }
+        let workspace_id = source_window
+            .as_deref()
+            .map(|label| {
+                state
+                    .workspace_id_for_label(label)
+                    .ok_or("The source window is no longer available.")
+            })
+            .transpose()?;
+        let label = match workspace_id.as_deref() {
+            Some(id) => state.named.window_for_workspace(id)?,
+            None => state.named.active_window(),
+        };
+        if let Some(label) = label {
+            let window = app
+                .get_webview_window(&label)
+                .ok_or("That workbench is still changing windows. Try again.")?;
+            window
+                .show()
+                .and_then(|()| window.unminimize())
+                .and_then(|()| window.set_focus())
+                .map_err(|error| error.to_string())?;
+            if !state.named.focused(&label) {
+                return Err("That workbench is closing. Try again after it closes.".into());
+            }
             return Ok(());
         }
-        let state = app.state::<DesktopState>();
         create_main_window(
             &app,
-            state.application.product_state().window,
-            state.webview_data_path.clone(),
+            &super::named_workspaces::next_window_label(),
+            workspace_id,
         )
         .map_err(|error| error.to_string())
     })
@@ -471,24 +554,34 @@ pub(super) async fn open_main_window(app: tauri::AppHandle) -> Result<(), String
 #[tauri::command]
 pub(super) async fn open_trace_viewer(
     paths: Vec<PathBuf>,
-    app: tauri::AppHandle,
+    share_as_case: Option<bool>,
+    window: tauri::WebviewWindow,
 ) -> Result<String, AppError> {
+    let share_as_case = share_as_case.unwrap_or_default();
     if paths.len() > 16
+        || (share_as_case && paths.len() != 1)
         || paths
             .iter()
             .any(|path| !path.is_absolute() || !path.is_file())
     {
         return Err(error("Choose existing capture files"));
     }
-    tauri::async_runtime::spawn_blocking(move || create_viewer(&app, paths))
-        .await
-        .map_err(|_| error("Capture viewer worker failed"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        create_viewer(
+            window.app_handle(),
+            paths,
+            Some(window.label()),
+            share_as_case,
+        )
+    })
+    .await
+    .map_err(|_| error("Capture viewer worker failed"))?
 }
 #[tauri::command]
 pub(super) fn take_opened_traces(
     window: WebviewWindow,
     state: tauri::State<'_, DesktopState>,
-) -> Vec<PathBuf> {
+) -> Vec<OpenedTrace> {
     state.workspaces.take(window.label())
 }
 #[tauri::command]
@@ -546,6 +639,62 @@ mod tests {
     }
     use super::*;
     #[tokio::test]
+    async fn capture_viewer_shared_commands_resolve_its_owning_workbench() {
+        let profile = tempfile::tempdir().unwrap();
+        let state = super::super::tests::isolated_proxy_desktop(profile.path()).await;
+        let workspace_id = state.named.create("Billing".into()).unwrap();
+        state
+            .named
+            .get_or_load(&workspace_id, &state)
+            .await
+            .unwrap();
+        state
+            .named
+            .bind(&workspace_id, "workspace-billing")
+            .unwrap();
+        state.named.focused("workspace-billing");
+        state.named.bind("unnamed", "main").unwrap();
+        state.named.focused("main");
+        let viewer = "viewer-billing";
+        state.workspaces.viewers.lock().unwrap().insert(
+            viewer.into(),
+            Viewer {
+                application: Application::new(AppConfig::default()).unwrap(),
+                workspace_id,
+                _root: None,
+                review: None,
+            },
+        );
+        assert!(state.application.client_certificates().is_none());
+        assert!(
+            state
+                .application_for_label(viewer)
+                .unwrap()
+                .client_certificates()
+                .is_none()
+        );
+        assert!(
+            state
+                .workbench_application_for_label(viewer)
+                .unwrap()
+                .client_certificates()
+                .is_some()
+        );
+        assert_eq!(
+            state.related_workbench_label(viewer).as_deref(),
+            Some("workspace-billing")
+        );
+        assert_eq!(
+            state
+                .related_workbench_label("workspace-billing")
+                .as_deref(),
+            Some("workspace-billing")
+        );
+        assert!(state.named.begin_close("workspace-billing"));
+        assert_eq!(state.related_workbench_label(viewer), None);
+    }
+
+    #[tokio::test]
     async fn profile_updates_reach_open_viewers_without_replacing_their_workspace() {
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
@@ -554,7 +703,7 @@ mod tests {
         use transmog_app::{AllowedHttpProtocols, ComposerRequest};
         let workspaces = WindowWorkspaces::default();
         let mut applications = Vec::new();
-        for index in 0..2 {
+        for index in 0..3 {
             let application = Application::new(AppConfig {
                 replay_executor: Some(Arc::new(
                     SystemReplayExecutor::new(ProxyRoute::Http1).unwrap(),
@@ -566,11 +715,14 @@ mod tests {
                 format!("viewer-{index}"),
                 Viewer {
                     application: application.clone(),
+                    workspace_id: if index < 2 { "checkout" } else { "billing" }.into(),
                     _root: Some(tempfile::tempdir().unwrap()),
                     review: None,
                 },
             );
-            applications.push((application.clone(), application.product_state()));
+            if index < 2 {
+                applications.push((application.clone(), application.product_state()));
+            }
         }
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let input = ComposerRequest {
@@ -590,7 +742,11 @@ mod tests {
             http2: false,
             http3: false,
         };
-        for update in workspaces.prepare_network_profile(blocked).unwrap() {
+        let updates = workspaces
+            .prepare_network_profile("checkout", blocked)
+            .unwrap();
+        assert_eq!(updates.len(), 2);
+        for update in updates {
             update();
         }
         for (application, original) in &applications {
@@ -618,7 +774,7 @@ mod tests {
             }
         });
         for update in workspaces
-            .prepare_network_profile(transmog_app::NetworkProfileSnapshot::default())
+            .prepare_network_profile("checkout", transmog_app::NetworkProfileSnapshot::default())
             .unwrap()
         {
             update();

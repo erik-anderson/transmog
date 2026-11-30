@@ -74,6 +74,9 @@ impl Application {
                     })?;
             ids.extend(required.iter().cloned());
         }
+        if matches!(scope, Some(ComparisonScope::All)) {
+            return Ok(scope);
+        }
         Ok(Some(ComparisonScope::Selected {
             ids: ids.into_iter().collect(),
         }))

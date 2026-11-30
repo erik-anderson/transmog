@@ -27,8 +27,12 @@ certificates and installer signatures.
 
 Downloads show progress and can be cancelled. Installation follows signature and
 version verification, draft resolution, capture sealing, proxy shutdown, and
-Windows host restoration. Close saved traffic viewer windows before installing
-so their drafts can be resolved. A deferred update installs when the user quits Transmog
+Windows host restoration. **Ask to save traffic on close** also applies when
+installing an update. Cancel keeps the workbench open and the update ready to
+install. Close other workbenches and saved traffic viewer
+windows before installing so their drafts can be resolved. For a background
+workspace, choose **Open in new window** from its workspace actions, then close
+that window. A deferred update installs when the user quits Transmog
 and does not reopen it. Crashes and operating-system shutdown do not launch an
 installer. A failed safe handoff keeps the app open with recovery feedback.
 
@@ -40,12 +44,71 @@ installs. `/AUTOUPDATECHECKS=0` opts out explicitly; `=1` enables checking.
 
 ## Start and stop
 
-The main window restores its saved size, position and maximized state across
-launches, including on displays with Windows scaling. If its restored bounds are
-entirely outside every connected display, startup moves it onto the primary
-display (or another available display) before showing it, preserving its saved
-size and maximized state. Partially visible windows and valid placements on
-displays with negative coordinates keep their saved position.
+**Save as workspace…** in Traffic’s Files menu or the top-left Transmog menu
+names the current workbench and keeps the running listener and editor drafts.
+The default saves the setup alone. To include traffic, pick a scope under
+**Traffic to keep**. The save button shows how many reviewed requests it will keep.
+
+After naming a workspace, use its name at the top left or **Ctrl+Alt+W** to
+search **Open**, **Pinned**, and **Recent** workspaces. Choosing a saved or
+background workspace switches the workbench in place. A capture in the
+previous workspace keeps its rules, listener and traffic. Choose **Open in new
+window** from the row actions for side-by-side work. An already visible
+workspace opens in its existing window. Closed, unpinned workspaces appear in
+most-recently-used order. If names match, their folder names distinguish them.
+Use a closed workspace's actions to rename it or archive it. **Archived
+workspaces → Restore** brings it back with its setup and captures. If an MCP
+client started a recording while it was archived, restoring it keeps the recording running.
+
+Closing a workbench stops its proxy. By default it also clears Traffic.
+Closing the last workbench stops background listeners and seals their
+recordings. If a background workspace has unsaved marker edits,
+Transmog brings it forward for review and keeps the original window open.
+Saved captures remain available.
+
+Use Traffic’s **Files → Save capture to workspace…** for a named snapshot. It
+starts with the selected requests, then the active filter or incident window
+if there is no selection, then all retained traffic. You can change the scope
+before saving. New arrivals do not change the reviewed request count.
+When the workspace reopens with
+empty Traffic, **Resume latest capture** shows the latest saved filename and
+timestamp and opens it in one step. The workspace menu’s **Saved captures…**
+opens the full library, newest first, with the save time and file size.
+**Share as case…** opens a case review for the workspace or a specific saved
+capture. Choose the evidence and rules before exporting the portable file.
+
+For an ongoing investigation, turn on **Keep traffic between launches** in the
+current workspace’s row actions. Transmog saves an unencrypted local copy of
+the live and imported traffic you can still inspect, including readable bytes
+from incomplete bodies. Traffic changes and applied marker edits trigger a
+checkpoint after about 15 seconds. Transmog saves again on close. After an
+interruption it can restore the last completed copy. Reopening displays the
+retained requests with the proxy stopped. **Clear all** updates the automatic
+copy. Turning retention off deletes it and leaves separately saved captures
+available in the library.
+
+With automatic retention off, enable **Ask to save traffic on close** in the workspace’s row actions to offer
+a snapshot of retained live traffic before closing. The setting is off by
+default. Closing the last workbench includes any opted-in background workspaces
+with live traffic. If you choose **Yes**, Transmog stops the listeners before
+writing the snapshots, so requests received while you decide are included.
+Cancel leaves the windows and listeners running. Row actions
+also include pinning, duplicating the saved setup and finding its folder in Explorer.
+
+Each workbench can start a manual listener on its own port. For a running
+manual listener, **Use as system proxy…** in the routing menu moves the
+Windows proxy to that listener. The previous workbench's listener stays
+available for manually routed clients.
+After an interruption, opening Transmog restores its previous Windows proxy
+settings, even if the workbench is configured for manual routing.
+
+Workbenches restore their saved size, position and maximized state at startup
+and when reopening a closed workspace in a separate window. This includes
+displays with Windows scaling. If the restored bounds are entirely outside every
+connected display, Transmog moves the window onto the primary display or another
+available display before showing it, preserving the saved size and maximized
+state. Partially visible windows and valid placements on displays with negative
+coordinates keep their saved position.
 
 The HTTPS setup banner offers certificate setup when a fresh start needs it.
 **Interception certificate** under **Traffic inspection** in **Settings →
@@ -179,18 +242,22 @@ capture metadata. Imported bodies are read on demand from pinned source files;
 they are independent of live buffer eviction.
 
 **Files → Import into separate viewer…** opens saved captures in an independent
-**Capture viewer** with Traffic and Composer. **Open main window** reaches the
-proxy experience. Proxy, certificate, recording, breakpoint and automation
-commands are restricted to the main window in both the UI and backend. Launching
-with a capture path opens a viewer when no main window exists; otherwise the app
-asks whether to import into the main session or open a separate viewer. Closing
-a viewer does not stop the main window's proxy.
+**Capture viewer** with Traffic and Composer. **Open main window** brings
+forward the viewer's workbench or reopens it if its window was closed.
+Proxy, certificate, recording, breakpoint and automation
+commands are available in workbench windows. Launching with a capture path opens
+a viewer when no workbench window exists. With a workbench open, the app offers
+to import into the last focused workspace or open a separate viewer. Closing a
+viewer leaves the workbench proxies running.
+
+The debugger’s **Open Scripts** and **Edit script** actions open the Scripts
+editor in the owning workbench. A capture viewer uses the workbench it came from.
 
 **Ctrl+N** opens an empty Capture viewer from either window. The same action is
 beside the **View** heading in Traffic's View flyout: **Open new viewer window**.
 Shift-clicking or middle-clicking the Windows taskbar icon also opens an empty
-Capture viewer. Launching Transmog again without a file uses the same behavior;
-the existing process remains the sole proxy owner.
+Capture viewer. Launching Transmog again without a file opens a viewer in the
+existing process.
 **Ctrl+W** closes the current viewer through the normal close flow, including
 the unsaved-marker prompt; it does not close the main proxy window.
 **Ctrl+O** opens the import picker for the current window and brings Traffic

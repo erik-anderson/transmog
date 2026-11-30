@@ -24,7 +24,8 @@ import {
   type SourceNode,
   type SourceResult,
 } from "./navigation.js";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { UnlistenFn } from "@tauri-apps/api/event";
+import { listenInWindow } from "../native-events.js";
 import type { PropertyRow } from "./properties.js";
 import {
   Inspection,
@@ -1540,7 +1541,7 @@ export class DebuggerWorkspace extends WebUIElement {
   }
   private toggleUnlisten: UnlistenFn | null = null;
   private async watchNativeToggle(): Promise<void> {
-    const unlisten = await listen("debugger-toggle", () => {
+    const unlisten = await listenInWindow("debugger-toggle", () => {
       if (this.standalone) {
         void this.place("closed");
       }
@@ -1726,7 +1727,7 @@ export class DebuggerWorkspace extends WebUIElement {
     const version = ++this.generation;
     const focus = this.activeElement();
     try {
-      const moving = await listen<boolean>("debugger-moving", (event) => {
+      const moving = await listenInWindow<boolean>("debugger-moving", (event) => {
         this.debuggerTransition = event.payload ? "Moving debugger…" : "";
       });
       if (!this.isConnected || version !== this.generation) {
@@ -1845,7 +1846,7 @@ export class DebuggerWorkspace extends WebUIElement {
         await this.openFile(first);
       }
       await this.refresh();
-      const unlisten = await listen("debugger-focus", () => this.editor?.focus());
+      const unlisten = await listenInWindow("debugger-focus", () => this.editor?.focus());
       if (!this.isConnected) {
         unlisten();
         return;

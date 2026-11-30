@@ -13,8 +13,9 @@ and stream payload reads follow the same unredacted-access setting as body reads
 1. Open **Settings → Integrations** in the main desktop window and enable
    **Allow MCP connections**.
 2. Choose **Create access key…**. Name the agent and choose its permissions,
-   scope and expiry. Scope defaults to **All traffic in the main workspace**;
-   exact hosts and selected requests are also available. Choose **Control
+   scope and expiry. The current workspace is selected by default. Choose which
+   workspaces the key can see and whether it can access all traffic there,
+   specific hosts, or selected requests in the current workspace. Choose **Control
    collection** to let the agent start capture, or **Allow all** to select every
    operation without changing redaction.
 3. Copy the generated TOML or JSON configuration into the agent's MCP settings,
@@ -23,6 +24,9 @@ and stream payload reads follow the same unredacted-access setting as body reads
 
 Use a separate key for each agent. Anyone with a key can use its permissions;
 agent names alone do not authorize connections. Enabling MCP does not start capture.
+Connecting from an agent attaches to the active workspace if the key grants
+access. An agent can also name a workspace up front or choose from the permitted
+alternatives in the response. See [workspace selection](mcp-reference.md#workspace-selection).
 
 Bundled script guidance is available without connecting or starting the desktop:
 use `transmog_help` with `topic: "scripts"` and a section such as `authoring`,
@@ -69,7 +73,7 @@ See [matching details](mcp-reference.md#evidence-and-disclosure).
 | --- | --- |
 | View request details | Search scoped traffic and inspect headers, timings, changes and stream metadata |
 | Load capture files | Load and unload local captures in private inspection sessions |
-| Control collection | Start/stop the shared proxy and the agent's recordings |
+| Control collection | Start/stop the proxy and the agent's recordings in a granted workspace |
 | Start private listeners | Start and stop app-specific loopback listeners owned by this key. Saving recordings also requires all-traffic scope and unredacted access. |
 | Prepare changes | Create, edit and test the agent's disabled header/text rule drafts |
 | Edit shared rules | Edit saved header/text rules and publish private drafts |
@@ -81,7 +85,7 @@ traffic, and replay through live rules to verify its effect. Body and credential
 reads follow the redaction choice.
 
 Every valid key can read relevant rule effects without a separate permission;
-values follow the redaction setting. Review main-workspace drafts in
+values follow the redaction setting. Review workspace drafts in
 **Automation → Rules** and private drafts in their session's review window.
 Agent refreshes preserve human drafts, and conflicting saved edits are rejected.
 
@@ -107,6 +111,10 @@ when available.
 
 Agents can load TMCap, SAZ, HAR and Chromium NetLog files into private sessions
 without changing your workspace. Enable **Load capture files** for that key.
+With **Inspect traffic**, **Load capture files**, **All traffic** scope, and
+access to a workspace, an agent can also list its saved captures and open one
+in a private inspection session. Your Traffic view stays where you left it.
+See the [capture operations reference](mcp-reference.md#capture-operations).
 Encrypted captures wait for a password in the top **MCP** panel; the agent never
 receives the password, and redaction stays unchanged.
 

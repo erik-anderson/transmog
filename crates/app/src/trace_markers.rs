@@ -154,7 +154,7 @@ impl TraceRegistry {
         link.anchor_id.clone_from(&anchor);
         entry.marker_anchor = Some(anchor);
         state.entries.insert(id.into(), entry);
-        let result = Self::change_marker_locked(
+        let result = self.change_marker_locked(
             &mut state,
             &source,
             revision,
@@ -184,9 +184,10 @@ impl TraceRegistry {
         change: MarkerChange,
     ) -> Result<MarkerReview, AppError> {
         let _publication = self.lock_publication();
-        Self::change_marker_locked(&mut self.lock(), id, revision, change)
+        self.change_marker_locked(&mut self.lock(), id, revision, change)
     }
     fn change_marker_locked(
+        &self,
         state: &mut State,
         id: &str,
         revision: u64,
@@ -289,6 +290,7 @@ impl TraceRegistry {
         }
         state.metadata_bytes = metadata_bytes;
         state.metadata.insert(id.into(), updated);
+        self.source_changes.send_replace(());
         view(state, id)
     }
     pub(crate) fn markers_saved(&self, sources: &[TraceMetadataView]) -> Result<(), AppError> {
@@ -323,6 +325,7 @@ impl TraceRegistry {
             .map_err(|_| invalid("Trace metadata unavailable"))?
             .into_iter()
             .sum();
+        self.source_changes.send_replace(());
         Ok(())
     }
     pub(crate) fn set_marker_draft_dirty(&self, dirty: bool) {

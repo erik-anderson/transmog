@@ -1,5 +1,13 @@
 //! Bounded, idempotent capture operations. Passwords enter only through trusted desktop UI.
 use super::*;
+use std::fs::File;
+
+type SavedSource = Box<dyn FnOnce() -> Result<(String, File), Error> + Send>;
+
+enum CaptureRequest<'a> {
+    InSession(&'a Arc<Record>),
+    Saved(SavedSource),
+}
 
 pub(super) struct Job {
     owner: String,
@@ -11,6 +19,7 @@ pub(super) struct Job {
     name: String,
     native_id: String,
     path: Option<PathBuf>,
+    opens_session: bool,
     cancel: tokio::sync::watch::Sender<bool>,
     state: Mutex<JobState>,
 }
@@ -28,10 +37,29 @@ impl Job {
     async fn prepare_source(
         &self,
         application: &Application,
+        saved: Option<SavedSource>,
     ) -> Result<Option<PreparedTraceImport>, Error> {
         let source = self.lock().source.clone();
         if let Some(source) = source {
             Ok(Some(source))
+        } else if let Some(saved) = saved {
+            let native_id = self.native_id.clone();
+            tokio::task::spawn_blocking(move || {
+                let (name, file) = saved()?;
+                PreparedTraceImport::from_file(
+                    TraceImportRequest {
+                        path: PathBuf::from(name),
+                        operation_id: native_id,
+                        password: None,
+                        max_file_bytes: 1024 * 1024 * 1024,
+                    },
+                    file,
+                )
+                .map(Some)
+                .map_err(app_error)
+            })
+            .await
+            .map_err(|_| invalid("Capture source worker failed."))?
         } else if let Some(path) = self.path.clone() {
             let application = application.clone();
             let native_id = self.native_id.clone();
@@ -72,6 +100,33 @@ impl Job {
     }
 }
 impl AgentApplication {
+    /// Opens a trusted workspace capture in a new private session. The desktop
+    /// resolves the authorized capture ID to a pinned source on a file worker.
+    ///
+    /// # Errors
+    /// Rejects stale grants, inaccessible workspaces and conflicting or exhausted operations.
+    pub fn open_workspace_capture(
+        self: &Arc<Self>,
+        grant: &Grant,
+        input: &Value,
+        source: impl FnOnce() -> Result<(String, File), Error> + Send + 'static,
+    ) -> Result<Value, Error> {
+        self.check_instance(input)?;
+        self.check_current_grant(grant)?;
+        grant.require_saved_workspace_captures()?;
+        if !self.workspace_allowed(grant) {
+            return Err(denied("This key no longer has access to the workspace."));
+        }
+        // Retrying through a replacement attachment still addresses the same operation.
+        let arguments = json!({"operationId":input["operationId"],"captureId":input["captureId"]});
+        self.admit_capture_job(
+            grant,
+            "transmog_workspace_capture_open",
+            &arguments,
+            CaptureRequest::Saved(Box::new(source)),
+        )
+    }
+
     fn remaining_capture_budget(&self) -> u64 {
         MAX_INDEX_BYTES.saturating_sub(
             self.sessions
@@ -82,10 +137,6 @@ impl AgentApplication {
                 .sum::<u64>(),
         )
     }
-    #[allow(
-        clippy::too_many_lines,
-        reason = "Idempotent job admission validates and reserves one operation under one registry lock."
-    )]
     pub(super) fn start_capture_job(
         self: &Arc<Self>,
         grant: &Grant,
@@ -99,6 +150,20 @@ impl AgentApplication {
                 "Selected-request access cannot load new capture identities. Choose an all-traffic or host scope in the app.",
             ));
         }
+        self.admit_capture_job(grant, name, input, CaptureRequest::InSession(record))
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Idempotent job admission validates and reserves one operation under one registry lock."
+    )]
+    fn admit_capture_job(
+        self: &Arc<Self>,
+        grant: &Grant,
+        name: &str,
+        input: &Value,
+        request: CaptureRequest<'_>,
+    ) -> Result<Value, Error> {
         let id = string(input, "operationId")?.to_owned();
         let fingerprint = Sha256::digest(
             serde_json::to_vec(&(name, input))
@@ -117,10 +182,10 @@ impl AgentApplication {
             ));
         }
         if let Some(job) = registry.jobs.get(&(grant.id.clone(), id.clone())) {
-            if job.fingerprint != fingerprint {
+            if job.revision != grant.revision || job.fingerprint != fingerprint {
                 return Err(Error::new(
                     "conflict",
-                    "That operationId already names a different capture operation.",
+                    "Use a new operationId after changing the grant or capture arguments.",
                 ));
             }
             return Ok(job.summary());
@@ -149,7 +214,8 @@ impl AgentApplication {
                 "Another capture operation is running. Wait for it to finish before starting this operation.",
             ));
         }
-        if name == "transmog_capture_unload"
+        if let CaptureRequest::InSession(record) = &request
+            && name == "transmog_capture_unload"
             && (record.lock().dirty || record.adapter.application.has_unsaved_session_changes())
         {
             return Err(Error::new(
@@ -158,36 +224,56 @@ impl AgentApplication {
             ));
         }
         let native_id = format!("mcp-{}", random(18)?);
-        let (path, capture_id) = if name == "transmog_capture_load" {
-            if record.adapter.application.loaded_capture_ids().len() >= 16
+        if name != "transmog_capture_unload"
+            && (matches!(&request, CaptureRequest::InSession(record) if record.adapter.application.loaded_capture_ids().len() >= 16)
                 || registry
                     .records
                     .values()
                     .map(|record| record.adapter.application.loaded_capture_ids().len())
                     .sum::<usize>()
-                    >= 64
-            {
-                return Err(Error::new(
-                    "limit",
-                    "Unload a capture before loading another (16 per session, 64 total).",
-                ));
+                    >= 64)
+        {
+            return Err(Error::new(
+                "limit",
+                "Unload a capture before loading another (16 per session, 64 total).",
+            ));
+        }
+        let (record, path, capture_id, saved) = match request {
+            CaptureRequest::Saved(source) => {
+                let record = self.create_session_locked(
+                    &mut registry,
+                    grant,
+                    "Saved workspace capture",
+                    None,
+                    true,
+                )?;
+                // Publish the session only after its capture opens successfully.
+                record.ready.store(false, Ordering::Release);
+                (record, None, None, Some(source))
             }
-            (Some(PathBuf::from(string(input, "path")?)), None)
-        } else {
-            let capture_id = string(input, "captureId")?.to_owned();
-            if !record
-                .adapter
-                .application
-                .loaded_capture_ids()
-                .contains(&capture_id)
-            {
-                return Err(Error::new(
-                    "not_found",
-                    "This capture is not loaded in this session.",
-                ));
+            CaptureRequest::InSession(record) if name == "transmog_capture_load" => (
+                record.clone(),
+                Some(PathBuf::from(string(input, "path")?)),
+                None,
+                None,
+            ),
+            CaptureRequest::InSession(record) => {
+                let capture_id = string(input, "captureId")?.to_owned();
+                if !record
+                    .adapter
+                    .application
+                    .loaded_capture_ids()
+                    .contains(&capture_id)
+                {
+                    return Err(Error::new(
+                        "not_found",
+                        "This capture is not loaded in this session.",
+                    ));
+                }
+                (record.clone(), None, Some(capture_id), None)
             }
-            (None, Some(capture_id))
         };
+        let opens_session = saved.is_some();
         let (cancel, _) = tokio::sync::watch::channel(false);
         let job = Arc::new(Job {
             name: format!(
@@ -197,7 +283,11 @@ impl AgentApplication {
                     .as_str()
                     .and_then(|path| std::path::Path::new(path).file_name())
                     .map_or_else(
-                        || "Capture unload".into(),
+                        || if opens_session {
+                            "Saved workspace capture".into()
+                        } else {
+                            "Capture unload".into()
+                        },
                         |name| name.to_string_lossy().into_owned()
                     )
             ),
@@ -205,10 +295,11 @@ impl AgentApplication {
             revision: grant.revision,
             id: id.clone(),
             fingerprint,
-            record: Arc::downgrade(record),
+            record: Arc::downgrade(&record),
             session_id: record.adapter.session_id.clone(),
             native_id,
             path,
+            opens_session,
             cancel,
             state: Mutex::new(JobState {
                 status: "pending",
@@ -223,55 +314,36 @@ impl AgentApplication {
         });
         registry.jobs.insert((grant.id.clone(), id), job.clone());
         drop(registry);
-        self.spawn_capture_job(job.clone(), None);
+        self.spawn_capture_job(job.clone(), None, saved);
         Ok(job.summary())
     }
-    fn spawn_capture_job(self: &Arc<Self>, job: Arc<Job>, password: Option<String>) {
+    fn spawn_capture_job(
+        self: &Arc<Self>,
+        job: Arc<Job>,
+        password: Option<String>,
+        saved: Option<SavedSource>,
+    ) {
         let root = Arc::downgrade(self);
         tokio::spawn(async move {
             let Some(root) = root.upgrade() else {
                 return;
             };
             let Some(record) = job.record.upgrade() else {
+                let mut state = job.lock();
+                state.running = false;
+                state.status = "cancelled";
                 return;
             };
-            let source = job.prepare_source(&record.adapter.application).await;
+            let source = if *job.cancel.borrow() || record.closed.load(Ordering::Acquire) {
+                Err(Error::new("cancelled", "Capture operation cancelled."))
+            } else {
+                job.prepare_source(&record.adapter.application, saved).await
+            };
             let result = match source {
                 Err(error) => Err(error),
                 Ok(Some(source)) => {
-                    let source = source.with_index_limit(root.remaining_capture_budget());
-                    job.lock().source = Some(source.clone());
-                    let password = password.map(|password| parse(json!(password))).transpose();
-                    match password {
-                        Err(error) => Err(error),
-                        Ok(password) => {
-                            let mut cancellation = job.cancel.subscribe();
-                            let progress_job = job.clone();
-                            let progress =
-                                Arc::new(move |progress: transmog_app::TraceImportProgress| {
-                                    let mut state = progress_job.lock();
-                                    state.completed = progress.completed;
-                                    state.total = progress.total;
-                                });
-                            let import = record
-                                .adapter
-                                .application
-                                .import_prepared_trace(source, password, progress);
-                            tokio::pin!(import);
-                            let imported = if *cancellation.borrow() {
-                                Err(Error::new("cancelled", "Capture operation cancelled."))
-                            } else {
-                                tokio::select! {
-                                    result=&mut import=>result.map_err(app_error),
-                                    _=cancellation.changed()=>{record.adapter.application.cancel_trace_import(&job.native_id);import.await.map_err(app_error)}
-                                }
-                            };
-                            match imported {
-                                Ok(result) => root.finish_import(&job, &record, &result),
-                                Err(error) => Err(error),
-                            }
-                        }
-                    }
+                    root.import_capture_job(&job, &record, source, password)
+                        .await
                 }
                 Ok(None) => {
                     let capture_id = job.lock().capture_id.clone().unwrap_or_default();
@@ -295,6 +367,9 @@ impl AgentApplication {
             state.running = false;
             match result {
                 Ok(result) => {
+                    if job.opens_session {
+                        record.ready.store(true, Ordering::Release);
+                    }
                     state.status = "completed";
                     state.result = Some(result);
                     state.source = None;
@@ -320,9 +395,74 @@ impl AgentApplication {
                     state.source = None;
                 }
             }
+            drop(state);
+            root.discard_failed_capture_session(&job);
             root.changes
                 .send_modify(|generation| *generation = generation.wrapping_add(1));
         });
+    }
+
+    async fn import_capture_job(
+        &self,
+        job: &Arc<Job>,
+        record: &Record,
+        source: PreparedTraceImport,
+        password: Option<String>,
+    ) -> Result<Value, Error> {
+        let source = source.with_index_limit(self.remaining_capture_budget());
+        job.lock().source = Some(source.clone());
+        let password = password
+            .map(|password| parse(json!(password)))
+            .transpose()?;
+        let mut cancellation = job.cancel.subscribe();
+        if *cancellation.borrow() {
+            return Err(Error::new("cancelled", "Capture operation cancelled."));
+        }
+        let progress_job = job.clone();
+        let progress = Arc::new(move |progress: transmog_app::TraceImportProgress| {
+            let mut state = progress_job.lock();
+            state.completed = progress.completed;
+            state.total = progress.total;
+        });
+        let application = &record.adapter.application;
+        let import = application.import_prepared_trace(source, password, progress);
+        tokio::pin!(import);
+        let imported = tokio::select! {
+            result = &mut import => result,
+            _ = cancellation.changed() => {
+                application.cancel_trace_import(&job.native_id);
+                import.await
+            }
+        }
+        .map_err(app_error)?;
+        self.finish_import(job, record, &imported)
+    }
+
+    fn discard_failed_capture_session(&self, job: &Job) {
+        if job.opens_session && matches!(job.lock().status, "failed" | "cancelled") {
+            self.sessions.lock().records.remove(&job.session_id);
+        }
+    }
+
+    /// Identifies a saved-capture operation for routing even before its private session
+    /// is ready or after a failed import has released that session.
+    pub fn has_workspace_capture_operation(
+        &self,
+        grant: &Grant,
+        session_id: &str,
+        operation_id: &str,
+    ) -> bool {
+        self.workspace_allowed(grant)
+            && self
+                .sessions
+                .lock()
+                .jobs
+                .get(&(grant.id.clone(), operation_id.into()))
+                .is_some_and(|job| {
+                    job.opens_session
+                        && job.revision == grant.revision
+                        && job.session_id == session_id
+                })
     }
     fn finish_import(
         &self,
@@ -340,7 +480,9 @@ impl AgentApplication {
             .sum::<u64>();
         if record.closed.load(Ordering::Acquire)
             || authority.as_ref().is_none_or(|grant| {
-                grant.revision != job.revision || grant.require(Permission::LoadCaptures).is_err()
+                grant.revision != job.revision
+                    || grant.require(Permission::LoadCaptures).is_err()
+                    || !record.workspace_allowed(grant)
             })
             || index_bytes > MAX_INDEX_BYTES
         {
@@ -379,10 +521,17 @@ impl AgentApplication {
             .lock()
             .jobs
             .get(&(grant.id.clone(), string(input, "operationId")?.into()))
+            .filter(|job| {
+                job.revision == grant.revision
+                    && input["sessionId"]
+                        .as_str()
+                        .is_none_or(|id| id == job.session_id)
+            })
             .cloned()
             .ok_or_else(|| Error::new("not_found", "This key has no operation with that ID."))?;
         if name == "transmog_operation_cancel" {
             job.cancel();
+            self.discard_failed_capture_session(&job);
         }
         Ok(job.summary())
     }
@@ -398,17 +547,24 @@ impl AgentApplication {
         }
     }
     pub(super) fn maintain_jobs(&self) {
-        for job in self.sessions.lock().jobs.values() {
-            if self
-                .access
-                .session_authority(&job.owner)
-                .is_none_or(|grant| {
-                    grant.revision != job.revision
-                        || grant.require(Permission::LoadCaptures).is_err()
-                })
-            {
-                job.cancel();
-            }
+        let invalid: Vec<_> = self
+            .sessions
+            .lock()
+            .jobs
+            .values()
+            .filter(|job| {
+                self.access
+                    .session_authority(&job.owner)
+                    .is_none_or(|grant| {
+                        grant.revision != job.revision
+                            || grant.require(Permission::LoadCaptures).is_err()
+                    })
+            })
+            .cloned()
+            .collect();
+        for job in invalid {
+            job.cancel();
+            self.discard_failed_capture_session(&job);
         }
     }
     /// Pending encrypted imports for the trusted desktop; contains no secrets or file contents.
@@ -420,6 +576,16 @@ impl AgentApplication {
             .filter(|job| job.lock().status == "waiting-password")
             .map(|job| job.summary())
             .collect()
+    }
+    /// Checks whether this backend owns a pending password prompt, including an
+    /// open whose private session has yet to be published.
+    #[must_use]
+    pub fn has_capture_password_prompt(&self, session_id: &str, operation_id: &str) -> bool {
+        self.sessions.lock().jobs.values().any(|job| {
+            job.session_id == session_id
+                && job.id == operation_id
+                && job.lock().status == "waiting-password"
+        })
     }
     /// Resumes a pinned import after a password was entered in the app.
     /// # Errors
@@ -465,7 +631,7 @@ impl AgentApplication {
         state.error = None;
         drop(state);
         drop(registry);
-        self.spawn_capture_job(job.clone(), Some(password));
+        self.spawn_capture_job(job.clone(), Some(password), None);
         Ok(job.summary())
     }
 }

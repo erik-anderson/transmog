@@ -294,7 +294,7 @@ impl ApplicationSessionService {
             .or_else(|| lifecycle.stopping_control.clone())
     }
 
-    /// Returns lifecycle and whether the owned run started with host integration.
+    /// Returns lifecycle and whether the owned run has host integration.
     pub fn status_with_host_integration(&self) -> (ServiceStatus, Option<bool>) {
         let lifecycle = self.lock_lifecycle();
         let uses_host = lifecycle
@@ -303,6 +303,79 @@ impl ApplicationSessionService {
             .map(|task| task.host_plan.is_some())
             .or(lifecycle.stopping_with_host);
         (lifecycle.status.clone(), uses_host)
+    }
+
+    /// Registers an already running manual listener as the system proxy, optionally
+    /// taking over another live service's host transaction.
+    ///
+    /// # Errors
+    /// Returns a lifecycle or host integration failure. Neither runtime is restarted.
+    pub async fn claim_running_host(
+        &self,
+        prior: Option<Self>,
+        plan: HostIntegrationPlan,
+    ) -> Result<(), ServiceError> {
+        let target = self.clone();
+        let mut operations = vec![self.inner.operation.clone()];
+        if let Some(source) = &prior {
+            if Arc::ptr_eq(&source.inner, &self.inner) {
+                return Ok(());
+            }
+            operations.push(source.inner.operation.clone());
+        }
+        operations.sort_by_key(Arc::as_ptr);
+        let mut locks = Vec::with_capacity(operations.len());
+        for operation in operations {
+            locks.push(operation.lock_owned().await);
+        }
+        tokio::task::spawn_blocking(move || {
+            let _locks = locks;
+            let mut target = target.lock_lifecycle();
+            if !matches!(target.status, ServiceStatus::Running { .. }) {
+                return Err(ServiceError::HostApply(
+                    "Start the destination listener first.".into(),
+                ));
+            }
+            if target.pending_restore.is_some() {
+                return Err(ServiceError::HostRestorePending);
+            }
+            let run = target
+                .task
+                .as_mut()
+                .ok_or(ServiceError::FailedRunNeedsStop)?;
+            if run.host.is_some() {
+                return Ok(());
+            }
+            let transaction = if let Some(source) = prior {
+                let mut source = source.lock_lifecycle();
+                if !matches!(source.status, ServiceStatus::Running { .. }) {
+                    return Err(ServiceError::HostApply(
+                        "The previous listener is no longer running.".into(),
+                    ));
+                }
+                let before = source
+                    .task
+                    .as_mut()
+                    .ok_or(ServiceError::FailedRunNeedsStop)?;
+                let host = before.host.take().ok_or_else(|| {
+                    ServiceError::HostApply("System proxy ownership changed.".into())
+                })?;
+                if let Err(error) = host.retarget(run.local_addr) {
+                    before.host = Some(host);
+                    return Err(ServiceError::HostApply(error.message));
+                }
+                before.host_plan = None;
+                host
+            } else {
+                HostTransaction::apply(plan, run.local_addr)
+                    .map_err(|error| ServiceError::HostApply(error.message))?
+            };
+            run.host_plan = Some(transaction.plan());
+            run.host = Some(transaction);
+            Ok(())
+        })
+        .await
+        .map_err(|_| ServiceError::HostApply("system proxy handoff task failed".into()))?
     }
 
     /// Starts a bound runtime task and begins collecting WebSocket evidence.

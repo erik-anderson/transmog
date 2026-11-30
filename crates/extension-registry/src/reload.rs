@@ -22,7 +22,7 @@ impl Registry {
             .map_err(|_| invalid("Extension state is unavailable"))?;
         if !state.entries.iter().any(|entry| {
             entry.catalog.manifest.id == id
-                && entry.catalog.enabled
+                && self.enabled(entry)
                 && entry.catalog.origin == Origin::Development
         }) {
             return Err(invalid(

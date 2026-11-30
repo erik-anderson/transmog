@@ -146,7 +146,7 @@ impl DiagnosticLog {
             events.pop_front();
         }
         events.push_back(event.clone());
-        drop(events);
+        // Keep app-wide writes and log rotation ordered with the in-memory events.
         if let Some(path) = &self.path {
             let _ = append_bounded(path, &event);
         }

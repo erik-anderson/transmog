@@ -93,9 +93,38 @@ bypass the `RUST_LOG` filter and use the same best effort queue.
 
 ## Inspection sessions and capture operations
 
+### Workspace selection
+
+Call `transmog_connect({})` to attach to the workspace in the last focused,
+still-open Transmog workbench. Pass `workspaceId` or an exact `workspaceName`
+to select a different granted workspace, including a saved workspace.
+
+The response includes `instanceId` and a `workspaceContext` snapshot.
+Its `attached` object contains `workspaceId`, `sessionId`, and
+`selectionReason`. The visible `activeWorkspaceId` identifies the user's
+current workspace. The first page of `workspaces` identifies available
+alternatives, their window or background state, routing, recording, and archive
+status. Archiving organizes the desktop library and preserves existing MCP grants.
+When the key cannot access the active workspace, an unqualified connect
+returns available choices with `attached: null`. An explicit unavailable
+target returns `workspace_unavailable`.
+
+Use `transmog_workspace_list` to search the authorized inventory by name or
+continue from `nextCursor`. Call `transmog_workspace_attach` with
+`instanceId` and the target `workspaceId` to get another handle. Pass that
+`sessionId` on the operations you want to run there. Each attachment stays
+bound to its workspace as the desktop changes focus. With a `sessionId`,
+`transmog_status` reports that workspace's listener and recording state.
+Use `transmog_session_close` to release an attachment and its temporary
+controls while its listener continues collecting traffic.
+
+If the inventory changes between pages or Transmog restarts, request the first
+page again after a `stale_cursor` response. Selected-request grants apply to
+the workspace that supplied the selection.
+
 Inspection, search, comparison, context, replay and rule-draft tools require
-`sessionId`. Use `main` for the main workspace, or create a private offline
-session with `transmog_session_create`. List, renew and close it through
+`sessionId`. Use a workspace attachment, or create a private offline
+session with `transmog_session_create`. List, renew and close private sessions through
 `transmog_session_list`, `transmog_session_renew` and `transmog_session_close`.
 Private IDs, cursors, context references and operation IDs are owned by the key;
 knowing another key's IDs grants no access. Instance identity, current scope and
@@ -103,6 +132,12 @@ disclosure are checked independently. Calls targeting a private session renew it
 30-minute idle lifetime; use `transmog_session_renew` while idle. Listing sessions,
 polling operations and incoming traffic do not renew it. An open human review
 window keeps an offline inspection session alive.
+
+Removing a workspace from a key ends private sessions opened through that
+workspace and sessions subscribed to its live traffic. Independent private
+sessions remain available under the key's current permissions. When polling
+or cancelling an operation with a private session ID, use the session that
+started the operation.
 
 ### Private listeners
 
@@ -121,7 +156,8 @@ traffic scope and redaction determine what the agent can read. For native
 recordings, pass the same `sessionId` to `transmog_recording_start` and
 `transmog_recording_stop`. Full recording requires all-traffic scope and
 unredacted access to credentials and bodies. The recording is saved to Transmog's
-agent export directory. Omitting `sessionId` targets `main` and requires `collect`.
+agent export directory. To record a desktop workspace, pass its attachment
+`sessionId` and use the `collect` permission.
 
 Use `transmog_session_listener_stop` with `sessionId`, `instanceId` and a new
 `operationId` to seal the recording and release the port. The session remains
@@ -136,9 +172,11 @@ without unsaved human edits releases its slot.
 
 Retry identical listener arguments with the same `operationId`. Use a new ID
 for different arguments. If the caller times out, `transmog_operation_status`
-reports the admitted operation's progress and result. An expired or closed
-session's receipt omits the proxy address and certificate. After cleanup, the
-receipt preserves the final recording state and artifact name, when available.
+reports the admitted operation's progress and result. When the private
+`sessionId` is known, use it to poll that operation, including after closure.
+An expired or closed session's receipt omits the proxy address and certificate.
+After cleanup, the receipt preserves the final recording state and artifact
+name, when available.
 Successful start receipts expire an hour after the session is removed. Failed
 starts and stop receipts expire an hour after completion. Each key has room for
 32 start receipts and 32 stop receipts. A new stop can evict the key's oldest
@@ -188,6 +226,31 @@ uses its own trust configuration can load the PEM directly. For example, use
 `curl.exe --cacert $started.listener.certificate.certificatePath` with an HTTPS
 development endpoint that Transmog already trusts upstream.
 
+### Capture operations
+
+`transmog_workspace_capture_list` lists the captures saved in an attached
+desktop workspace. Pass its attachment `sessionId` and `instanceId`. Each item
+has a workspace-scoped `captureId`, a filename, the save time when available,
+and its size in bytes. Results show up to 50 captures per page, newest saves
+first. Pass `nextCursor` with the same attachment to continue. After
+`stale_cursor`, request the first page again.
+
+`transmog_workspace_capture_open` takes the attachment `sessionId`,
+`instanceId`, a listed `captureId` and a caller-chosen `operationId`. Poll
+`transmog_operation_status` with the returned private `sessionId` and
+`operationId`. After completion, that private session contains the saved
+evidence, and the desktop workbench stays on the current Traffic view. The
+result's `captureId` identifies the imported file group in the private session.
+An unsuccessful open releases the pending private session. Retry an uncertain
+open with the same arguments and `operationId` to recover its original receipt.
+If a capture was removed, renamed, or replaced, list the workspace's captures
+again and use the ID for the version you want.
+
+Both tools require an authorized workspace attachment, **Inspect traffic**,
+**Load capture files**, and **All traffic** scope. Their responses identify
+saved files by filename and opaque ID. Existing traffic and disclosure checks
+apply when reading imported evidence.
+
 `transmog_capture_load` requires **Load capture files**, a private session,
 `path` and `operationId`. Loading and unloading require all-traffic or host scope;
 selected-request scopes cannot authorize these operations.
@@ -214,7 +277,7 @@ backend until closed. Key revocation or expiry and MCP disablement preserve
 unsaved human review work while ending agent access. Private sessions do not
 survive app restarts.
 
-`transmog_session_live_subscribe` admits references to the single live engine,
+`transmog_session_live_subscribe` admits references to the attached workspace's live engine,
 with optional request-side exact host/method filters. `includeExisting` defaults
 to false. `transmog_session_live_unsubscribe` stops new memberships; admitted
 requests continue receiving updates.
@@ -226,17 +289,17 @@ Shared controls and their leases are independent of inspection-session lifetime.
 Private rules stay disabled. Prepare/test them in their session and publish an
 exact revision through `transmog_rule_publish` with **Edit shared rules**. Publishing
 creates a disabled shared saved rule. To enable that copy, use
-`transmog_rule_update` with `sessionId: "main"`, its current `expectedRevision`,
+`transmog_rule_update` with the destination workspace's attachment, its current `expectedRevision`,
 its `rule` definition and `enabled: true`. This requires **Edit shared rules** and
 **Change live traffic**; the saved change persists without a control lease.
-`transmog_rule_activate` is for the key's temporary main-workspace rules.
+`transmog_rule_activate` is for the key's temporary rules in the attached workspace.
 Rule lists include private drafts and relevant shared rules with their owning
 `sessionId`; use that ID for edits. Saved edits reject stale revisions without
 replacing human drafts.
 
-Private sessions share limits of eight sessions total (four per key), 256 MiB of
+Per workspace, private sessions share limits of eight sessions total (four per key), 256 MiB of
 imported indexes and 200,000 live memberships. Context, snapshot and replay budgets
-are also shared. Bounded main-workspace retention reserves space for newer live traffic.
+are also shared within that workspace. Bounded retention reserves space for newer live traffic.
 
 MCP capture loads accept files up to 1 GiB and at most 16 captures per session
 (64 total). Only one capture operation runs at a time; up to four may remain
@@ -369,7 +432,7 @@ retains its callback, invocation and exchange attribution, `dropped` count and
 `incomplete` flag. Individual records and exceptions also report truncation.
 
 `transmog_scripts_status` requires Inspect and all-traffic scope and describes the
-current main-workspace registry without source: active, paused or draft revision,
+attached workspace's registry without source: active, paused or draft revision,
 declared callbacks, latest `savedRevision` and actual worker availability.
 Compare `revision` with `savedRevision` when diagnosing changes saved but not
 applied. Request and body admission filters require
@@ -382,8 +445,8 @@ validation. Use `offset` and `limit` to page the registry;
 `generation` identifies the configuration snapshot; restart paging if it changes.
 
 Large exchange or registry responses automatically return `inlineComplete: false`
-and a context reference. Continue with `transmog_context_read` and `sessionId:
-"main"` for registry contexts, or the exchange's session for exchange contexts.
+and a context reference. Continue with `transmog_context_read` using the attached
+workspace session ID for registry contexts or the exchange's session ID for exchange contexts.
 Automatic exchange paging preserves the requested sections; use `include:
 ["context"]` or `["all"]` when complete retained metadata and header values are needed.
 Contexts recheck permissions and scope on every page; expired consent or unloaded

@@ -13,6 +13,7 @@ use std::fmt::Write;
     deny_unknown_fields
 )]
 pub enum ComparisonScope {
+    All,
     Selected {
         ids: Vec<String>,
     },
@@ -357,6 +358,10 @@ fn scope(
     op: &Operation,
 ) -> Result<(Vec<Entry>, String), AppError> {
     let ids = match scope {
+        ComparisonScope::All => app
+            .service
+            .catalog()
+            .project_retained(|s| format!("{:032x}", s.exchange_id.0)),
         ComparisonScope::Selected { ids } => ids,
         ComparisonScope::Filtered { query } => app.matching_traffic_ids(&query)?,
         ComparisonScope::Source { trace_id } => app
@@ -840,6 +845,7 @@ fn label(text: &str) -> String {
 }
 fn scope_label(app: &Application, scope: &ComparisonScope) -> String {
     match scope {
+        ComparisonScope::All => "All retained traffic".into(),
         ComparisonScope::Source { trace_id: Some(id) } => app
             .traces
             .metadata(id)

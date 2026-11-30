@@ -405,3 +405,5 @@ traffic-workspace .trace-export-facts{display:grid;gap:.4rem;overflow-wrap:anywh
 .filter-saved-heading {display:flex;justify-content:space-between;gap:.5rem;padding-inline-end:3.1rem;}
 .filter-saved-heading > span:last-child {color:var(--muted);font-weight:400;}
 @media (forced-colors:active) {.traffic-filter-picker .filter-star[aria-pressed="true"] {color:Highlight;}.traffic-filter-picker .filter-star:focus-visible {outline-color:Highlight;}}
+.traffic-resume { display:flex; align-items:center; flex-wrap:wrap; gap:.25rem .65rem; padding:.35rem .7rem; border-bottom:1px solid var(--line); background:var(--panel-subtle); }
+.traffic-resume span { min-width:0; overflow-wrap:anywhere; color:var(--muted); font-size:.75rem; }

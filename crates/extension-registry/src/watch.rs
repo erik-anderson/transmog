@@ -97,7 +97,7 @@ impl Registry {
             .entries
             .iter()
             .find(|entry| {
-                entry.catalog.enabled && entry.catalog.manifest.id == active.info.extension_id
+                self.enabled(entry) && entry.catalog.manifest.id == active.info.extension_id
             })
             .ok_or(Error::AccessDenied)?;
         let initialize = entry.hot_reload && active.watch.is_none();
@@ -138,7 +138,7 @@ impl Registry {
             .lock()
             .map_err(|_| invalid("Extension state is unavailable"))?;
         if !state.entries.iter().any(|entry| {
-            entry.catalog.enabled
+            self.enabled(entry)
                 && entry.hot_reload
                 && entry.directory == spec.root
                 && entry.catalog.manifest.id == spec.id
@@ -200,7 +200,7 @@ impl Registry {
             return Err(Error::AccessDenied);
         }
         if !state.entries.iter().any(|entry| {
-            entry.catalog.enabled && entry.hot_reload && entry.catalog.manifest.id == spec.id
+            self.enabled(entry) && entry.hot_reload && entry.catalog.manifest.id == spec.id
         }) {
             status.enabled = false;
             status.dirty = false;

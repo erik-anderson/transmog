@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use tauri::{State, WebviewWindow};
+use tauri::WebviewWindow;
 use transmog_app::{
     AppError, CaseExportRequest, CaseNoteInput, ErrorCategory, ExperimentSelection,
     PreparedRuleImport, RuleExportRequest,
@@ -177,7 +177,7 @@ fn package(window: &str) -> Result<Arc<Package>, AppError> {
         .ok_or_else(|| error("Open a case first"))
 }
 fn main_window(window: &WebviewWindow) -> Result<(), AppError> {
-    if window.label() != "main" {
+    if !super::is_workbench(window.label()) {
         return Err(error("Importing automation belongs to the main window"));
     }
     Ok(())
@@ -206,10 +206,10 @@ pub(super) async fn case_export_choices(
     scope: Option<transmog_app::comparison::ComparisonScope>,
     comparison_ids: Vec<String>,
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<Value, AppError> {
     let app = state.window_application(&window)?;
-    let main = window.label() == "main";
+    let main = super::is_workbench(window.label());
     tokio::task::spawn_blocking(move || {
         let scope = app.case_export_scope(scope, &comparison_ids)?;
         let mut choices = app.case_export_choices(scope.as_ref())?;
@@ -234,10 +234,12 @@ pub(super) struct ExportInput {
 pub(super) async fn prepare_case_export(
     input: ExportInput,
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<Value, AppError> {
     let app = state.window_application(&window)?;
-    if window.label() != "main" && (!input.rule_ids.is_empty() || !input.selections.is_empty()) {
+    if !super::is_workbench(window.label())
+        && (!input.rule_ids.is_empty() || !input.selections.is_empty())
+    {
         return Err(error("Saved automation belongs to the main window"));
     }
     let operation = Operation::begin(window.label())?;
@@ -313,7 +315,7 @@ pub(super) async fn prepare_case_export(
 pub(super) async fn save_case_export(
     password: Option<CapturePassword>,
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<Option<String>, AppError> {
     state.window_application(&window)?;
     let operation = Operation::begin(window.label())?;
@@ -336,7 +338,7 @@ pub(super) async fn save_case_export(
 #[tauri::command]
 pub(super) async fn choose_case(
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<Option<String>, AppError> {
     state.window_application(&window)?;
     let operation = Operation::begin(window.label())?;
@@ -356,7 +358,7 @@ pub(super) async fn choose_case(
 pub(super) async fn save_open_case(
     password: Option<CapturePassword>,
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<Option<String>, AppError> {
     state.window_application(&window)?;
     let operation = Operation::begin(window.label())?;
@@ -384,7 +386,7 @@ pub(super) async fn open_case(
     password: Option<CapturePassword>,
     path: Option<PathBuf>,
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<Value, AppError> {
     state.window_application(&window)?;
     let operation = Operation::begin(window.label())?;
@@ -409,7 +411,7 @@ pub(super) async fn open_case(
 pub(super) async fn saved_file_is_case(
     path: PathBuf,
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<bool, AppError> {
     state.window_application(&window)?;
     tokio::task::spawn_blocking(move || {
@@ -424,7 +426,7 @@ pub(super) async fn inspect_case_source(
     source_id: String,
     password: Option<CapturePassword>,
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<transmog_app::OpenedCaseEvidence, AppError> {
     let app = state.window_application(&window)?;
     let operation = Operation::begin(window.label())?;
@@ -470,7 +472,7 @@ pub(super) async fn prepare_preview(
 pub(super) async fn case_preview_choices(
     source_id: String,
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<Value, AppError> {
     let app = state.window_application(&window)?;
     let package = package(window.label())?;
@@ -513,7 +515,7 @@ pub(super) async fn case_preview_choices(
 pub(super) async fn resolve_case_comparison(
     id: String,
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<transmog_app::comparison::CaseComparisonOpen, AppError> {
     let app = state.window_application(&window)?;
     let package = package(window.label())?;
@@ -536,7 +538,7 @@ pub(super) async fn resolve_case_comparison(
 pub(super) async fn read_case_context(
     id: String,
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<String, AppError> {
     use std::io::Read as _;
     state.window_application(&window)?;
@@ -594,7 +596,7 @@ pub(super) async fn read_case_context(
 #[tauri::command]
 pub(super) async fn save_case_working_copy(
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<Option<String>, AppError> {
     state.window_application(&window)?;
     let operation = Operation::begin(window.label())?;
@@ -635,7 +637,7 @@ pub(super) async fn review_case_rules(
     experiment_ids: Vec<String>,
     ordinary: bool,
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<transmog_app::RuleImportReview, AppError> {
     main_window(&window)?;
     let app = state.window_application(&window)?;
@@ -672,7 +674,7 @@ pub(super) async fn review_case_rules(
 #[tauri::command]
 pub(super) async fn import_case_rules(
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<transmog_app::AutomationStatus, AppError> {
     main_window(&window)?;
     let app = state.window_application(&window)?;
@@ -688,7 +690,7 @@ pub(super) async fn import_case_rules(
 #[tauri::command]
 pub(super) fn cancel_case_operation(
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<(), AppError> {
     state.window_application(&window)?;
     if let Some(flag) = lock().get(window.label()).and_then(|o| o.operation.clone()) {
@@ -699,7 +701,7 @@ pub(super) fn cancel_case_operation(
 #[tauri::command]
 pub(super) fn close_case(
     window: WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<(), AppError> {
     state.window_application(&window)?;
     release(window.label());

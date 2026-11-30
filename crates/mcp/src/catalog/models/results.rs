@@ -169,7 +169,7 @@ fn scope() -> Value {
 }
 fn grant() -> Value {
     object(
-        json!({"id":id(),"name":text(160),"permissions":array(choice(&["inspect","load-captures","read-bodies","read-credentials","collect","collect-private","prepare-changes","edit-shared-rules","modify","send"]),10),"scope":scope(),"expiresAt":nullable(count()),"omitSensitiveValues":flag()}),
+        json!({"id":id(),"name":text(160),"permissions":array(choice(&["inspect","load-captures","read-bodies","read-credentials","collect","collect-private","prepare-changes","edit-shared-rules","modify","send"]),10),"scope":scope(),"workspaceIds":array(id(),128),"expiresAt":nullable(count()),"omitSensitiveValues":flag()}),
         &[
             "id",
             "name",
@@ -177,6 +177,34 @@ fn grant() -> Value {
             "scope",
             "expiresAt",
             "omitSensitiveValues",
+        ],
+    )
+}
+fn workspace_attachment() -> Value {
+    object(
+        json!({"workspaceId":id(),"sessionId":id(),"selectionReason":choice(&["requested","desktopActive"])}),
+        &["workspaceId", "sessionId"],
+    )
+}
+fn workspace_context() -> Value {
+    let summary = object(
+        json!({"workspaceId":id(),"name":text(400),"state":choice(&["closed","background","inWindow"]),"routing":nullable(choice(&["manual","system"])),"recording":flag(),"archived":flag()}),
+        &[
+            "workspaceId",
+            "name",
+            "state",
+            "routing",
+            "recording",
+            "archived",
+        ],
+    );
+    object(
+        json!({"attached":nullable(workspace_attachment()),"activeWorkspaceId":nullable(id()),"availableCount":count(),"workspaces":array(summary,128),"nextCursor":nullable(id())}),
+        &[
+            "activeWorkspaceId",
+            "availableCount",
+            "workspaces",
+            "nextCursor",
         ],
     )
 }
@@ -255,7 +283,7 @@ pub(super) fn complete(tool: &mut ToolSpec) {
 
         "transmog_connect" | "transmog_status" => {
             tool.output_schema = object(
-                json!({"connected":flag(),"instanceId":instance(),"grant":grant(),"sensitiveAccess":disclosure(),"proxy":app_status(),"recordingActive":flag(),"limits":object(json!({"pageSize":uint(200),"bodyReadBytes":uint(65_536),"controlLeaseSeconds":uint(600)}), &["pageSize","bodyReadBytes","controlLeaseSeconds"])}),
+                json!({"connected":flag(),"instanceId":instance(),"grant":grant(),"sensitiveAccess":disclosure(),"workspaceContext":workspace_context(),"proxy":nullable(app_status()),"recordingActive":nullable(flag()),"limits":object(json!({"pageSize":uint(200),"bodyReadBytes":uint(65_536),"controlLeaseSeconds":uint(600)}), &["pageSize","bodyReadBytes","controlLeaseSeconds"])}),
                 &[
                     "connected",
                     "instanceId",
@@ -267,6 +295,8 @@ pub(super) fn complete(tool: &mut ToolSpec) {
                 ],
             );
         }
+        "transmog_workspace_list" => tool.output_schema = workspace_context(),
+        "transmog_workspace_attach" => tool.output_schema = workspace_attachment(),
         "transmog_scripts_status" => {
             // Saved drafts retain admission settings before activation validation.
             // Their native types apply here; response/context budgets bound disclosure.

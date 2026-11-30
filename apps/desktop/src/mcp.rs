@@ -10,6 +10,9 @@ use transmog_mcp::{
     AccessManager, AgentApplication, CallFuture, Error, GrantInput, LocalServer, ProxyHost, Scope,
 };
 
+#[path = "mcp_workspaces.rs"]
+mod workspaces;
+
 struct DesktopProxy(DesktopState);
 impl ProxyHost for DesktopProxy {
     fn start(&self) -> CallFuture<'_> {
@@ -38,6 +41,8 @@ pub(super) struct AgentState {
     root: PathBuf,
     access: Result<AccessManager, Error>,
     adapter: Result<Arc<AgentApplication>, Error>,
+    workspace_sessions: Result<Arc<workspaces::WorkspaceSessions>, Error>,
+    desktop: DesktopState,
     listener: tokio::sync::Mutex<Option<LocalServer>>,
     closing: Arc<AtomicBool>,
     maintenance: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -48,19 +53,28 @@ pub(super) struct AgentState {
 impl AgentState {
     pub fn new(state: DesktopState, root: PathBuf) -> Self {
         let closing = Arc::clone(&state.closing);
-        let access = AccessManager::open(Some(root.join("mcp-access.json")));
+        let access = AccessManager::open(Some(root.join("mcp-workspace-access.json")));
         let adapter = access.clone().and_then(|access| {
             AgentApplication::new(
                 state.application.clone(),
                 access,
                 root.clone(),
-                Arc::new(DesktopProxy(state)),
+                Arc::new(DesktopProxy(state.clone())),
             )
+        });
+        let workspace_sessions = adapter.clone().map(|adapter| {
+            Arc::new(workspaces::WorkspaceSessions::new(
+                state.clone(),
+                root.clone(),
+                adapter,
+            ))
         });
         Self {
             root,
             access,
             adapter,
+            workspace_sessions,
+            desktop: state,
             listener: tokio::sync::Mutex::new(None),
             closing,
             maintenance: Mutex::new(None),
@@ -73,6 +87,9 @@ impl AgentState {
     }
     fn adapter(&self) -> Result<&Arc<AgentApplication>, Error> {
         self.adapter.as_ref().map_err(Clone::clone)
+    }
+    fn sessions(&self) -> Result<&workspaces::WorkspaceSessions, Error> {
+        self.workspace_sessions.as_deref().map_err(Clone::clone)
     }
     pub fn start(app: &tauri::AppHandle) {
         let handle = app.clone();
@@ -111,7 +128,7 @@ impl AgentState {
                                 },
                                 outcome=activity_rx.changed()=>{
                                     if outcome.is_err(){break;}
-                                    let _ = app.emit_to("main", "mcp-activity-changed", ());
+                                    let _ = app.emit("mcp-activity-changed", ());
                                 },
                             }
                         }
@@ -132,7 +149,10 @@ impl AgentState {
     }
     async fn set_enabled(&self, enabled: bool) -> Result<(), Error> {
         let mut listener = self.listener.lock().await;
-        if enabled && self.closing.load(Ordering::Acquire) {
+        if enabled
+            && (self.closing.load(Ordering::Acquire)
+                || self.desktop.named.active_window().is_none())
+        {
             return Err(Error {
                 code: "unavailable",
                 message: "Transmog is closing.".into(),
@@ -140,18 +160,19 @@ impl AgentState {
         }
         let access = self.access()?;
         let adapter = self.adapter()?;
+        let workspace_sessions = self.workspace_sessions.as_ref().map_err(Clone::clone)?;
         access.set_enabled(enabled)?;
         if !enabled {
             listener.take();
-            adapter.end_all().await?;
+            workspace_sessions.end_all().await?;
         } else if listener.is_none() {
-            adapter.open_session_registry();
+            workspace_sessions.open_session_registries();
             *listener = Some(
                 LocalServer::start_for_instance(
                     self.root.clone(),
                     adapter.instance_id().into(),
                     access.clone(),
-                    adapter.clone(),
+                    workspace_sessions.clone(),
                 )
                 .await?,
             );
@@ -162,7 +183,7 @@ impl AgentState {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         Ok(())
     }
-    async fn status(&self) -> Result<Value, Error> {
+    async fn status(&self, window: &tauri::WebviewWindow) -> Result<Value, Error> {
         let access = self.access()?.status();
         let adapter = self.adapter()?;
         let listener = self.listener.lock().await;
@@ -170,6 +191,36 @@ impl AgentState {
             .ok()
             .map(|path| path.with_file_name("transmog-cli.exe"));
         let mut status = adapter.management_status();
+        let mut controls = Vec::new();
+        let mut activity = Vec::new();
+        let mut sessions = Vec::new();
+        for adapter in self.sessions()?.active_adapters() {
+            let current = adapter.management_status();
+            controls.extend(
+                current["controls"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
+            activity.extend(
+                current["activity"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
+            sessions.extend(
+                current["sessions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
+        }
+        status["controls"] = json!(controls);
+        status["activity"] = json!(activity);
+        status["sessions"] = json!(sessions);
         status["enabled"] = json!(access.enabled);
         status["grants"] = json!(access.grants);
         status["endpoint"] = json!(
@@ -187,17 +238,49 @@ impl AgentState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
         );
-        status["temporaryRules"] = json!(adapter_rules(adapter));
+        status["temporaryRules"] = AgentApplication::temporary_rules(
+            &self
+                .desktop
+                .workbench_application_for_label(window.label())
+                .map_err(|error| Error {
+                    code: "workspace_unavailable",
+                    message: error.message,
+                })?,
+        );
         Ok(status)
     }
-    fn validate_scope(&self, input: &GrantInput) -> Result<(), Error> {
-        if let Scope::Requests { instance_id, .. } = &input.scope
-            && instance_id != self.adapter()?.instance_id()
+    fn validate_scope(&self, input: &GrantInput, label: &str) -> Result<(), Error> {
+        let (_, inventory) = self.desktop.named.summaries();
+        if input.workspace_ids.len() > 128
+            || input
+                .workspace_ids
+                .iter()
+                .any(|id| !inventory.iter().any(|row| &row.workspace_id == id))
         {
             return Err(Error {
-                code: "stale_instance",
-                message: "Refresh the selected-request scope after restarting Transmog.".into(),
+                code: "invalid_input",
+                message: "Choose available workspaces for this key.".into(),
             });
+        }
+        if let Scope::Requests { instance_id, .. } = &input.scope {
+            if instance_id != self.adapter()?.instance_id() {
+                return Err(Error {
+                    code: "stale_instance",
+                    message: "Refresh the selected-request scope after restarting Transmog.".into(),
+                });
+            }
+            if input.workspace_ids.len() != 1
+                || !self
+                    .desktop
+                    .named
+                    .workspace_id(label)
+                    .is_some_and(|id| input.workspace_ids.contains(&id))
+            {
+                return Err(Error {
+                    code: "invalid_input",
+                    message: "Choose the current workspace for selected-request access.".into(),
+                });
+            }
         }
         Ok(())
     }
@@ -207,8 +290,8 @@ impl AgentState {
         if let Ok(access) = self.access() {
             access.clear_sensitive_access();
         }
-        if let Ok(adapter) = self.adapter() {
-            adapter.end_all().await?;
+        if let Ok(sessions) = &self.workspace_sessions {
+            sessions.end_all().await?;
         }
         if let Some(notifications) = self
             .notifications
@@ -233,19 +316,25 @@ impl AgentState {
     }
 }
 
-fn adapter_rules(adapter: &AgentApplication) -> Value {
-    adapter.temporary_rules()
-}
-
 #[tauri::command]
 pub(super) fn mcp_summary(state: State<'_, AgentState>) -> Value {
+    let adapters = state.sessions().map_or_else(
+        |_| Vec::new(),
+        workspaces::WorkspaceSessions::active_adapters,
+    );
+    let mut sessions = Vec::new();
+    for app in &adapters {
+        if let Some(items) = app.management_status()["sessions"].as_array() {
+            sessions.extend(items.iter().cloned());
+        }
+    }
     json!({
         "enabled":state.access().is_ok_and(|access|access.status().enabled),
-        "controls":state.adapter().map_or(0,|adapter|adapter.active_control_count()),
+        "controls":adapters.iter().map(|adapter|adapter.active_control_count()).sum::<usize>(),
         "sensitiveRequests":state.access().map_or_else(|_|Vec::new(),AccessManager::sensitive_access_requests),
         "activeAgents":state.access().map_or_else(|_|Vec::new(),AccessManager::active_agents),
-        "sessions":state.adapter().map_or_else(|_|json!([]),|adapter|adapter.management_status()["sessions"].clone()),
-        "capturePasswords":state.adapter().map_or_else(|_|Vec::new(),|adapter|adapter.pending_capture_passwords()),
+        "sessions":sessions,
+        "capturePasswords":adapters.iter().flat_map(|adapter|adapter.pending_capture_passwords()).collect::<Vec<_>>(),
     })
 }
 
@@ -256,7 +345,8 @@ pub(super) async fn mcp_review_session(
 ) -> Result<String, Error> {
     let review = app
         .state::<AgentState>()
-        .adapter()?
+        .sessions()?
+        .review_adapter(&session_id)?
         .review_session(&session_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         super::workspaces::review_agent_session(&app, review)
@@ -276,7 +366,11 @@ pub(super) async fn mcp_end_session(
     session_id: String,
     state: State<'_, AgentState>,
 ) -> Result<Value, Error> {
-    state.adapter()?.end_inspection_session(&session_id).await?;
+    state
+        .sessions()?
+        .review_adapter(&session_id)?
+        .end_inspection_session(&session_id)
+        .await?;
     Ok(mcp_summary(state))
 }
 #[tauri::command]
@@ -285,7 +379,8 @@ pub(super) async fn mcp_stop_listener(
     state: State<'_, AgentState>,
 ) -> Result<Value, Error> {
     state
-        .adapter()?
+        .sessions()?
+        .review_adapter(&session_id)?
         .stop_listener_from_desktop(&session_id)
         .await?;
     Ok(mcp_summary(state))
@@ -298,7 +393,8 @@ pub(super) fn mcp_capture_password(
     state: State<'_, AgentState>,
 ) -> Result<Value, Error> {
     state
-        .adapter()?
+        .sessions()?
+        .capture_password_adapter(&session_id, &operation_id)?
         .supply_capture_password(&session_id, &operation_id, password)?;
     Ok(mcp_summary(state))
 }
@@ -351,7 +447,7 @@ pub(super) async fn mcp_sensitive_decide(
     state: State<'_, AgentState>,
 ) -> Result<Value, Error> {
     state.access()?.decide_sensitive_access(&id, &choice)?;
-    state.adapter()?.reconcile().await?;
+    state.sessions()?.reconcile(state.access()?).await?;
     Ok(mcp_summary(state))
 }
 
@@ -361,18 +457,22 @@ pub(super) async fn mcp_sensitive_revoke(
     state: State<'_, AgentState>,
 ) -> Result<Value, Error> {
     state.access()?.revoke_sensitive_access(&id)?;
-    state.adapter()?.reconcile().await?;
+    state.sessions()?.reconcile(state.access()?).await?;
     Ok(mcp_summary(state))
 }
 
 #[tauri::command]
-pub(super) async fn mcp_status(state: State<'_, AgentState>) -> Result<Value, Error> {
-    state.status().await
+pub(super) async fn mcp_status(
+    window: tauri::WebviewWindow,
+    state: State<'_, AgentState>,
+) -> Result<Value, Error> {
+    state.status(&window).await
 }
 
 #[tauri::command]
 pub(super) async fn mcp_set_enabled(
     enabled: bool,
+    window: tauri::WebviewWindow,
     state: State<'_, AgentState>,
 ) -> Result<Value, Error> {
     if let Err(error) = state.set_enabled(enabled).await {
@@ -382,17 +482,18 @@ pub(super) async fn mcp_set_enabled(
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error.message.clone());
         return Err(error);
     }
-    state.status().await
+    state.status(&window).await
 }
 
 #[tauri::command]
 pub(super) async fn mcp_create_key(
     input: GrantInput,
+    window: tauri::WebviewWindow,
     state: State<'_, AgentState>,
 ) -> Result<Value, Error> {
-    state.validate_scope(&input)?;
+    state.validate_scope(&input, window.label())?;
     let (grant, key) = state.access()?.create(input)?;
-    Ok(json!({"grant":grant,"key":key.expose(),"status":state.status().await?}))
+    Ok(json!({"grant":grant,"key":key.expose(),"status":state.status(&window).await?}))
 }
 
 #[tauri::command]
@@ -410,36 +511,39 @@ pub(super) async fn mcp_update_key(
     id: String,
     revision: u64,
     input: GrantInput,
+    window: tauri::WebviewWindow,
     state: State<'_, AgentState>,
 ) -> Result<Value, Error> {
-    state.validate_scope(&input)?;
+    state.validate_scope(&input, window.label())?;
     state.access()?.update(&id, revision, input)?;
-    state.adapter()?.reconcile().await?;
-    state.status().await
+    state.sessions()?.reconcile(state.access()?).await?;
+    state.status(&window).await
 }
 
 #[tauri::command]
 pub(super) async fn mcp_replace_key(
     id: String,
     revision: u64,
+    window: tauri::WebviewWindow,
     state: State<'_, AgentState>,
 ) -> Result<Value, Error> {
     let key = state.access()?.replace(&id, revision)?;
     // The replacement is already durable. Always deliver its configuration key, even
     // when temporary-effect cleanup fails; maintenance will retry that cleanup.
-    if let Err(error) = state.adapter()?.reconcile().await {
+    if let Err(error) = state.sessions()?.reconcile(state.access()?).await {
         *state
             .failure
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error.message);
     }
-    Ok(json!({"key":key.expose(),"status":state.status().await?}))
+    Ok(json!({"key":key.expose(),"status":state.status(&window).await?}))
 }
 
 #[tauri::command]
 pub(super) async fn mcp_revoke_key(
     id: Option<String>,
     revision: Option<u64>,
+    window: tauri::WebviewWindow,
     state: State<'_, AgentState>,
 ) -> Result<Value, Error> {
     let target = match (id.as_deref(), revision) {
@@ -453,35 +557,75 @@ pub(super) async fn mcp_revoke_key(
         }
     };
     state.access()?.revoke(target)?;
-    state.adapter()?.reconcile().await?;
-    state.status().await
+    state.sessions()?.reconcile(state.access()?).await?;
+    state.status(&window).await
 }
 
 #[tauri::command]
 pub(super) async fn mcp_remove_key(
     id: String,
     revision: u64,
+    window: tauri::WebviewWindow,
     state: State<'_, AgentState>,
 ) -> Result<Value, Error> {
     state.access()?.remove(&id, revision)?;
-    state.status().await
+    state.status(&window).await
 }
 
 #[tauri::command]
 pub(super) async fn mcp_end_control(
     id: String,
+    window: tauri::WebviewWindow,
     state: State<'_, AgentState>,
 ) -> Result<Value, Error> {
-    state.adapter()?.end_from_desktop(&id).await?;
-    state.status().await
+    for adapter in state.sessions()?.active_adapters() {
+        adapter.end_from_desktop(&id).await?;
+    }
+    state.status(&window).await
 }
 
 #[tauri::command]
 pub(super) async fn mcp_keep_rule(
     id: String,
     revision: u64,
+    window: tauri::WebviewWindow,
     state: State<'_, AgentState>,
 ) -> Result<Value, Error> {
-    state.adapter()?.keep_rule(&id, revision).await?;
-    state.status().await
+    let workspace = state
+        .desktop
+        .named
+        .workspace_id(window.label())
+        .ok_or_else(|| Error {
+            code: "unavailable",
+            message: "The workspace is no longer available.".into(),
+        })?;
+    let adapter = state.sessions()?.adapter(&workspace).await?;
+    adapter.keep_rule(&id, revision).await?;
+    state.status(&window).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn queued_mcp_enable_cannot_restart_the_endpoint_after_the_last_workbench_hides() {
+        let profile = tempfile::tempdir().unwrap();
+        let desktop = super::super::tests::isolated_proxy_desktop(profile.path()).await;
+        desktop.named.bind("unnamed", "main").unwrap();
+        desktop.named.focused("main");
+        let agents = AgentState::new(desktop.clone(), profile.path().into());
+        let listener = agents.listener.lock().await;
+        let mut enable = std::pin::pin!(agents.set_enabled(true));
+        std::future::poll_fn(|cx| {
+            assert!(enable.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        desktop.named.hide("main");
+        drop(listener);
+        assert_eq!(enable.await.unwrap_err().code, "unavailable");
+        assert!(!agents.access().unwrap().status().enabled);
+        assert!(agents.listener.lock().await.is_none());
+    }
 }

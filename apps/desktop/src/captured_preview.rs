@@ -1,6 +1,6 @@
 //! Isolated captured-page windows. The private proxy only denies traffic and
 //! never contacts an origin, alters system routing or installs a certificate.
-use super::{ARTIFACT_SEQUENCE, DesktopState};
+use super::ARTIFACT_SEQUENCE;
 static OPERATIONS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, PreparingPreview>>,
 > = std::sync::OnceLock::new();
@@ -118,7 +118,7 @@ pub(super) fn comparison_evidence(
 pub(super) fn captured_page_report(
     label: String,
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<CapturedPageReport, AppError> {
     let application = state.window_application(&window)?;
     let report = reports()
@@ -149,7 +149,7 @@ pub(super) fn captured_page_report(
 pub(super) async fn captured_page_choices(
     source_id: String,
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<transmog_app::CapturedPageChoices, AppError> {
     let application = state.window_application(&window)?;
     tokio::task::spawn_blocking(move || application.captured_page_choices(&source_id))
@@ -163,7 +163,7 @@ pub(super) async fn experiment_preview_pages(
     selected_id: Option<String>,
     include_pages: Option<bool>,
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<transmog_app::ExperimentPreviewPages, AppError> {
     let application = state.window_application(&window)?;
     let owner = window.label().to_owned();
@@ -206,7 +206,7 @@ pub(super) async fn set_experiment_preview_page(
     id: String,
     revision: u64,
     page: transmog_app::ExperimentPreviewPage,
-    state: tauri::State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<transmog_app::AutomationStatus, AppError> {
     let application = state.application.clone();
     tokio::task::spawn_blocking(move || {
@@ -290,11 +290,13 @@ pub(super) async fn open_captured_page(
     source_label: Option<String>,
     operation_id: String,
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<String, AppError> {
     let application = state.window_application(&window)?;
     let options = options.unwrap_or_default();
-    if (options.rule_ids.is_some() || options.variant.is_some()) && window.label() != "main" {
+    if (options.rule_ids.is_some() || options.variant.is_some())
+        && !super::is_workbench(window.label())
+    {
         return Err(error(
             "Open this capture in the main window to use saved auto-responses",
         ));
@@ -324,9 +326,9 @@ pub(super) async fn open_saved_demo(
     enable_scripts: bool,
     operation_id: String,
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<String, AppError> {
-    if window.label() != "main" {
+    if !super::is_workbench(window.label()) {
         return Err(error("Open saved demos from the main window"));
     }
     let label = format!(

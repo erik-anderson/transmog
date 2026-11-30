@@ -1,5 +1,5 @@
 use super::{ExtensionEntry, State};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use transmog_extensions::{CatalogEntry, Manifest, Origin, sha256};
 
 /// Trusted app resources with a separately generated metadata sidecar.
@@ -17,9 +17,10 @@ pub struct BundledExtension {
 pub(super) fn merge(
     mut state: State,
     resources: &[BundledExtension],
-) -> (State, BTreeMap<String, BundledExtension>) {
+) -> (State, BTreeMap<String, BundledExtension>, BTreeSet<String>) {
     let catalog_broken = state.warning.is_some();
     let mut bundled = BTreeMap::new();
+    let mut conflicts = BTreeSet::new();
     for resource in resources {
         let Ok(manifest) = Manifest::parse(resource.manifest, false) else {
             state.warning.get_or_insert_with(|| {
@@ -28,7 +29,7 @@ pub(super) fn merge(
             continue;
         };
         let id = manifest.id.clone();
-        if bundled.contains_key(&id) {
+        if bundled.contains_key(&id) || conflicts.contains(&id) {
             state.warning.get_or_insert_with(|| {
                 "The app declares a bundled extension ID more than once.".into()
             });
@@ -52,6 +53,7 @@ pub(super) fn merge(
             // Preserve user-owned source/packages and their management controls.
             // Do not silently replace their code or claim app provenance.
             state.entries[index].catalog.enabled = false;
+            conflicts.insert(id);
             state.warning.get_or_insert_with(|| format!("A user extension conflicts with the bundled {} ID. Remove that installation and restart to use the bundled copy.",manifest.name));
             continue;
         }
@@ -94,5 +96,5 @@ pub(super) fn merge(
             entry.catalog.enabled = false;
         }
     }
-    (state, bundled)
+    (state, bundled, conflicts)
 }

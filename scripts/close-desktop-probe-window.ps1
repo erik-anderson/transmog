@@ -23,10 +23,19 @@ public static class TransmogProbeWindow {
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr SendMessageTimeout(IntPtr window, uint message,
         UIntPtr wparam, IntPtr lparam, uint flags, uint timeout, out UIntPtr result);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetDlgItem(IntPtr dialog, int id);
     public static bool SendBounded(IntPtr window, uint message, uint timeout) {
         UIntPtr result;
         // SMTO_BLOCK | SMTO_ABORTIFHUNG; never send an unbounded synchronous message.
         return SendMessageTimeout(window, message, UIntPtr.Zero, IntPtr.Zero, 3, timeout, out result) != IntPtr.Zero;
+    }
+    public static bool ClickDialogButton(IntPtr dialog, int id, uint expected) {
+        var button = GetDlgItem(dialog, id);
+        uint owner;
+        GetWindowThreadProcessId(button, out owner);
+        return owner == expected && IsWindowVisible(button) && IsWindowEnabled(button)
+            && SendBounded(button, 0x00F5, 2000); // BM_CLICK
     }
     public static Dictionary<IntPtr,string> OwnedWindows(uint expected) {
         var windows = new Dictionary<IntPtr,string>();

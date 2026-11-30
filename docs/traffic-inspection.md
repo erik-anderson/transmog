@@ -416,7 +416,7 @@ values and Other. **Full URL**, **Path and query**, and **Process / PID** accept
 one literal value, keeping commas as data; other list inputs accept commas or
 newlines. Use **Process ID** for a numeric PID.
 
-The **Favorites** list is shared by the main window and saved-file viewers.
+The **Favorites** list is shared by a workbench and the saved-file viewers opened from it.
 Idle libraries stay collapsed with a count. Larger lists offer **Search
 Favorites**, keeping checked terms visible even when they do not match the search.
 Removing a selected Favorite leaves its value under **Other filter values** until

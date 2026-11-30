@@ -20,7 +20,10 @@
 <dialog w-ref="{mcpDialog}" class="mcp-dialog" aria-labelledby="mcp-create-title" @cancel="{cancelEditor(e)}" @close="{editorClosed()}"><form w-ref="{mcpForm}" @submit="{save(e)}" @input="{changed()}" @change="{changed()}">
  <h2 id="mcp-create-title"><if condition="!mcpEditingId">Create access key</if><if condition="mcpEditingId">Edit agent permissions</if></h2>
  <fieldset ?disabled="{{mcpBusy}}"><label>Name <input name="name" required maxlength="80" autocomplete="off" placeholder="For example, Work agent"></label>
- <label>Traffic scope <select name="scope" aria-label="Traffic scope"><option value="all">All traffic</option><option value="hosts">Specific hosts</option><option value="requests">Selected requests</option></select></label>
+ <fieldset class="mcp-permissions"><legend>Workspaces</legend>
+  <for each="row in workspaceChoices"><label key="{{row.workspaceId}}"><input name="workspace" type="checkbox" value="{{row.workspaceId}}" ?checked="{{row.selected}}"> {{row.name}}</label></for>
+ </fieldset>
+ <label>Traffic scope <select name="scope" aria-label="Traffic scope"><option value="all">All traffic in selected workspaces</option><option value="hosts">Specific hosts</option><option value="requests">Selected requests</option></select></label>
  <div ?hidden="{{mcpScopeKind != 'hosts'}}"><label>Exact hosts <textarea name="hosts" rows="3" placeholder="localhost&#10;api.example.test"></textarea></label><p class="field-help">One host per line, on any port. No schemes, paths or wildcards. Includes existing and future matching traffic.</p></div>
  <if condition="mcpScopeKind == 'requests'"><div class="mcp-actions"><span>{{mcpSelectedCount}} requests</span><button type="button" class="secondary compact-button" @click="{useSelection()}">Use current selection</button></div><p class="field-help">These exact requests are frozen when you choose them. Changing selection does not expand access. This scope expires when the workspace is closed or restarted.</p></if>
  <label>Expires <input name="expiry" type="datetime-local"></label><p class="field-help">Leave empty to allow access until revoked.</p>

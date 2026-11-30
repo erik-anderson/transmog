@@ -51,6 +51,10 @@ pub(crate) fn scope_ids(
     scope: &ComparisonScope,
 ) -> Result<Vec<String>, AppError> {
     match scope {
+        ComparisonScope::All => Ok(app
+            .service
+            .catalog()
+            .project_retained(|s| format!("{:032x}", s.exchange_id.0))),
         ComparisonScope::Selected { ids } => Ok(ids.clone()),
         ComparisonScope::Filtered { query } => app.matching_traffic_ids(query),
         ComparisonScope::Source { trace_id } => {
@@ -84,23 +88,13 @@ impl Application {
         &self,
         selection: Option<ComparisonScope>,
     ) -> Result<ExportInventory, AppError> {
-        let all_sources = selection.is_none();
-        let (ids, source) = match selection {
-            None => (
-                self.service
-                    .catalog()
-                    .project_retained(|s| format!("{:032x}", s.exchange_id.0)),
-                None,
-            ),
-            Some(scope) => {
-                let ids = scope_ids(self, &scope)?;
-                let source = if let ComparisonScope::Source { trace_id } = scope {
-                    Some(trace_id)
-                } else {
-                    None
-                };
-                (ids, source)
-            }
+        let scope = selection.unwrap_or(ComparisonScope::All);
+        let all_sources = matches!(scope, ComparisonScope::All);
+        let ids = scope_ids(self, &scope)?;
+        let source = if let ComparisonScope::Source { trace_id } = scope {
+            trace_id
+        } else {
+            None
         };
         if ids.len() > 100_000 {
             return Err(error(
@@ -164,7 +158,7 @@ impl Application {
         if all_sources {
             sources.extend(self.traces.list().into_iter().map(|s| s.id));
         }
-        if let Some(Some(source)) = source {
+        if let Some(source) = source {
             sources.insert(source);
         }
         let metadata = sources

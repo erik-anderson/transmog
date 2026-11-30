@@ -226,8 +226,11 @@ worker and catalog revision so a stopped or superseded candidate cannot publish.
 Unregistering a developer extension never deletes its sources.
 
 Each instance belongs to one application/window owner. Foreign instance IDs
-cannot retrieve its worker or retained-data resources. Disabling or uninstalling
-is global: it stops all package instances across registry clones. Instance resource
+cannot retrieve its worker or retained-data resources. Disabling a package stops
+its instances in the current workspace. Uninstalling stops the package in every
+workspace using the shared catalog. If a workspace's enable settings are
+unreadable, its extensions stay disabled until you choose which ones to enable.
+Instance resource
 owners receive an immediate, idempotent stop callback before worker termination
 to cancel subscriptions and clear retained buffers, even when a pending operation
 still holds a temporary reference. Enabling does not resurrect those instances.

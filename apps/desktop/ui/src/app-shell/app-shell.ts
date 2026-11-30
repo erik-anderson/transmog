@@ -1,5 +1,5 @@
 import { automationActivity } from "../automation-state.js";
-import { capturePresentationIntent } from "../rendering.js";
+import { captureFocus, capturePresentationIntent } from "../rendering.js";
 import initialState from "../initial-state.json";
 import "../comparison-workspace/comparison-workspace.js";
 import type { ComparisonWorkspace } from "../comparison-workspace/comparison-workspace.js";
@@ -19,6 +19,7 @@ import type { SavedDemoPreviewIntent } from "../saved-demo-models.js";
 import { WebUIElement, attr, observable } from "@microsoft/webui-framework";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { listenInWindow } from "../native-events.js";
 import "../debugger-workspace/debugger-workspace.js";
 import type { DebuggerWorkspace } from "../debugger-workspace/debugger-workspace.js";
 import { debuggerToggleKey } from "../debugger-workspace/shortcuts.js";
@@ -36,8 +37,9 @@ import type {
   WorkspacePreferences,
   TracePasswordPrompt,
   OperationError,
+  TrafficQuery,
 } from "../models.js";
-import { defaultWorkspace, normalizeWorkspace } from "../table-model.js";
+import { defaultWorkspace, formatBytes, normalizeWorkspace } from "../table-model.js";
 import { isTextEditing } from "../list-selection.js";
 import type { TrafficWorkspace } from "../traffic-workspace/traffic-workspace.js";
 import type { SettingsWorkspace } from "../settings-workspace/settings-workspace.js";
@@ -58,9 +60,972 @@ const loaders = {
   captures: () => import("../capture-workspace/capture-workspace.js"),
 };
 const loadResponseSetIntake = () => import("../response-set-intake/response-set-intake.js");
+const workspaceNameOrder = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const workspaceCaptureDate = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
+
+interface NamedWorkspace {
+  workspaceId: string;
+  name: string;
+  pinned: boolean;
+  folderName: string;
+  recentOrder: number;
+  archived: boolean;
+  state: "inWindow" | "background" | "closed";
+  routing: "system" | "manual" | null;
+  port: number | null;
+  recording: boolean;
+}
+
+interface WorkspaceInventory {
+  current: string | null;
+  workspaces: NamedWorkspace[];
+  latestCapture: SavedWorkspaceCapture | null;
+  askToSaveOnClose: boolean;
+  keepTraffic: boolean;
+  retentionError: string | null;
+}
+
+interface SavedWorkspaceCapture {
+  name: string;
+  savedAtMs: number | null;
+  sizeBytes: number;
+}
+
+interface SavedWorkspaceCaptureRow extends SavedWorkspaceCapture {
+  detail: string;
+}
+
+interface WorkspaceRow extends NamedWorkspace {
+  current: boolean;
+  currentLabel: string;
+  label: string;
+  detail: string;
+  actionsLabel: string;
+  actionsOpen: boolean;
+  actionsExpanded: string;
+  canOpenSeparate: boolean;
+  pinLabel: string;
+}
+
+interface WorkspaceCaptureScope {
+  value: "none" | "selected" | "filtered" | "all";
+  label: string;
+  selection: { kind: "selected"; ids: string[] } | { kind: "filtered"; query: TrafficQuery } | null;
+}
 
 /** Composition, shared status, and local workspace selection. */
 export class AppShell extends WebUIElement {
+  @observable workspaceName = initialState.workspaceName;
+  @observable workspaceNamed = false;
+  @observable workspaceHasLibrary = false;
+  @observable workspaceButtonLabel = initialState.workspaceButtonLabel;
+  @observable workspaceGroups: Array<{ title: string; rows: WorkspaceRow[] }> = [];
+  @observable workspaceHasArchived = false;
+  @observable workspaceShowArchived = false;
+  @observable workspaceArchivedRows: WorkspaceRow[] = [];
+  @observable workspaceLibraryNotice = "";
+  @observable workspaceResumeCapture: { name: string; savedAtLabel: string } | null = null;
+  @observable workspaceAskToSaveOnClose = false;
+  @observable workspaceKeepTraffic = false;
+  @observable workspaceRetentionError = "";
+  @observable workspaceError = "";
+  @observable workspaceDialogError = "";
+  @observable systemProxyError = "";
+  @observable workspaceBusy = false;
+  @observable workspaceSavingCapture = false;
+  @observable workspaceDialogScopes: WorkspaceCaptureScope[] = [];
+  @observable workspaceDialogReviewBusy = false;
+  @observable workspaceDialogReviewRetry = false;
+  @observable workspaceDialogCanSave = true;
+  @observable workspaceDialogInclude = false;
+  @observable workspaceDialogMode = "";
+  @observable workspaceDialogTitle = "";
+  @observable workspaceDialogValue = "";
+  @observable workspaceDialogInputLabel = "";
+  @observable workspaceDialogSaveLabel = "";
+  @observable keptCaptures: SavedWorkspaceCaptureRow[] = [];
+  @observable workspaceCapturesLoading = false;
+  @observable workspaceCapturesError = "";
+  @observable workspaceCaptureNotice = "";
+  @observable matchingCaptures: SavedWorkspaceCaptureRow[] = [];
+  @observable systemProxyMessage = "";
+  workspaceButton!: HTMLButtonElement;
+  workspacePopover!: HTMLElement;
+  workspaceSearch?: HTMLInputElement;
+  workspaceDialog!: HTMLDialogElement;
+  routingButton!: HTMLButtonElement;
+  routingPopover!: HTMLElement;
+  systemProxyDialog!: HTMLDialogElement;
+  private systemProxyOwner: string | null = null;
+  private systemProxyRead = 0;
+  private workspaceRoutingListener?: UnlistenFn;
+  private workspaceRetentionListener?: UnlistenFn;
+  private namedRows: NamedWorkspace[] = [];
+  private namedCurrent: string | null = null;
+  private workspaceQuery = "";
+  private captureQuery = "";
+  private workspaceActionsId = "";
+  private workspaceRead = 0;
+  private workspaceMenuRevision = 0;
+  private workspaceCaptureRead = 0;
+  private workspaceDialogTarget = "";
+  private workspaceDialogReturnFocus: HTMLElement | undefined;
+  private workspaceDialogScope: WorkspaceCaptureScope | undefined;
+  private workspaceDialogReviewId: string | undefined;
+  private workspaceDialogReviewRevision = 0;
+
+  async refreshNamedWorkspaces(focusSearch = false): Promise<void> {
+    if (this.viewerMode) {
+      return;
+    }
+    const read = ++this.workspaceRead;
+    const menu = this.workspaceMenuRevision;
+    const focusUnchanged = focusSearch ? captureFocus(this) : null;
+    try {
+      const result = await invoke<WorkspaceInventory>("list_workspaces");
+      if (read !== this.workspaceRead || !this.isConnected) {
+        return;
+      }
+      this.namedRows = result.workspaces;
+      this.namedCurrent = result.current;
+      const name = this.namedRows.find((row) => row.workspaceId === this.namedCurrent)?.name;
+      this.workspaceName = name || "Transmog";
+      this.workspaceNamed = Boolean(name);
+      this.workspaceHasLibrary = this.namedRows.some((row) => Boolean(row.name));
+      this.workspaceButtonLabel = name ? `Switch workspace · ${name}` : "Transmog workspace menu";
+      this.workspaceAskToSaveOnClose = result.askToSaveOnClose === true;
+      this.workspaceKeepTraffic = result.keepTraffic === true;
+      if (result.retentionError && result.retentionError !== this.workspaceRetentionError) {
+        this.diagnosticText = result.retentionError;
+      } else if (!result.retentionError && this.diagnosticText === this.workspaceRetentionError) {
+        this.diagnosticText = "";
+      }
+      this.workspaceRetentionError = result.retentionError || "";
+      const latest = result.latestCapture;
+      this.workspaceResumeCapture =
+        latest && latest.savedAtMs !== null
+          ? { name: latest.name, savedAtLabel: workspaceCaptureDate.format(latest.savedAtMs) }
+          : null;
+      this.updateWorkspaceGroups();
+      if (focusUnchanged) {
+        await this.$whenRendered();
+        if (
+          read === this.workspaceRead &&
+          menu === this.workspaceMenuRevision &&
+          this.workspacePopover.matches(":popover-open") &&
+          focusUnchanged()
+        ) {
+          (
+            this.workspaceSearch ??
+            this.workspacePopover.querySelector<HTMLButtonElement>(".workspace-commands button")
+          )?.focus();
+        }
+      }
+    } catch (error) {
+      if (
+        read === this.workspaceRead &&
+        menu === this.workspaceMenuRevision &&
+        this.workspacePopover.matches(":popover-open")
+      ) {
+        this.workspaceError = describeError(error);
+      }
+    }
+  }
+
+  showWorkspaceSwitcher(): void {
+    this.workspacePopover.showPopover({ source: this.workspaceButton });
+  }
+
+  workspacePopoverChanging(event: ToggleEvent): void {
+    ++this.workspaceMenuRevision;
+    if (event.newState !== "open") {
+      return;
+    }
+    this.workspaceError = "";
+    this.workspaceLibraryNotice = "";
+    this.workspaceQuery = "";
+    this.workspaceActionsId = "";
+    this.workspaceShowArchived = false;
+    if (this.workspaceSearch) {
+      this.workspaceSearch.value = "";
+    }
+    this.updateWorkspaceGroups();
+  }
+
+  workspacePopoverToggled(event: ToggleEvent): void {
+    if (event.newState === "open") {
+      void this.refreshNamedWorkspaces(true);
+    }
+  }
+
+  searchWorkspaces(event: Event): void {
+    this.workspaceQuery = (event.target as HTMLInputElement).value.trim().toLowerCase();
+    this.workspaceActionsId = "";
+    this.updateWorkspaceGroups();
+  }
+
+  toggleArchivedWorkspaces(): void {
+    this.workspaceShowArchived = !this.workspaceShowArchived;
+  }
+
+  async toggleWorkspaceActions(id: string): Promise<void> {
+    this.workspaceActionsId = this.workspaceActionsId === id ? "" : id;
+    this.updateWorkspaceGroups();
+    if (this.workspaceActionsId === id) {
+      await this.$whenRendered();
+      const trigger = this.shadowRoot?.activeElement;
+      if (
+        this.workspacePopover.matches(":popover-open") &&
+        this.workspaceActionsId === id &&
+        trigger instanceof HTMLButtonElement &&
+        trigger.dataset.workspaceId === id
+      ) {
+        trigger.closest(".workspace-entry")?.scrollIntoView({ block: "nearest" });
+      }
+    }
+  }
+
+  private updateWorkspaceGroups(): void {
+    const nameCounts = new Map<string, number>();
+    for (const row of this.namedRows) {
+      const name = (row.name || "Unnamed workspace").toLowerCase();
+      nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+    }
+    this.workspaceHasArchived = this.namedRows.some((row) => row.archived);
+    if (!this.workspaceHasArchived) {
+      this.workspaceShowArchived = false;
+    }
+    const rows = this.namedRows
+      .map((row): WorkspaceRow => {
+        const label = row.name || "Unnamed workspace";
+        const current = row.workspaceId === this.namedCurrent;
+        const place = current
+          ? "This window"
+          : row.state === "inWindow"
+            ? "Go to window"
+            : row.state === "background"
+              ? "In background"
+              : "";
+        const mode =
+          row.routing === "system"
+            ? "System proxy"
+            : row.routing === "manual"
+              ? "Manual proxy"
+              : "";
+        const folder = (nameCounts.get(label.toLowerCase()) ?? 0) > 1 ? row.folderName : "";
+        const detail = [
+          place,
+          mode,
+          row.port ? `Port ${row.port}` : "",
+          row.recording ? "Recording" : "",
+          folder,
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        const actionsOpen = row.workspaceId === this.workspaceActionsId;
+        return {
+          ...row,
+          current,
+          currentLabel: String(current),
+          label,
+          detail,
+          actionsLabel: `Actions for ${label}${folder ? ` · ${folder}` : ""}`,
+          actionsExpanded: String(actionsOpen),
+          actionsOpen,
+          canOpenSeparate: row.state !== "inWindow",
+          pinLabel: row.pinned ? "Unpin" : "Pin",
+        };
+      })
+      .filter(
+        (row) =>
+          (row.name || row.state !== "closed") &&
+          (row.label.toLowerCase().includes(this.workspaceQuery) ||
+            (row.folderName ?? "").toLowerCase().includes(this.workspaceQuery)),
+      )
+      .sort(
+        (left, right) =>
+          Number(right.current) - Number(left.current) ||
+          workspaceNameOrder.compare(left.label, right.label),
+      );
+    this.workspaceArchivedRows = rows.filter((row) => row.archived);
+    const saved = rows.filter((row) => row.state === "closed" && !row.archived);
+    this.workspaceGroups = [
+      { title: "Open", rows: rows.filter((row) => row.state !== "closed" && !row.archived) },
+      { title: "Pinned", rows: saved.filter((row) => row.pinned) },
+      {
+        title: "Recent",
+        rows: saved
+          .filter((row) => !row.pinned)
+          .sort((left, right) => right.recentOrder - left.recentOrder),
+      },
+    ].filter((group) => group.rows.length);
+  }
+
+  workspaceListKey(event: KeyboardEvent): void {
+    if (event.isComposing || event.defaultPrevented) {
+      return;
+    }
+    const choices = [
+      ...this.workspacePopover.querySelectorAll<HTMLButtonElement>(".workspace-choice"),
+    ];
+    const index = choices.findIndex((choice) => event.composedPath()[0] === choice);
+    const searching = event.composedPath()[0] === this.workspaceSearch;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      const expanded = this.workspacePopover.querySelector<HTMLButtonElement>(
+        '.workspace-more[aria-expanded="true"]',
+      );
+      if (expanded && expanded.closest(".workspace-entry")?.contains(event.target as Node)) {
+        expanded.focus();
+        void this.toggleWorkspaceActions(this.workspaceActionsId);
+        return;
+      }
+      this.workspacePopover.hidePopover();
+      this.workspaceButton.focus();
+    } else if (event.key === "Enter" && searching && choices.length) {
+      event.preventDefault();
+      choices[0]?.click();
+    } else if (
+      ["ArrowDown", "ArrowUp"].includes(event.key) &&
+      choices.length &&
+      (searching || index >= 0)
+    ) {
+      event.preventDefault();
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      const next = searching
+        ? step === 1
+          ? 0
+          : choices.length - 1
+        : (index + step + choices.length) % choices.length;
+      choices[next]?.focus();
+    }
+  }
+
+  async chooseWorkspace(workspaceId: string, newWindow: boolean): Promise<void> {
+    if (this.workspaceBusy) {
+      return;
+    }
+    this.workspaceBusy = true;
+    this.workspaceError = "";
+    const menu = this.workspaceMenuRevision;
+    try {
+      await invoke("open_workspace", { workspaceId, newWindow });
+      if (menu === this.workspaceMenuRevision && this.workspacePopover.matches(":popover-open")) {
+        this.workspacePopover.hidePopover();
+        this.workspaceButton.focus();
+      }
+    } catch (error) {
+      if (menu === this.workspaceMenuRevision) {
+        this.workspaceError = describeError(error);
+      }
+    } finally {
+      this.workspaceBusy = false;
+    }
+  }
+
+  async pinNamedWorkspace(workspaceId: string, pinned: boolean): Promise<void> {
+    if (this.workspaceBusy) {
+      return;
+    }
+    this.workspaceBusy = true;
+    const menu = this.workspaceMenuRevision;
+    const focusUnchanged = captureFocus(this);
+    try {
+      await invoke("pin_workspace", { workspaceId, pinned: !pinned });
+      if (menu === this.workspaceMenuRevision && this.workspaceActionsId === workspaceId) {
+        this.workspaceActionsId = "";
+      }
+      await this.refreshNamedWorkspaces();
+      await this.$whenRendered();
+      if (
+        menu === this.workspaceMenuRevision &&
+        this.workspacePopover.matches(":popover-open") &&
+        focusUnchanged()
+      ) {
+        [...this.workspacePopover.querySelectorAll<HTMLButtonElement>(".workspace-more")]
+          .find((button) => button.dataset.workspaceId === workspaceId)
+          ?.focus();
+      }
+    } catch (error) {
+      if (menu === this.workspaceMenuRevision) {
+        this.workspaceError = describeError(error);
+      }
+    } finally {
+      this.workspaceBusy = false;
+    }
+  }
+
+  async setWorkspaceArchived(workspaceId: string, archived: boolean): Promise<void> {
+    if (this.workspaceBusy) {
+      return;
+    }
+    this.workspaceBusy = true;
+    this.workspaceError = "";
+    this.workspaceLibraryNotice = "";
+    const menu = this.workspaceMenuRevision;
+    const focusUnchanged = captureFocus(this);
+    const current = () =>
+      menu === this.workspaceMenuRevision && this.workspacePopover.matches(":popover-open");
+    const name = this.namedRows.find((row) => row.workspaceId === workspaceId)?.name;
+    try {
+      await invoke("set_workspace_archived", { workspaceId, archived });
+      if (current() && this.workspaceActionsId === workspaceId) {
+        this.workspaceActionsId = "";
+      }
+      await this.refreshNamedWorkspaces();
+      if (current()) {
+        this.workspaceLibraryNotice = `${archived ? "Archived" : "Restored"} “${name}”.`;
+        await this.$whenRendered();
+        if (current() && focusUnchanged()) {
+          const target = archived
+            ? this.workspacePopover.querySelector<HTMLButtonElement>(".workspace-archive-toggle")
+            : [
+                ...this.workspacePopover.querySelectorAll<HTMLButtonElement>(".workspace-choice"),
+              ].find((button) => button.dataset.workspaceId === workspaceId);
+          (target ?? this.workspaceSearch ?? this.workspaceButton).focus();
+        }
+      }
+    } catch (error) {
+      if (current()) {
+        this.workspaceError = describeError(error);
+      }
+    } finally {
+      this.workspaceBusy = false;
+    }
+  }
+
+  async showWorkspaceFolder(workspaceId: string): Promise<void> {
+    const menu = this.workspaceMenuRevision;
+    this.workspaceError = "";
+    try {
+      await invoke("show_workspace_folder", { workspaceId });
+    } catch (error) {
+      if (menu === this.workspaceMenuRevision && this.workspacePopover.matches(":popover-open")) {
+        this.workspaceError = describeError(error);
+      }
+    }
+  }
+
+  async toggleWorkspaceTrafficSetting(retain: boolean): Promise<void> {
+    if (this.workspaceBusy) {
+      return;
+    }
+    this.workspaceBusy = true;
+    const menu = this.workspaceMenuRevision;
+    this.workspaceError = "";
+    try {
+      const enabled = retain ? !this.workspaceKeepTraffic : !this.workspaceAskToSaveOnClose;
+      await invoke(retain ? "set_workspace_traffic_retention" : "set_workspace_close_prompt", {
+        enabled,
+      });
+      if (retain) {
+        this.workspaceKeepTraffic = enabled;
+      } else {
+        this.workspaceAskToSaveOnClose = enabled;
+      }
+      await this.refreshNamedWorkspaces();
+    } catch (error) {
+      if (menu === this.workspaceMenuRevision) {
+        this.workspaceError = describeError(error);
+      }
+    } finally {
+      this.workspaceBusy = false;
+    }
+  }
+
+  async prepareWorkspaceSystemProxy(): Promise<void> {
+    this.routingPopover.hidePopover();
+    this.routingButton.focus();
+    if (this.workspaceBusy || this.systemProxyDialog.open || this.workspaceDialogMode) {
+      return;
+    }
+    const read = ++this.systemProxyRead;
+    const intent = capturePresentationIntent(this);
+    const currentIntent = () => read === this.systemProxyRead && intent.current();
+    try {
+      const { current, workspaces } = await invoke<WorkspaceInventory>("list_workspaces");
+      const listener = workspaces.find((row) => row.workspaceId === current);
+      if (!currentIntent() || listener?.routing !== "manual") {
+        return;
+      }
+      const owner = workspaces.find((row) => row.routing === "system");
+      this.systemProxyOwner = owner?.workspaceId ?? null;
+      const target = listener.name || "This listener";
+      this.systemProxyMessage = owner
+        ? `${target} will receive new Windows proxy connections. ${owner.name || "The unnamed workspace"} will keep its listener and capture running in manual mode.`
+        : `${target} will receive new Windows proxy connections.`;
+      this.systemProxyError = "";
+      await this.$whenRendered();
+      if (
+        currentIntent() &&
+        this.lifecycleKind === "running" &&
+        this.activeRoutingMode === "manual" &&
+        !this.workspaceDialogMode
+      ) {
+        this.systemProxyDialog.showModal();
+      }
+    } catch (error) {
+      if (currentIntent()) {
+        this.diagnosticText = `Proxy routing could not be checked. ${describeError(error)}`;
+      }
+    } finally {
+      intent.dispose();
+    }
+  }
+
+  cancelSystemProxyDialog(event?: Event): void {
+    event?.preventDefault();
+    if (!this.workspaceBusy) {
+      this.systemProxyDialog.close();
+    }
+  }
+
+  async useWorkspaceSystemProxy(): Promise<void> {
+    if (this.workspaceBusy) {
+      return;
+    }
+    this.workspaceBusy = true;
+    this.systemProxyError = "";
+    try {
+      const status = await invoke<AppStatus>("use_workspace_system_proxy", {
+        expectedOwner: this.systemProxyOwner,
+      });
+      this.onStatus(new CustomEvent("status-changed", { detail: status }));
+      this.systemProxyDialog.close();
+    } catch (error) {
+      this.systemProxyError = describeError(error);
+    } finally {
+      this.workspaceBusy = false;
+    }
+  }
+
+  async showWorkspaceDialog(
+    mode: "name" | "new" | "capture" | "save-capture" | "duplicate" | "rename",
+    workspaceId = "",
+    source = this.workspaceButton as HTMLElement,
+  ): Promise<void> {
+    if (this.workspaceBusy || this.workspaceDialogMode || this.systemProxyDialog.open) {
+      return;
+    }
+    this.workspacePopover.hidePopover();
+    source.focus();
+    const presentation = capturePresentationIntent(this);
+    this.workspaceDialogError = "";
+    this.workspaceDialogMode = mode;
+    this.workspaceDialogReturnFocus = source;
+    this.workspaceDialogTarget = workspaceId;
+    this.workspaceDialogInclude = mode === "name" && !this.workspaceNamed;
+    this.workspaceDialogTitle =
+      mode === "duplicate"
+        ? "Duplicate workspace setup"
+        : mode === "new"
+          ? "New workspace"
+          : mode === "capture"
+            ? "Saved captures"
+            : mode === "save-capture"
+              ? "Save capture to workspace"
+              : mode === "rename" || this.workspaceNamed
+                ? "Rename workspace"
+                : "Save as workspace";
+    const savingCapture = mode === "capture" || mode === "save-capture";
+    this.workspaceDialogInputLabel = savingCapture ? "Capture name" : "Workspace name";
+    this.workspaceDialogSaveLabel =
+      mode === "duplicate"
+        ? "Duplicate workspace"
+        : mode === "new"
+          ? "Create workspace"
+          : savingCapture
+            ? "Save capture"
+            : mode === "rename" || this.workspaceNamed
+              ? "Rename workspace"
+              : "Save workspace";
+    const review = ++this.workspaceDialogReviewRevision;
+    this.workspaceDialogScopes =
+      savingCapture || this.workspaceDialogInclude ? this.workspaceCaptureScopes() : [];
+    this.workspaceDialogScope = this.workspaceDialogScopes[0];
+    this.workspaceDialogCanSave =
+      !this.workspaceDialogScope || this.workspaceDialogScope.value === "none";
+    this.workspaceDialogReviewId = undefined;
+    this.workspaceDialogReviewBusy = false;
+    this.workspaceDialogReviewRetry = false;
+    this.workspaceDialogValue =
+      mode === "duplicate"
+        ? `${this.namedRows.find((row) => row.workspaceId === workspaceId)?.name ?? ""} copy`
+        : mode === "rename"
+          ? (this.namedRows.find((row) => row.workspaceId === workspaceId)?.name ?? "")
+          : mode === "name" && this.workspaceNamed
+            ? this.workspaceName
+            : "";
+    this.keptCaptures = [];
+    this.matchingCaptures = [];
+    this.workspaceCapturesLoading = mode === "capture";
+    this.workspaceCapturesError = "";
+    this.workspaceCaptureNotice = "";
+    this.captureQuery = "";
+    try {
+      await this.$whenRendered();
+    } finally {
+      presentation.dispose();
+    }
+    if (review !== this.workspaceDialogReviewRevision) {
+      return;
+    }
+    if (!presentation.current()) {
+      this.workspaceDialogMode = "";
+      this.workspaceDialogScopes = [];
+      this.workspaceDialogReturnFocus = undefined;
+      return;
+    }
+    this.workspaceDialog.showModal();
+    const input = this.workspaceDialog.querySelector<HTMLInputElement>('input[name="name"]');
+    if (input) {
+      input.value = this.workspaceDialogValue;
+    }
+    const scope = this.workspaceDialog.querySelector<HTMLSelectElement>('select[name="scope"]');
+    if (scope && this.workspaceDialogScope) {
+      scope.value = this.workspaceDialogScope.value;
+      if (!this.workspaceDialogCanSave) {
+        void this.reviewWorkspaceCapture();
+      }
+    }
+    if (mode === "capture") {
+      this.workspaceDialog.querySelector<HTMLElement>("h2")?.focus();
+      await this.refreshKeptCaptures();
+    } else if (input) {
+      input.focus();
+      input.select();
+    }
+  }
+
+  closeWorkspaceDialog(): void {
+    this.workspaceDialog.close();
+    this.workspaceDialogMode = "";
+    this.workspaceDialogScopes = [];
+    ++this.workspaceDialogReviewRevision;
+    ++this.workspaceCaptureRead;
+    this.workspaceDialogReturnFocus?.focus();
+    this.workspaceDialogReturnFocus = undefined;
+  }
+
+  saveCaptureFromFiles(event: CustomEvent<{ source: HTMLElement }>): void {
+    void this.showWorkspaceDialog("save-capture", "", event.detail.source);
+  }
+
+  private workspaceCaptureScopes(): WorkspaceCaptureScope[] {
+    const scopes: WorkspaceCaptureScope[] = [];
+    if (this.workspaceDialogInclude) {
+      scopes.push({ value: "none", label: "None", selection: null });
+    }
+    const ids = this.traffic.selectedTrafficIds();
+    if (ids.length) {
+      scopes.push({
+        value: "selected",
+        label: "Selected requests",
+        selection: { kind: "selected", ids },
+      });
+    }
+    const filter = this.traffic.filteredCaptureScope();
+    if (filter) {
+      scopes.push({
+        value: "filtered",
+        label: filter.label,
+        selection: { kind: "filtered", query: filter.query },
+      });
+    }
+    scopes.push({ value: "all", label: "All retained traffic", selection: null });
+    return scopes;
+  }
+
+  changeWorkspaceCaptureScope(event: Event): void {
+    const value = (event.currentTarget as HTMLSelectElement).value;
+    this.workspaceDialogScope = this.workspaceDialogScopes.find((scope) => scope.value === value);
+    void this.reviewWorkspaceCapture();
+  }
+
+  retryWorkspaceCaptureReview(): void {
+    this.workspaceDialog.querySelector<HTMLSelectElement>('select[name="scope"]')?.focus();
+    void this.reviewWorkspaceCapture();
+  }
+
+  private async reviewWorkspaceCapture(): Promise<void> {
+    const scope = this.workspaceDialogScope;
+    if (!scope || this.workspaceBusy || !this.workspaceDialog.open) {
+      return;
+    }
+    const revision = ++this.workspaceDialogReviewRevision;
+    const current = () =>
+      revision === this.workspaceDialogReviewRevision &&
+      this.isConnected &&
+      this.workspaceDialog.open;
+    this.workspaceDialogError = "";
+    this.workspaceDialogReviewId = undefined;
+    this.workspaceDialogReviewRetry = false;
+    this.workspaceDialogCanSave = scope.value === "none";
+    this.workspaceDialogReviewBusy = !this.workspaceDialogCanSave;
+    this.workspaceDialogSaveLabel = this.workspaceDialogInclude ? "Save workspace" : "Save capture";
+    if (!this.workspaceDialogReviewBusy) {
+      return;
+    }
+    try {
+      const review = await invoke<{ id: string; entries: number; incidentMarkers: number }>(
+        "review_traffic_export",
+        { selection: scope.selection },
+      );
+      if (!current()) {
+        return;
+      }
+      const count = `${review.entries.toLocaleString()} request${review.entries === 1 ? "" : "s"}`;
+      this.workspaceDialogSaveLabel = this.workspaceDialogInclude
+        ? `Save workspace with ${count}`
+        : `Save ${count}`;
+      this.workspaceDialogReviewId = review.id;
+      this.workspaceDialogCanSave = review.entries > 0 || review.incidentMarkers > 0;
+      if (!this.workspaceDialogCanSave) {
+        this.workspaceDialogError = "Choose a scope with requests or incident markers.";
+        this.workspaceDialogReviewRetry = true;
+      } else if (!review.entries) {
+        this.workspaceDialogSaveLabel = this.workspaceDialogInclude
+          ? "Save workspace with markers"
+          : "Save incident markers";
+      }
+    } catch (error) {
+      if (current()) {
+        this.workspaceDialogError = describeError(error);
+        this.workspaceDialogReviewRetry = true;
+      }
+    } finally {
+      if (current()) {
+        this.workspaceDialogReviewBusy = false;
+      }
+    }
+  }
+
+  async onResumeWorkspaceCapture(event: CustomEvent<string>): Promise<void> {
+    if (this.workspaceBusy || !this.traffic.canResumeWorkspaceCapture()) {
+      return;
+    }
+    this.workspaceBusy = true;
+    const name = event.detail;
+    const navigation = this.navigationGeneration;
+    const focusUnchanged = captureFocus(this);
+    const current = () =>
+      this.isConnected && navigation === this.navigationGeneration && this.activeView === "traffic";
+    try {
+      const path = await invoke<string>("open_workspace_capture", { name });
+      if (current() && this.traffic.canResumeWorkspaceCapture()) {
+        if (focusUnchanged()) {
+          this.traffic.filesMenuButton.focus();
+        }
+        await this.traffic.importPaths([path]);
+      }
+    } catch (error) {
+      if (current() && focusUnchanged()) {
+        this.traffic.filesMenuButton.focus();
+        await this.enqueueOperationError({
+          title: "Could not open saved capture",
+          message: `${name}\n\n${describeError(error)}`,
+          resolve: () => {},
+        });
+      } else if (this.isConnected) {
+        this.diagnosticText = "Saved capture could not be opened: " + describeError(error);
+      }
+      void this.refreshNamedWorkspaces();
+    } finally {
+      this.workspaceBusy = false;
+    }
+  }
+
+  cancelWorkspaceDialog(event: Event): void {
+    event.preventDefault();
+    if (!this.workspaceBusy) {
+      this.closeWorkspaceDialog();
+    }
+  }
+
+  private async refreshKeptCaptures(): Promise<void> {
+    const read = ++this.workspaceCaptureRead;
+    this.workspaceCapturesLoading = true;
+    this.workspaceCapturesError = "";
+    const current = () =>
+      read === this.workspaceCaptureRead &&
+      this.workspaceDialogMode === "capture" &&
+      this.workspaceDialog.open &&
+      this.isConnected;
+    try {
+      const captures = await invoke<SavedWorkspaceCapture[]>("workspace_captures");
+      if (current()) {
+        this.keptCaptures = captures.map((capture) => ({
+          ...capture,
+          detail: `${capture.savedAtMs === null ? "Save time unavailable" : workspaceCaptureDate.format(capture.savedAtMs)} · ${formatBytes(capture.sizeBytes)}`,
+        }));
+        this.updateMatchingCaptures();
+      }
+    } catch (error) {
+      if (current()) {
+        this.workspaceCapturesError = describeError(error);
+      }
+    } finally {
+      if (current()) {
+        this.workspaceCapturesLoading = false;
+      }
+    }
+  }
+
+  searchKeptCaptures(event: Event): void {
+    this.captureQuery = (event.target as HTMLInputElement).value.trim().toLowerCase();
+    this.updateMatchingCaptures();
+  }
+
+  private updateMatchingCaptures(): void {
+    this.matchingCaptures = this.keptCaptures.filter((capture) =>
+      capture.name.toLowerCase().includes(this.captureQuery),
+    );
+  }
+
+  async openKeptCapture(name: string): Promise<void> {
+    if (this.workspaceBusy) {
+      return;
+    }
+    this.workspaceBusy = true;
+    this.workspaceDialogError = "";
+    try {
+      const path = await invoke<string>("open_workspace_capture", { name });
+      if (!this.isConnected) {
+        return;
+      }
+      this.closeWorkspaceDialog();
+      if (await this.activateView("traffic")) {
+        await this.traffic.importPaths([path], { chooseDestination: true });
+      }
+    } catch (error) {
+      if (this.isConnected && this.workspaceDialog.open) {
+        this.workspaceDialogError = describeError(error);
+        await this.refreshKeptCaptures();
+      } else if (this.isConnected) {
+        this.diagnosticText = "Saved capture could not be opened: " + describeError(error);
+      }
+    } finally {
+      this.workspaceBusy = false;
+    }
+  }
+
+  async shareKeptCapture(name: string): Promise<void> {
+    if (
+      this.workspaceBusy ||
+      this.workspaceDialogMode !== "capture" ||
+      !this.workspaceDialog.open
+    ) {
+      return;
+    }
+    this.workspaceBusy = true;
+    this.workspaceCapturesError = "";
+    const read = this.workspaceCaptureRead;
+    const current = () =>
+      this.isConnected &&
+      this.workspaceDialogMode === "capture" &&
+      this.workspaceDialog.open &&
+      read === this.workspaceCaptureRead;
+    try {
+      const path = await invoke<string>("open_workspace_capture", { name });
+      if (current()) {
+        await invoke("open_trace_viewer", { paths: [path], shareAsCase: true });
+      }
+    } catch (error) {
+      if (current()) {
+        this.workspaceCapturesError = describeError(error);
+      }
+    } finally {
+      this.workspaceBusy = false;
+    }
+  }
+
+  shareCurrentWorkspace(): void {
+    if (
+      this.workspaceBusy ||
+      this.workspaceDialogMode ||
+      !this.workspaceNamed ||
+      this.traffic.portableCase.caseDialog.open
+    ) {
+      return;
+    }
+    this.workspacePopover.hidePopover();
+    this.workspaceButton.focus();
+    void this.traffic.showWorkspaceCase(this.workspaceButton);
+  }
+
+  async submitWorkspaceDialog(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    if (this.workspaceBusy || !this.workspaceDialogCanSave || !this.workspaceDialog.open) {
+      return;
+    }
+    this.workspaceBusy = true;
+    this.workspaceDialogError = "";
+    const form = event.currentTarget as HTMLFormElement;
+    const data = new FormData(form);
+    const name = String(data.get("name") ?? "");
+    const reviewId = this.workspaceDialogReviewId;
+    const mode = this.workspaceDialogMode;
+    if (mode !== "name" || reviewId) {
+      this.workspaceCaptureNotice = "";
+    }
+    this.workspaceSavingCapture = Boolean(reviewId);
+    try {
+      if (mode === "new") {
+        await invoke("open_workspace", { name, newWindow: false });
+      } else if (mode === "duplicate") {
+        await invoke("duplicate_workspace", { name, workspaceId: this.workspaceDialogTarget });
+        await this.refreshNamedWorkspaces();
+      } else if (mode === "rename") {
+        await invoke("rename_closed_workspace", { name, workspaceId: this.workspaceDialogTarget });
+        await this.refreshNamedWorkspaces();
+      } else if (mode === "capture" || mode === "save-capture") {
+        const savedName = await invoke<string>("save_workspace_capture", { name, reviewId });
+        void this.refreshNamedWorkspaces();
+        if (mode === "save-capture") {
+          this.diagnosticText = `Saved “${savedName}” to ${this.workspaceName}.`;
+          this.closeWorkspaceDialog();
+          return;
+        }
+        const input = form.elements.namedItem("name") as HTMLInputElement;
+        if (input.value === name) {
+          input.value = "";
+        }
+        this.workspaceCaptureNotice = `Saved “${savedName}”.`;
+        await this.refreshKeptCaptures();
+        return;
+      } else {
+        const result = await invoke<
+          { outcome: "named" } | { outcome: "captureSaved"; captureName: string; nameError: string }
+        >("name_workspace", {
+          name,
+          reviewId,
+        });
+        if (result.outcome === "captureSaved") {
+          this.workspaceCaptureNotice = `Saved “${result.captureName}”.`;
+          this.workspaceDialogError = `The workspace name could not be saved. ${result.nameError}`;
+          this.workspaceDialogInclude = false;
+          this.workspaceDialogScope = undefined;
+          this.workspaceDialogReviewId = undefined;
+          this.workspaceDialogReviewRetry = false;
+          this.workspaceDialogCanSave = true;
+          this.workspaceDialogSaveLabel = "Retry saving workspace name";
+          return;
+        }
+        await this.refreshNamedWorkspaces();
+      }
+      this.closeWorkspaceDialog();
+    } catch (error) {
+      this.workspaceDialogError = describeError(error);
+      this.workspaceDialogReviewRetry = Boolean(reviewId);
+    } finally {
+      this.workspaceSavingCapture = false;
+      this.workspaceBusy = false;
+    }
+  }
+
   @observable debuggerPlacement = "closed";
   @observable debuggerDocked = false;
   @observable debuggerSplit = "40";
@@ -127,7 +1092,7 @@ export class AppShell extends WebUIElement {
         return;
       }
       this.debuggerAccessListener = unlisten;
-      const native = await listen("debugger-toggle", () => {
+      const native = await listenInWindow("debugger-toggle", () => {
         void this.toggleDebugger();
       });
       if (!this.isConnected) {
@@ -135,7 +1100,7 @@ export class AppShell extends WebUIElement {
         return;
       }
       this.debuggerNativeShortcut = native;
-      const errors = await listen<string>("debugger-access-error", (event) => {
+      const errors = await listenInWindow<string>("debugger-access-error", (event) => {
         this.diagnosticText = event.payload;
       });
       if (!this.isConnected) {
@@ -143,7 +1108,7 @@ export class AppShell extends WebUIElement {
         return;
       }
       this.debuggerAccessError = errors;
-      const requests = await listen<string>("debugger-request", (event) => {
+      const requests = await listenInWindow<string>("debugger-request", (event) => {
         void this.revealDebuggerRequest(event.payload);
       });
       if (!this.isConnected) {
@@ -151,7 +1116,7 @@ export class AppShell extends WebUIElement {
         return;
       }
       this.debuggerRequestListener = requests;
-      const scripts = await listen<{
+      const scripts = await listenInWindow<{
         source: string;
         language: string;
         line: number;
@@ -291,7 +1256,10 @@ export class AppShell extends WebUIElement {
   private operationErrors: OperationError[] = [];
   async onOperationError(event: CustomEvent<OperationError>): Promise<void> {
     event.stopPropagation();
-    this.operationErrors.push(event.detail);
+    await this.enqueueOperationError(event.detail);
+  }
+  private async enqueueOperationError(error: OperationError): Promise<void> {
+    this.operationErrors.push(error);
     if (this.operationErrors.length === 1) {
       await this.showOperationError();
     }
@@ -535,16 +1503,32 @@ export class AppShell extends WebUIElement {
     debuggerToggleKey(event, () => this.toggleDebugger());
   };
   private readonly shortcutListener = (event: KeyboardEvent): void => {
+    // Let dialogs own their input before handling application commands.
+    if (event.composedPath().some((node) => node instanceof HTMLDialogElement && node.open)) {
+      return;
+    }
+    if (
+      !this.viewerMode &&
+      !event.defaultPrevented &&
+      !event.isComposing &&
+      event.ctrlKey &&
+      event.altKey &&
+      event.key.toLowerCase() === "w" &&
+      !this.workspaceDialog?.open &&
+      !isTextEditing(event)
+    ) {
+      event.preventDefault();
+      if (!event.repeat) {
+        this.showWorkspaceSwitcher();
+      }
+      return;
+    }
     if (
       event.defaultPrevented ||
       event.isComposing ||
       !(event.ctrlKey || event.metaKey) ||
       event.altKey
     ) {
-      return;
-    }
-    // Let dialogs and editors own their input before handling application commands.
-    if (event.composedPath().some((node) => node instanceof HTMLDialogElement && node.open)) {
       return;
     }
     if (this.activeView === "traffic" && this.traffic.inspectorKeyboard(event)) {
@@ -609,7 +1593,7 @@ export class AppShell extends WebUIElement {
     super.connectedCallback();
     void this.watchDebuggerAccess();
     document.addEventListener("keydown", this.debuggerShortcut, true);
-    void listen<string>("debugger-placement", (event) => {
+    void listenInWindow<string>("debugger-placement", (event) => {
       this.debuggerPlacement = event.payload;
       this.debuggerDocked = event.payload === "bottom" || event.payload === "right";
       if (event.payload === "closed") {
@@ -626,7 +1610,7 @@ export class AppShell extends WebUIElement {
       .catch((error) => {
         this.diagnosticText = describeError(error);
       });
-    void listen<number>("debugger-paused", (event) => {
+    void listenInWindow<number>("debugger-paused", (event) => {
       this.debuggerButtonLabel = event.payload ? `Debugger · ${event.payload} paused` : "Debugger";
     })
       .then((unlisten) => {
@@ -643,6 +1627,34 @@ export class AppShell extends WebUIElement {
   }
   protected hydratedCallback(): void {
     this.onPreviewStateChange();
+    if (!this.viewerMode) {
+      void listenInWindow("workspace-retention-changed", () => {
+        void this.refreshNamedWorkspaces();
+      })
+        .then((listener) => {
+          if (this.isConnected) {
+            this.workspaceRetentionListener = listener;
+            void this.refreshNamedWorkspaces();
+          } else {
+            listener();
+          }
+        })
+        .catch(() => {
+          void this.refreshNamedWorkspaces();
+        });
+      void listen("workspace-routing-changed", () => {
+        void this.refreshStatus();
+        void this.refreshNamedWorkspaces();
+      })
+        .then((listener) => {
+          if (this.isConnected) {
+            this.workspaceRoutingListener = listener;
+          } else {
+            listener();
+          }
+        })
+        .catch(() => {});
+    }
     document.addEventListener("keydown", this.shortcutListener);
     if (this.viewerMode) {
       void invoke<ProductState>("product_state")
@@ -1453,6 +2465,8 @@ export class AppShell extends WebUIElement {
     }
   }
   disconnectedCallback(): void {
+    this.workspaceRoutingListener?.();
+    this.workspaceRetentionListener?.();
     this.debuggerListener?.();
     this.debuggerPauseListener?.();
     this.debuggerAccessListener?.();

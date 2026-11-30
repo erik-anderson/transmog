@@ -62,11 +62,19 @@ struct Completion {
 pub(super) struct Operation {
     name: String,
     input: Value,
+    workspace_bound: bool,
     generation: u64,
     completion: tokio::sync::watch::Sender<Option<Completion>>,
 }
 
 impl Operation {
+    fn session_id<'a>(&'a self, result: Option<&'a Result<Receipt, Error>>) -> Option<&'a str> {
+        match result {
+            Some(Ok(receipt)) => Some(receipt.session_id.as_str()),
+            _ => self.input["sessionId"].as_str(),
+        }
+    }
+
     fn expired_at(&self, now: Instant) -> bool {
         let completion = self.completion.borrow();
         let Some(completion) = completion.as_ref() else {
@@ -171,14 +179,23 @@ impl AgentApplication {
                         "Use a new operationId for different listener arguments.",
                     ));
                 }
+                self.require_listener_workspace(grant, operation.workspace_bound)?;
                 operation.completion.subscribe()
             } else {
                 self.check_listener_grant(grant)?;
+                let workspace_bound = input["workspaceSessionId"].is_string()
+                    || input["sessionId"]
+                        .as_str()
+                        .and_then(|id| registry.records.get(id))
+                        .filter(|record| record.owner == grant.id)
+                        .is_some_and(|record| record.workspace_bound.load(Ordering::Acquire));
+                self.require_listener_workspace(grant, workspace_bound)?;
                 reserve_listener_receipt(&mut registry.listener_operations, &grant.id, name)?;
                 let (completion, receiver) = tokio::sync::watch::channel(None);
                 let operation = Arc::new(Operation {
                     name: name.into(),
                     input: input.clone(),
+                    workspace_bound,
                     generation: registry.generation,
                     completion,
                 });
@@ -249,20 +266,26 @@ impl AgentApplication {
         name: &str,
         input: &Value,
     ) -> Option<Result<Value, Error>> {
-        let key = (grant.id.clone(), input["operationId"].as_str()?.to_owned());
-        let operation = {
-            let mut registry = self.sessions.lock();
-            registry.prune_listener_operations(&self.access);
-            registry.listener_operations.get(&key)?.clone()
-        };
+        let operation =
+            self.retained_listener_operation(&grant.id, input["operationId"].as_str()?)?;
         Some((|| {
             self.check_listener_grant(grant)?;
+            self.require_listener_workspace(grant, operation.workspace_bound)?;
             let mut summary = json!({"operationId":input["operationId"],"sessionId":operation.input["sessionId"],"state":"pending","cancelRequested":false,"completed":0,"total":1,"result":null,"error":null,"actionRequired":null});
             let result = operation
                 .completion
                 .borrow()
                 .as_ref()
                 .map(|completion| completion.result.clone());
+            if input["sessionId"]
+                .as_str()
+                .is_some_and(|requested| Some(requested) != operation.session_id(result.as_ref()))
+            {
+                return Err(Error::new(
+                    "not_found",
+                    "This key has no operation with that ID in the session.",
+                ));
+            }
             match result {
                 Some(Ok(receipt)) => {
                     let result = self.listener_receipt(grant, &receipt, input)?;
@@ -285,6 +308,49 @@ impl AgentApplication {
             }
             Ok(summary)
         })())
+    }
+
+    /// Finds a key-owned listener operation in this adapter after its session closes.
+    pub fn has_listener_operation_for_session(
+        &self,
+        grant: &Grant,
+        session_id: &str,
+        operation_id: &str,
+    ) -> bool {
+        self.check_listener_grant(grant).is_ok()
+            && self
+                .retained_listener_operation(&grant.id, operation_id)
+                .is_some_and(|operation| {
+                    let completion = operation.completion.borrow();
+                    self.require_listener_workspace(grant, operation.workspace_bound)
+                        .is_ok()
+                        && operation.session_id(completion.as_ref().map(|item| &item.result))
+                            == Some(session_id)
+                })
+    }
+
+    fn retained_listener_operation(
+        &self,
+        owner: &str,
+        operation_id: &str,
+    ) -> Option<Arc<Operation>> {
+        let mut registry = self.sessions.lock();
+        registry.prune_listener_operations(&self.access);
+        registry
+            .listener_operations
+            .get(&(owner.into(), operation_id.into()))
+            .cloned()
+    }
+
+    fn require_listener_workspace(
+        &self,
+        grant: &Grant,
+        workspace_bound: bool,
+    ) -> Result<(), Error> {
+        if workspace_bound && !self.workspace_allowed(grant) {
+            return Err(denied("This key no longer has access to the workspace."));
+        }
+        Ok(())
     }
 
     fn check_listener_grant(&self, grant: &Grant) -> Result<(), Error> {
@@ -320,7 +386,12 @@ impl AgentApplication {
         let port = u16::try_from(integer(input, "port", 0, u64::from(u16::MAX))?)
             .map_err(|_| invalid("Use a port between 0 and 65535."))?;
         let name = input["name"].as_str().unwrap_or("Private listener");
-        let record = root.create_session(grant, name, Some(operation.generation))?;
+        let record = root.create_session(
+            grant,
+            name,
+            Some(operation.generation),
+            operation.workspace_bound,
+        )?;
         let result = {
             let _operation = record.adapter.operations.lock().await;
             if record.closed.load(Ordering::Acquire) {
@@ -462,6 +533,7 @@ mod tests {
         let create_key = |name: &str| {
             access
                 .create(crate::GrantInput {
+                    workspace_ids: std::collections::BTreeSet::new(),
                     name: name.into(),
                     permissions: [Permission::CollectPrivate].into(),
                     scope: Scope::All,
@@ -477,6 +549,7 @@ mod tests {
         let operation = Arc::new(Operation {
             name: START_LISTENER.into(),
             input: Value::Null,
+            workspace_bound: false,
             generation: 0,
             completion,
         });
@@ -509,6 +582,7 @@ mod tests {
         let operation = Operation {
             name: START_LISTENER.into(),
             input: Value::Null,
+            workspace_bound: false,
             generation: 0,
             completion,
         };

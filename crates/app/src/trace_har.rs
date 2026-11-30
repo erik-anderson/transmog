@@ -80,6 +80,7 @@ pub(crate) fn write(
     redact: bool,
     progress: &crate::trace_save::Progress,
     selected: Option<&std::collections::HashSet<String>>,
+    policy: crate::trace_save::DestinationPolicy,
 ) -> Result<crate::TraceSaveResult, AppError> {
     if !destination.is_absolute() {
         return Err(error("Choose an absolute HAR destination"));
@@ -165,9 +166,7 @@ pub(crate) fn write(
         .metadata()
         .map_err(|_| error("HAR size is unavailable"))?
         .len();
-    temporary
-        .persist(&destination)
-        .map_err(|_| error("HAR could not be saved at this destination"))?;
+    policy.publish(temporary, &destination)?;
     Ok(crate::TraceSaveResult {
         placeholder_entries: 0,
         connection_entries: 0,

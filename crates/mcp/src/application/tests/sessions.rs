@@ -149,6 +149,7 @@ async fn private_listeners_isolate_traffic_and_recording_from_each_other_and_mai
     let owner = h
         .access
         .create(GrantInput {
+            workspace_ids: std::collections::BTreeSet::new(),
             name: "private test".into(),
             permissions: [
                 Permission::CollectPrivate,
@@ -494,6 +495,7 @@ fn disconnected_recording_start_keeps_ownership() {
             let owner = h
                 .access
                 .create(GrantInput {
+                    workspace_ids: std::collections::BTreeSet::new(),
                     name: "Recording owner".into(),
                     permissions: [
                         Permission::CollectPrivate,
@@ -550,6 +552,7 @@ async fn recording_waiting_for_admission_rechecks_temporary_access() {
     let owner = h
         .access
         .create(GrantInput {
+            workspace_ids: std::collections::BTreeSet::new(),
             name: "Recording owner".into(),
             permissions: [Permission::CollectPrivate].into(),
             scope: Scope::All,
@@ -764,6 +767,105 @@ async fn cancel_password_load(h: &Harness, owner: &Grant, session: &str, path: &
 }
 
 #[tokio::test]
+async fn removing_workspace_access_ends_bound_private_sessions_only() {
+    let h = Harness::new();
+    h.adapter.bind_workspace("unnamed".into());
+    let mut input = GrantInput {
+        workspace_ids: ["unnamed".into()].into(),
+        omit_sensitive_values: false,
+        name: "Workspace inspector".into(),
+        permissions: [Permission::Inspect].into(),
+        scope: Scope::All,
+        expires_at: None,
+    };
+    let (owner, key) = h.access.create(input.clone()).unwrap();
+    let independent = session(&h, &owner).await;
+    let linked = session(&h, &owner).await;
+    let attached = h
+        .call(
+            &owner,
+            "transmog_session_create",
+            json!({"workspaceSessionId":"attachment"}),
+        )
+        .await
+        .unwrap();
+    h.call(
+        &owner,
+        "transmog_session_live_subscribe",
+        json!({"sessionId":linked}),
+    )
+    .await
+    .unwrap();
+    let review = h.adapter.review_session(&linked).unwrap();
+    review.set_dirty(true);
+
+    input.workspace_ids.clear();
+    h.access.update(&owner.id, owner.revision, input).unwrap();
+    let restricted = h.access.authenticate(key.expose()).unwrap();
+    let listed = h
+        .call(&restricted, "transmog_session_list", json!({}))
+        .await
+        .unwrap();
+    let sessions = listed["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["sessionId"], independent);
+    for id in [json!(linked), attached["sessionId"].clone()] {
+        assert_eq!(
+            h.call(
+                &restricted,
+                "transmog_traffic_list",
+                json!({"sessionId":id})
+            )
+            .await
+            .unwrap_err()
+            .code,
+            "session_unavailable"
+        );
+    }
+    h.adapter.reconcile().await.unwrap();
+    assert!(review.access_ended());
+    assert!(review.is_dirty());
+    assert!(
+        h.call(
+            &restricted,
+            "transmog_traffic_list",
+            json!({"sessionId":independent})
+        )
+        .await
+        .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn capture_operation_cannot_be_polled_or_cancelled_from_another_session() {
+    let h = Harness::new();
+    let owner = h.grant(&[Permission::Inspect, Permission::LoadCaptures]);
+    let source = session(&h, &owner).await;
+    let other = session(&h, &owner).await;
+    h.call(
+        &owner,
+        "transmog_capture_load",
+        json!({"sessionId":source,"operationId":"load","path":har(&h)}),
+    )
+    .await
+    .unwrap();
+    for operation in ["transmog_operation_status", "transmog_operation_cancel"] {
+        assert_eq!(
+            h.call(
+                &owner,
+                operation,
+                json!({"operationId":"load", "sessionId":other})
+            )
+            .await
+            .unwrap_err()
+            .code,
+            "not_found"
+        );
+    }
+    assert_eq!(settled(&h, &owner, "load").await["state"], "completed");
+}
+
+#[tokio::test]
 async fn private_capture_load_unload_is_idempotent_key_owned_and_releases_context() {
     let h = Harness::new();
     let owner = h.grant(&[
@@ -967,6 +1069,7 @@ async fn encrypted_load_waits_for_trusted_password_without_changing_redaction() 
     let owner = h
         .access
         .create(GrantInput {
+            workspace_ids: std::collections::BTreeSet::new(),
             name: "Protected reader".into(),
             permissions: [
                 Permission::Inspect,
@@ -1086,6 +1189,7 @@ async fn capture_context_survives_view_clear_and_is_invalid_after_explicit_unloa
     let owner = h
         .access
         .create(GrantInput {
+            workspace_ids: std::collections::BTreeSet::new(),
             name: "Capture context".into(),
             permissions: [
                 Permission::Inspect,

@@ -1,6 +1,7 @@
 import { WebUIElement, attr, observable } from "@microsoft/webui-framework";
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { UnlistenFn } from "@tauri-apps/api/event";
+import { listenInWindow } from "../native-events.js";
 import { describeError } from "../utilities.js";
 import "../script-diagnostics/script-diagnostics.js";
 import type { DebugSessionInfo } from "../debugger-workspace/models.js";
@@ -293,7 +294,7 @@ export class ExtensionVisualizer extends WebUIElement {
   private watch(): void {
     const revision = ++this.listenerRevision;
     const add = (event: string, handler: (event: { payload: unknown }) => void): void => {
-      void listen(event, handler)
+      void listenInWindow(event, handler)
         .then((unlisten) => {
           if (revision === this.listenerRevision && this.visible) {
             this.listeners.push(unlisten);
@@ -547,7 +548,7 @@ export class ExtensionVisualizer extends WebUIElement {
   }
   private async watchDebugger(): Promise<void> {
     for (const name of ["debugger-restart", "debugger-stopped"]) {
-      const unlisten = await listen<{
+      const unlisten = await listenInWindow<{
         session: string;
         instance: string | null;
         binding?: [string, string, string] | null;

@@ -968,6 +968,15 @@ impl SessionCatalog {
             .count()
     }
 
+    /// Whether the catalog has any visible traffic captured by its own listener.
+    pub fn has_visible_live_entries(&self) -> bool {
+        let state = self.lock_state();
+        state
+            .by_id
+            .iter()
+            .any(|(id, session)| !session.imported && !state.dismissed.contains(id))
+    }
+
     /// Removes entries from the managed view, preserving open live `WebSockets` unless explicitly terminated.
     /// The bounded catalog retains them for Undo until ordinary eviction.
     pub fn dismiss(
@@ -1370,6 +1379,11 @@ pub struct CatalogSubscription {
 }
 
 impl CatalogSubscription {
+    /// Skips accumulated hints before reading the full authoritative catalog.
+    pub fn skip_pending(&mut self) {
+        self.receiver = self.receiver.resubscribe();
+    }
+
     /// Waits for the next delta or a visible lag marker.
     ///
     /// # Errors

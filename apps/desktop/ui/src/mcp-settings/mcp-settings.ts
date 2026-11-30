@@ -28,6 +28,7 @@ interface Grant {
   name: string;
   permissions: Permission[];
   scope: Scope;
+  workspaceIds?: string[];
   createdAt: number;
   expiresAt: number | null;
   lastUsedAt: number | null;
@@ -38,6 +39,7 @@ interface GrantInput {
   name: string;
   permissions: Permission[];
   scope: Scope;
+  workspaceIds: string[];
   expiresAt: number | null;
 }
 interface GrantRow extends Grant {
@@ -79,6 +81,11 @@ interface Status {
   activity: Activity[];
   error: string | null;
 }
+interface WorkspaceChoice {
+  workspaceId: string;
+  name: string;
+  selected: boolean;
+}
 type Operation = Exclude<Permission, "read-bodies" | "read-credentials">;
 const labels: Record<Operation, string> = {
   inspect: "View request details",
@@ -118,6 +125,8 @@ export class McpSettings extends WorkspaceElement {
   @observable mcpSelectedCount = 0;
   @observable mcpDirty = false;
   @observable mcpDialogError = "";
+  @observable workspaceChoices: WorkspaceChoice[] = [];
+  private currentWorkspaceId = "";
   @observable mcpSecret = "";
   @observable mcpConfig = "";
   @observable mcpClient = "toml";
@@ -300,7 +309,25 @@ export class McpSettings extends WorkspaceElement {
     this.mcpSelectedCount = this.selectionIds.length;
     this.selectionInstance = this.snapshot?.instanceId ?? "";
   }
-  create(): void {
+  private async loadWorkspaceChoices(selected?: string[]): Promise<void> {
+    const result = await invoke<{ current: string | null; workspaces: WorkspaceChoice[] }>(
+      "list_workspaces",
+    );
+    this.currentWorkspaceId = result.current ?? "";
+    const ids = selected ?? [this.currentWorkspaceId];
+    this.workspaceChoices = result.workspaces.map((row) => ({
+      ...row,
+      name: row.name || "Unnamed workspace",
+      selected: ids.includes(row.workspaceId),
+    }));
+    await this.$whenRendered();
+    for (const input of this.mcpForm.querySelectorAll<HTMLInputElement>(
+      'input[name="workspace"]',
+    )) {
+      input.checked = ids.includes(input.value);
+    }
+  }
+  async create(): Promise<void> {
     this.returnFocus = this.mcpCreateButton;
     this.mcpForm.reset();
     this.mcpEditingId = "";
@@ -312,10 +339,16 @@ export class McpSettings extends WorkspaceElement {
     this.field("scope").value = this.mcpScopeKind;
     this.field("expiry").value = localDate(Math.floor(Date.now() / 1000) + 30 * 86400);
     this.mcpDirty = true;
+    try {
+      await this.loadWorkspaceChoices();
+    } catch (error) {
+      this.mcpError = describeError(error);
+      return;
+    }
     this.mcpDialog.showModal();
     this.field("name").focus();
   }
-  edit(id: string, event: Event): void {
+  async edit(id: string, event: Event): Promise<void> {
     const grant = this.snapshot?.grants.find((grant) => grant.id === id);
     if (!grant) {
       return;
@@ -339,6 +372,12 @@ export class McpSettings extends WorkspaceElement {
       grant.scope.kind === "requests" ? grant.scope.instanceId : (this.snapshot?.instanceId ?? "");
     this.mcpSelectedCount = this.selectionIds.length;
     this.field("expiry").value = grant.expiresAt === null ? "" : localDate(grant.expiresAt);
+    try {
+      await this.loadWorkspaceChoices(grant.workspaceIds ?? []);
+    } catch (error) {
+      this.mcpError = describeError(error);
+      return;
+    }
     this.original = JSON.stringify(this.input());
     this.mcpDirty = false;
     this.updateAllowAll();
@@ -383,6 +422,7 @@ export class McpSettings extends WorkspaceElement {
         "read-credentials",
       ],
       scope,
+      workspaceIds: data.getAll("workspace").map(String),
       expiresAt: expiry ? Math.floor(new Date(expiry).getTime() / 1000) : null,
     };
   }
@@ -401,6 +441,12 @@ export class McpSettings extends WorkspaceElement {
       }
       if (input.scope.kind === "requests" && !input.scope.ids.length) {
         throw new Error("Select requests in Traffic, then choose Use current selection.");
+      }
+      if (
+        input.scope.kind === "requests" &&
+        (input.workspaceIds.length !== 1 || input.workspaceIds[0] !== this.currentWorkspaceId)
+      ) {
+        throw new Error("Choose the current workspace for selected-request access.");
       }
       if (this.mcpEditingId) {
         const status = await invoke<Status>("mcp_update_key", {

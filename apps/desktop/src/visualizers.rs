@@ -1,6 +1,6 @@
 //! Read-only visualizer commands scoped to the calling window's retained capture.
-use super::{DesktopState, ScriptCommandError};
-use tauri::{Emitter as _, Manager as _, State};
+use super::ScriptCommandError;
+use tauri::{Emitter as _, Manager as _};
 use transmog_app::{
     AppError, VisualizerActivation, VisualizerChoice, VisualizerHandle, VisualizerLiveStatus,
     VisualizerLiveUpdate, VisualizerReadRequest, VisualizerReload, VisualizerSelection,
@@ -11,7 +11,7 @@ use transmog_app::{
 pub(super) async fn debug_visualizer(
     request: transmog_app::DebugVisualizerRequest,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<transmog_app::DebugSessionInfo, AppError> {
     let _ = state;
     super::debugger_workspace::ensure_ready(&window)
@@ -23,7 +23,7 @@ pub(super) async fn debug_visualizer(
 pub(super) async fn await_debug_visualizer(
     session: String,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<VisualizerView, ScriptCommandError> {
     let view = state
         .window_application(&window)?
@@ -39,7 +39,7 @@ pub(super) async fn attach_visualizer_debugger(
     handle: VisualizerHandle,
     configuration: transmog_app::DebugConfiguration,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<transmog_app::DebugSessionInfo, AppError> {
     let _ = (state, configuration);
     super::debugger_workspace::ensure_ready(&window)
@@ -52,7 +52,7 @@ pub(super) async fn attach_visualizer_debugger(
 #[tauri::command]
 pub(super) fn visualizer_page(
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<String, AppError> {
     Ok(state.window_application(&window)?.visualizer_page())
 }
@@ -60,7 +60,7 @@ pub(super) fn visualizer_page(
 pub(super) fn visualizer_choices(
     selection: VisualizerSelection,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<Vec<VisualizerChoice>, AppError> {
     state
         .window_application(&window)?
@@ -70,7 +70,7 @@ pub(super) fn visualizer_choices(
 pub(super) async fn activate_visualizer(
     request: VisualizerActivation,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<VisualizerView, ScriptCommandError> {
     let view = state
         .window_application(&window)?
@@ -85,7 +85,7 @@ pub(super) async fn activate_visualizer(
 pub(super) async fn visualizer_reload_status(
     handle: VisualizerHandle,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<transmog_app::extensions::ReloadStatus, AppError> {
     state
         .window_application(&window)?
@@ -96,7 +96,7 @@ pub(super) async fn visualizer_reload_status(
 pub(super) async fn reload_visualizer(
     request: VisualizerReload,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<VisualizerView, ScriptCommandError> {
     let view = state
         .window_application(&window)?
@@ -112,7 +112,7 @@ pub(super) async fn expand_visualizer(
     handle: VisualizerHandle,
     token: String,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<VisualizerView, ScriptCommandError> {
     state
         .window_application(&window)?
@@ -124,7 +124,7 @@ pub(super) async fn expand_visualizer(
 pub(super) async fn poll_visualizer_live(
     handle: VisualizerHandle,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<VisualizerLiveUpdate, ScriptCommandError> {
     state
         .window_application(&window)?
@@ -136,7 +136,7 @@ pub(super) async fn poll_visualizer_live(
 pub(super) fn stop_visualizer_live(
     handle: VisualizerHandle,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<VisualizerLiveStatus, AppError> {
     state
         .window_application(&window)?
@@ -147,7 +147,7 @@ pub(super) async fn visualizer_source(
     handle: VisualizerHandle,
     request: VisualizerReadRequest,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<VisualizerSourcePage, AppError> {
     state
         .window_application(&window)?
@@ -158,7 +158,7 @@ pub(super) async fn visualizer_source(
 pub(super) fn visualizer_active(
     handle: VisualizerHandle,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<bool, AppError> {
     Ok(state
         .window_application(&window)?
@@ -170,7 +170,7 @@ pub(super) fn deactivate_visualizer(
     generation: String,
     page_id: String,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<(), AppError> {
     state
         .window_application(&window)?

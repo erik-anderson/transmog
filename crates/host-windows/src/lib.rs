@@ -53,6 +53,24 @@ pub trait ProxySettingsBackend: Send + Sync {
     /// Returns a bounded notification failure.
     fn notify_changed(&self) -> Result<(), WindowsHostError>;
 
+    /// Changes the server while the managed settings still match the expected route.
+    ///
+    /// # Errors
+    /// Returns a registry or command failure.
+    fn replace_proxy_server(
+        &self,
+        expected: &ProxySettings,
+        server: &str,
+    ) -> Result<bool, WindowsHostError> {
+        if self.read()? != *expected {
+            return Ok(false);
+        }
+        let mut desired = expected.clone();
+        desired.server = Some(server.into());
+        self.write(&desired)?;
+        Ok(true)
+    }
+
     /// Restores managed values while preserving later changes by another actor.
     /// The completion flag distinguishes an interrupted apply from later edits.
     ///
@@ -62,9 +80,13 @@ pub trait ProxySettingsBackend: Send + Sync {
         &self,
         prior: &ProxySettings,
         applied: Option<&ProxySettings>,
+        previous: Option<&ProxySettings>,
         application_complete: bool,
     ) -> Result<(), WindowsHostError> {
         let current = self.read()?;
+        let applied = previous
+            .filter(|route| route.server == current.server)
+            .or(applied);
         let restore = restored_settings(prior, applied, &current, application_complete);
         if restore != current {
             self.write(&restore)?;
@@ -91,13 +113,36 @@ impl ProxySettingsBackend for SystemProxyBackend {
         run_script(NOTIFY_SETTINGS_SCRIPT, None).map(|_| ())
     }
 
+    fn replace_proxy_server(
+        &self,
+        expected: &ProxySettings,
+        server: &str,
+    ) -> Result<bool, WindowsHostError> {
+        let input = serde_json::json!({ "expected": expected, "server": server }).to_string();
+        let script = format!(
+            "$route = $env:TRANSMOG_INPUT | ConvertFrom-Json\n\
+             $current = (& {{ {READ_SETTINGS_SCRIPT} }}) | ConvertFrom-Json\n\
+             if ($current.enabled -cne $route.expected.enabled -or $current.server -cne $route.expected.server -or $current.bypass -cne $route.expected.bypass) {{ 'false'; return }}\n\
+             $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings', $true)\n\
+             try {{ $key.SetValue('ProxyServer', [string]$route.server, [Microsoft.Win32.RegistryValueKind]::String) }} finally {{ $key.Dispose() }}\n\
+             'true'"
+        );
+        let output = run_script(&script, Some(&input))?;
+        match output.trim() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(WindowsHostError::CommandFailed),
+        }
+    }
+
     fn restore_owned(
         &self,
         prior: &ProxySettings,
         applied: Option<&ProxySettings>,
+        previous: Option<&ProxySettings>,
         application_complete: bool,
     ) -> Result<(), WindowsHostError> {
-        let input = serde_json::json!({ "prior": prior, "applied": applied, "applicationComplete": application_complete }).to_string();
+        let input = serde_json::json!({ "prior": prior, "applied": applied, "previous": previous, "applicationComplete": application_complete }).to_string();
         // Keep the current-state check and the write in one process. Starting a
         // separate PowerShell writer would widen the race with VPN/user edits.
         let script = format!(
@@ -161,6 +206,8 @@ struct RecoveryJournal {
     prior: ProxySettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     applied: Option<ProxySettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_applied: Option<ProxySettings>,
     #[serde(default)]
     application_complete: bool,
 }
@@ -168,8 +215,14 @@ struct RecoveryJournal {
 #[derive(Debug)]
 struct RestoreState {
     prior: ProxySettings,
+    route: Mutex<LiveRoute>,
+}
+
+#[derive(Debug)]
+struct LiveRoute {
     applied: ProxySettings,
-    lease: Mutex<Option<Vec<File>>>,
+    previous_applied: Option<ProxySettings>,
+    lease: Option<Vec<File>>,
 }
 
 /// Transactional current-user system-proxy integration.
@@ -255,6 +308,25 @@ impl WindowsProxyIntegration {
         self.journal_path.try_exists().unwrap_or(true)
     }
 
+    /// Restores this profile's interrupted proxy transaction, if present.
+    ///
+    /// # Errors
+    /// Returns a lease, journal, registry, or notification failure. A live
+    /// owner still prevents recovery until its lease is released.
+    pub fn recover_local_pending(&self) -> Result<bool, WindowsHostError> {
+        if !self.journal_pending() {
+            return Ok(false);
+        }
+        let _lease = self.acquire_lease()?;
+        if let Some(owner) = &self.shared_owner
+            && let Some(journal) = owner.pending()?
+            && !same_path(&journal, &self.journal_path)
+        {
+            return Err(WindowsHostError::InvalidJournal);
+        }
+        self.restore_journal()
+    }
+
     /// Restores a crash journal before a new proxy run.
     ///
     /// # Errors
@@ -265,18 +337,24 @@ impl WindowsProxyIntegration {
     pub fn recover_pending(&self) -> Result<bool, WindowsHostError> {
         let _lease = self.acquire_lease()?;
         let recovered_previous = self.recover_previous_owner()?;
+        let recovered_local = self.restore_journal()?;
+        Ok(recovered_previous || recovered_local)
+    }
+
+    fn restore_journal(&self) -> Result<bool, WindowsHostError> {
         if !self.journal_pending() {
             self.remove_recovery_task();
-            return Ok(recovered_previous);
+            return Ok(false);
         }
         let journal: RecoveryJournal =
             read_json(&self.journal_path)?.ok_or(WindowsHostError::InvalidJournal)?;
         if journal.schema != 1 {
             return Err(WindowsHostError::InvalidJournal);
         }
-        self.restore_owned_settings(
+        self.backend.restore_owned(
             &journal.prior,
             journal.applied.as_ref(),
+            journal.previous_applied.as_ref(),
             journal.application_complete,
         )?;
         remove_journal(&self.journal_path)?;
@@ -325,18 +403,23 @@ impl WindowsProxyIntegration {
     }
 
     fn restore_state(&self, state: &RestoreState) -> Result<(), WindowsHostError> {
-        let mut lease = state
-            .lease
+        let mut route = state
+            .route
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if lease.is_none() {
+        if route.lease.is_none() {
             return Ok(());
         }
-        self.restore_owned_settings(&state.prior, Some(&state.applied), true)?;
+        self.backend.restore_owned(
+            &state.prior,
+            Some(&route.applied),
+            route.previous_applied.as_ref(),
+            true,
+        )?;
         remove_journal(&self.journal_path)?;
         self.clear_owner()?;
         self.remove_recovery_task();
-        *lease = None;
+        route.lease = None;
         Ok(())
     }
 
@@ -408,18 +491,6 @@ impl WindowsProxyIntegration {
             ));
         }
     }
-
-    fn restore_owned_settings(
-        &self,
-        prior: &ProxySettings,
-        applied: Option<&ProxySettings>,
-        application_complete: bool,
-    ) -> Result<(), WindowsHostError> {
-        // Notification must be retried even when an earlier attempt restored
-        // the registry but failed to refresh WinINet's cached settings.
-        self.backend
-            .restore_owned(prior, applied, application_complete)
-    }
 }
 
 impl HostIntegration for WindowsProxyIntegration {
@@ -487,7 +558,8 @@ impl HostIntegration for WindowsProxyIntegration {
             })
         {
             if self
-                .restore_owned_settings(&prior, Some(&desired), false)
+                .backend
+                .restore_owned(&prior, Some(&desired), None, false)
                 .is_ok()
                 && remove_journal(&self.journal_path).is_ok()
                 && self.clear_owner().is_ok()
@@ -498,8 +570,11 @@ impl HostIntegration for WindowsProxyIntegration {
         }
         let state = Arc::new(RestoreState {
             prior,
-            applied: desired,
-            lease: Mutex::new(Some(lease)),
+            route: Mutex::new(LiveRoute {
+                applied: desired,
+                previous_applied: None,
+                lease: Some(lease),
+            }),
         });
         *self
             .active
@@ -514,6 +589,92 @@ impl HostIntegration for WindowsProxyIntegration {
             .ok_or_else(|| host_error("Windows proxy restore token type mismatch"))?;
         self.restore_state(state)
             .map_err(|error| to_host_error(&error))
+    }
+
+    fn retarget(
+        &self,
+        token: &HostRestoreToken,
+        endpoint: SocketAddr,
+    ) -> Result<(), HostIntegrationError> {
+        let state = token
+            .downcast_ref::<Arc<RestoreState>>()
+            .ok_or_else(|| host_error("Windows proxy restore token type mismatch"))?;
+        let mut route = state
+            .route
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if route.lease.is_none() || route.previous_applied.is_some() {
+            return Err(host_error(
+                "Restore Windows proxy settings before switching listeners.",
+            ));
+        }
+        let ip = if endpoint.ip().is_unspecified() {
+            if endpoint.is_ipv4() {
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            } else {
+                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            }
+        } else {
+            endpoint.ip()
+        };
+        if !ip.is_loopback() {
+            return Err(host_error("system proxy endpoint must be loopback"));
+        }
+        let endpoint = SocketAddr::new(ip, endpoint.port());
+        let mut desired = self.backend.read().map_err(|error| to_host_error(&error))?;
+        if desired != route.applied {
+            return Err(host_error(
+                "Windows proxy settings changed outside Transmog.",
+            ));
+        }
+        let previous = desired.clone();
+        let server = format!("http={endpoint};https={endpoint}");
+        desired.server = Some(server.clone());
+        let mut journal = RecoveryJournal {
+            schema: 1,
+            prior: state.prior.clone(),
+            applied: Some(desired.clone()),
+            previous_applied: Some(previous.clone()),
+            application_complete: false,
+        };
+        replace_json(&self.journal_path, &journal).map_err(|error| to_host_error(&error))?;
+        let change = self.backend.replace_proxy_server(&previous, &server);
+        if matches!(change, Ok(false)) {
+            journal.applied = Some(previous);
+            journal.previous_applied = None;
+            journal.application_complete = true;
+            replace_json(&self.journal_path, &journal).map_err(|error| to_host_error(&error))?;
+            return Err(host_error(
+                "Windows proxy settings changed outside Transmog.",
+            ));
+        }
+        let result = change
+            .and_then(|_| self.backend.notify_changed())
+            .and_then(|()| {
+                journal.application_complete = true;
+                journal.previous_applied = None;
+                replace_json(&self.journal_path, &journal)
+            });
+        if let Err(error) = result {
+            let rollback = self
+                .backend
+                .restore_owned(&previous, Some(&desired), None, true)
+                .and_then(|()| {
+                    journal.applied = Some(previous);
+                    journal.previous_applied = None;
+                    journal.application_complete = true;
+                    replace_json(&self.journal_path, &journal)
+                });
+            if rollback.is_err() {
+                route.previous_applied = Some(desired);
+                return Err(host_error(
+                    "Windows proxy handoff could not be rolled back. Stop the owning listener to restore Windows settings.",
+                ));
+            }
+            return Err(to_host_error(&error));
+        }
+        route.applied = desired;
+        Ok(())
     }
 }
 
@@ -740,6 +901,7 @@ fn write_journal(
         schema: 1,
         prior: prior.clone(),
         applied: Some(applied.clone()),
+        previous_applied: None,
         application_complete: false,
     };
     write_new_json(path, &journal)?;
@@ -855,17 +1017,19 @@ fn host_error(message: impl Into<String>) -> HostIntegrationError {
 
 const RESTORE_PLAN_SCRIPT: &str = r"
 $restore = $snapshot.prior
-if ($null -ne $snapshot.applied) {
-    if (-not $snapshot.applicationComplete -and $current.server -ceq $snapshot.prior.server -and $current.enabled -ceq $snapshot.applied.enabled -and $current.bypass -ceq $snapshot.prior.bypass) {
+$applied = $snapshot.applied
+if ($null -ne $snapshot.previous -and $current.server -ceq $snapshot.previous.server) { $applied = $snapshot.previous }
+if ($null -ne $applied) {
+    if (-not $snapshot.applicationComplete -and $current.server -ceq $snapshot.prior.server -and $current.enabled -ceq $applied.enabled -and $current.bypass -ceq $snapshot.prior.bypass) {
         $restore = $snapshot.prior
-    } elseif ($current.server -cne $snapshot.applied.server) {
+    } elseif ($current.server -cne $applied.server) {
         $restore = $current.PSObject.Copy()
-        if ($current.server -ceq $snapshot.prior.server -and $current.enabled -ceq $snapshot.prior.enabled -and $current.bypass -ceq $snapshot.applied.bypass) {
+        if ($current.server -ceq $snapshot.prior.server -and $current.enabled -ceq $snapshot.prior.enabled -and $current.bypass -ceq $applied.bypass) {
             $restore.bypass = $snapshot.prior.bypass
         }
     } else {
-        if ($current.enabled -cne $snapshot.applied.enabled -and $current.enabled -cne $snapshot.prior.enabled) { $restore.enabled = $current.enabled }
-        if ($current.bypass -cne $snapshot.applied.bypass -and $current.bypass -cne $snapshot.prior.bypass) { $restore.bypass = $current.bypass }
+        if ($current.enabled -cne $applied.enabled -and $current.enabled -cne $snapshot.prior.enabled) { $restore.enabled = $current.enabled }
+        if ($current.bypass -cne $applied.bypass -and $current.bypass -cne $snapshot.prior.bypass) { $restore.bypass = $current.bypass }
     }
 }
 ";
@@ -960,11 +1124,17 @@ mod tests {
         value: Mutex<ProxySettings>,
         writes: Mutex<Vec<ProxySettings>>,
         fail_notify: Mutex<u32>,
+        edit_after_read: Mutex<Option<ProxySettings>>,
     }
 
     impl ProxySettingsBackend for FakeBackend {
         fn read(&self) -> Result<ProxySettings, WindowsHostError> {
-            Ok(self.value.lock().unwrap().clone())
+            let mut value = self.value.lock().unwrap();
+            let observed = value.clone();
+            if let Some(edit) = self.edit_after_read.lock().unwrap().take() {
+                *value = edit;
+            }
+            Ok(observed)
         }
 
         fn write(&self, settings: &ProxySettings) -> Result<(), WindowsHostError> {
@@ -1003,9 +1173,95 @@ mod tests {
             }),
             writes: Mutex::new(Vec::new()),
             fail_notify: Mutex::new(0),
+            edit_after_read: Mutex::new(None),
         });
         let integration = WindowsProxyIntegration::new(backend.clone(), &path);
         (backend, integration, path)
+    }
+
+    #[test]
+    fn live_handoff_keeps_original_restore_point_and_rolls_back_a_failed_notification() {
+        let (backend, integration, path) = adapter("handoff");
+        let original = backend.read().unwrap();
+        let a = "127.0.0.1:28101".parse().unwrap();
+        let b = "127.0.0.1:28102".parse().unwrap();
+        let token = integration.apply(a).unwrap();
+        let owner_a = backend.read().unwrap();
+        *backend.fail_notify.lock().unwrap() = 1;
+        assert!(integration.retarget(&token, b).is_err());
+        assert_eq!(backend.read().unwrap(), owner_a);
+        assert!(integration.apply(b).is_err());
+        integration.retarget(&token, b).unwrap();
+        assert_eq!(
+            backend.read().unwrap().server.as_deref(),
+            Some("http=127.0.0.1:28102;https=127.0.0.1:28102")
+        );
+        integration.restore(&token).unwrap();
+        assert_eq!(backend.read().unwrap(), original);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn handoff_preserves_an_external_route_selected_during_journal_publication() {
+        let (backend, integration, path) = adapter("handoff-external-edit");
+        let token = integration
+            .apply("127.0.0.1:28101".parse().unwrap())
+            .unwrap();
+        let external = ProxySettings {
+            enabled: Some(0),
+            server: Some("http=127.0.0.1:28102;https=127.0.0.1:28102".into()),
+            bypass: Some("vpn.example".into()),
+        };
+        *backend.edit_after_read.lock().unwrap() = Some(external.clone());
+        assert!(
+            integration
+                .retarget(&token, "127.0.0.1:28102".parse().unwrap())
+                .is_err()
+        );
+        assert_eq!(backend.read().unwrap(), external);
+        assert_eq!(backend.writes.lock().unwrap().len(), 1);
+        integration.restore(&token).unwrap();
+        assert_eq!(backend.read().unwrap(), external);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn interrupted_handoff_recovers_either_endpoint_to_the_original_settings() {
+        for (label, wrote_new_route) in [
+            ("handoff-before-write", false),
+            ("handoff-after-write", true),
+        ] {
+            let (backend, integration, path) = adapter(label);
+            let prior = backend.read().unwrap();
+            let token = integration
+                .apply("127.0.0.1:28103".parse().unwrap())
+                .unwrap();
+            let previous = backend.read().unwrap();
+            let mut next = previous.clone();
+            next.server = Some("http=127.0.0.1:28104;https=127.0.0.1:28104".into());
+            replace_json(
+                &path,
+                &RecoveryJournal {
+                    schema: 1,
+                    prior: prior.clone(),
+                    applied: Some(next.clone()),
+                    previous_applied: Some(previous),
+                    application_complete: false,
+                },
+            )
+            .unwrap();
+            if wrote_new_route {
+                backend.write(&next).unwrap();
+            }
+            assert!(matches!(
+                integration.recover_local_pending(),
+                Err(WindowsHostError::ProxyInUse)
+            ));
+            drop(token);
+            assert!(integration.recover_local_pending().unwrap());
+            assert_eq!(backend.read().unwrap(), prior);
+            assert!(!path.exists());
+        }
     }
 
     #[test]
@@ -1348,7 +1604,7 @@ mod tests {
     #[test]
     fn another_profiles_pending_recovery_is_visible_and_retryable() {
         let root = tempfile::tempdir().unwrap();
-        let (backend, mut first, _) = adapter("shared-status");
+        let (backend, mut first, journal) = adapter("shared-status");
         first.shared_owner = Some(SharedProxyOwner::new(root.path().to_owned()));
         let mut second =
             WindowsProxyIntegration::new(backend.clone(), root.path().join("other.json"));
@@ -1360,6 +1616,19 @@ mod tests {
         assert!(!second.recovery_pending());
         drop(token);
         assert!(second.recovery_pending());
+        assert!(!second.recover_local_pending().unwrap());
+        assert!(second.recovery_pending());
+        assert!(backend.read().unwrap().server.unwrap().contains("8123"));
+
+        fs::copy(journal, &second.journal_path).unwrap();
+        assert!(matches!(
+            second.recover_local_pending(),
+            Err(WindowsHostError::InvalidJournal)
+        ));
+        assert!(second.journal_path.exists());
+        assert!(backend.read().unwrap().server.unwrap().contains("8123"));
+        fs::remove_file(&second.journal_path).unwrap();
+
         assert!(second.recover_pending().unwrap());
         assert!(!second.recovery_pending());
         assert_eq!(backend.read().unwrap().enabled, Some(0));
@@ -1536,8 +1805,13 @@ mod tests {
             server: Some("http=127.0.0.1:8123;https=127.0.0.1:8123".into()),
             bypass: Some("<local>".into()),
         };
+        let previous = ProxySettings {
+            server: Some("http=127.0.0.1:9001;https=127.0.0.1:9001".into()),
+            ..applied.clone()
+        };
         let currents = [
             applied.clone(),
+            previous.clone(),
             prior.clone(),
             ProxySettings {
                 enabled: Some(1),
@@ -1561,7 +1835,7 @@ mod tests {
                 ..applied.clone()
             },
         ];
-        let cases: Vec<_> = currents.iter().flat_map(|current| [false, true].map(|complete| serde_json::json!({ "prior": prior, "applied": applied, "current": current, "applicationComplete": complete }))).collect();
+        let cases: Vec<_> = currents.iter().flat_map(|current| [false, true].map(|complete| serde_json::json!({ "prior": prior, "applied": applied, "previous": previous, "current": current, "applicationComplete": complete }))).collect();
         let script = format!(
             "$cases = $env:TRANSMOG_INPUT | ConvertFrom-Json\nforeach ($snapshot in $cases) {{ $current = $snapshot.current\n{RESTORE_PLAN_SCRIPT}\n$restore | ConvertTo-Json -Compress\n}}"
         );
@@ -1578,8 +1852,13 @@ mod tests {
         let expected: Vec<_> = currents
             .iter()
             .flat_map(|current| {
+                let managed = if current.server == previous.server {
+                    &previous
+                } else {
+                    &applied
+                };
                 [false, true]
-                    .map(|complete| restored_settings(&prior, Some(&applied), current, complete))
+                    .map(|complete| restored_settings(&prior, Some(managed), current, complete))
             })
             .collect();
         assert_eq!(actual, expected);

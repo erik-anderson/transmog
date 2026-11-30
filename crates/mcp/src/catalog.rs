@@ -66,17 +66,31 @@ pub fn tool_catalog() -> Vec<ToolSpec> {
         ),
         spec(
             "transmog_connect",
-            "Connect to Transmog using the configured access key. May start the desktop only when --start-app is configured. Returns approved permissions, scope and instanceId. Use sessionId main for shared traffic, or create a private session for capture files. It never enables MCP or creates a grant.",
+            "Connect to Transmog. Pass workspaceId or an exact workspaceName to pick a workspace. Without either, attach to the active desktop workspace if authorized. Use the returned workspaceContext.attached.sessionId to target traffic and capture operations. The response lists authorized alternatives.",
             false,
-            json!({}),
+            json!({"workspaceId":id(),"workspaceName":id()}),
             &[],
         ),
         spec(
             "transmog_status",
-            "Read the connection, proxy and capture status. Does not launch the app. A missing, revoked or expired key cannot inspect the workspace.",
+            "Read the connection and authorized workspace context. Pass sessionId to include the attached workspace's proxy and capture status.",
             true,
-            json!({}),
+            json!({"sessionId":id()}),
             &[],
+        ),
+        spec(
+            "transmog_workspace_list",
+            "List workspaces visible to this key. Search by name or continue a prior page.",
+            true,
+            json!({"query":id(),"cursor":id()}),
+            &[],
+        ),
+        spec(
+            "transmog_workspace_attach",
+            "Attach to an authorized workspace and return its sessionId without changing desktop focus or proxy routing.",
+            false,
+            json!({"workspaceId":id(),"instanceId":instance()}),
+            &["workspaceId", "instanceId"],
         ),
         spec(
             "transmog_scripts_status",
@@ -249,7 +263,78 @@ pub fn tool_catalog() -> Vec<ToolSpec> {
     ];
     models::complete(&mut tools);
     sessions::complete(&mut tools);
+    for tool in &mut tools {
+        let needs_target = workspace_control_tool(tool.name)
+            || matches!(
+                tool.name,
+                "transmog_recording_start" | "transmog_recording_stop"
+            );
+        if needs_target
+            || matches!(
+                tool.name,
+                "transmog_operation_status" | "transmog_operation_cancel"
+            )
+        {
+            tool.schema["properties"]["sessionId"] = id();
+        }
+        if needs_target && let Some(required) = tool.schema["required"].as_array_mut() {
+            required.push(json!("sessionId"));
+        }
+        if tool.schema["properties"]["sessionId"].is_object() {
+            named_result_properties(&mut tool.output_schema, &id());
+        }
+        if matches!(
+            tool.name,
+            "transmog_session_create"
+                | "transmog_session_listen"
+                | "transmog_session_live_subscribe"
+                | "transmog_session_live_unsubscribe"
+                | "transmog_rule_publish"
+        ) {
+            tool.schema["properties"]["workspaceSessionId"] = id();
+        }
+    }
     tools
+}
+
+fn named_result_properties(schema: &mut Value, id: &Value) {
+    if let Some(properties) = schema["properties"].as_object_mut() {
+        properties.entry("sessionId").or_insert_with(|| id.clone());
+        properties.insert("workspaceId".into(), id.clone());
+    }
+    if let Some(variants) = schema["anyOf"].as_array_mut() {
+        for variant in variants {
+            named_result_properties(variant, id);
+        }
+    }
+}
+
+/// Whether a control operation belongs to a desktop workspace listener.
+pub fn workspace_control_tool(name: &str) -> bool {
+    name.starts_with("transmog_proxy_")
+        || name.starts_with("transmog_control_")
+        || matches!(
+            name,
+            "transmog_scripts_status"
+                | "transmog_rule_activate"
+                | "transmog_rule_disable"
+                | "transmog_breakpoints_set"
+                | "transmog_paused_list"
+                | "transmog_paused_decide"
+        )
+}
+
+/// Validates input against the same schema offered during tool discovery.
+///
+/// # Errors
+/// Returns an unknown-operation or invalid-argument error.
+#[cfg(any(feature = "desktop", feature = "connector", test))]
+pub fn validate_tool_input(name: &str, input: &Value) -> Result<(), crate::Error> {
+    let tool = tool_catalog()
+        .into_iter()
+        .find(|tool| tool.name == name)
+        .ok_or_else(|| crate::Error::new("unknown_tool", "Unknown Transmog operation."))?;
+    validation::validate(&tool.schema, input)
 }
 
 fn spec(

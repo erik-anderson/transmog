@@ -26,6 +26,9 @@
 
     <details class="trace-markers-panel" ?hidden="{{!markerReviews.length}}" ?open="{{markersOpen}}" @toggle="{markersToggled(e)}"><summary><span class="marker-summary-row"><span>Markers ({{markerCount}})<if condition="markersDirty"> · Unsaved changes</if><if condition="markerDraftDirty"> · Editing note</if></span><if condition="markerReviews.length == 1"><span class="marker-source-name" title="{{markerTraceName}}">{{markerTraceName}}</span></if><if condition="markerReviews.length > 1"><select aria-label="Trace" @change="{changeMarkerTrace(e)}"><for each="source in markerReviews"><option key="{{source.traceId}}" value="{{source.traceId}}" ?selected="{{source.traceId == markersTraceId}}">{{source.name}}</option></for></select></if><button type="button" class="secondary compact-button" @click="{markerSave()}" ?disabled="{{!markersTraceId || savingTrace}}">Save copy…</button></span></summary><div class="trace-markers-content"><p role="status">{{markerStatus}}</p><incident-intake w-ref="{markerIntake}" trace-id="{{markersTraceId}}" refresh-token="{{markersRefresh}}" @marker-time-request="{markerTimeRequest(e)}" @markers-changed="{markersChanged(e)}" @marker-draft-change="{markerDraftChanged(e)}"></incident-intake></div></details>
     <div class="traffic-summary"><output class="session-status" data-kind="{{sessionKind}}">{{sessionText}}</output><span class="sort-summary" ?hidden="{{timelineMode}}">{{sortLabel}}</span></div>
+    <if condition="workspaceResumeCapture && lifecycle == 'stopped' && retainedTrafficCount == 0 && !traceMetadataRows.length">
+      <if condition="!pending && !importingTrace && !searchText && !filterCount"><div class="traffic-resume"><button type="button" class="secondary compact-button" aria-disabled="{{workspaceActionBusy}}" @click="{resumeWorkspaceCapture()}">Resume latest capture</button><span>{{workspaceResumeCapture.name}} · {{workspaceResumeCapture.savedAtLabel}}</span></div></if>
+    </if>
     <if condition="filterCount">
       <div class="filter-chips"><for each="filter in filterChips"><span key="{{filter.dimension}}" class="filter-chip"><button type="button" class="filter-chip-edit" aria-label="Edit {{filter.label}} filter" title="{{filter.label}}" @click="{openFilterPicker(filter.dimension,e)}">{{filter.label}}</button><button type="button" class="filter-chip-remove" aria-label="Remove {{filter.label}} filter" @click="{removeFilterDimension(filter.dimension)}">×</button></span></for><button type="button" class="clear-filters" @click="{clearFilters()}">Clear filters</button></div>
     </if>
@@ -170,6 +173,11 @@
       <button type="button" @click="{openSavedTrace(true)}" ?disabled="{{importingTrace || pickingTrace}}">Import into separate viewer…</button>
       <button type="button" @click="{showTraceMetadata()}" ?disabled="{{!traceMetadataRows.length}}">View current imports…</button>
       <button type="button" @click="{compareCaptureScopes()}">Compare capture scopes…</button>
+      <if condition="!viewerMode">
+        <if condition="workspaceNamed"><button type="button" ?disabled="{{workspaceActionBusy}}" @click="{workspaceFilesAction('save-workspace-capture')}">Save capture to workspace…</button></if>
+        <if condition="!workspaceNamed"><button type="button" @click="{workspaceFilesAction('save-named-workspace')}">Save as workspace…</button></if>
+        <button type="button" @click="{workspaceFilesAction('open-workspace-switcher')}">Open workspace…</button>
+      </if>
       <hr><strong>Cases</strong>
       <button type="button" @click="{showPortableCase('open')}">Open case…</button>
       <if condition="caseOpen"><button type="button" @click="{showPortableCase('current')}">Current case…</button></if>

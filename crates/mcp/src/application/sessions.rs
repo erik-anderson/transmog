@@ -40,6 +40,7 @@ struct Record {
     viewers: AtomicUsize,
     closed: AtomicBool,
     ready: AtomicBool,
+    workspace_bound: AtomicBool,
     state: Mutex<SessionState>,
 }
 struct SessionState {
@@ -62,9 +63,15 @@ impl Record {
         self.owner == grant.id
             && !self.closed.load(Ordering::Acquire)
             && self.ready.load(Ordering::Acquire)
+            && self.workspace_allowed(grant)
             && (!self.adapter.private_listener || listener::authorized(grant))
             && ((!self.adapter.private_listener && self.viewers.load(Ordering::Acquire) > 0)
                 || self.lock().deadline > Instant::now())
+    }
+
+    fn workspace_allowed(&self, grant: &Grant) -> bool {
+        !self.workspace_bound.load(Ordering::Acquire)
+            || self.adapter.authorized_parent(grant).is_some()
     }
 
     fn captures(&self) -> Result<Vec<Value>, Error> {
@@ -138,6 +145,12 @@ impl SessionReview {
     /// Stable session identity, independent of window lifetime.
     pub fn id(&self) -> &str {
         &self.record.adapter.session_id
+    }
+    /// Durable workspace that opened this private session, when one was selected.
+    #[must_use]
+    pub fn workspace_id(&self) -> Option<String> {
+        let parent = self.record.adapter.parent.as_ref()?.upgrade()?;
+        parent.workspace_id.get().cloned()
     }
     /// User-facing session label.
     pub fn name(&self) -> &str {
@@ -319,8 +332,28 @@ impl AgentApplication {
         grant: &Grant,
         name: &str,
         listener_generation: Option<u64>,
+        workspace_bound: bool,
     ) -> Result<Arc<Record>, Error> {
-        let mut registry = self.sessions.lock();
+        self.create_session_locked(
+            &mut self.sessions.lock(),
+            grant,
+            name,
+            listener_generation,
+            workspace_bound,
+        )
+    }
+
+    fn create_session_locked(
+        self: &Arc<Self>,
+        registry: &mut State,
+        grant: &Grant,
+        name: &str,
+        listener_generation: Option<u64>,
+        workspace_bound: bool,
+    ) -> Result<Arc<Record>, Error> {
+        if workspace_bound && !self.workspace_allowed(grant) {
+            return Err(denied("This key no longer has access to the workspace."));
+        }
         if registry.closing || listener_generation.is_some_and(|epoch| epoch != registry.generation)
         {
             return Err(Error::new(
@@ -359,6 +392,7 @@ impl AgentApplication {
         let adapter = Arc::new(Self {
             _session_directory: Some(directory.clone()),
             session_id: id.clone(),
+            workspace_id: std::sync::OnceLock::new(),
             private_listener,
             parent: Some(Arc::downgrade(self)),
             own: std::sync::OnceLock::new(),
@@ -385,6 +419,7 @@ impl AgentApplication {
             viewers: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             ready: AtomicBool::new(!private_listener),
+            workspace_bound: AtomicBool::new(workspace_bound),
             state: Mutex::new(SessionState {
                 deadline: Instant::now() + Duration::from_secs(IDLE_SECONDS),
                 expires_at: now() + IDLE_SECONDS,
@@ -540,14 +575,13 @@ impl AgentApplication {
                     grant,
                     input["name"].as_str().unwrap_or("Agent inspection"),
                     None,
+                    input["workspaceSessionId"].is_string(),
                 )?
                 .summary()),
             "transmog_session_listen" | "transmog_session_listener_stop" => {
                 self.listener_operation(grant, name, input).await
             }
-            "transmog_session_list" => {
-                Ok(json!({"sessions":self.session_summaries(Some(grant)),"mainSessionId":"main"}))
-            }
+            "transmog_session_list" => Ok(json!({"sessions":self.session_summaries(Some(grant))})),
             "transmog_operation_status" | "transmog_operation_cancel" => self
                 .listener_job_status(grant, name, input)
                 .unwrap_or_else(|| self.job_operation(grant, name, input)),
@@ -596,6 +630,9 @@ impl AgentApplication {
                     }
                     "transmog_session_live_subscribe" => {
                         grant.require(Permission::Inspect)?;
+                        if !self.workspace_allowed(grant) {
+                            return Err(denied("This key no longer has access to the workspace."));
+                        }
                         let live = Live {
                             after: if input["includeExisting"] == true {
                                 0
@@ -610,6 +647,7 @@ impl AgentApplication {
                             host: optional_string(input, "host")?,
                             method: optional_string(input, "method")?,
                         };
+                        record.workspace_bound.store(true, Ordering::Release);
                         record.lock().live = Some(live);
                         record.lock().live_error = None;
                         self.fanout_live(None);
@@ -628,8 +666,13 @@ impl AgentApplication {
         input: &Value,
     ) -> Result<Value, Error> {
         grant.require(Permission::EditSharedRules)?;
+        if !self.workspace_allowed(grant) {
+            return Err(denied("This key no longer has access to the workspace."));
+        }
         let _private = record.adapter.operations.lock().await;
         let _root = self.operations.lock().await;
+        self.check_current_grant(grant)?;
+        self.session_record_current(grant, &record.adapter.session_id)?;
         let readable = record.adapter.read_rule(grant, string(input, "id")?)?;
         if readable["rule"].is_null() {
             return Err(denied(
@@ -663,7 +706,8 @@ impl AgentApplication {
                 .access
                 .session_authority(&record.owner)
                 .is_none_or(|grant| {
-                    record.adapter.private_listener && !listener::authorized(&grant)
+                    !record.workspace_allowed(&grant)
+                        || (record.adapter.private_listener && !listener::authorized(&grant))
                 });
             let expired = (record.adapter.private_listener
                 || record.viewers.load(Ordering::Acquire) == 0)
@@ -714,7 +758,7 @@ impl AgentApplication {
             let Some(grant) = self.access.session_authority(&record.owner) else {
                 continue;
             };
-            if grant.require(Permission::Inspect).is_err() {
+            if grant.require(Permission::Inspect).is_err() || !self.workspace_allowed(&grant) {
                 continue;
             }
             let live = record.lock().live.clone();

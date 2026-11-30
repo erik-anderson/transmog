@@ -31,10 +31,11 @@ def main():
     key = "tmk_" + identity + "_" + secrets.token_urlsafe(32)
     grant = dict(id=identity, revision=1, name="Isolated startup qualification",
                  permissions=["inspect"], scope={"kind": "hosts", "hosts": ["localhost"]},
+                 workspaceIds=["unnamed"],
                  createdAt=int(time.time()), expiresAt=int(time.time()) + 3600,
                  lastUsedAt=None, revoked=False)
     # This is an owned test fixture, never an administrative product endpoint.
-    (state / "mcp-access.json").write_text(json.dumps(dict(
+    (state / "mcp-workspace-access.json").write_text(json.dumps(dict(
         version=1, enabled=True, records=[dict(grant=grant, verifier=list(
             hashlib.sha256(key.encode()).digest()))])), encoding="utf-8")
     environment = dict(os.environ, LOCALAPPDATA=str(profile), TRANSMOG_ACCESS_KEY=key)
@@ -131,7 +132,8 @@ def main():
             assert children(connector.pid) == [], "Discovery launched the desktop before explicit connect"
             send(dict(method="notifications/initialized"))
             send(dict(id=operation, method="tools/call", params=dict(name="transmog_connect", arguments={})))
-            send(dict(id=operation + 100, method="tools/call", params=dict(name="transmog_connect", arguments={})))
+            send(dict(id=operation + 100, method="tools/call", params=dict(name="transmog_connect",
+                      arguments=dict(workspaceName="Unnamed workspace"))))
             response = receive(operation, 45)
             concurrent = receive(operation + 100, 45)["result"]
             assert not concurrent.get("isError"), "Concurrent explicit connect failed"
@@ -140,6 +142,14 @@ def main():
             context = result["structuredContent"]
             assert concurrent["structuredContent"]["instanceId"] == context["instanceId"], "Concurrent connects used different desktops"
             assert context["connected"] and context["grant"]["id"] == identity
+            workspaces = context["workspaceContext"]
+            default_attachment = workspaces["attached"]
+            requested_attachment = concurrent["structuredContent"]["workspaceContext"]["attached"]
+            assert workspaces["activeWorkspaceId"] == default_attachment["workspaceId"] == "unnamed"
+            assert workspaces["availableCount"] == 1
+            assert workspaces["workspaces"][0]["name"] == "Unnamed workspace"
+            assert default_attachment["selectionReason"] == "desktopActive"
+            assert requested_attachment == {**default_attachment, "selectionReason": "requested"}
             assert context["proxy"]["lifecycle"] == "stopped", "Startup started collection"
             assert context["recordingActive"] is False, "Startup started recording"
             assert len(list(state.glob("mcp-lifetime-*.lock"))) == 1, "Stale lifetime lease was not reclaimed"
@@ -171,10 +181,10 @@ def main():
             reader.join(timeout=2)
             connector.stdout.close()
         assert len(set(instances)) == 4, "Restart reused a workspace instance"
-        assert key not in (state / "mcp-access.json").read_text(encoding="utf-8")
+        assert key not in (state / "mcp-workspace-access.json").read_text(encoding="utf-8")
         report = dict(offlineInitialization=True, explicitLaunch=True, persistentKeyReuse=True,
                       freshRestartInstance=True, noImplicitCollection=True,
-                      connectorShutdowns=shutdowns, concurrentConnect=True,
+                      connectorShutdowns=shutdowns, concurrentConnect=True, workspaceSelection=True,
                       desktopSurvivesConnector=True, profile=str(profile))
         (args.artifacts / "startup-result.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(json.dumps(report))

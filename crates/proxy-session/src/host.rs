@@ -65,6 +65,21 @@ pub trait HostIntegration: Send + Sync {
     ///
     /// Returns a retryable redaction-safe implementation failure.
     fn restore(&self, token: &HostRestoreToken) -> Result<(), HostIntegrationError>;
+
+    /// Moves the currently owned routing to another bound endpoint while keeping
+    /// the original restore point. Implementations retain the old route on error.
+    ///
+    /// # Errors
+    /// Returns an unsupported or retryable host failure.
+    fn retarget(
+        &self,
+        _token: &HostRestoreToken,
+        _endpoint: SocketAddr,
+    ) -> Result<(), HostIntegrationError> {
+        Err(HostIntegrationError::new(
+            "host integration does not support listener handoff",
+        ))
+    }
 }
 
 /// Caller-supplied host transaction implementation.
@@ -89,6 +104,10 @@ pub(crate) struct HostTransaction {
 }
 
 impl HostTransaction {
+    pub(crate) fn retarget(&self, endpoint: SocketAddr) -> Result<(), HostIntegrationError> {
+        self.integration.retarget(&self.token, endpoint)
+    }
+
     pub(crate) fn plan(&self) -> HostIntegrationPlan {
         HostIntegrationPlan {
             integration: self.integration.clone(),

@@ -3,7 +3,7 @@ use crate::{AppError, Application, BodyStore, ErrorCategory, traces::TraceEntry}
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 use transmog_capture::{
@@ -131,6 +131,46 @@ pub struct TraceSaveProgress {
 
 pub(crate) type Progress = dyn Fn(TraceSaveProgress) + Send + Sync;
 
+#[derive(Clone, Copy)]
+pub(crate) enum DestinationPolicy {
+    Replace,
+    CreateNew,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SaveScope {
+    Traffic,
+    Workspace,
+    LiveWorkspace,
+    Checkpoint,
+}
+
+impl DestinationPolicy {
+    pub(crate) fn publish(
+        self,
+        temporary: tempfile::NamedTempFile,
+        destination: &Path,
+    ) -> Result<(), AppError> {
+        let result = match self {
+            Self::Replace => temporary.persist(destination),
+            Self::CreateNew => temporary.persist_noclobber(destination),
+        };
+        result.map(drop).map_err(|failure| {
+            if matches!(self, Self::CreateNew)
+                && failure.error.kind() == std::io::ErrorKind::AlreadyExists
+            {
+                AppError::new(
+                    ErrorCategory::Conflict,
+                    "A file already exists at this destination. Choose another capture name or retry.",
+                    true,
+                )
+            } else {
+                error("Trace could not be saved at this destination")
+            }
+        })
+    }
+}
+
 pub(crate) fn notify(progress: &Progress, phase: &str, completed: usize, total: usize) {
     progress(TraceSaveProgress {
         phase: phase.into(),
@@ -143,9 +183,12 @@ pub(crate) async fn save(
     application: Application,
     destination: PathBuf,
     options: TraceSaveOptions,
+    policy: DestinationPolicy,
+    scope: SaveScope,
     progress: std::sync::Arc<Progress>,
 ) -> Result<TraceSaveResult, AppError> {
     let expected = match options.format {
+        TraceSaveFormat::Native if matches!(scope, SaveScope::Checkpoint) => "tmstate",
         TraceSaveFormat::Native => "tmcap",
         TraceSaveFormat::Har => "har",
         TraceSaveFormat::SazStrict | TraceSaveFormat::SazExtended => "saz",
@@ -177,6 +220,8 @@ pub(crate) async fn save(
             destination,
             network.as_ref(),
             options,
+            policy,
+            scope,
             progress.as_ref(),
         )
     })
@@ -189,10 +234,13 @@ fn write(
     destination: PathBuf,
     network: Option<&transmog_network::context::NetworkContext>,
     options: TraceSaveOptions,
+    policy: DestinationPolicy,
+    scope: SaveScope,
     progress: &Progress,
 ) -> Result<TraceSaveResult, AppError> {
     // Exports are copies. Native overwrite consent must never replace loaded evidence.
-    if let Ok(target) = std::fs::canonicalize(&destination)
+    if !matches!(scope, SaveScope::Checkpoint)
+        && let Ok(target) = std::fs::canonicalize(&destination)
         && application
             .traces
             .list()
@@ -207,9 +255,24 @@ fn write(
     let redact = options.redact_sensitive_headers;
     let password = options.password;
     let format = options.format;
-    let original_sources = application
+    let mut original_sources = application
         .traces
         .marker_export_sources(review.as_deref())?;
+    if matches!(scope, SaveScope::LiveWorkspace) {
+        original_sources.retain(|source| source.id == "live");
+    }
+    if matches!(scope, SaveScope::Checkpoint) {
+        // Restoring a snapshot adds an import wrapper around its original sources.
+        // Keep its user annotations, but don't nest empty wrappers on every restart.
+        original_sources.retain(|source| {
+            source.path != destination
+                || source
+                    .context
+                    .get("incidentMarkers")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|markers| !markers.is_empty())
+        });
+    }
     let marker_count = original_sources
         .iter()
         .map(|s| {
@@ -246,6 +309,7 @@ fn write(
             redact,
             progress,
             review.as_deref().map(|r| &r.ids),
+            policy,
         )?;
         result.omitted_incident_markers = omitted_markers;
         return Ok(result);
@@ -261,9 +325,12 @@ fn write(
         .service
         .catalog()
         .project_retained(|session| {
-            if review
-                .as_ref()
-                .is_some_and(|r| !r.ids.contains(&format!("{:032x}", session.exchange_id.0)))
+            if (matches!(scope, SaveScope::LiveWorkspace) && session.imported)
+                || review.as_ref().is_some_and(|review| {
+                    !review
+                        .ids
+                        .contains(&format!("{:032x}", session.exchange_id.0))
+                })
             {
                 return None;
             }
@@ -281,11 +348,30 @@ fn write(
     }) {
         return Err(error("Export evidence changed; review the selection again"));
     }
+    if matches!(scope, SaveScope::Workspace | SaveScope::LiveWorkspace)
+        && sessions.is_empty()
+        && !(include_markers && marker_count > 0)
+    {
+        return Err(error("There is no retained traffic to save."));
+    }
     let parent = destination
         .parent()
         .ok_or_else(|| error("Choose a trace destination"))?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)
         .map_err(|_| error("Trace output could not be created"))?;
+    if matches!(scope, SaveScope::Checkpoint) && sessions.is_empty() && marker_count == 0 {
+        // An empty checkpoint remembers the opt-in without importing an empty trace.
+        policy.publish(temporary, &destination)?;
+        return Ok(TraceSaveResult {
+            destination,
+            entries: 0,
+            bytes: 0,
+            incomplete_bodies: 0,
+            placeholder_entries: 0,
+            connection_entries: 0,
+            omitted_incident_markers: 0,
+        });
+    }
     let mut native = if matches!(
         format,
         TraceSaveFormat::SazStrict | TraceSaveFormat::SazExtended
@@ -304,6 +390,7 @@ fn write(
             password: password.clone(),
         },
         progress,
+        scope,
         options.include_original_context,
         &project_sources(
             &original_sources,
@@ -317,7 +404,7 @@ fn write(
         (0, 0)
     };
     notify(progress, "finalizing", 0, 0);
-    if format != TraceSaveFormat::Native {
+    if format != TraceSaveFormat::Native || matches!(scope, SaveScope::Checkpoint) {
         temporary
             .as_file()
             .sync_all()
@@ -328,12 +415,15 @@ fn write(
         .metadata()
         .map_err(|_| error("Trace size is unavailable"))?
         .len();
-    // The host's native Save as dialog owns overwrite consent. Failed writes
-    // leave an existing destination intact; only the finished temporary replaces it.
-    temporary
-        .persist(&destination)
-        .map_err(|_| error("Trace could not be saved at this destination"))?;
-    if include_markers
+    let entries = sessions.len();
+    if matches!(scope, SaveScope::Checkpoint) {
+        drop(sessions);
+        publish_checkpoint(temporary, &destination)?;
+    } else {
+        policy.publish(temporary, &destination)?;
+    }
+    if matches!(scope, SaveScope::Traffic | SaveScope::Workspace)
+        && include_markers
         && matches!(
             format,
             TraceSaveFormat::Native | TraceSaveFormat::SazExtended
@@ -343,7 +433,7 @@ fn write(
     }
     Ok(TraceSaveResult {
         destination,
-        entries: sessions.len(),
+        entries,
         bytes,
         incomplete_bodies: incomplete,
         placeholder_entries,
@@ -351,6 +441,18 @@ fn write(
         omitted_incident_markers: omitted_markers,
     })
 }
+
+fn publish_checkpoint(
+    temporary: tempfile::NamedTempFile,
+    destination: &Path,
+) -> Result<(), AppError> {
+    let file = temporary
+        .reopen()
+        .map_err(|_| error("The staged workspace checkpoint could not be opened"))?;
+    crate::traces::TraceRegistry::validate_workspace_checkpoint(file, destination.to_owned())?;
+    DestinationPolicy::Replace.publish(temporary, destination)
+}
+
 fn write_saz(
     mut native: std::fs::File,
     output: &mut std::fs::File,
@@ -403,6 +505,7 @@ fn write_records(
     redact: bool,
     encoding: &transmog_capture::CaptureEncoding,
     progress: &Progress,
+    scope: SaveScope,
     include_original_context: bool,
     original_sources: &[crate::traces::TraceMetadataView],
 ) -> Result<usize, AppError> {
@@ -463,7 +566,15 @@ fn write_records(
     let mut incomplete = 0;
     notify(progress, "writing", 0, sessions.len());
     for (position, session) in sessions.iter().enumerate() {
-        incomplete += write_session(&mut writer, application, store, session, redact, None)?;
+        incomplete += write_session(
+            &mut writer,
+            application,
+            store,
+            session,
+            redact,
+            None,
+            scope,
+        )?;
         notify(progress, "writing", position + 1, sessions.len());
     }
     writer
@@ -510,6 +621,7 @@ pub(crate) fn write_session<W: Write>(
     session: &SessionSnapshot,
     redact: bool,
     provenance: Option<TraceEntry>,
+    scope: SaveScope,
 ) -> Result<usize, AppError> {
     let id = session.exchange_id.0;
     let mut sequence = 0;
@@ -673,14 +785,23 @@ pub(crate) fn write_session<W: Write>(
         if metadata.is_none() && observed.is_none() {
             continue;
         }
-        if let Ok(mut body) = store.open_complete(session.exchange_id, boundary) {
+        let keep_retained = !matches!(scope, SaveScope::Traffic)
+            && metadata
+                .as_ref()
+                .is_some_and(|body| body.retained_bytes > 0);
+        if let Ok(body) = store.open_context(session.exchange_id, boundary, !keep_retained) {
             let recorded = body.metadata();
+            let complete = recorded.availability == crate::BodyAvailability::Complete;
+            let observed_bytes = recorded.observed_bytes;
             emit(CaptureRecordKind::Unknown {
                 kind: "body-representation".into(),
-                payload: serde_json::json!({"boundary":crate::inspector::boundary(boundary),"observedBytes":recorded.observed_bytes,"retainedBytes":recorded.retained_bytes,"complete":true,"mediaType":recorded.media_type,"charset":recorded.charset,"contentCodings":recorded.content_codings}),
+                payload: serde_json::json!({"boundary":crate::inspector::boundary(boundary),"observedBytes":observed_bytes,"retainedBytes":recorded.retained_bytes,"complete":complete,"mediaType":recorded.media_type,"charset":recorded.charset,"contentCodings":recorded.content_codings}),
             })?;
             let expected = body.metadata().retained_bytes;
             let length_known = body.metadata().length_known;
+            // An active body can grow during this write. Save the readable prefix
+            // described by the lease and preserve its incomplete status on reopen.
+            let mut body = body.take(if complete { u64::MAX } else { expected });
             let mut copied = 0u64;
             let mut buffer = vec![0u8; 128 * 1024];
             loop {
@@ -704,7 +825,16 @@ pub(crate) fn write_session<W: Write>(
             if length_known && copied != expected {
                 return Err(error("Retained body is incomplete"));
             }
-            if copied == 0 {
+            if !complete {
+                incomplete += 1;
+                emit(CaptureRecordKind::BodySegment {
+                    boundary,
+                    byte_count: usize::try_from(observed_bytes.saturating_sub(copied))
+                        .map_err(|_| error("Body length exceeds this platform's limit"))?,
+                    bytes: None,
+                    truncated: true,
+                })?;
+            } else if copied == 0 {
                 emit(CaptureRecordKind::BodySegment {
                     boundary,
                     byte_count: 0,
@@ -713,6 +843,9 @@ pub(crate) fn write_session<W: Write>(
                 })?;
             }
         } else {
+            if keep_retained {
+                return Err(error("Retained body changed or could not be read"));
+            }
             incomplete += 1;
             let count = metadata.as_ref().map_or_else(
                 || observed.map_or(0, |body| body.observed_bytes),
@@ -773,4 +906,46 @@ fn millis(time: SystemTime) -> u64 {
 }
 fn error(message: &str) -> AppError {
     AppError::new(ErrorCategory::Unavailable, message, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_preserves_the_previous_copy_if_restore_would_exceed_its_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory
+            .path()
+            .join(Application::WORKSPACE_TRAFFIC_CHECKPOINT);
+        let staged = |sessions| {
+            let mut file = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+            let mut writer =
+                CaptureWriter::new(file.as_file_mut(), CaptureLimits::default()).unwrap();
+            append(
+                &mut writer,
+                0,
+                0,
+                CaptureRecordKind::Unknown {
+                    kind: "trace-source".into(),
+                    payload: serde_json::json!({
+                        "id":"live", "name":"Live traffic", "format":"live", "path":"",
+                        "sessions":sessions, "importedAt":0, "context":{}, "notes":[]
+                    }),
+                },
+            )
+            .unwrap();
+            writer.seal().unwrap();
+            file
+        };
+        publish_checkpoint(staged(1), &destination).unwrap();
+        let previous = std::fs::read(&destination).unwrap();
+        let error = publish_checkpoint(staged(1_000_000), &destination).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("Saved source metadata exceeds its limits")
+        );
+        assert_eq!(std::fs::read(destination).unwrap(), previous);
+    }
 }

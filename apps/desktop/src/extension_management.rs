@@ -1,10 +1,10 @@
 //! Native extension installation and shared metadata management. No install hooks execute.
 use super::DesktopState;
-use tauri::{Emitter as _, Manager as _, State};
+use tauri::{Emitter as _, Manager as _};
 use transmog_app::extensions::{ExtensionStatus, Registry};
 
 fn registry(window: &tauri::WebviewWindow, state: &DesktopState) -> Result<Registry, String> {
-    if window.label() != "main" {
+    if !super::is_workbench(window.label()) {
         return Err("Manage extensions in the main Transmog window.".into());
     }
     Ok(state.application.extensions())
@@ -16,14 +16,14 @@ fn changed(window: &tauri::WebviewWindow, registry: &Registry) -> ExtensionStatu
 #[tauri::command]
 pub(super) fn extension_status(
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<ExtensionStatus, String> {
     Ok(registry(&window, &state)?.status())
 }
 #[tauri::command]
 pub(super) async fn install_extension(
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<Option<ExtensionStatus>, String> {
     let registry = registry(&window, &state)?;
     let selected = rfd::AsyncFileDialog::new()
@@ -47,7 +47,7 @@ pub(super) async fn install_extension(
 #[tauri::command]
 pub(super) async fn load_unpacked_extension(
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<Option<ExtensionStatus>, String> {
     let registry = registry(&window, &state)?;
     let selected = rfd::AsyncFileDialog::new()
@@ -73,7 +73,7 @@ pub(super) async fn enable_extension(
     id: String,
     enabled: bool,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<ExtensionStatus, String> {
     let registry = registry(&window, &state)?;
     let manager = registry.clone();
@@ -88,7 +88,7 @@ pub(super) async fn extension_hot_reload(
     id: String,
     enabled: bool,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<ExtensionStatus, String> {
     let registry = registry(&window, &state)?;
     let manager = registry.clone();
@@ -102,7 +102,7 @@ pub(super) async fn extension_hot_reload(
 pub(super) async fn export_extension(
     id: String,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<Option<transmog_app::extensions::ExportedExtension>, String> {
     let registry = registry(&window, &state)?;
     if !registry
@@ -132,7 +132,7 @@ pub(super) async fn export_extension(
 pub(super) async fn package_extension(
     id: String,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<Option<transmog_app::extensions::PackagedExtension>, String> {
     let registry = registry(&window, &state)?;
     if !registry
@@ -164,7 +164,7 @@ pub(super) async fn package_extension(
 pub(super) fn reload_extension(
     id: String,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<transmog_app::extensions::ReloadRequest, String> {
     let request = registry(&window, &state)?
         .request_reload(&id)
@@ -179,7 +179,7 @@ pub(super) fn reload_extension(
 pub(super) async fn uninstall_extension(
     id: String,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<ExtensionStatus, String> {
     let registry = registry(&window, &state)?;
     let manager = registry.clone();

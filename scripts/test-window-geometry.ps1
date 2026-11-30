@@ -153,7 +153,8 @@ function Assert-Visible($Bounds, [string]$Context) {
 
 function Set-FixtureWindow([int]$X, [int]$Y, [int]$Width, [int]$Height, [bool]$Maximized) {
     # Only edit the owned, closed test profile; never the user's preferences.
-    $latest = Get-ChildItem -LiteralPath (Join-Path $probeRoot 'Transmog') -Filter 'preferences.*.json' |
+    $workspaceRoot = Join-Path $probeRoot 'Transmog/Workspaces/Unnamed'
+    $latest = Get-ChildItem -LiteralPath $workspaceRoot -Filter 'preferences.*.json' |
         Sort-Object Name -Descending | Select-Object -First 1
     if (-not $latest) { throw 'The isolated desktop did not save fixture preferences.' }
     $fixture = Get-Content -LiteralPath $latest.FullName -Raw | ConvertFrom-Json

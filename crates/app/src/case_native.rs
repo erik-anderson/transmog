@@ -152,6 +152,7 @@ pub(super) fn snapshot(
             session,
             false,
             Some(entry.clone()),
+            crate::trace_save::SaveScope::Traffic,
         )?;
         if incomplete > 0 || session.sequence_loss > 0 {
             incomplete_sources.insert(entry.trace_id.clone());

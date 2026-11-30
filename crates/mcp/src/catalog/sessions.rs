@@ -33,7 +33,7 @@ pub(super) fn complete(tools: &mut Vec<ToolSpec>) {
         ),
         (
             "transmog_session_list",
-            "List this key's private inspection sessions. The main workspace has sessionId main. Other keys' private sessions are inaccessible.",
+            "List this key's private inspection sessions. Discover saved desktop workspaces with transmog_workspace_list.",
             true,
             json!({}),
             vec![],
@@ -58,6 +58,20 @@ pub(super) fn complete(tools: &mut Vec<ToolSpec>) {
             false,
             json!({"sessionId":id(),"operationId":id(),"path":{"type":"string","minLength":1,"maxLength":4096}}),
             vec!["sessionId", "operationId", "path"],
+        ),
+        (
+            "transmog_workspace_capture_list",
+            "List saved captures in an attached desktop workspace. Requires Inspect traffic, Load capture files and all-traffic scope. Continue with nextCursor when present.",
+            true,
+            json!({"sessionId":id(),"cursor":id()}),
+            vec!["sessionId"],
+        ),
+        (
+            "transmog_workspace_capture_open",
+            "Open a saved desktop workspace capture by captureId in a new private inspection session. Pass the workspace attachment as sessionId. Requires Inspect traffic, Load capture files and all-traffic scope. Poll the returned operation using its private sessionId. Retry identical arguments with the same operationId.",
+            false,
+            json!({"sessionId":id(),"captureId":{"type":"string","pattern":"^saved-[0-9a-f]{32}$","maxLength":38},"operationId":id()}),
+            vec!["sessionId", "captureId", "operationId"],
         ),
         (
             "transmog_capture_list",
@@ -125,6 +139,7 @@ pub(super) fn complete(tools: &mut Vec<ToolSpec>) {
             || matches!(
                 name,
                 "transmog_capture_load"
+                    | "transmog_workspace_capture_open"
                     | "transmog_session_listen"
                     | "transmog_session_listener_stop"
                     | "transmog_capture_unload"
@@ -142,7 +157,7 @@ pub(super) fn complete(tools: &mut Vec<ToolSpec>) {
             .push(json!("sessionId"));
         if let Some(examples) = tool.schema["examples"].as_array_mut() {
             for example in examples {
-                example["sessionId"] = json!("main");
+                example["sessionId"] = json!("workspace-session-id");
             }
         }
         if let Some(properties) = tool.output_schema["properties"].as_object_mut() {
@@ -170,7 +185,7 @@ fn result_schema(name: &str) -> Value {
     let session = json!({"type":"object","properties":{"sessionId":text,"name":text,"ownerId":text,"ownerName":text,"expiresAt":{"type":"integer"},"liveSubscribed":flag,"captureCount":{"type":"integer"},"reviewing":flag,"agentAccessEnded":flag,"needsHumanAction":flag,"liveError":{"type":["string","null"]},"kind":{"enum":["inspection","listener"]},"operationId":text,"listener":{"type":["object","null"],"properties":{"lifecycle":{"enum":["stopped","running","draining","stopping","failed"]},"endpoint":{"type":["string","null"]},"proxyUrl":{"type":["string","null"]},"routingMode":{"const":"manual"},"decryptHttps":{"type":["boolean","null"]},"certificate":{"type":["object","null"],"properties":{"sha256":text,"certificatePath":text}},"recording":flag,"recordingState":{"enum":["idle","active","sealed","failed"]},"recordingArtifact":{"type":["string","null"]}},"required":["lifecycle","endpoint","decryptHttps","certificate","recording","recordingState","recordingArtifact"]}},"required":["sessionId","name","expiresAt","liveSubscribed","captureCount","reviewing","agentAccessEnded","needsHumanAction","kind","listener"]});
     match name {
         "transmog_session_list" => {
-            json!({"type":"object","properties":{"sessions":{"type":"array","items":session,"maxItems":8},"mainSessionId":{"const":"main"}},"required":["sessions","mainSessionId"]})
+            json!({"type":"object","properties":{"sessions":{"type":"array","items":session}},"required":["sessions"]})
         }
         "transmog_session_close" => {
             json!({"type":"object","properties":{"closed":{"const":true}},"required":["closed"]})
@@ -178,8 +193,12 @@ fn result_schema(name: &str) -> Value {
         "transmog_capture_list" => {
             json!({"type":"object","properties":{"captures":{"type":"array","maxItems":16,"items":{"type":"object","properties":{"captureId":text,"name":text,"format":{"enum":["native","saz","har","netlog"]},"context":{"type":"object","description":"Paged complete saved source metadata; continue with transmog_context_read in this session."}},"required":["captureId","name","format"]}}},"required":["captures"]})
         }
+        "transmog_workspace_capture_list" => {
+            json!({"type":"object","properties":{"workspaceId":text,"sessionId":text,"nextCursor":{"type":["string","null"]},"captures":{"type":"array","maxItems":50,"items":{"type":"object","properties":{"captureId":text,"name":text,"format":{"const":"native"},"savedAtMs":{"type":["integer","null"],"minimum":0},"sizeBytes":{"type":"integer","minimum":0}},"required":["captureId","name","format","savedAtMs","sizeBytes"]}}},"required":["workspaceId","sessionId","captures","nextCursor"]})
+        }
         "transmog_capture_load"
         | "transmog_capture_unload"
+        | "transmog_workspace_capture_open"
         | "transmog_operation_status"
         | "transmog_operation_cancel" => {
             json!({"type":"object","properties":{"operationId":text,"sessionId":{"type":["string","null"]},"cancelRequested":flag,"state":{"enum":["pending","waiting-password","completed","failed","cancelled"]},"completed":{"type":"integer","minimum":0},"total":{"type":"integer","minimum":0},"result":{"type":["object","null"]},"error":{"type":["object","null"]},"actionRequired":{"type":["string","null"]}},"required":["operationId","sessionId","state","completed","total","result","error","actionRequired"]})

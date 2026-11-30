@@ -7,7 +7,7 @@ use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{collections::HashMap, sync::Mutex, time::Duration};
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
-use tauri::{Emitter, Manager, State, WebviewWindowBuilder, utils::config::WebviewUrl};
+use tauri::{Emitter, Manager, WebviewWindowBuilder, utils::config::WebviewUrl};
 use transmog_app::{
     Application, DebugAction, DebugSessionView, DebuggerWorkspaceView, WorkspaceBreakpoint,
 };
@@ -297,7 +297,7 @@ pub(super) fn debugger_seen(window: tauri::WebviewWindow) -> bool {
 pub(super) async fn toggle_debugger(
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,
-    state: State<'_, DesktopState>,
+    state: tauri::State<'_, DesktopState>,
 ) -> Result<(), String> {
     let active = app
         .state::<DebuggerWindows>()
@@ -356,7 +356,7 @@ pub(super) async fn place_debugger(
     view_state: Option<serde_json::Value>,
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,
-    state: State<'_, DesktopState>,
+    state: tauri::State<'_, DesktopState>,
 ) -> Result<(), String> {
     if !["window", "bottom", "right", "closed"].contains(&placement.as_str()) {
         return Err("Unknown debugger placement".into());
@@ -620,7 +620,7 @@ pub(super) async fn acknowledge_debugger(
         let _ = old.destroy();
     }
     Ok(ReadyView {
-        can_open_scripts: window.app_handle().get_webview_window("main").is_some(),
+        can_open_scripts: scripts_workbench(app, &owner).is_some(),
         workspace,
         view_state,
         layout: debugger_layout(None, window.clone())?,
@@ -632,8 +632,9 @@ pub(super) fn debugger_workspace(window: tauri::WebviewWindow) -> Result<ReadyVi
     let workspace = controlled(&window, true)?
         .debugger_workspace()
         .map_err(|e| e.message)?;
+    let owner = window.state::<DebuggerWindows>().owner(window.label());
     Ok(ReadyView {
-        can_open_scripts: window.app_handle().get_webview_window("main").is_some(),
+        can_open_scripts: scripts_workbench(window.app_handle(), &owner).is_some(),
         workspace,
         view_state: serde_json::Value::Null,
         layout: debugger_layout(None, window.clone())?,
@@ -936,28 +937,33 @@ pub(super) fn debugger_open_scripts(
     }) {
         return Err("Script source location is unavailable".into());
     }
-    controlled(&window, false)?;
     let windows = window.state::<DebuggerWindows>();
-    let entries = windows.0.lock().unwrap();
-    if !entries
-        .values()
-        .any(|entry| entry.surface == window.label())
-    {
-        return Err("Debugger surface is unavailable".into());
-    }
-    drop(entries);
-    let parent = window
-        .app_handle()
-        .get_webview_window("main")
-        .ok_or("Open Scripts from the main window")?;
+    let owner = windows
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(_, entry)| entry.surface == window.label())
+        .map(|(owner, _)| owner.clone())
+        .ok_or("Debugger surface is unavailable")?;
+    let app = window.app_handle();
+    let parent =
+        scripts_workbench(app, &owner).ok_or("Open the owning workbench to edit scripts.")?;
     parent
         .show()
+        .and_then(|()| parent.unminimize())
         .and_then(|()| parent.set_focus())
         .map_err(|e| e.to_string())?;
-    window
-        .app_handle()
-        .emit_to(parent.label(), "debugger-open-scripts", reveal)
+    if !app.state::<DesktopState>().named.focused(parent.label()) {
+        return Err("The owning workbench is closing.".into());
+    }
+    app.emit_to(parent.label(), "debugger-open-scripts", reveal)
         .map_err(|e| e.to_string())
+}
+
+fn scripts_workbench(app: &tauri::AppHandle, owner: &str) -> Option<tauri::WebviewWindow> {
+    let label = app.state::<DesktopState>().related_workbench_label(owner)?;
+    app.get_webview_window(&label)
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]

@@ -92,6 +92,7 @@ impl Harness {
     fn grant(&self, permissions: &[Permission]) -> Grant {
         self.access
             .create(GrantInput {
+                workspace_ids: std::collections::BTreeSet::new(),
                 omit_sensitive_values: false,
                 name: "Test agent".into(),
                 permissions: permissions.iter().copied().collect(),
@@ -121,6 +122,23 @@ impl Harness {
         let rule = rule("human-rule", enabled);
         parse(self.adapter.save_rule(rule, None).unwrap()).unwrap()
     }
+}
+
+#[tokio::test]
+async fn queued_control_checks_key_authority_before_creating_a_lease() {
+    let h = Harness::new();
+    let grant = h.grant(&[Permission::Modify]);
+    let guard = h.adapter.operations.lock().await;
+    let mut begin = std::pin::pin!(h.call(&grant, "transmog_control_begin", json!({})));
+    std::future::poll_fn(|cx| {
+        assert!(begin.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    h.access.revoke(Some((&grant.id, grant.revision))).unwrap();
+    drop(guard);
+    assert!(begin.await.is_err());
+    assert_eq!(h.adapter.active_control_count(), 0);
 }
 
 fn rule(id: &str, enabled: bool) -> Rule {
@@ -496,6 +514,7 @@ async fn real_loopback_proxy_exposes_scoped_original_and_effective_evidence_thro
     let (grant, key) = h
         .access
         .create(GrantInput {
+            workspace_ids: std::collections::BTreeSet::new(),
             omit_sensitive_values: false,
             name: "Loopback test".into(),
             permissions: [
@@ -650,6 +669,7 @@ async fn real_loopback_proxy_exposes_scoped_original_and_effective_evidence_thro
     let (_, outsider) = h
         .access
         .create(GrantInput {
+            workspace_ids: std::collections::BTreeSet::new(),
             omit_sensitive_values: false,
             name: "Other host".into(),
             permissions: [Permission::Inspect].into_iter().collect(),

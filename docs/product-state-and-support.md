@@ -5,6 +5,27 @@ layers. Desktop and headless callers share those failure and privacy semantics.
 
 ## Persisted state
 
+Desktop workspaces use sibling folders beneath
+`%LOCALAPPDATA%\Transmog\Workspaces`. Each named workspace has a
+`workspace.json` manifest, its own preferences and automation generations,
+extension enable choices, assets and saved TMCap files. The first workspace
+uses the existing `Unnamed` folder when it is named. Folder names stay stable
+through display-name changes so a running workspace's readers and writers keep
+their paths. Owning proxy recovery records, the managed interception CA and
+extension packages live at the application level.
+
+Enabling **Keep traffic between launches** creates `retained-traffic.tmstate`
+in that workspace. It contains the unencrypted traffic checkpoint, including
+available bodies, or is empty when there is no traffic to restore. Each save
+atomically replaces it. Disabling retention removes this file. Setup duplication,
+the saved-capture library and MCP saved-capture discovery omit automatic copies.
+Archiving a workspace keeps its files in place.
+
+An older Canary profile can stay in place. The desktop initializes its
+workspace stores alongside prior settings and leaves earlier captures and
+authored assets available on disk. Create a new access key for the new
+workspace-scoped MCP contract.
+
 [MCP access grants](mcp.md) use a separate authoritative store for key verifiers,
 permissions, scope, expiry and revocation. New and replaced keys have a Windows
 user-bound encrypted copy for reopening agent configuration. Plaintext keys never
@@ -36,8 +57,8 @@ validation candidate tokens and editor Undo/recovery choices are not the saved
 editing baseline. See [script authoring](automation.md#traffic-script-authoring-and-execution)
 for save, language-switch and conflict recovery actions.
 
-On Windows the script workspace uses `scripts-v1.0.json` and `scripts-v1.1.json`
-under `%LOCALAPPDATA%\Transmog`. The filename prefix is independent of the payload
+The script workspace uses `scripts.0.json` and `scripts.1.json` in its workspace
+folder. The filename prefix is independent of the payload
 schema. Startup deletes slots declaring an older schema, without migration, then
 selects the newest readable current generation. If only obsolete slots existed,
 it starts with an empty script workspace. Current-schema, future-schema and
@@ -48,8 +69,8 @@ the editor exposes that state and can retry the exact artifact without applying 
 newer draft. Field and validation details belong to
 [the script workspace model](../crates/app/src/scripts.rs).
 
-Debugger breakpoints use the adjacent `scripts-v1.debugger.0.json` and
-`scripts-v1.debugger.1.json` generations. They retain file identities, statement
+Debugger breakpoints use the adjacent `scripts.debugger.0.json` and
+`scripts.debugger.1.json` generations. They retain file identities, statement
 anchors, enabled state and conditions. Capture windows share extension breakpoint
 preferences while keeping worker control separate. Console history, results,
 variables and runtime handles stay in memory and are excluded from support bundles.
@@ -124,7 +145,7 @@ Network changes use the profile API rather than whole-state saves. Uncertain
 preference recovery disables remote access and recovered client-certificate
 rules until explicitly re-enabled, including after interrupted recovery.
 
-On Windows preferences live under `%LOCALAPPDATA%\Transmog` in the
+Workspace preferences live in the workspace folder in the
 `preferences.<generation>.json` family. Persistence errors remain visible and
 cannot participate in proxy shutdown or host restoration.
 
@@ -200,6 +221,7 @@ bytes and installation consent are scoped to the running app session.
 Operational diagnostics are bounded, redacted and separate from traffic.
 The desktop writes `%LOCALAPPDATA%\Transmog\diagnostics.jsonl`, rotates the log
 and reports lifecycle, host integration, certificate, command and frontend errors.
+Workspaces share this log and the desktop build details.
 Messages containing credentials, private-key markers or local paths are replaced
 before reaching memory or disk. Diagnostic write failures are non-fatal.
 

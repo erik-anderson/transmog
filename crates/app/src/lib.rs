@@ -533,8 +533,24 @@ impl Application {
     /// # Errors
     ///
     /// Returns a bounded application error if the owned service cannot start.
-    #[allow(clippy::too_many_lines)]
     pub fn new(config: AppConfig) -> Result<Self, AppError> {
+        Self::with_diagnostics(config, None)
+    }
+
+    /// Creates an independent workspace with the host application's operational log
+    /// and build metadata. Uses the host's diagnostics configuration.
+    ///
+    /// # Errors
+    /// Returns a bounded application error if the workspace cannot initialize.
+    pub fn new_with_shared_diagnostics(config: AppConfig, host: &Self) -> Result<Self, AppError> {
+        Self::with_diagnostics(config, Some(host.diagnostics.clone()))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn with_diagnostics(
+        config: AppConfig,
+        shared: Option<diagnostics::DiagnosticLog>,
+    ) -> Result<Self, AppError> {
         let traffic_favorites =
             traffic_favorites::Library::load(config.script_workspace_path.as_deref());
         let debugger_workspace =
@@ -601,8 +617,10 @@ impl Application {
         let build_id = Arc::clone(&config.service.control_build_id);
         let entry_preferences = config.service.sessions.max_sessions.is_none();
         let service = ApplicationSessionService::new(config.service).map_err(AppError::from)?;
-        let diagnostics = diagnostics::DiagnosticLog::new(config.diagnostics_log_path)
-            .with_host_build_info(config.host_build_info);
+        let diagnostics = shared.unwrap_or_else(|| {
+            diagnostics::DiagnosticLog::new(config.diagnostics_log_path)
+                .with_host_build_info(config.host_build_info)
+        });
         if let Some(failure) = saved_demo_warning {
             diagnostics.record(
                 diagnostics::DiagnosticLevel::Warning,
@@ -2795,7 +2813,88 @@ impl Application {
         options: TraceSaveOptions,
         progress: Arc<dyn Fn(TraceSaveProgress) + Send + Sync>,
     ) -> Result<TraceSaveResult, AppError> {
-        trace_save::save(self.clone(), destination, options, progress).await
+        trace_save::save(
+            self.clone(),
+            destination,
+            options,
+            trace_save::DestinationPolicy::Replace,
+            trace_save::SaveScope::Traffic,
+            progress,
+        )
+        .await
+    }
+
+    /// Keeps reviewed traffic in a new native workspace capture.
+    ///
+    /// # Errors
+    /// Returns an error if the selected evidence is unavailable or empty, the
+    /// export fails, or the destination exists at publication.
+    pub async fn save_workspace_capture(
+        &self,
+        destination: PathBuf,
+        review_id: String,
+    ) -> Result<TraceSaveResult, AppError> {
+        trace_save::save(
+            self.clone(),
+            destination,
+            TraceSaveOptions {
+                review_id: Some(review_id),
+                ..TraceSaveOptions::default()
+            },
+            trace_save::DestinationPolicy::CreateNew,
+            trace_save::SaveScope::Workspace,
+            Arc::new(|_| {}),
+        )
+        .await
+    }
+
+    /// Keeps the current live evidence in a new native capture when closing a workspace.
+    ///
+    /// # Errors
+    /// Returns an error if there is no live evidence, the export fails, or the
+    /// destination exists at publication.
+    pub async fn save_workspace_live_capture(
+        &self,
+        destination: PathBuf,
+    ) -> Result<TraceSaveResult, AppError> {
+        trace_save::save(
+            self.clone(),
+            destination,
+            TraceSaveOptions::default(),
+            trace_save::DestinationPolicy::CreateNew,
+            trace_save::SaveScope::LiveWorkspace,
+            Arc::new(|_| {}),
+        )
+        .await
+    }
+
+    /// Atomically checkpoints the current Traffic view in the workspace's private recovery file.
+    /// The desktop restores from independent backing so this file can be replaced on Windows.
+    ///
+    /// # Errors
+    /// Returns a retained evidence or storage failure, preserving the previous checkpoint.
+    pub async fn checkpoint_workspace_traffic(
+        &self,
+        root: &std::path::Path,
+    ) -> Result<(), AppError> {
+        trace_save::save(
+            self.clone(),
+            root.join(Self::WORKSPACE_TRAFFIC_CHECKPOINT),
+            TraceSaveOptions::default(),
+            trace_save::DestinationPolicy::Replace,
+            trace_save::SaveScope::Checkpoint,
+            Arc::new(|_| {}),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// The presence of this workspace-owned file records the user's retention choice.
+    pub const WORKSPACE_TRAFFIC_CHECKPOINT: &'static str = "retained-traffic.tmstate";
+
+    /// Signals imported source and marker changes, including edits made while traffic is idle.
+    pub fn subscribe_trace_source_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.traces.source_changes.subscribe()
     }
 
     /// Lists source metadata for every trace in this window's saved workspace.

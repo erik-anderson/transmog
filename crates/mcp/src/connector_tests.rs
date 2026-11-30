@@ -25,6 +25,7 @@ fn lifecycle_access() -> (crate::AccessManager, String) {
     let access = crate::AccessManager::open(None).unwrap();
     let (_, key) = access
         .create(crate::GrantInput {
+            workspace_ids: std::collections::BTreeSet::new(),
             name: "lifecycle test".into(),
             permissions: [crate::Permission::Inspect].into(),
             scope: crate::Scope::All,

@@ -1,6 +1,7 @@
 import { observable } from "@microsoft/webui-framework";
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { UnlistenFn } from "@tauri-apps/api/event";
+import { listenInWindow } from "../native-events.js";
 import { WorkspaceElement } from "../workspace-element.js";
 import type { HeaderRules } from "../header-rules/header-rules.js";
 import "../header-rules/header-rules.js";
@@ -36,7 +37,7 @@ export class SessionReview extends WorkspaceElement {
         "mcp-access-changed",
         "session-rule-close-requested",
       ]) {
-        const stop = await listen(event, () => {
+        const stop = await listenInWindow(event, () => {
           if (event === "session-rule-close-requested") {
             this.sessionReviewError = "Save or discard your rule edits before closing this window.";
             this.open();

@@ -1,6 +1,4 @@
 //! Auth commands always resolve evidence through the calling window's application.
-use super::DesktopState;
-use tauri::State;
 use transmog_app::{
     AppError,
     auth::{AuthHandle, AuthRequest, AuthSource, AuthView, RelatedAuth},
@@ -10,7 +8,7 @@ pub(super) async fn auth_converter_input(
     handle: AuthHandle,
     finding: String,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<transmog_app::format_converter::ConverterText, AppError> {
     let app = state.window_application(&window)?;
     tokio::task::spawn_blocking(move || app.auth_converter_input(&handle, &finding))
@@ -27,7 +25,7 @@ pub(super) async fn auth_converter_input(
 pub(super) async fn inspect_auth(
     request: AuthRequest,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<AuthView, AppError> {
     state
         .window_application(&window)?
@@ -39,7 +37,7 @@ pub(super) async fn auth_value(
     handle: AuthHandle,
     field: String,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<String, AppError> {
     let app = state.window_application(&window)?;
     tokio::task::spawn_blocking(move || app.auth_value(&handle, &field))
@@ -57,7 +55,7 @@ pub(super) async fn auth_values(
     handle: AuthHandle,
     fields: Vec<String>,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<Vec<String>, AppError> {
     let app = state.window_application(&window)?;
     tokio::task::spawn_blocking(move || app.auth_values(&handle, &fields))
@@ -75,7 +73,7 @@ pub(super) fn auth_source(
     handle: AuthHandle,
     finding: String,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<AuthSource, AppError> {
     state
         .window_application(&window)?
@@ -85,7 +83,7 @@ pub(super) fn auth_source(
 pub(super) async fn related_auth(
     handle: AuthHandle,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<RelatedAuth, AppError> {
     let app = state.window_application(&window)?;
     tokio::task::spawn_blocking(move || app.related_auth(&handle))
@@ -104,7 +102,7 @@ pub(super) fn cancel_auth(
     generation: String,
     page_id: String,
     window: tauri::WebviewWindow,
-    state: State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<(), AppError> {
     state
         .window_application(&window)?

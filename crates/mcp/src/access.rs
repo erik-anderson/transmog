@@ -163,6 +163,9 @@ pub struct GrantInput {
     pub permissions: BTreeSet<Permission>,
     /// Approved traffic coverage.
     pub scope: Scope,
+    /// Durable desktop workspace IDs selected for this key.
+    #[serde(default)]
+    pub workspace_ids: BTreeSet<String>,
     /// Absolute expiry in Unix seconds, or no expiry until revoked.
     pub expires_at: Option<u64>,
 }
@@ -207,6 +210,9 @@ pub struct Grant {
     pub permissions: BTreeSet<Permission>,
     /// Approved traffic coverage.
     pub scope: Scope,
+    /// Durable desktop workspace IDs selected for this key.
+    #[serde(default)]
+    pub workspace_ids: BTreeSet<String>,
     /// Creation timestamp in Unix seconds.
     pub created_at: u64,
     /// Absolute expiration, if configured.
@@ -218,6 +224,22 @@ pub struct Grant {
 }
 
 impl Grant {
+    /// Checks access to saved capture inventory and evidence in an attached workspace.
+    ///
+    /// # Errors
+    /// Rejects keys without inspection, capture loading or all-traffic scope.
+    pub fn require_saved_workspace_captures(&self) -> Result<(), Error> {
+        self.require(Permission::Inspect)?;
+        self.require(Permission::LoadCaptures)?;
+        if !matches!(self.scope, Scope::All) {
+            return Err(Error::new(
+                "permission_denied",
+                "Saved workspace captures require all-traffic scope.",
+            ));
+        }
+        Ok(())
+    }
+
     /// Checks a capability against the current disclosure deadline as well as permissions.
     pub fn allows(&self, permission: Permission) -> bool {
         let sensitive = matches!(
@@ -433,6 +455,7 @@ impl AccessManager {
             name: input.name,
             permissions: input.permissions,
             scope: input.scope,
+            workspace_ids: input.workspace_ids,
             created_at: now(),
             expires_at: input.expires_at,
             last_used_at: None,
@@ -473,6 +496,7 @@ impl AccessManager {
             record.grant.omit_sensitive_values = input.omit_sensitive_values;
             record.grant.permissions = input.permissions;
             record.grant.scope = input.scope;
+            record.grant.workspace_ids = input.workspace_ids;
             record.grant.expires_at = input.expires_at;
             Ok(())
         })?;
@@ -705,6 +729,7 @@ fn validate_store(state: &Store) -> Result<(), Error> {
             name: grant.name.clone(),
             permissions: grant.permissions.clone(),
             scope: grant.scope.clone(),
+            workspace_ids: grant.workspace_ids.clone(),
             expires_at: None,
         };
         input.validate().map_err(|_| storage())?;

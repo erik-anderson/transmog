@@ -1,5 +1,4 @@
 //! Main-window commands for reviewed durable demo snapshots.
-use super::DesktopState;
 use std::{
     collections::HashMap,
     sync::{
@@ -29,7 +28,7 @@ fn register(
     window: &tauri::WebviewWindow,
     operation_id: &str,
 ) -> Result<(Operation, Arc<AtomicBool>), AppError> {
-    if window.label() != "main" || operation_id.is_empty() || operation_id.len() > 128 {
+    if !super::is_workbench(window.label()) || operation_id.is_empty() || operation_id.len() > 128 {
         return Err(error("Invalid saved demo operation"));
     }
     let key = format!("{}:{operation_id}", window.label());
@@ -55,7 +54,7 @@ fn register(
 #[tauri::command]
 pub(super) async fn saved_demos(
     owner_id: String,
-    state: tauri::State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<Vec<SavedDemo>, AppError> {
     let application = state.application.clone();
     tokio::task::spawn_blocking(move || application.saved_demos(&owner_id))
@@ -68,7 +67,7 @@ pub(super) async fn prepare_demo_save(
     input: SaveDemoInput,
     operation_id: String,
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<SavedDemoPreparation, AppError> {
     let (_operation, canceled) = register(&window, &operation_id)?;
     let prepared = state
@@ -108,7 +107,7 @@ pub(super) async fn commit_demo_save(
     reviewed_missing: bool,
     operation_id: String,
     window: tauri::WebviewWindow,
-    state: tauri::State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<SavedDemo, AppError> {
     let (_operation, canceled) = register(&window, &operation_id)?;
     state
@@ -120,7 +119,7 @@ pub(super) async fn commit_demo_save(
 #[tauri::command]
 pub(super) async fn cancel_demo_save(
     token: String,
-    state: tauri::State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<(), AppError> {
     let application = state.application.clone();
     tokio::task::spawn_blocking(move || application.cancel_demo_save(&token))
@@ -143,7 +142,7 @@ pub(super) fn cancel_demo_operation(operation_id: String, window: tauri::Webview
 pub(super) async fn delete_saved_demo(
     owner_id: String,
     demo: SavedDemoRevision,
-    state: tauri::State<'_, DesktopState>,
+    state: super::WorkspaceState,
 ) -> Result<(), AppError> {
     let application = state.application.clone();
     tokio::task::spawn_blocking(move || application.delete_saved_demo(&owner_id, &demo))

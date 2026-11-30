@@ -733,6 +733,7 @@ async fn script_findings_follow_disclosure_in_changes_context_search_and_later_p
     let (reader, key) = h
         .access
         .create(GrantInput {
+            workspace_ids: std::collections::BTreeSet::new(),
             omit_sensitive_values: true,
             name: "Redacted script reader".into(),
             permissions: [Permission::Inspect].into_iter().collect(),

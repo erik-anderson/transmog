@@ -31,6 +31,7 @@ import {
 import { attr, observable } from "@microsoft/webui-framework";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { listenInWindow } from "../native-events.js";
 import { WorkspaceElement } from "../workspace-element.js";
 import type {
   ExperimentSelection,
@@ -898,6 +899,23 @@ export class TrafficWorkspace extends WorkspaceElement {
     returnFocus?: HTMLElement,
   ): Promise<void> {
     this.filesMenu.hidePopover();
+    await this.portableCase.show(
+      mode,
+      this.caseScopeChoices(),
+      returnFocus ?? this.filesMenuButton,
+      comparisonId,
+    );
+  }
+  async showWorkspaceCase(returnFocus: HTMLElement, captureName?: string): Promise<void> {
+    const all = {
+      value: "all",
+      label: captureName ?? "All retained traffic",
+      scope: { kind: "all" },
+    };
+    const choices = captureName ? [all] : [all, ...this.caseScopeChoices()];
+    await this.portableCase.show("export", choices, returnFocus, undefined, all.value);
+  }
+  private caseScopeChoices(): ScopeChoice[] {
     const choices: ScopeChoice[] = [];
     if (this.trafficSelection.ids.size) {
       choices.unshift({
@@ -912,7 +930,7 @@ export class TrafficWorkspace extends WorkspaceElement {
       scope: { kind: "filtered", query: this.trafficQuery() },
     });
     choices.push({ value: "none", label: "Rules and notes only", scope: null });
-    await this.portableCase.show(mode, choices, returnFocus ?? this.filesMenuButton, comparisonId);
+    return choices;
   }
   async onCasePreviewReport(event: CustomEvent<string>): Promise<void> {
     event.stopPropagation();
@@ -1380,6 +1398,9 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.timingDialog.querySelector<HTMLButtonElement>('[role="tab"][data-selected]')?.focus();
   }
   @attr({ attribute: "viewer-mode", mode: "boolean" }) viewerMode = false;
+  @attr({ attribute: "workspace-named", mode: "boolean" }) workspaceNamed = false;
+  @observable workspaceResumeCapture: { name: string; savedAtLabel: string } | null = null;
+  @observable workspaceActionBusy = false;
   @observable timingTitle = "Timings and transport";
   @observable timingSummary = "";
   @observable timingError = "";
@@ -1741,7 +1762,7 @@ export class TrafficWorkspace extends WorkspaceElement {
   private metadataReturnFocus: HTMLElement | null = null;
   private openedTracePath = "";
   private importOperation = "";
-  private openedFileQueue: Array<{ path: string; ask: boolean }> = [];
+  private openedFileQueue: Array<{ path: string; ask: boolean; shareAsCase?: boolean }> = [];
   private nativeUnlisteners: UnlistenFn[] = [];
   @attr view = "traffic";
   @attr lifecycle: Lifecycle = "stopped";
@@ -1975,6 +1996,56 @@ export class TrafficWorkspace extends WorkspaceElement {
   selectedTrafficIds(): string[] {
     return [...this.trafficSelection.ids];
   }
+  filteredCaptureScope(): { label: string; query: TrafficQuery } | null {
+    const query = this.trafficQuery();
+    const hasFilter =
+      query.search ||
+      query.searchResultId ||
+      query.fetchDestinations.length ||
+      query.filters.length ||
+      query.filterGroups.length ||
+      query.extensionFilters.length;
+    if (!this.incidentWindow && !hasFilter) {
+      return null;
+    }
+    const label = this.incidentWindow
+      ? hasFilter
+        ? "Current filter and incident window"
+        : "Current incident window"
+      : "Current filter";
+    return { label, query };
+  }
+  workspaceFilesAction(name: string): void {
+    this.filesMenu.hidePopover();
+    this.filesMenuButton.focus();
+    this.dispatchEvent(
+      new CustomEvent(name, {
+        bubbles: true,
+        composed: true,
+        detail: { source: this.filesMenuButton },
+      }),
+    );
+  }
+  resumeWorkspaceCapture(): void {
+    if (this.workspaceResumeCapture) {
+      this.$emit("resume-workspace-capture", this.workspaceResumeCapture.name);
+    }
+  }
+  canResumeWorkspaceCapture(): boolean {
+    return (
+      this.view === "traffic" &&
+      this.lifecycle === "stopped" &&
+      !this.pending &&
+      this.retainedTrafficCount === 0 &&
+      this.traceMetadataRows.length === 0 &&
+      !this.importingTrace &&
+      !this.searchText &&
+      !this.filterCount &&
+      !this.openingSavedFile &&
+      this.openedFileQueue.length === 0 &&
+      !this.openTraceDialog.open
+    );
+  }
   private trafficSelectionRevision = 0;
   private trafficUndoTimer: number | undefined;
   @observable private trafficUndo: Array<{ ids: string[]; expiresAt?: number | undefined }> = [];
@@ -2077,6 +2148,7 @@ export class TrafficWorkspace extends WorkspaceElement {
   @observable followLatest = true;
   @observable followText = "Showing captured traffic";
   @observable totalMatched = 0;
+  @observable retainedTrafficCount: number | null = null;
   @observable rowCount = 2;
   @observable topSpace = "0px";
   @observable bottomSpace = "0px";
@@ -4224,7 +4296,7 @@ export class TrafficWorkspace extends WorkspaceElement {
         return;
       }
       this.nativeUnlisteners.push(favorites);
-      const closing = await listen("trace-close-requested", () => {
+      const closing = await listenInWindow("trace-close-requested", () => {
         this.markerPendingAction = "close";
         if (!this.markerUnsaved.open) {
           this.markerUnsaved.showModal();
@@ -4236,7 +4308,7 @@ export class TrafficWorkspace extends WorkspaceElement {
         return;
       }
       this.nativeUnlisteners.push(closing);
-      const opened = await listen("trace-open-request", () => {
+      const opened = await listenInWindow("trace-open-request", () => {
         void this.takeOpenedTraces();
       });
       if (!this.isConnected) {
@@ -4251,11 +4323,12 @@ export class TrafficWorkspace extends WorkspaceElement {
   }
   private async takeOpenedTraces(): Promise<void> {
     try {
-      const paths = await invoke<string[]>("take_opened_traces");
+      const files =
+        await invoke<Array<{ path: string; shareAsCase: boolean }>>("take_opened_traces");
       if (!this.isConnected) {
         return;
       }
-      this.openedFileQueue.push(...paths.map((path) => ({ path, ask: !this.viewerMode })));
+      this.openedFileQueue.push(...files.map((file) => ({ ...file, ask: !this.viewerMode })));
       await this.processOpenedTraces();
     } catch (error: unknown) {
       this.importStatus = "Opened capture could not be read: " + describeError(error);
@@ -4278,6 +4351,13 @@ export class TrafficWorkspace extends WorkspaceElement {
       ) {
         const file = this.openedFileQueue.shift()!;
         try {
+          if (file.shareAsCase && this.viewerMode) {
+            const trace = await this.importTrace(file.path);
+            if (trace && this.isConnected && !this.portableCase.caseDialog.open) {
+              await this.showWorkspaceCase(this.filesMenuButton, trace.name);
+            }
+            continue;
+          }
           const isCase = await invoke<boolean>("saved_file_is_case", { path: file.path });
           if (!this.isConnected) {
             return;
@@ -4304,8 +4384,10 @@ export class TrafficWorkspace extends WorkspaceElement {
       this.openingSavedFile = false;
     }
   }
-  async importPaths(paths: string[]): Promise<void> {
-    this.openedFileQueue.push(...paths.slice(0, 16).map((path) => ({ path, ask: false })));
+  async importPaths(paths: string[], { chooseDestination = false } = {}): Promise<void> {
+    this.openedFileQueue.push(
+      ...paths.slice(0, 16).map((path) => ({ path, ask: chooseDestination })),
+    );
     await this.processOpenedTraces();
   }
   async chooseOpenedTrace(separate: boolean): Promise<void> {
@@ -4368,13 +4450,14 @@ export class TrafficWorkspace extends WorkspaceElement {
       this.openingViewer = false;
     }
   }
-  private async importTrace(path: string): Promise<void> {
+  private async importTrace(path: string): Promise<TraceMetadata | undefined> {
     this.importingTrace = true;
     this.importPercent = 0;
     this.importStatus = "Indexing " + (path.split(/[\\/]/).pop() ?? "capture") + "…";
     const operationId = crypto.randomUUID();
     this.importOperation = operationId;
     let failure: string | null = null;
+    let imported: TraceMetadata | undefined;
     const onProgress = new Channel<TraceImportProgress>();
     onProgress.onmessage = (progress) => {
       if (this.isConnected && this.importOperation === progress.operationId) {
@@ -4402,7 +4485,16 @@ export class TrafficWorkspace extends WorkspaceElement {
       this.importPercent = 100;
       this.importStatus = `Imported ${result.trace.sessions} ${result.trace.sessions === 1 ? "entry" : "entries"} from ${result.trace.name}.${result.issues.length ? " Some saved evidence is incomplete; see Trace metadata." : ""}`;
 
-      this.traceMetadataRows = await invoke<TraceMetadata[]>("trace_metadata_list");
+      // The import has already committed. Keep its returned metadata if the
+      // separate inventory read fails, and still refresh the Traffic rows.
+      const storedMetadata = await invoke<TraceMetadata[]>("trace_metadata_list").catch(() => null);
+      if (!this.isConnected || this.importOperation !== operationId) {
+        return;
+      }
+      this.traceMetadataRows = storedMetadata ?? [
+        ...this.traceMetadataRows.filter((trace) => trace.id !== result.trace.id),
+        result.trace,
+      ];
       await this.refreshMarkers();
       if (this.viewerMode && this.markerCount) {
         this.markersOpen = true;
@@ -4412,6 +4504,9 @@ export class TrafficWorkspace extends WorkspaceElement {
       }
       this.queryRevision++;
       await this.refreshSessions(undefined, true);
+      if (this.isConnected && this.importOperation === operationId) {
+        imported = result.trace;
+      }
     } catch (error: unknown) {
       if (this.isConnected && this.importOperation === operationId) {
         const message = describeError(error);
@@ -4441,6 +4536,7 @@ export class TrafficWorkspace extends WorkspaceElement {
         this.filesMenuButton.focus();
       }
     }
+    return imported;
   }
   dismissImportStatus(): void {
     if (this.importingTrace) {
@@ -5162,6 +5258,7 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.staleRows = new Set(this.rowCache.keys());
     this.cacheRows(view.page.sessions);
     this.totalMatched = view.ids.length;
+    this.retainedTrafficCount = view.page.retainedCount;
     this.rowCount = Math.max(2, view.ids.length + 1);
     for (const id of this.trafficSelection.ids) {
       if (!this.virtualList.indexes.has(id)) {
@@ -6980,6 +7077,7 @@ export class TrafficWorkspace extends WorkspaceElement {
         undoable: boolean;
         undoSeconds: number | null;
         preservedWebSockets: number;
+        retentionError?: string;
       }>("clear_traffic");
       this.trafficUndo = [];
       this.trafficRedo = [];
@@ -7020,6 +7118,9 @@ export class TrafficWorkspace extends WorkspaceElement {
           : "Traffic is already empty.";
       if (result.preservedWebSockets) {
         this.trafficUndoText += ` ${result.preservedWebSockets} open or connecting ${result.preservedWebSockets === 1 ? "WebSocket was" : "WebSockets were"} kept for inspection.`;
+      }
+      if (result.retentionError) {
+        this.trafficUndoText += ` The automatic copy still contains earlier traffic. Retry Clear all. ${result.retentionError}`;
       }
       this.scheduleTrafficUndoExpiry();
       const resume =

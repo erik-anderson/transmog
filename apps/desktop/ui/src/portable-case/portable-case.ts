@@ -207,6 +207,7 @@ export class PortableCase extends WorkspaceElement {
     scopes: Scope[],
     returnFocus: HTMLElement,
     comparisonId?: string,
+    defaultScope?: string,
   ): Promise<void> {
     const view = ++this.viewRevision;
     this.returnFocus = returnFocus;
@@ -216,7 +217,13 @@ export class PortableCase extends WorkspaceElement {
     if (this.caseBusy) {
       return;
     }
-    if (mode === "export" && !comparisonId && this.caseStage === "export" && !this.caseInspection) {
+    if (
+      mode === "export" &&
+      !comparisonId &&
+      !defaultScope &&
+      this.caseStage === "export" &&
+      !this.caseInspection
+    ) {
       return;
     }
     this.scopes = scopes;
@@ -233,6 +240,7 @@ export class PortableCase extends WorkspaceElement {
     }
     this.caseStage = "author";
     this.caseInspection = false;
+    this.caseChoicesBusy = true;
     await this.$whenRendered();
     if (
       !this.isConnected ||
@@ -241,6 +249,9 @@ export class PortableCase extends WorkspaceElement {
       this.caseStage !== "author"
     ) {
       return;
+    }
+    if (defaultScope) {
+      (this.authorForm.elements.namedItem("scope") as HTMLSelectElement).value = defaultScope;
     }
     await this.refreshChoices(comparisonId);
   }
@@ -278,7 +289,7 @@ export class PortableCase extends WorkspaceElement {
       this.caseComparisonCount = this.caseComparisons.filter((c) => c.included).length;
       this.caseChoiceFilterAvailable = response.evidenceSelected;
       this.caseChoiceMessage = response.evidenceSelected
-        ? `${response.requestCount} included requests.`
+        ? `${response.requestCount} included request${response.requestCount === 1 ? "" : "s"}.`
         : "No traffic selected. You can include rules, response sets and notes.";
       this.renderChoices();
       if (comparisonId) {
