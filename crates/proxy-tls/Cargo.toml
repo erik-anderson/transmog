@@ -27,7 +27,7 @@ http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-url = "=2.5.8"
+url = "=2.5.9"
 async-compression.workspace = true
 time.workspace = true
 

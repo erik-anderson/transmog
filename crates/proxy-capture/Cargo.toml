@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-url = "=2.5.8"
+url = "=2.5.9"
 boring.workspace = true
 tempfile.workspace = true
 aes-gcm.workspace = true

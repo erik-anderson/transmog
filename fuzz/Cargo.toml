@@ -17,7 +17,7 @@ transmog-script-compiler = { version = "=0.1.30", path = "../crates/script-compi
 transmog-script = { version = "=0.1.30", path = "../crates/proxy-script" }
 transmog-extensions = { version = "=0.1.30", path = "../crates/extensions" }
 sourcemap = "=9.3.2"
-url = "=2.5.8"
+url = "=2.5.9"
 serde = "1.0.228"
 transmog-content = { version = "=0.1.30", path = "../crates/proxy-content" }
 transmog-core = { version = "=0.1.30", path = "../crates/proxy-core" }
