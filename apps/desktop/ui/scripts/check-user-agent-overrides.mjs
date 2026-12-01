@@ -101,20 +101,55 @@ export async function checkUserAgentOverrides(page, root) {
   await field("uaHost").fill("EXAMPLE.TEST");
   await field("uaPath").fill("/api");
   await field("uaValue").fill("Replacement/1.0");
-  await editor.getByRole("button", { name: "Save and enable", exact: true }).click();
+  const saveAndEnable = editor.getByRole("button", { name: "Save and enable", exact: true });
+  const saveRule = editor.getByRole("button", { name: "Save rule", exact: true });
+  await saveAndEnable.evaluate((button) => {
+    button.addEventListener(
+      "click",
+      () => {
+        const internals = window.__TAURI_INTERNALS__;
+        const invoke = internals.invoke;
+        internals.invoke = (command, ...args) => {
+          if (command !== "automation_status") return invoke.call(internals, command, ...args);
+          internals.invoke = invoke;
+          return new Promise((resolve) => {
+            globalThis.__releaseUaStatus = () => resolve(invoke.call(internals, command, ...args));
+          });
+        };
+      },
+      { capture: true, once: true },
+    );
+  });
+  await saveAndEnable.click();
+  await page.waitForFunction(() => typeof globalThis.__releaseUaStatus === "function");
+  await saveAndEnable.locator("xpath=self::button[@disabled]").waitFor();
+  await page.evaluate(() => {
+    globalThis.__releaseUaStatus();
+    delete globalThis.__releaseUaStatus;
+  });
   const duplicate = editor.locator(".ua-duplicate-dialog[open]");
   await duplicate.getByText("Edge desktop", { exact: false }).waitFor();
+  await duplicate.evaluate((dialog) => {
+    // Model a native dialog close with no remaining focused editor control.
+    const close = dialog.close;
+    dialog.close = (...args) => {
+      dialog.close = close;
+      close.apply(dialog, args);
+      dialog.getRootNode().activeElement?.blur();
+    };
+  });
   await duplicate.getByRole("button", { name: "Keep existing override", exact: true }).click();
   await settled();
   assert.equal((await sorted())[0].name, "Edge desktop");
   assert.equal(await field("uaValue").inputValue(), "Replacement/1.0");
-  assert.equal(
-    await editor
-      .getByRole("button", { name: "Save rule", exact: true })
-      .evaluate((node) => node === node.getRootNode().activeElement),
-    true,
-  );
-  await editor.getByRole("button", { name: "Save and enable", exact: true }).click();
+  assert.equal(await saveRule.evaluate((node) => node === node.getRootNode().activeElement), true);
+  await saveAndEnable.press("Enter");
+  await duplicate.waitFor();
+  await page.keyboard.press("Escape");
+  await settled();
+  assert.equal(await field("uaValue").inputValue(), "Replacement/1.0");
+  assert.equal(await saveRule.evaluate((node) => node === node.getRootNode().activeElement), true);
+  await saveAndEnable.click();
   await duplicate.getByRole("button", { name: "Replace override", exact: true }).click();
   await settled();
   assert.equal((await sorted()).length, 2);

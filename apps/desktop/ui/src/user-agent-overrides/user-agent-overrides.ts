@@ -17,6 +17,7 @@ import { describeError } from "../utilities.js";
 import { userAgentPresets, presetClientHints } from "../user-agent-presets.js";
 
 const BASE = -500_000;
+type DuplicateChoice = "replace" | "keep" | "closed";
 const hintNames = [
   "Sec-CH-UA",
   "Sec-CH-UA-Mobile",
@@ -94,7 +95,7 @@ export class UserAgentOverrides extends WorkspaceElement {
   private draggedId = "";
   private dropId = "";
   private dropAfter = false;
-  private confirmResolve: ((replace: boolean) => void) | null = null;
+  private confirmResolve: ((choice: DuplicateChoice) => void) | null = null;
   private undoRule: { rule: AutomationRule; nextId: string | null } | null = null;
   private loadedRevision = 0;
   private context = 0;
@@ -441,6 +442,7 @@ export class UserAgentOverrides extends WorkspaceElement {
     this.uaBusy = true;
     this.uaSaveFailed = false;
     const operation = ++this.operation;
+    let keptExisting = false;
     try {
       const policy = this.policy(),
         host = this.uaHost.trim().toLowerCase() || null,
@@ -474,9 +476,13 @@ export class UserAgentOverrides extends WorkspaceElement {
           rule.id !== this.uaSelectedId &&
           this.matcherKey(rule.matcher) === this.matcherKey(matcher),
       );
-      if (duplicate && !(await this.confirmDuplicate(duplicate))) {
-        this.uaStatus = "Existing override kept. Your draft is still available.";
-        return;
+      if (duplicate) {
+        const choice = await this.confirmDuplicate(duplicate);
+        if (choice !== "replace") {
+          keptExisting = choice === "keep";
+          this.uaStatus = "Existing override kept. Your draft is still available.";
+          return;
+        }
       }
       if (operation !== this.operation) {
         return;
@@ -547,14 +553,16 @@ export class UserAgentOverrides extends WorkspaceElement {
           context = this.context;
         await this.$whenRendered();
         const active = (this.getRootNode() as ShadowRoot).activeElement;
+        // Closing the dialog can leave the body focused after the save controls were disabled.
+        const resumeDraft =
+          keptExisting && this.ownerDocument.activeElement === this.ownerDocument.body;
         if (
           this.isConnected &&
           operation === this.operation &&
           context === this.context &&
           focus() &&
           this.uaSaveButton?.getClientRects().length &&
-          active &&
-          this.contains(active)
+          ((active && this.contains(active)) || resumeDraft)
         ) {
           this.uaSaveButton.focus({ preventScroll: true });
         }
@@ -564,7 +572,7 @@ export class UserAgentOverrides extends WorkspaceElement {
   async saveAndEnable(): Promise<void> {
     await this.save(new Event("submit", { cancelable: true }), true);
   }
-  private confirmDuplicate(rule: AutomationRule): Promise<boolean> {
+  private confirmDuplicate(rule: AutomationRule): Promise<DuplicateChoice> {
     this.uaDuplicateName = rule.displayName ?? "User-Agent override";
     this.uaDuplicateScope = this.scope(rule.matcher.host, rule.matcher.pathPrefix);
     return new Promise((resolve) => {
@@ -574,7 +582,7 @@ export class UserAgentOverrides extends WorkspaceElement {
   }
   finishDuplicate(replace: boolean, event?: Event): void {
     event?.preventDefault();
-    this.confirmResolve?.(replace);
+    this.confirmResolve?.(replace ? "replace" : "keep");
     this.confirmResolve = null;
     this.uaDuplicateDialog.close();
   }
@@ -582,7 +590,7 @@ export class UserAgentOverrides extends WorkspaceElement {
     if (this.uaDuplicateDialog.open) {
       return;
     }
-    this.confirmResolve?.(false);
+    this.confirmResolve?.("closed");
     this.confirmResolve = null;
   }
   async toggle(id: string, enabled: boolean): Promise<void> {
@@ -763,7 +771,7 @@ export class UserAgentOverrides extends WorkspaceElement {
     ++this.operation;
     this.leaveResolve?.(false);
     this.leaveResolve = null;
-    this.confirmResolve?.(false);
+    this.confirmResolve?.("closed");
     this.confirmResolve = null;
     super.disconnectedCallback();
   }

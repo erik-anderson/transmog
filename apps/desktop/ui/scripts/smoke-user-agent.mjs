@@ -46,6 +46,7 @@ export async function smokeUserAgent(call, evaluate, screenshotPath) {
       await evaluate(
         `${component}.uaSaveButton===${component}.uaSaveButton.getRootNode().activeElement`,
       ),
+      "Keeping an existing User-Agent override must return focus to Save rule",
     );
     await evaluate(
       `(async ()=>{const editor=${component};editor.uaDirty=false;const rule=editor.uaState.rules.find(rule=>rule.displayName==='Native Edge override');await editor.load(rule);})()`,
