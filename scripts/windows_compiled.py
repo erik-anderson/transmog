@@ -137,7 +137,7 @@ def verify_qualified(directory, target, commit, run_id, attempt):
         else:
             relative = name
         if digest(directory / relative) != checksum:
-            raise ValueError("Native qualification changed a compiled payload file")
+            raise ValueError(f"Native qualification changed a compiled payload file: {relative}")
     architecture = "arm64" if target == "aarch64-pc-windows-msvc" else "x64"
     symbols = directory / f'evidence/Transmog_{producer["Build"]["Version"]}_windows-{architecture}-symbols.zip'
     with zipfile.ZipFile(symbols) as archive:
@@ -162,11 +162,13 @@ def restore(directory, target, artifact_id, *, root=ROOT):
         raise ValueError("Compiled build and native qualification use different engines")
     for name in BINARIES:
         binary_target(directory / "binaries" / name, target)
-    ui = root / "apps/desktop/ui/dist"
+    payload = root / "artifacts/windows-build"
+    # Native UI checks rebuild the checkout's dist tree. Stage the reviewed UI separately.
+    ui = payload / "apps/desktop/ui/dist"
     if ui.exists():
         raise ValueError("Native qualification requires a fresh UI destination")
     shutil.copytree(directory / "ui", ui)
-    evidence_directory = root / "artifacts/windows-build/evidence"
+    evidence_directory = payload / "evidence"
     for source in (directory / "evidence").iterdir():
         shutil.copyfile(source, evidence_directory / source.name)
     evidence["VerifiedAtUtc"] = datetime.now(timezone.utc).isoformat()

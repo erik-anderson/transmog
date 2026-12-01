@@ -196,7 +196,11 @@ class CompiledTransferTests(unittest.TestCase):
         build = compiled.restore(self.bundle, cross.ARM64, "101", root=self.consumer)
         self.assertEqual(Path(build["BuildDirectory"]), (self.bundle / "binaries").resolve())
         self.assertTrue(Path(build["BuildDirectory"]).samefile(self.bundle / "binaries"))
-        self.assertEqual((self.consumer / "apps/desktop/ui/dist/index.html").read_text(), "compiled UI")
+        workspace_ui = self.consumer / "apps/desktop/ui/dist"
+        staged_ui = self.consumer / "artifacts/windows-build/apps/desktop/ui/dist/index.html"
+        workspace_ui.mkdir(parents=True, exist_ok=True)
+        (workspace_ui / "index.html").write_text("rebuilt during native UI checks")
+        self.assertEqual(staged_ui.read_text(), "compiled UI")
         proof = json.loads((self.consumer / "artifacts/windows-build/evidence/compiled-build.json").read_text())
         self.assertEqual(proof["Manifest"]["Gate"]["RunAttempt"], "1")
         self.assertEqual(proof["ArtifactId"], "101")
@@ -229,7 +233,7 @@ class CompiledTransferTests(unittest.TestCase):
         binary.write_bytes(original + b"tampered")
         with self.assertRaisesRegex(ValueError, "checksum"):
             compiled.restore(self.bundle, cross.ARM64, "101", root=self.consumer)
-        self.assertFalse((self.consumer / "apps/desktop/ui/dist").exists())
+        self.assertFalse((self.consumer / "artifacts/windows-build/apps/desktop/ui/dist").exists())
         binary.write_bytes(original[:68] + struct.pack("<H", 0x8664))
         manifest = json.loads((self.bundle / "manifest.json").read_text())
         manifest["Files"] = compiled.catalog(self.bundle)
@@ -244,9 +248,6 @@ class CompiledTransferTests(unittest.TestCase):
         runtime.mkdir(parents=True)
         for name in compiled.BINARIES:
             (runtime / name).write_bytes((self.bundle / "binaries" / name).read_bytes())
-        ui = payload / "apps/desktop/ui/dist"
-        ui.mkdir(parents=True)
-        (ui / "index.html").write_text("compiled UI")
         symbols = payload / "evidence/Transmog_0.1.20_windows-arm64-symbols.zip"
         def write_symbols(changed=False):
             with zipfile.ZipFile(symbols, "w") as archive:
