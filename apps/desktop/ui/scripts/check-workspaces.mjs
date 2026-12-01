@@ -76,6 +76,7 @@ import { checkTrafficTimeline } from "./check-traffic-timeline.mjs";
 import { checkRequestOrder, checkRequestOrderModel } from "./check-request-order.mjs";
 import { checkTrafficNavigation } from "./check-traffic-navigation.mjs";
 import { checkTraceImport } from "./check-trace-import.mjs";
+import { checkNetlogImport } from "./check-netlog-import.mjs";
 import { checkTraceSave } from "./check-trace-save.mjs";
 import { checkComparison } from "./check-comparison.mjs";
 import { checkPagePreviewRules } from "./check-page-preview-rules.mjs";
@@ -2523,10 +2524,67 @@ await page.addInitScript(
             return structuredClone(state.traces ?? []);
           case "cancel_trace_import":
             state.importCanceled = true;
+            if (state.netlogArchiveOperation === args.operationId) {
+              state.netlogArchiveOperation = null;
+            }
             return;
+          case "netlog_archive_members": {
+            if (!args.operationId || args.operationId !== state.netlogArchiveOperation) {
+              throw new Error("The original archive operation is unavailable");
+            }
+            const members = structuredClone(state.netlogArchiveMembers ?? []);
+            if (state.deferNetlogArchiveMembers) {
+              await new Promise((resolve) => (state.releaseNetlogArchiveMembers = resolve));
+            }
+            return members;
+          }
+          case "netlog_events": {
+            state.lastNetlogQuery = structuredClone(args);
+            if (state.failNetlogSearch === args.query.search) {
+              state.failNetlogSearch = null;
+              throw new Error("Temporary event read failure");
+            }
+            const events = (state.netlogEvents ?? []).filter(
+              (event) =>
+                (!args.query.category || event.category === args.query.category) &&
+                (!args.query.failuresOnly || event.failed) &&
+                (!args.query.search ||
+                  JSON.stringify(event).toLowerCase().includes(args.query.search.toLowerCase())),
+            );
+            if (state.deferNetlogSearch === args.query.search) {
+              await new Promise((resolve) => (state.releaseNetlogSearch = resolve));
+              state.netlogSearchReturned = true;
+            }
+            return {
+              total: events.length,
+              events: events.slice(args.query.offset, args.query.offset + args.query.limit),
+            };
+          }
+          case "netlog_raw_event":
+            return {
+              json: JSON.stringify({ params: { original: "<literal event>" } }, null, 2),
+              truncated: false,
+            };
+          case "netlog_request_link":
+            return (
+              state.sessions.find(
+                (row) => row.traceId === args.traceId && row.originalId === args.originalId,
+              )?.id ?? null
+            );
           case "import_trace": {
             state.lastImport = structuredClone(args.request);
             state.importCanceled = false;
+            const netlog = state.netlogImport;
+            if (netlog && args.request.path.endsWith(".zip")) {
+              if (!args.archiveMember) {
+                state.netlogArchiveOperation = args.request.operationId;
+                throw { category: "archive-member-required", message: "Choose a NetLog file" };
+              }
+              if (state.netlogArchiveOperation !== args.request.operationId) {
+                throw new Error("The original archive operation is unavailable");
+              }
+              state.netlogArchiveOperation = null;
+            }
             if (state.importError) throw new Error(state.importError);
             if (state.importPassword && args.request.password !== state.importPassword)
               throw {
@@ -2545,21 +2603,31 @@ await page.addInitScript(
             const trace = {
               id: "trace-" + (state.traces?.length ?? 0),
               name: args.request.path.split(/[\\/]/).pop(),
-              format: "saz",
+              format: netlog ? "netlog" : "saz",
               path: args.request.path,
-              sessions: 1,
+              sessions: netlog?.sessions ?? 1,
               importedAt: Date.now(),
-              context: { networkContext: "Captured machine IP configuration" },
-              notes: ["Original trace note"],
+              context: netlog
+                ? {
+                    ...structuredClone(netlog.context),
+                    ...(args.archiveMember ? { archiveMember: args.archiveMember } : {}),
+                  }
+                : { networkContext: "Captured machine IP configuration" },
+              notes: netlog ? [] : ["Original trace note"],
             };
             const row = {
               ...summary("imported-" + trace.id),
               traceId: trace.id,
+              originalId: netlog?.originalId ?? null,
               durationMs: null,
               startedAt: Date.now(),
             };
-            state.sessions.push(row);
+            if (trace.sessions) state.sessions.push(row);
             (state.traces ??= []).push(trace);
+            if (netlog && state.netlogEvents) {
+              for (const event of state.netlogEvents)
+                event.requests = trace.sessions ? [{ id: row.id, originalId: row.originalId }] : [];
+            }
             return { trace, issues: [] };
           }
           case "desktop_bootstrap":
@@ -3923,9 +3991,15 @@ await page.addInitScript(
               !row.traceId &&
               !state.savedProduct?.privacy.terminateWebsocketsOnClear;
             const ids = state.sessions.filter((row) => !keep(row)).map((row) => row.id);
+            const traces = state.traces ?? [];
+            const withoutDiagnostics = traces.filter(
+              (trace) => trace.sessions !== 0 || !trace.context?.netlog,
+            );
+            state.traces = withoutDiagnostics;
             state.dismissedIds = [...ids];
             return {
               ids,
+              clearedBrowserLogs: traces.length - withoutDiagnostics.length,
               preservedWebSockets: state.sessions.filter(keep).length,
               retentionError: state.clearRetentionError,
               bytes: state.clearBytes ?? 0,
@@ -4632,6 +4706,16 @@ await page.addInitScript(
           case "inspect_trace_metadata":
             state.lastCaptureImport = structuredClone(args.request);
             if (state.captureInspectionError) throw new Error("Fixture inspection failed");
+            if (state.netlogArchiveMembers && args.request.path.endsWith(".zip")) {
+              if (!args.archiveMember) {
+                state.netlogArchiveOperation = args.operationId;
+                throw { category: "archive-member-required", message: "Choose a NetLog file" };
+              }
+              if (state.netlogArchiveOperation !== args.operationId) {
+                throw new Error("The original archive operation is unavailable");
+              }
+              state.netlogArchiveOperation = null;
+            }
             return {
               path: /^[A-Za-z]:/.test(args.request.path)
                 ? args.request.path
@@ -4643,7 +4727,9 @@ await page.addInitScript(
                   : "native",
               sessions: 3,
               bytes: 4096,
-              context: { networkContext: "Original fixture network context" },
+              context: args.archiveMember
+                ? { archiveMember: args.archiveMember }
+                : { networkContext: "Original fixture network context" },
               sources: [],
               notes: ["Interrupted tail; valid prefix recovered"],
             };
@@ -5315,6 +5401,14 @@ try {
     assert.deepEqual(errors, []);
     await browser.close();
     process.stdout.write("Trace save ownership and progress verified.\n");
+    process.exit(0);
+  }
+  if (process.argv.includes("--netlog-only")) {
+    await page.goto("https://workspace.test/");
+    await page.waitForFunction(() => document.querySelector("app-shell").traffic.queryLoaded);
+    await runBrowserCheck(checkTraceImport, page, root, view);
+    await runBrowserCheck(checkNetlogImport, page, root, view);
+    assert.deepEqual(errors, []);
     process.exit(0);
   }
   if (process.argv.includes("--response-save-only")) {
@@ -11165,12 +11259,16 @@ try {
   await page.getByRole("button", { name: "Files", exact: true }).click();
   await page
     .locator("#trace-files-menu")
-    .getByRole("button", { name: "View current imports…", exact: true })
+    .getByRole("button", { name: "Capture details…", exact: true })
     .click();
-  await page
-    .locator(".trace-metadata-dialog[open] h3")
-    .getByText("support.saz", { exact: true })
-    .waitFor();
+  const importedCapture = page.getByRole("dialog", { name: "Capture details", exact: true });
+  await importedCapture.locator(".capture-details-scroll .trace-context").first().waitFor();
+  const sources = importedCapture.getByLabel("Source capture", { exact: true });
+  if (await sources.count()) {
+    await sources.selectOption({ label: "support.saz" });
+  } else {
+    await importedCapture.getByRole("heading", { name: "support.saz", exact: true }).waitFor();
+  }
   assert.match(
     await page.locator(".trace-metadata-dialog .trace-context").textContent(),
     /Captured machine IP configuration/,
@@ -11869,8 +11967,11 @@ try {
     const workspace = document
       .querySelector("app-shell")
       .shadowRoot.querySelector("traffic-workspace");
-    workspace.metadataContext = "Placeholder metadata";
-    workspace.metadataNetworkContext = "Placeholder network context";
+    workspace.metadataDetails = {
+      ...workspace.metadataDetails,
+      context: "Placeholder metadata",
+      networkContext: "Placeholder network context",
+    };
   });
   await page.evaluate(async () => {
     await document
@@ -11882,7 +11983,7 @@ try {
     await page.evaluate(
       () =>
         document.querySelector("app-shell").shadowRoot.querySelector("traffic-workspace")
-          .metadataContext,
+          .metadataDetails.context,
     ),
     "",
   );
@@ -11890,7 +11991,7 @@ try {
     await page.evaluate(
       () =>
         document.querySelector("app-shell").shadowRoot.querySelector("traffic-workspace")
-          .metadataNetworkContext,
+          .metadataDetails.networkContext,
     ),
     "",
   );
@@ -11991,7 +12092,7 @@ try {
   await emptyDrop.getByRole("button", { name: /Drop traces here/ }).waitFor({ state: "visible" });
   assert.match(
     await emptyDrop.locator(".trace-drop-formats").textContent(),
-    /NetLog \(\.netlog\/\.json\/\.jsonl\)/,
+    /NetLog \(\.netlog\/\.json\/\.jsonl, gzip or ZIP\)/,
   );
   await page.setViewportSize({ width: 760, height: 520 });
   await page.screenshot({
@@ -12045,6 +12146,7 @@ try {
   await runBrowserCheck(checkComposerAuthoring, page, root);
   await runBrowserCheck(checkInspectorLayout, page, root);
   await runBrowserCheck(checkSettingsStartupFailures);
+  await runBrowserCheck(checkNetlogImport, page, root, view);
   assert.deepEqual(errors, []);
   process.stdout.write(
     JSON.stringify({

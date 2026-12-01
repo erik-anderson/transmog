@@ -1,5 +1,6 @@
 <template>
   <section class="certificate-inspector">
+    <if condition="certificateConnections.length">
     <label>Connection<select aria-label="Certificate connection" @change="{changeConnection(e)}" ?disabled="{{certificateBusy}}"><for each="connection in certificateConnections"><option key="{{connection.id}}" value="{{connection.id}}" ?selected="{{connection.selected}}">{{connection.title}}</option></for></select></label>
     <div class="certificate-scroll">
       <if condition="certificateConnectionSummary"><p class="certificate-tls-summary" aria-label="Recorded TLS summary">{{certificateConnectionSummary}}</p></if>
@@ -18,6 +19,8 @@
       <if condition="certificateTab == 'hex'"><div class="certificate-hex"><hex-viewer :preview="{{certificateHex}}"></hex-viewer></div></if></div>
       </div>
     </div>
-    <p role="status">{{certificateStatus}}</p><button type="button" class="secondary compact-button" ?hidden="{{section == 'connection'}}" @click="{copyPem()}" ?disabled="{{!certificateHasBytes || certificateBusy}}">Copy PEM</button>
+    <button type="button" class="secondary compact-button" ?hidden="{{section == 'connection'}}" @click="{copyPem()}" ?disabled="{{!certificateHasBytes || certificateBusy}}">Copy PEM</button>
+    </if>
+    <p role="status">{{certificateStatus}}</p>
   </section>
 </template>

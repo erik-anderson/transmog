@@ -74,3 +74,29 @@ test("early responses and missing observations stay unavailable, with original i
   assert.equal(view.saved[0].label, "HAR wait");
   assert.match(view.report, /ClientBeginRequest: 00:00:00.000/);
 });
+
+test("NetLog connections show the recorded facts without inventing a proxy or sample time", () => {
+  const data = detail({});
+  data.savedEvidence = { "NetLog source": "7" };
+  data.performance.transports = [
+    {
+      leg: "upstream",
+      connectionId: "12",
+      peer: "192.0.2.1:443",
+      tlsVersion: "TLS 1.3",
+      outcome: "unavailable",
+      sampledOffsetMicros: 0,
+    },
+  ];
+  const view = timingView(data);
+  const [browser] = view.transports;
+  assert.equal(browser.title, "Browser connection");
+  assert.equal(browser.summary, "Outcome not recorded · Source 12");
+  assert.deepEqual(
+    browser.fields.map(({ label, value }) => [label, value]),
+    [
+      ["Remote address", "192.0.2.1:443"],
+      ["TLS version", "TLS 1.3"],
+    ],
+  );
+});

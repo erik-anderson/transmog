@@ -737,6 +737,50 @@ fn har(h: &Harness) -> PathBuf {
     path
 }
 
+#[tokio::test]
+async fn netlog_archive_load_requires_a_choice_and_keeps_other_members_private() {
+    use std::io::Write as _;
+
+    let h = Harness::new();
+    let owner = h.grant(&[Permission::Inspect, Permission::LoadCaptures]);
+    let id = session(&h, &owner).await;
+    let path = h.adapter.root.as_path().join("archive.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    for directory in ["shared", "private"] {
+        zip.start_file(
+            format!("{directory}/log.json"),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        let event = json!({"type":"URL_REQUEST_START_JOB","source":{"id":1,"type":"URL_REQUEST"},
+            "phase":"PHASE_BEGIN","time":1,"params":{"method":"GET","url":format!("https://example.test/{directory}")}});
+        zip.write_all(&serde_json::to_vec(&json!({"constants":{},"events":[event]})).unwrap())
+            .unwrap();
+    }
+    drop(zip.finish().unwrap());
+    let mut input = json!({"sessionId":id,"operationId":"choose","path":path});
+    h.call(&owner, "transmog_capture_load", input.clone())
+        .await
+        .unwrap();
+    let choice = settled(&h, &owner, "choose").await;
+    assert_eq!(choice["error"]["code"], "archive_member_required");
+    assert!(!choice.to_string().contains("private/log.json"));
+    input["operationId"] = "load-member".into();
+    input["archiveMember"] = "shared/log.json".into();
+    h.call(&owner, "transmog_capture_load", input)
+        .await
+        .unwrap();
+    let result = settled(&h, &owner, "load-member").await;
+    assert_eq!(result["state"], "completed", "{result}");
+    let traffic = h
+        .call(&owner, "transmog_traffic_list", json!({"sessionId":id}))
+        .await
+        .unwrap();
+    assert_eq!(traffic["totalMatched"], 1);
+    assert!(traffic.to_string().contains("https://example.test/shared"));
+    assert!(!traffic.to_string().contains("https://example.test/private"));
+}
+
 async fn cancel_password_load(h: &Harness, owner: &Grant, session: &str, path: &std::path::Path) {
     h.call(
         owner,

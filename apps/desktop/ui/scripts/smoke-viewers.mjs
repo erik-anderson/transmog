@@ -370,7 +370,7 @@ try {
     );
     await viewer.evaluate(`${traffic}.showTraceMetadata(${JSON.stringify(result.traceId)})`);
     await waitFor(
-      () => viewer.evaluate(`${traffic}.metadataTraceName==='viewer-fixture.saz'`),
+      () => viewer.evaluate(`${traffic}.metadataDetails.name==='viewer-fixture.saz'`),
       "Request trace metadata navigation failed",
     );
     if (screenshot) {

@@ -1,4 +1,16 @@
 import "../portable-case/portable-case.js";
+import "../netlog-diagnostics/netlog-diagnostics.js";
+import "../netlog-archive-picker/netlog-archive-picker.js";
+import type { NetlogArchivePicker } from "../netlog-archive-picker/netlog-archive-picker.js";
+import type { NetlogRequestLink } from "../netlog-diagnostics/models.js";
+import {
+  browserActivity,
+  captureDetails,
+  captureDisplayName,
+  captureIsPartial,
+  captureSourceOptions,
+  requestEvidence,
+} from "./capture-details.js";
 import {
   captureFocus,
   capturePresentationIntent,
@@ -476,6 +488,10 @@ export class TrafficWorkspace extends WorkspaceElement {
   }
   async reviewMetadataMarkers(): Promise<void> {
     this.markersTraceId = this.metadataTraceId;
+    this.metadataRequestOrigin = null;
+    if (this.timingDialog.open) {
+      this.closeTimings();
+    }
     this.closeMetadata();
     await this.reviewMarkers();
   }
@@ -1066,6 +1082,7 @@ export class TrafficWorkspace extends WorkspaceElement {
   }
   @observable exportReviewId = "";
   @observable exportReviewBusy = false;
+  @observable exportDiagnosticsOnly = false;
   @observable exportReviewScope = "all";
   @observable exportReviewSummary = "";
   @observable exportReviewNote = "";
@@ -1115,6 +1132,10 @@ export class TrafficWorkspace extends WorkspaceElement {
       }
 
       this.exportReviewId = inventory.id;
+      this.exportDiagnosticsOnly = !inventory.entries && !!inventory.sourceCount;
+      if (this.exportDiagnosticsOnly) {
+        this.saveTraceFormat = "native";
+      }
       this.exportReviewSummary = `${inventory.entries} of ${inventory.retainedEntries} retained entries · ${inventory.sourceCount} original source${inventory.sourceCount === 1 ? "" : "s"} · ${inventory.incidentMarkers} marker${inventory.incidentMarkers === 1 ? "" : "s"}${inventory.addedMarkers ? " · " + inventory.addedMarkers + " added" : ""}${inventory.editedNotes ? " · " + inventory.editedNotes + " note" + (inventory.editedNotes === 1 ? "" : "s") + " edited" : ""}${inventory.deletedMarkers ? " · " + inventory.deletedMarkers + " marker" + (inventory.deletedMarkers === 1 ? "" : "s") + " deleted" : ""}`;
       const date = (value: number | null) =>
         value == null
@@ -1347,9 +1368,14 @@ export class TrafficWorkspace extends WorkspaceElement {
   }
   @observable detailsUrl = "";
   @observable detailsHasSource = false;
+  @observable detailsFromCapture = false;
+  @observable requestCaptureDetails = captureDetails();
+  @observable requestCaptureError = "";
+  @observable requestBrowserHop = 0;
+  @observable requestBrowserActivity: ReturnType<typeof browserActivity> = [];
   @observable emptyTrafficText = "Start the proxy to capture traffic.";
   private detailsCertificateLoaded = false;
-  private detailsSourceId = "";
+  @observable detailsSourceId = "";
   private detailsReturnFocus: HTMLElement | null = null;
   showDetailsTab(tab: string): void {
     this.detailsTimingsSelected = String(tab === "timings");
@@ -1416,6 +1442,7 @@ export class TrafficWorkspace extends WorkspaceElement {
   @observable timingStatus = "";
   @observable timingRows: TimelineRow[] = [];
   @observable timingTransports: TransportView[] = [];
+  @observable timingFromNetlog = false;
   @observable timingSaved: TimingRow[] = [];
   @observable responseEvidenceRows: TimingRow[] = [];
   @observable timingAutoResponse: SessionDetail["autoResponse"] = null;
@@ -1737,6 +1764,7 @@ export class TrafficWorkspace extends WorkspaceElement {
   viewMenuButton!: HTMLButtonElement;
   @observable showTraceImportHelp = initialState.showTraceImportHelp;
   @observable importStatus = "";
+  @observable importReceiptTraceId = "";
   importButton!: HTMLButtonElement;
   filesMenu!: HTMLElement;
   filesMenuButton!: HTMLButtonElement;
@@ -1745,23 +1773,27 @@ export class TrafficWorkspace extends WorkspaceElement {
   @observable traceMetadataRows: TraceMetadata[] = [];
   @observable metadataTraceOptions: Array<{ id: string; label: string }> = [];
   @observable metadataTraceId = "";
-  @observable metadataTraceName = "";
-  @observable metadataSummary = "";
+  @observable metadataDetails = captureDetails();
+  @observable metadataPath = "";
+  @observable metadataOpen = false;
   @observable sourceRequestIdentity = "";
-  @observable metadataContext = "";
-  @observable metadataNetworkTitle = "";
-  @observable metadataNetworkSummary = "";
-  @observable metadataNetworkContext = "";
-  @observable metadataNotes: Array<{ id: string; text: string }> = [];
   @observable metadataError = "";
   @observable metadataBusy = false;
+  @observable metadataRequestBusy = false;
+  archivePicker!: NetlogArchivePicker;
   openTraceDialog!: HTMLDialogElement;
   metadataDialog!: HTMLDialogElement;
-  metadataSelector!: HTMLSelectElement;
   private metadataGeneration = 0;
+  private metadataNavigation = 0;
   private metadataReturnFocus: HTMLElement | null = null;
+  private metadataRequestOrigin: {
+    id: string;
+    url: string;
+    returnFocus: HTMLElement | null;
+  } | null = null;
   private openedTracePath = "";
   private importOperation = "";
+  private importCancellationRequested = false;
   private openedFileQueue: Array<{ path: string; ask: boolean; shareAsCase?: boolean }> = [];
   private nativeUnlisteners: UnlistenFn[] = [];
   @attr view = "traffic";
@@ -4273,10 +4305,7 @@ export class TrafficWorkspace extends WorkspaceElement {
     if (this.isConnected) {
       void this.refreshMarkers();
     }
-    this.metadataTraceOptions = this.traceMetadataRows.map((trace, index) => ({
-      id: trace.id,
-      label: `${index + 1}. ${trace.name} · ${trace.sessions} ${trace.sessions === 1 ? "entry" : "entries"}`,
-    }));
+    this.metadataTraceOptions = captureSourceOptions(this.traceMetadataRows);
   }
   sessionsChanged(): void {
     if (this.sessions.length) {
@@ -4451,9 +4480,19 @@ export class TrafficWorkspace extends WorkspaceElement {
     }
   }
   private async importTrace(path: string): Promise<TraceMetadata | undefined> {
+    const autoOpenDetails =
+      this.viewerMode &&
+      this.view === "traffic" &&
+      !this.virtualList.ids.length &&
+      !this.traceMetadataRows.length &&
+      !this.metadataDialog.open;
+    let intent = capturePresentationIntent(this);
+    const name = path.split(/[\\/]/).pop() ?? path;
     this.importingTrace = true;
+    this.importCancellationRequested = false;
+    this.importReceiptTraceId = "";
     this.importPercent = 0;
-    this.importStatus = "Indexing " + (path.split(/[\\/]/).pop() ?? "capture") + "…";
+    this.importStatus = `Indexing ${name}…`;
     const operationId = crypto.randomUUID();
     this.importOperation = operationId;
     let failure: string | null = null;
@@ -4467,23 +4506,46 @@ export class TrafficWorkspace extends WorkspaceElement {
       }
     };
     try {
-      const result = await this.withTracePassword(
-        "Open " + (path.split(/[\\/]/).pop() ?? "capture"),
-        (password) =>
-          invoke<TraceImportResult>("import_trace", {
-            request: { path, password, operationId },
-            onProgress,
-          }),
+      const result = await this.withTracePassword(`Open ${name}`, (password) =>
+        this.archivePicker.run(
+          path,
+          operationId,
+          (archiveMember, confirmed) => {
+            if (confirmed) {
+              intent.dispose();
+              intent = capturePresentationIntent(this);
+            }
+            return invoke<TraceImportResult>("import_trace", {
+              request: { path, password, operationId },
+              archiveMember,
+              onProgress,
+            });
+          },
+          () => this.isConnected && !this.importCancellationRequested,
+        ),
       );
       if (result === null) {
-        this.importStatus = "Import canceled. Traffic is unchanged.";
+        if (this.isConnected && this.importOperation === operationId) {
+          this.importStatus = "Import canceled. Traffic is unchanged.";
+        }
         return;
       }
       if (!this.isConnected || this.importOperation !== operationId) {
         return;
       }
       this.importPercent = 100;
-      this.importStatus = `Imported ${result.trace.sessions} ${result.trace.sessions === 1 ? "entry" : "entries"} from ${result.trace.name}.${result.issues.length ? " Some saved evidence is incomplete; see Trace metadata." : ""}`;
+      this.importReceiptTraceId = result.trace.id;
+      const partial = captureIsPartial(result.trace);
+      const details = captureDetails(result.trace);
+      this.importStatus =
+        details.netlog && !result.trace.sessions
+          ? `${partial ? "Recovered" : "Imported"} browser diagnostics from ${details.name}. No HTTP requests were recorded.`
+          : `${partial ? "Recovered" : "Imported"} ${result.trace.sessions} ${result.trace.sessions === 1 ? "entry" : "entries"} from ${captureDisplayName(result.trace)}.`;
+      if (partial) {
+        this.importStatus += " The capture ended before all data was written.";
+      } else if (result.issues.length) {
+        this.importStatus += " Some saved evidence is incomplete.";
+      }
 
       // The import has already committed. Keep its returned metadata if the
       // separate inventory read fails, and still refresh the Traffic rows.
@@ -4498,9 +4560,6 @@ export class TrafficWorkspace extends WorkspaceElement {
       await this.refreshMarkers();
       if (this.viewerMode && this.markerCount) {
         this.markersOpen = true;
-        if (!result.issues.length) {
-          this.importStatus = "";
-        }
       }
       this.queryRevision++;
       await this.refreshSessions(undefined, true);
@@ -4523,6 +4582,19 @@ export class TrafficWorkspace extends WorkspaceElement {
         this.importOperation = "";
         this.importingTrace = false;
       }
+      if (
+        imported &&
+        autoOpenDetails &&
+        !imported.sessions &&
+        captureDetails(imported).netlog &&
+        this.view === "traffic" &&
+        !this.openedFileQueue.length &&
+        !this.virtualList.ids.length &&
+        intent.current()
+      ) {
+        void this.showTraceMetadata(imported.id);
+      }
+      intent.dispose();
     }
     if (failure && this.isConnected) {
       await this.showError(
@@ -4543,10 +4615,13 @@ export class TrafficWorkspace extends WorkspaceElement {
       return;
     }
     this.importStatus = "";
+    this.importReceiptTraceId = "";
     this.filesMenuButton.focus();
   }
   async cancelImport(): Promise<void> {
     if (this.importOperation) {
+      this.importCancellationRequested = true;
+      this.archivePicker.cancel();
       this.importStatus = "Canceling import…";
       try {
         await invoke("cancel_trace_import", { operationId: this.importOperation });
@@ -4566,14 +4641,29 @@ export class TrafficWorkspace extends WorkspaceElement {
       return;
     }
     const active = (this.getRootNode() as ShadowRoot).activeElement;
-    this.detailsReturnFocus =
+    const returnFocus =
       active instanceof HTMLElement && active.closest(".selection-actions")
         ? this.detailsButton
         : this.trafficTable;
+    await this.showRequestDetails(id, this.selectedUrlText, returnFocus);
+  }
+  private async showRequestDetails(
+    id: string,
+    url: string,
+    returnFocus: HTMLElement | null,
+    fromCapture = false,
+    tab = "timings",
+  ): Promise<void> {
+    this.detailsReturnFocus = returnFocus;
+    this.detailsFromCapture = fromCapture;
     this.showDetailsTab("timings");
-    this.detailsUrl = this.selectedUrlText;
+    this.detailsUrl = url;
     this.detailsHasSource = false;
     this.detailsSourceId = "";
+    this.requestCaptureDetails = captureDetails();
+    this.requestCaptureError = "";
+    this.requestBrowserHop = 0;
+    this.requestBrowserActivity = [];
     this.detailsCertificateLoaded = false;
     this.timingId = id;
     this.timingWaterfall = [];
@@ -4585,6 +4675,7 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.timingPhases = [];
     this.timingRows = [];
     this.timingTransports = [];
+    this.timingFromNetlog = false;
     this.timingSaved = [];
     this.responseEvidenceRows = [];
     this.timingAutoResponse = null;
@@ -4595,12 +4686,23 @@ export class TrafficWorkspace extends WorkspaceElement {
       this.timingPresentation,
       this.timingId,
       this.view,
+      this.metadataOpen,
     ]);
-    if (!current()) {
+    if (!current() || (fromCapture && !this.metadataDialog.open)) {
       return;
     }
     this.timingDialog.showModal();
+    const presentation = this.timingPresentation;
+    this.timingsActive = true;
     await this.refreshTimings();
+    if (
+      this.timingDialog.open &&
+      this.timingPresentation === presentation &&
+      tab === "source" &&
+      this.detailsHasSource
+    ) {
+      this.showDetailsTab(tab);
+    }
   }
   async refreshTimings(): Promise<void> {
     const id = this.timingId,
@@ -4628,9 +4730,9 @@ export class TrafficWorkspace extends WorkspaceElement {
       if (source !== this.detailsSourceId) {
         this.detailsSourceId = source;
         this.detailsHasSource = !!source;
-        if (source) {
-          void this.loadDetailsSource(source);
-        }
+      }
+      if (source) {
+        void this.loadDetailsSource(source, detail.originalId ?? null, generation);
       }
       const view = timingView(detail);
       this.timingTitle = "Timings and transport · " + (detail.requests[0]?.method ?? "Request");
@@ -4638,6 +4740,7 @@ export class TrafficWorkspace extends WorkspaceElement {
       this.timingPhases = view.phases;
       this.timingRows = view.timeline;
       this.timingTransports = view.transports;
+      this.timingFromNetlog = view.fromNetlog;
       this.timingSaved = view.saved;
       this.responseEvidenceRows = responseEvidence(detail);
       this.timingAutoResponse = detail.autoResponse;
@@ -4715,46 +4818,56 @@ export class TrafficWorkspace extends WorkspaceElement {
     }
   }
   private timingPresentation = 0;
-  closeTimings(): void {
+  private timingsActive = false;
+  closeTimings(event?: Event): void {
+    event?.preventDefault();
     this.timingPresentation++;
     this.timingDialog.close();
+    this.timingsClosed();
   }
   timingsClosed(): void {
-    if (this.timingDialog.open) {
+    if (this.timingDialog.open || !this.timingsActive) {
       return;
     }
+    this.timingsActive = false;
     this.timingGeneration++;
     this.timingBusy = false;
-    this.metadataGeneration++;
     this.certificateInspector.cancelInspection();
     this.detailsReturnFocus?.focus({ preventScroll: true });
     this.detailsReturnFocus = null;
   }
-  private async loadDetailsSource(id: string): Promise<void> {
-    const generation = ++this.metadataGeneration;
-    this.metadataTraceName = "Loading capture source…";
-    this.metadataSummary = "";
-    this.metadataContext = "";
-    this.metadataNetworkTitle = "";
-    this.metadataNetworkContext = "";
-    this.metadataNetworkSummary = "";
-    this.metadataNotes = [];
-    this.metadataError = "";
+  private async loadDetailsSource(
+    id: string,
+    originalId: string | null,
+    generation: number,
+  ): Promise<void> {
+    const current = () =>
+      this.isConnected &&
+      this.timingDialog.open &&
+      generation === this.timingGeneration &&
+      id === this.detailsSourceId;
+    this.requestCaptureError = "";
     try {
-      const rows = await invoke<TraceMetadata[]>("trace_metadata_list");
-      if (!this.isConnected || generation !== this.metadataGeneration) {
+      const trace =
+        this.traceMetadataRows.find((trace) => trace.id === id) ??
+        (await invoke<TraceMetadata[]>("trace_metadata_list")).find((trace) => trace.id === id);
+      if (!current()) {
         return;
       }
-      this.traceMetadataRows = rows;
-      await this.loadTraceMetadata(id);
+      this.requestCaptureDetails = captureDetails(trace);
+      const evidence = requestEvidence(this.requestCaptureDetails.netlog, originalId);
+      this.requestBrowserHop = evidence?.hop ?? 0;
+      this.requestBrowserActivity = browserActivity(evidence);
     } catch (error: unknown) {
-      if (generation === this.metadataGeneration) {
-        this.metadataError = "Capture source unavailable: " + describeError(error);
+      if (current()) {
+        this.requestCaptureError = "Capture source unavailable. " + describeError(error);
       }
     }
   }
   async showTraceMetadata(id?: string): Promise<void> {
-    this.sourceRequestIdentity = "";
+    if (this.metadataDialog.open) {
+      return;
+    }
     const active = (this.getRootNode() as ShadowRoot).activeElement;
     this.metadataReturnFocus =
       active instanceof HTMLElement
@@ -4763,27 +4876,36 @@ export class TrafficWorkspace extends WorkspaceElement {
           : active
         : null;
     this.closePopover(this.filesMenu, this.filesMenuButton);
-    this.metadataTraceName = "Loading trace metadata…";
-    this.metadataSummary = "";
-    this.metadataContext = "";
-    this.metadataNetworkTitle = "";
-    this.metadataNetworkContext = "";
-    this.metadataNetworkSummary = "";
-    this.metadataNotes = [];
-    this.metadataDialog.showModal();
+    this.metadataRequestOrigin = this.timingDialog.open
+      ? {
+          id: this.timingId,
+          url: this.detailsUrl,
+          returnFocus: this.detailsReturnFocus,
+        }
+      : null;
+    this.metadataDetails = captureDetails();
+    this.metadataTraceId = "";
+    this.metadataPath = "";
+    this.metadataOpen = true;
     this.metadataBusy = true;
     this.metadataError = "";
     const generation = ++this.metadataGeneration;
+    this.metadataDialog.showModal();
     try {
-      const rows = await invoke<TraceMetadata[]>("trace_metadata_list");
+      const rows = await invoke<TraceMetadata[]>("trace_metadata_list").catch((error: unknown) => {
+        if (this.traceMetadataRows.length) {
+          return this.traceMetadataRows;
+        }
+        throw error;
+      });
       if (!this.isConnected || generation !== this.metadataGeneration) {
         return;
       }
-      this.traceMetadataRows = rows.sort((a, b) => b.importedAt - a.importedAt);
-      await this.loadTraceMetadata(id ?? rows[0]?.id ?? "");
+      this.traceMetadataRows = [...rows].sort((a, b) => b.importedAt - a.importedAt);
+      this.loadTraceMetadata(id ?? this.traceMetadataRows[0]?.id ?? "");
     } catch (error: unknown) {
       if (generation === this.metadataGeneration) {
-        this.metadataError = "Trace metadata could not be loaded: " + describeError(error);
+        this.metadataError = "Capture details could not be loaded. " + describeError(error);
       }
     } finally {
       if (generation === this.metadataGeneration) {
@@ -4791,83 +4913,105 @@ export class TrafficWorkspace extends WorkspaceElement {
       }
     }
   }
-  async loadTraceMetadata(id: string): Promise<void> {
+  private loadTraceMetadata(id: string): void {
+    this.metadataNavigation++;
+    this.metadataRequestBusy = false;
+    this.metadataError = "";
     this.metadataTraceId = id;
-    const generation = this.metadataGeneration;
     const trace = this.traceMetadataRows.find((trace) => trace.id === id);
-    this.metadataTraceName = trace?.name ?? "No imported traces";
-    this.metadataSummary = trace
-      ? `${trace.sessions} ${trace.sessions === 1 ? "entry" : "entries"} · ${trace.format.toUpperCase()} · ${trace.path}`
-      : "Import a saved capture to see its original trace metadata here.";
-    this.metadataContext =
-      trace?.context == null
-        ? "No additional trace metadata was saved."
-        : JSON.stringify(trace.context, null, 2);
-    this.metadataNetworkTitle = "";
-    this.metadataNetworkContext = "";
-    this.metadataNetworkSummary = "";
-    if (trace?.context && typeof trace.context === "object" && !Array.isArray(trace.context)) {
-      const context = trace.context as Record<string, unknown>,
-        network = context.networkContext;
-      if (typeof network === "string") {
-        this.metadataNetworkContext = network;
-      } else if (network && typeof network === "object") {
-        const fields = network as Record<string, unknown>;
-        if (typeof fields.output === "string") {
-          this.metadataNetworkContext = fields.output;
-        }
-        if (typeof fields.command === "string") {
-          this.metadataNetworkTitle =
-            (fields.purpose === "trace-save"
-              ? "Network configuration at save time · "
-              : fields.purpose === "capture-start"
-                ? "Network configuration at capture start · "
-                : "Original network configuration · ") + fields.command;
-        }
-        const collected =
-          typeof fields.collectedAt === "number" ? new Date(fields.collectedAt) : null;
-        this.metadataNetworkSummary = [
-          typeof fields.platform === "string" ? fields.platform : "",
-          typeof fields.collector === "string" ? fields.collector : "",
-          typeof fields.computerName === "string" ? fields.computerName : "",
-          collected && Number.isFinite(collected.getTime())
-            ? "Collected " + collected.toISOString()
-            : "",
-        ]
-          .filter(Boolean)
-          .join(" · ");
-        if (Array.isArray(fields.notes)) {
-          this.metadataNetworkSummary +=
-            ". " + fields.notes.filter((note) => typeof note === "string").join(" ");
-        }
-      }
-      if (this.metadataNetworkContext || this.metadataNetworkTitle) {
-        this.metadataNetworkTitle ||= "Network context";
-        const additional = { ...context };
-        delete additional.networkContext;
-        this.metadataContext = Object.keys(additional).length
-          ? JSON.stringify(additional, null, 2)
-          : "";
-      }
-    }
-    this.metadataNotes = trace?.notes.map((text, index) => ({ id: String(index), text })) ?? [];
-    await this.$whenRendered();
-    if (generation === this.metadataGeneration) {
-      this.metadataSelector.value = id;
-    }
+    this.metadataDetails = captureDetails(trace);
+    this.metadataPath = trace?.path ?? "";
   }
   changeMetadataTrace(event: Event): void {
-    void this.loadTraceMetadata((event.currentTarget as HTMLSelectElement).value);
+    this.loadTraceMetadata((event.currentTarget as HTMLSelectElement).value);
   }
-  closeMetadata(): void {
-    this.metadataDialog.close();
+  showRequestCapture(): void {
+    if (
+      this.detailsFromCapture &&
+      this.metadataDialog.open &&
+      this.detailsSourceId === this.metadataTraceId
+    ) {
+      this.closeTimings();
+    } else if (this.detailsSourceId && !this.metadataDialog.open) {
+      void this.showTraceMetadata(this.detailsSourceId);
+    }
   }
-  metadataClosed(): void {
-    if (this.metadataDialog.open) {
+  async openNetlogRequest(event: CustomEvent<NetlogRequestLink>): Promise<void> {
+    event.stopPropagation();
+    const { traceId, originalId, button } = event.detail;
+    if (!this.metadataDialog.open || traceId !== this.metadataTraceId) {
       return;
     }
+    const generation = ++this.metadataNavigation;
+    let intent = capturePresentationIntent(this);
+    const current = () =>
+      this.metadataDialog.open && generation === this.metadataNavigation && intent.current();
+    this.metadataRequestBusy = true;
+    this.metadataError = "";
+    try {
+      const id =
+        event.detail.id ||
+        (await invoke<string | null>("netlog_request_link", { traceId, originalId }));
+      if (!current()) {
+        return;
+      }
+      if (!id) {
+        this.metadataError = "The related request is no longer retained in Traffic.";
+        return;
+      }
+      // Reuse Request details if Capture details was itself opened from a request.
+      // Closing the underlying dialog can relocate focus, so renew the intent there.
+      if (this.timingDialog.open) {
+        intent.dispose();
+        this.detailsReturnFocus = null;
+        this.closeTimings();
+        button.focus({ preventScroll: true });
+        intent = capturePresentationIntent(this);
+      }
+      await this.showRequestDetails(id, "Loading request…", button, true);
+    } catch (error: unknown) {
+      if (current()) {
+        this.metadataError = "Related request unavailable. " + describeError(error);
+      }
+    } finally {
+      intent.dispose();
+      if (generation === this.metadataNavigation) {
+        this.metadataRequestBusy = false;
+      }
+    }
+  }
+  closeMetadata(event?: Event): void {
+    event?.preventDefault();
+    this.metadataDialog.close();
+    this.metadataClosed();
+  }
+  metadataKeydown(event: KeyboardEvent): void {
+    const source = event.composedPath()[0];
+    if (
+      !event.defaultPrevented &&
+      event.key === "Escape" &&
+      source instanceof HTMLInputElement &&
+      source.type === "search"
+    ) {
+      this.closeMetadata(event);
+    }
+  }
+  metadataClosed(): void {
+    if (this.metadataDialog.open || !this.metadataOpen) {
+      return;
+    }
+    this.metadataOpen = false;
     this.metadataGeneration++;
+    this.metadataNavigation++;
     this.metadataBusy = false;
+    this.metadataRequestBusy = false;
+    const origin = this.metadataRequestOrigin;
+    this.metadataRequestOrigin = null;
+    if (origin && !this.timingDialog.open) {
+      this.metadataReturnFocus = null;
+      void this.showRequestDetails(origin.id, origin.url, origin.returnFocus, false, "source");
+      return;
+    }
     const focus =
       this.metadataReturnFocus?.isConnected && this.metadataReturnFocus.getClientRects().length
         ? this.metadataReturnFocus
@@ -7077,6 +7221,7 @@ export class TrafficWorkspace extends WorkspaceElement {
         undoable: boolean;
         undoSeconds: number | null;
         preservedWebSockets: number;
+        clearedBrowserLogs: number;
         retentionError?: string;
       }>("clear_traffic");
       this.trafficUndo = [];
@@ -7087,14 +7232,10 @@ export class TrafficWorkspace extends WorkspaceElement {
       this.metadataGeneration++;
       this.traceMetadataRows = await invoke<TraceMetadata[]>("trace_metadata_list");
       await this.refreshMarkers();
-      this.metadataContext = "";
-      this.metadataNetworkContext = "";
-      this.metadataNetworkTitle = "";
-      this.metadataNetworkSummary = "";
-      this.metadataNotes = [];
-      this.metadataSummary = "";
+      this.metadataDetails = captureDetails();
+      this.metadataPath = "";
       this.metadataTraceId = "";
-      this.metadataTraceName = "";
+      this.importReceiptTraceId = "";
       this.metadataBusy = false;
       if (result.undoable && result.ids.length) {
         this.pushTrafficUndo({
@@ -7113,9 +7254,18 @@ export class TrafficWorkspace extends WorkspaceElement {
               ? " Undo expires in 5 minutes."
               : " Undo is available."
             : " Undo is unavailable because 1 GB or more was cleared.")
-        : result.preservedWebSockets
-          ? "No entries were cleared."
-          : "Traffic is already empty.";
+        : result.clearedBrowserLogs
+          ? ""
+          : result.preservedWebSockets
+            ? "No entries were cleared."
+            : "Traffic is already empty.";
+      if (result.clearedBrowserLogs) {
+        const message =
+          "Cleared browser diagnostics. Reopen the capture file to review them again.";
+        this.trafficUndoText = this.trafficUndoText
+          ? this.trafficUndoText + " " + message
+          : message;
+      }
       if (result.preservedWebSockets) {
         this.trafficUndoText += ` ${result.preservedWebSockets} open or connecting ${result.preservedWebSockets === 1 ? "WebSocket was" : "WebSockets were"} kept for inspection.`;
       }
@@ -8044,7 +8194,9 @@ export class TrafficWorkspace extends WorkspaceElement {
               ? "No matching traffic. Adjust or clear your filters."
               : "No matching traffic. New matches appear automatically; adjust or clear filters."
         : this.viewerMode
-          ? "Import a saved capture to view traffic."
+          ? this.traceMetadataRows.length
+            ? "No HTTP requests in the imported captures."
+            : "Import a saved capture to view traffic."
           : state === "running"
             ? "Waiting for traffic. Make a request through the proxy."
             : state === "stopped"
@@ -8839,9 +8991,10 @@ export class TrafficWorkspace extends WorkspaceElement {
       } | null>("save_traffic_trace", {
         options: {
           reviewId: this.exportReviewId,
-          includeOriginalContext: data.get("originalContext") === "on",
+          includeOriginalContext:
+            this.exportDiagnosticsOnly || data.get("originalContext") === "on",
           includeMarkers: data.get("markers") === "on",
-          format: String(data.get("format") ?? "native"),
+          format: this.saveTraceFormat,
           password,
           includeNetworkContext: data.get("networkContext") === "on",
           redactSensitiveHeaders: data.get("redactHeaders") === "on",

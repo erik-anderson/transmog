@@ -241,6 +241,11 @@ original machine's network context and
 capture metadata. Imported bodies are read on demand from pinned source files;
 they are independent of live buffer eviction.
 
+**Files → Capture details** opens browser diagnostics without selecting a request.
+The import receipt opens the same view for the file just loaded. When a NetLog
+contains only browser diagnostics, an empty capture viewer opens those details
+automatically. See [HAR and Chromium NetLog](json-archives.md).
+
 **Files → Import into separate viewer…** opens saved captures in an independent
 **Capture viewer** with Traffic and Composer. **Open main window** brings
 forward the viewer's workbench or reopens it if its window was closed.

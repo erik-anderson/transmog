@@ -16,6 +16,7 @@ url = "=2.5.9"
 transmog-network = { version = "=0.1.31", path = "../network" }
 bytes.workspace = true
 base64.workspace = true
+flate2.workspace = true
 getrandom.workspace = true
 http.workspace = true
 hyper.workspace = true

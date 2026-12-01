@@ -2402,27 +2402,111 @@ fn request_action_error() -> AppError {
 #[tauri::command]
 async fn import_trace(
     request: transmog_app::TraceImportRequest,
+    archive_member: Option<String>,
     on_progress: Channel<transmog_app::TraceImportProgress>,
     window: tauri::WebviewWindow,
     state: WorkspaceState,
-) -> Result<transmog_app::TraceImportResult, AppError> {
+) -> Result<transmog_app::TraceImportResult, DesktopTraceError> {
     let application = state.window_application(&window)?;
     let cancel_application = application.clone();
     let last_progress = std::sync::Mutex::new(None);
-    application
-        .import_trace(
-            request,
-            Arc::new(move |progress| {
-                if !progress_due(&last_progress, progress.completed, progress.total) {
-                    return;
-                }
-                let operation = progress.operation_id.clone();
-                if on_progress.send(progress).is_err() {
-                    cancel_application.cancel_trace_import(&operation);
-                }
-            }),
-        )
+    let progress = Arc::new(move |progress: transmog_app::TraceImportProgress| {
+        if !progress_due(&last_progress, progress.completed, progress.total) {
+            return;
+        }
+        let operation = progress.operation_id.clone();
+        if on_progress.send(progress).is_err() {
+            cancel_application.cancel_trace_import(&operation);
+        }
+    });
+    let operation_id = request.operation_id.clone();
+    let result = application
+        .import_trace_with_archive_picker(request, archive_member, progress)
+        .await;
+    desktop_trace_result(&application, &operation_id, result)
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum DesktopTraceError {
+    Application(AppError),
+    ArchiveMemberRequired {
+        category: &'static str,
+        message: &'static str,
+        retryable: bool,
+    },
+}
+
+impl From<AppError> for DesktopTraceError {
+    fn from(error: AppError) -> Self {
+        Self::Application(error)
+    }
+}
+
+fn desktop_trace_result<T>(
+    application: &Application,
+    operation_id: &str,
+    result: Result<T, AppError>,
+) -> Result<T, DesktopTraceError> {
+    result.map_err(|error| {
+        if application.netlog_archive_choice_pending(operation_id) {
+            DesktopTraceError::ArchiveMemberRequired {
+                category: "archive-member-required",
+                message: "Choose a browser log from this ZIP.",
+                retryable: false,
+            }
+        } else {
+            error.into()
+        }
+    })
+}
+
+#[tauri::command]
+fn netlog_archive_members(
+    operation_id: String,
+    window: tauri::WebviewWindow,
+    state: WorkspaceState,
+) -> Result<Vec<String>, AppError> {
+    state
+        .window_application(&window)?
+        .netlog_archive_choices(&operation_id)
+}
+
+#[tauri::command]
+async fn netlog_events(
+    trace_id: String,
+    query: transmog_app::netlog_evidence::NetlogEventQuery,
+    window: tauri::WebviewWindow,
+    state: WorkspaceState,
+) -> Result<transmog_app::netlog_evidence::NetlogEventPage, AppError> {
+    let application = state.window_application(&window)?;
+    tokio::task::spawn_blocking(move || application.netlog_events(&trace_id, &query))
         .await
+        .map_err(|_| request_action_error())?
+}
+
+#[tauri::command]
+fn netlog_raw_event(
+    trace_id: String,
+    index: usize,
+    window: tauri::WebviewWindow,
+    state: WorkspaceState,
+) -> Result<transmog_app::netlog_evidence::NetlogRawEvent, AppError> {
+    state
+        .window_application(&window)?
+        .netlog_raw_event(&trace_id, index)
+}
+
+#[tauri::command]
+fn netlog_request_link(
+    trace_id: String,
+    original_id: String,
+    window: tauri::WebviewWindow,
+    state: WorkspaceState,
+) -> Result<Option<String>, AppError> {
+    Ok(state
+        .window_application(&window)?
+        .netlog_request_link(&trace_id, &original_id))
 }
 
 #[tauri::command]
@@ -2887,13 +2971,29 @@ async fn import_capture(
 #[tauri::command]
 async fn inspect_trace_metadata(
     request: ImportRequest,
+    operation_id: Option<String>,
+    archive_member: Option<String>,
     window: tauri::WebviewWindow,
     state: WorkspaceState,
-) -> Result<transmog_app::TraceInspection, AppError> {
-    state
-        .window_application(&window)?
-        .inspect_trace_metadata(request)
-        .await
+) -> Result<transmog_app::TraceInspection, DesktopTraceError> {
+    let application = state.window_application(&window)?;
+    if let Some(operation_id) = operation_id {
+        let result = application
+            .inspect_trace_with_archive_picker(request, operation_id.clone(), archive_member)
+            .await;
+        desktop_trace_result(&application, &operation_id, result)
+    } else if archive_member.is_some() {
+        Err(AppError {
+            exception: None,
+            logs: Vec::new(),
+            category: transmog_app::ErrorCategory::InvalidInput,
+            message: "Open the browser ZIP before choosing a log.".into(),
+            retryable: false,
+        }
+        .into())
+    } else {
+        Ok(application.inspect_trace_metadata(request).await?)
+    }
 }
 
 #[tauri::command]
@@ -3246,6 +3346,10 @@ pub fn run() {
                 workspaces::pick_trace_path,
                 portable_cases::saved_file_is_case,
                 import_trace,
+                netlog_archive_members,
+                netlog_events,
+                netlog_raw_event,
+                netlog_request_link,
                 cancel_trace_import,
                 trace_metadata_list,
                 trace_metadata,

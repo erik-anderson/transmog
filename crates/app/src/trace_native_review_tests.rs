@@ -540,6 +540,318 @@ fn app(root: &Path) -> crate::Application {
     .unwrap()
 }
 
+#[tokio::test]
+async fn netlog_diagnostics_only_save_preserves_summary_and_releases_local_events() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = app(root.path());
+    let browser = root.path().join("dns.json");
+    let document = serde_json::json!({
+        "constants": {},
+        "events": [{"source":{"type":"HOST_RESOLVER_MANAGER_REQUEST","id":7},
+            "type":"HOST_RESOLVER_MANAGER_REQUEST","phase":"PHASE_END","time":"123",
+            "params":{"net_error":-105,"privateExample":"original-only-evidence"}}]
+    });
+    std::fs::write(&browser, document.to_string()).unwrap();
+    let loaded = workspace
+        .import_trace(request(&browser), Arc::new(|_| {}))
+        .await
+        .unwrap()
+        .trace;
+    assert_eq!(loaded.sessions, 0);
+    assert_eq!(loaded.context["netlog"]["originalEventsAvailable"], true);
+    assert!(
+        workspace
+            .netlog_raw_event(&loaded.id, 0)
+            .unwrap()
+            .json
+            .contains("original-only-evidence")
+    );
+    let charge = workspace.imported_index_bytes();
+    let second = workspace
+        .import_trace(request(&browser), Arc::new(|_| {}))
+        .await
+        .unwrap()
+        .trace;
+    assert!(workspace.imported_index_bytes() > charge);
+    workspace.unload_capture(&second.id).unwrap();
+    assert!(workspace.netlog_raw_event(&second.id, 0).is_err());
+    assert_eq!(workspace.imported_index_bytes(), charge);
+    let review = workspace.review_traffic_export(None).unwrap();
+    assert_eq!(review.source_count, 1);
+    let saved = root.path().join("dns.tmcap");
+    let result = workspace
+        .save_workspace_capture(saved.clone(), review.id)
+        .await
+        .unwrap();
+    assert_eq!(result.entries, 0);
+    assert!(result.bytes > 0);
+    let restored = app(&root.path().join("saved"));
+    restored
+        .import_trace(request(&saved), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let summary = restored
+        .trace_metadata_list()
+        .into_iter()
+        .find(|trace| trace.context["netlog"].is_object())
+        .unwrap();
+    assert_eq!(summary.context["netlog"]["dnsFailures"], 1);
+    assert_ne!(summary.context["netlog"]["originalEventsAvailable"], true);
+    assert!(
+        !summary
+            .context
+            .to_string()
+            .contains("original-only-evidence")
+    );
+    assert!(restored.netlog_raw_event(&summary.id, 0).is_err());
+    workspace.unload_capture(&loaded.id).unwrap();
+    assert_eq!(workspace.imported_index_bytes(), 0);
+}
+
+#[tokio::test]
+async fn netlog_checkpoint_respects_clear_and_unrelated_undo_expiry() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = app(root.path());
+    let requests = root.path().join("requests.netlog");
+    let diagnostics = root.path().join("diagnostics.netlog");
+    std::fs::write(&requests, r#"{"constants":{},"events":[{"source":{"type":"URL_REQUEST","id":7},"type":"URL_REQUEST_START_JOB","phase":"PHASE_BEGIN","time":1,"params":{"url":"https://example.invalid/"}}]}"#).unwrap();
+    std::fs::write(&diagnostics, r#"{"constants":{},"events":[{"source":{"type":"HOST_RESOLVER_MANAGER_REQUEST","id":9},"type":"HOST_RESOLVER_MANAGER_REQUEST","phase":"PHASE_END","time":1,"params":{"net_error":-105}}]}"#).unwrap();
+    let import = |path| workspace.import_trace(request(path), Arc::new(|_| {}));
+    import(&requests).await.unwrap();
+    let old_requests = workspace.service.catalog().ordered_visible_ids();
+    assert_eq!(old_requests.len(), 1);
+    assert!(workspace.clear_traffic().await.unwrap().undoable);
+    let checkpoint = root
+        .path()
+        .join(crate::Application::WORKSPACE_TRAFFIC_CHECKPOINT);
+    workspace
+        .checkpoint_workspace_traffic(root.path())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::metadata(&checkpoint).unwrap().len(), 0);
+
+    let log = import(&diagnostics).await.unwrap().trace;
+    let expired = workspace.service.catalog().forget_dismissed(&old_requests);
+    workspace.traces.forget_entries(&expired);
+    assert!(workspace.netlog_raw_event(&log.id, 0).is_ok());
+    workspace
+        .checkpoint_workspace_traffic(root.path())
+        .await
+        .unwrap();
+    let checkpoint_data = read(&checkpoint).unwrap();
+    assert_eq!(checkpoint_data.sessions.len(), 0);
+    assert_eq!(checkpoint_data.sources.len(), 1);
+    assert_eq!(
+        checkpoint_data.sources.values().next().unwrap().context["netlog"]["dnsFailures"],
+        1
+    );
+    drop(checkpoint_data);
+
+    import(&requests).await.unwrap();
+    let cleared = workspace.clear_traffic().await.unwrap();
+    assert_eq!(cleared.ids.len(), 1);
+    assert!(cleared.undoable);
+    assert_eq!(cleared.cleared_browser_logs, 1);
+    assert!(workspace.netlog_raw_event(&log.id, 0).is_err());
+    assert!(!workspace.loaded_capture_ids().contains(&log.id));
+    workspace
+        .checkpoint_workspace_traffic(root.path())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::metadata(&checkpoint).unwrap().len(), 0);
+
+    workspace
+        .remove_traffic_entries(&cleared.ids, true)
+        .await
+        .unwrap();
+    workspace
+        .checkpoint_workspace_traffic(root.path())
+        .await
+        .unwrap();
+    let checkpoint_data = read(&checkpoint).unwrap();
+    assert_eq!(checkpoint_data.sessions.len(), 1);
+    assert_eq!(checkpoint_data.sources.len(), 1);
+    assert_eq!(
+        checkpoint_data.sources.values().next().unwrap().context["netlog"]["requestCount"],
+        1
+    );
+}
+
+#[tokio::test]
+async fn netlog_request_links_remain_scoped_after_native_save_and_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = app(root.path());
+    let document = serde_json::json!({
+        "constants": {},
+        "events": [{"source":{"type":"URL_REQUEST","id":7}, "type":"URL_REQUEST_START_JOB",
+            "phase":"PHASE_BEGIN","time":"1","params":{"method":"GET","url":"https://example.invalid/"}}]
+    });
+    let mut ids = HashSet::new();
+    for directory in ["first", "second"] {
+        let directory = root.path().join(directory);
+        std::fs::create_dir(&directory).unwrap();
+        let file = directory.join("capture.json");
+        std::fs::write(&file, document.to_string()).unwrap();
+        let trace = workspace
+            .import_trace(request(&file), Arc::new(|_| {}))
+            .await
+            .unwrap()
+            .trace;
+        let id = workspace.netlog_request_link(&trace.id, "7:1").unwrap();
+        assert!(ids.insert(id.clone()));
+        assert_eq!(
+            workspace
+                .netlog_events(
+                    &trace.id,
+                    &crate::netlog_evidence::NetlogEventQuery::default()
+                )
+                .unwrap()
+                .events[0]
+                .requests[0]
+                .id,
+            id
+        );
+    }
+    let file = root.path().join("merged.tmcap");
+    workspace
+        .save_traffic_trace(file.clone(), crate::TraceSaveOptions::default())
+        .await
+        .unwrap();
+    let restored = app(&root.path().join("restored"));
+    restored
+        .import_trace(request(&file), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let links: HashSet<_> = restored
+        .trace_metadata_list()
+        .iter()
+        .filter(|trace| trace.context["netlog"].is_object())
+        .map(|trace| restored.netlog_request_link(&trace.id, "7:1").unwrap())
+        .collect();
+    assert_eq!(links.len(), 2);
+    assert!(links.is_disjoint(&ids));
+}
+
+#[tokio::test]
+async fn netlog_request_links_follow_traffic_removal_and_undo() {
+    use crate::netlog_evidence::NetlogEventQuery;
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = app(root.path());
+    let path = root.path().join("requests.netlog");
+    std::fs::write(&path, r#"{"constants":{},"events":[
+        {"source":{"type":"URL_REQUEST","id":7},"type":"URL_REQUEST_START_JOB","time":1,"params":{"url":"https://example.invalid/removed"}},
+        {"source":{"type":"URL_REQUEST","id":8},"type":"URL_REQUEST_START_JOB","time":2,"params":{"url":"https://example.invalid/visible"}}
+    ]}"#).unwrap();
+    let trace = workspace
+        .import_trace(request(&path), Arc::new(|_| {}))
+        .await
+        .unwrap()
+        .trace;
+    let removed = workspace.netlog_request_link(&trace.id, "7:1").unwrap();
+    let visible = workspace.netlog_request_link(&trace.id, "8:1").unwrap();
+    let search = |value: &str| {
+        workspace
+            .netlog_events(
+                &trace.id,
+                &NetlogEventQuery {
+                    search: Some(value.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    assert_eq!(search(&removed).events[0].requests[0].id, removed);
+
+    workspace
+        .remove_traffic_entries(std::slice::from_ref(&removed), false)
+        .await
+        .unwrap();
+    assert!(workspace.session_detail(&removed).is_err());
+    assert_eq!(workspace.netlog_request_link(&trace.id, "7:1"), None);
+    assert_eq!(search(&removed).total, 0);
+    let original = search("7:1");
+    assert_eq!(original.total, 1);
+    assert!(original.events[0].requests.is_empty());
+    assert!(
+        workspace
+            .netlog_raw_event(&trace.id, original.events[0].index)
+            .is_ok()
+    );
+    assert_eq!(search(&visible).events[0].requests[0].id, visible);
+
+    workspace
+        .remove_traffic_entries(std::slice::from_ref(&removed), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        workspace.netlog_request_link(&trace.id, "7:1").as_ref(),
+        Some(&removed)
+    );
+    assert_eq!(search(&removed).events[0].requests[0].id, removed);
+}
+
+#[tokio::test]
+async fn netlog_selected_copy_contains_only_included_request_evidence() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = app(root.path());
+    let path = root.path().join("cookies.netlog");
+    let events: Vec<_> = [7, 8].into_iter().flat_map(|id| {
+        let source = serde_json::json!({"type":"URL_REQUEST","id":id});
+        [
+            serde_json::json!({"source":source,"type":"URL_REQUEST_START_JOB","phase":"PHASE_BEGIN",
+                "time":1,"params":{"url":"https://example.invalid/","method":"GET"}}),
+            serde_json::json!({"source":source,"type":"COOKIE_INCLUSION_STATUS","time":2,
+                "params":{"operation":"send","status":"EXCLUDE_SECURE_ONLY","cookie":"only-in-the-original-event"}}),
+        ]
+    }).collect();
+    std::fs::write(
+        &path,
+        serde_json::json!({"constants":{},"events":events}).to_string(),
+    )
+    .unwrap();
+    let source = workspace
+        .import_trace(request(&path), Arc::new(|_| {}))
+        .await
+        .unwrap()
+        .trace;
+    let id = workspace.netlog_request_link(&source.id, "7:1").unwrap();
+    let review = workspace
+        .review_traffic_export(Some(crate::comparison::ComparisonScope::Selected {
+            ids: vec![id],
+        }))
+        .unwrap();
+    for include in [false, true] {
+        let destination = root.path().join(format!("selected-{include}.tmcap"));
+        workspace
+            .save_traffic_trace(
+                destination.clone(),
+                crate::TraceSaveOptions {
+                    review_id: Some(review.id.clone()),
+                    include_original_context: include,
+                    redact_sensitive_headers: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let data = read(&destination).unwrap();
+        assert_eq!(data.sessions.len(), 1);
+        let context = &data.sources.values().next().unwrap().context;
+        if include {
+            let requests = context["netlog"]["requests"].as_object().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(
+                requests["7:1"]["cookies"][0]["reasons"][0],
+                "EXCLUDE_SECURE_ONLY"
+            );
+        } else {
+            assert!(context.get("netlog").is_none());
+        }
+        assert!(!context.to_string().contains("only-in-the-original-event"));
+    }
+}
+
 fn assert_empty(app: &crate::Application, id: ExchangeId) {
     assert!(app.trace_metadata_list().is_empty());
     assert_eq!(

@@ -1,0 +1,266 @@
+import type { TraceMetadata } from "../models.js";
+import type { NetlogRequestEvidence, NetlogSummary } from "../netlog-diagnostics/models.js";
+
+export interface CaptureDetails {
+  name: string;
+  summary: string;
+  context: string;
+  networkTitle: string;
+  networkSummary: string;
+  networkContext: string;
+  notes: Array<{ id: number; text: string }>;
+  netlog: NetlogSummary | null;
+}
+
+export function captureDetails(trace?: TraceMetadata): CaptureDetails {
+  const context = record(trace?.context);
+  const network = record(context?.networkContext);
+  const rawNetlog = record(context?.netlog);
+  const netlog = normalizeNetlog(rawNetlog);
+  const networkContext =
+    typeof context?.networkContext === "string"
+      ? context.networkContext
+      : typeof network?.output === "string"
+        ? network.output
+        : "";
+  const networkTitle =
+    typeof network?.command === "string"
+      ? (network.purpose === "trace-save"
+          ? "Network configuration at save time · "
+          : network.purpose === "capture-start"
+            ? "Network configuration at capture start · "
+            : "Original network configuration · ") + network.command
+      : networkContext
+        ? "Network context"
+        : "";
+  const collected = typeof network?.collectedAt === "number" ? new Date(network.collectedAt) : null;
+  const networkSummary = [
+    typeof network?.platform === "string" ? network.platform : "",
+    typeof network?.collector === "string" ? network.collector : "",
+    typeof network?.computerName === "string" ? network.computerName : "",
+    collected && Number.isFinite(collected.getTime()) ? `Collected ${collected.toISOString()}` : "",
+    ...(Array.isArray(network?.notes)
+      ? network.notes.filter((note) => typeof note === "string")
+      : []),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const additional = context ? { ...context } : trace?.context;
+  if (context && additional && typeof additional === "object") {
+    if (networkTitle) {
+      delete (additional as Record<string, unknown>).networkContext;
+    }
+    if (rawNetlog) {
+      delete (additional as Record<string, unknown>).netlog;
+    }
+  }
+  return {
+    name: trace ? captureDisplayName(trace) : "No imported captures",
+    summary: netlog
+      ? `${netlog.requestCount.toLocaleString()} HTTP ${netlog.requestCount === 1 ? "request" : "requests"} · ${netlog.eventCount.toLocaleString()} recorded ${netlog.eventCount === 1 ? "event" : "events"}${netlog.originalEventsAvailable ? "" : " in the original log"}`
+      : trace
+        ? `${trace.sessions} ${trace.sessions === 1 ? "entry" : "entries"} · ${trace.format.toUpperCase()}`
+        : "Import a saved capture to review its details here.",
+    context:
+      additional && (!context || Object.keys(additional).length)
+        ? JSON.stringify(additional, null, 2)
+        : "",
+    networkTitle,
+    networkContext,
+    networkSummary,
+    notes: trace?.notes.map((text, id) => ({ id, text })) ?? [],
+    netlog,
+  };
+}
+
+function record(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+const count = (value: unknown): number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+const records = (value: unknown): Array<Record<string, unknown>> =>
+  Array.isArray(value) ? value.map(record).filter((row) => row != null) : [];
+const strings = (value: unknown): string[] =>
+  Array.isArray(value) ? value.filter((item) => typeof item === "string") : [];
+const fields = (value: unknown) =>
+  records(value).flatMap(({ label, value }) =>
+    typeof label === "string" && typeof value === "string" ? [{ label, value }] : [],
+  );
+const sources = (value: unknown) =>
+  records(value).flatMap((row) =>
+    typeof row.sourceId === "number" &&
+    typeof row.sourceType === "string" &&
+    typeof row.eventIndex === "number"
+      ? [
+          {
+            sourceId: row.sourceId,
+            sourceType: row.sourceType,
+            eventIndex: row.eventIndex,
+            fields: fields(row.fields),
+            originalRequestIds: strings(row.originalRequestIds),
+          },
+        ]
+      : [],
+  );
+
+function normalizeNetlog(raw: Record<string, unknown> | null): NetlogSummary | null {
+  if (!raw || typeof raw.eventCount !== "number") {
+    return null;
+  }
+  return {
+    eventCount: count(raw.eventCount),
+    indexedEventCount: count(raw.indexedEventCount),
+    requestCount: count(raw.requestCount),
+    dnsLookups: count(raw.dnsLookups),
+    dnsFailures: count(raw.dnsFailures),
+    socketCount: count(raw.socketCount),
+    tlsHandshakes: count(raw.tlsHandshakes),
+    tlsFailures: count(raw.tlsFailures),
+    browser: fields(raw.browser),
+    extensions: fields(raw.extensions),
+    dns: sources(raw.dns),
+    connections: sources(raw.connections),
+    requests: record(raw.requests) ?? {},
+    requestEvidenceLimited: raw.requestEvidenceLimited === true,
+    originalEventsAvailable: raw.originalEventsAvailable === true,
+  };
+}
+
+export function requestEvidence(
+  summary: NetlogSummary | null,
+  originalId: string | null,
+): NetlogRequestEvidence | undefined {
+  const raw =
+    originalId && summary && Object.hasOwn(summary.requests, originalId)
+      ? record(summary.requests[originalId])
+      : null;
+  if (!raw) {
+    return;
+  }
+  return {
+    hop: count(raw.hop),
+    cookies: records(raw.cookies).flatMap(({ eventIndex, operation, reasons }) =>
+      typeof eventIndex === "number" && typeof operation === "string"
+        ? [{ eventIndex, operation, reasons: strings(reasons) }]
+        : [],
+    ),
+    redirects: records(raw.redirects).flatMap(({ eventIndex, kind, status, reason }) =>
+      typeof eventIndex === "number" && typeof kind === "string"
+        ? [
+            {
+              eventIndex,
+              kind,
+              ...(typeof status === "number" ? { status } : {}),
+              ...(typeof reason === "string" ? { reason } : {}),
+            },
+          ]
+        : [],
+    ),
+    earlyHints: records(raw.earlyHints).flatMap(({ eventIndex, status, headerNames }) =>
+      typeof eventIndex === "number" && status === 103
+        ? [{ eventIndex, status, headerNames: strings(headerNames) }]
+        : [],
+    ),
+  };
+}
+
+export function captureSourceOptions(
+  traces: TraceMetadata[],
+): Array<{ id: string; label: string }> {
+  const names = new Map<string, number>();
+  const paths = new Map<string, number>();
+  const imports = new Map<string, number>();
+  for (const trace of traces) {
+    const name = captureDisplayName(trace);
+    const path = captureDisplayName(trace, true);
+    names.set(name, (names.get(name) ?? 0) + 1);
+    paths.set(path, (paths.get(path) ?? 0) + 1);
+  }
+  return traces.map((trace) => {
+    const name = captureDisplayName(trace);
+    const path = captureDisplayName(trace, true);
+    const number = (imports.get(path) ?? 0) + 1;
+    imports.set(path, number);
+    return {
+      id: trace.id,
+      label:
+        (names.get(name) ?? 0) < 2
+          ? name
+          : (paths.get(path) ?? 0) < 2
+            ? path
+            : `${path} · Import ${number}`,
+    };
+  });
+}
+
+export function captureDisplayName(trace: TraceMetadata, fullPath = false): string {
+  const filename = fullPath ? trace.path || trace.name : trace.name;
+  const member = record(trace.context)?.archiveMember;
+  return typeof member === "string" && member ? `${filename} · ${member}` : filename;
+}
+
+export function captureIsPartial(trace: TraceMetadata): boolean {
+  return record(trace.context)?.partial === true;
+}
+
+const cookieExplanations = new Map([
+  ["EXCLUDE_SECURE_ONLY", "Requires a secure connection"],
+  ["EXCLUDE_HTTP_ONLY", "Restricted to HTTP access"],
+  ["EXCLUDE_DOMAIN_MISMATCH", "The domain did not match"],
+  ["EXCLUDE_NOT_ON_PATH", "The request path did not match"],
+  ["EXCLUDE_SAMESITE_STRICT", "Blocked by SameSite=Strict"],
+  ["EXCLUDE_SAMESITE_LAX", "Blocked by SameSite=Lax"],
+  ["EXCLUDE_SAMESITE_UNSPECIFIED_TREATED_AS_LAX", "Treated as SameSite=Lax"],
+  ["EXCLUDE_SAMESITE_NONE_INSECURE", "SameSite=None requires a secure cookie"],
+  ["EXCLUDE_USER_PREFERENCES", "Blocked by browser preferences"],
+  ["EXCLUDE_THIRD_PARTY_PHASEOUT", "Blocked as a third-party cookie"],
+]);
+
+export function browserActivity(evidence: NetlogRequestEvidence | undefined): Array<{
+  eventIndex: number;
+  label: string;
+  detail: string;
+}> {
+  if (!evidence) {
+    return [];
+  }
+  return [
+    ...evidence.cookies.map((event) => ({
+      eventIndex: event.eventIndex,
+      label:
+        event.operation === "send"
+          ? "Cookie excluded from request"
+          : event.operation === "store"
+            ? "Cookie excluded from storage"
+            : event.operation === "expire"
+              ? "Cookie exclusion during expiration"
+              : "Cookie excluded",
+      detail: event.reasons
+        .map((reason) => {
+          const explanation = cookieExplanations.get(reason);
+          return explanation ? `${explanation} (${reason})` : reason;
+        })
+        .join(" · "),
+    })),
+    ...evidence.redirects.map((event) => ({
+      eventIndex: event.eventIndex,
+      label:
+        event.kind === "browser-https-upgrade"
+          ? "Browser HTTPS upgrade"
+          : event.kind === "browser-redirect"
+            ? "Browser redirect"
+            : "Recorded redirect",
+      detail: [event.status ? `HTTP ${event.status}` : "", event.reason]
+        .filter(Boolean)
+        .join(" · "),
+    })),
+    ...evidence.earlyHints.map((event) => ({
+      eventIndex: event.eventIndex,
+      label: `${event.status} Early Hints`,
+      detail: event.headerNames.join(", "),
+    })),
+  ].sort((a, b) => a.eventIndex - b.eventIndex);
+}

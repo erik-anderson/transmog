@@ -3659,6 +3659,7 @@ dependencies = [
  "base64",
  "boring",
  "bytes",
+ "flate2",
  "getrandom 0.4.3",
  "hex",
  "http",

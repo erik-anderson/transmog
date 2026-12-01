@@ -203,6 +203,10 @@ pub(super) fn viewer_command_allowed(command: &str) -> bool {
             | "cancel_traffic_search"
             | "buffer_status"
             | "import_trace"
+            | "netlog_archive_members"
+            | "netlog_events"
+            | "netlog_raw_event"
+            | "netlog_request_link"
             | "cancel_trace_import"
             | "trace_metadata_list"
             | "trace_metadata"
@@ -591,7 +595,9 @@ pub(super) async fn pick_trace_path(window: WebviewWindow) -> Option<String> {
         .set_title("Open saved traffic")
         .add_filter(
             "Traffic captures",
-            &["saz", "tmcap", "har", "netlog", "json", "jsonl"],
+            &[
+                "saz", "tmcap", "har", "netlog", "json", "jsonl", "gz", "gzip", "zip",
+            ],
         )
         .pick_file()
         .await
@@ -829,6 +835,10 @@ mod tests {
         }
         for command in [
             "import_trace",
+            "netlog_archive_members",
+            "netlog_events",
+            "netlog_raw_event",
+            "netlog_request_link",
             "traffic_favorites",
             "change_traffic_favorites",
             "execute_composer",

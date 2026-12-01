@@ -103,7 +103,7 @@ in a fresh capture viewer when markers are present. It uses a compact marker
 list beside the selected note and actions, leaving the request list and inspector
 available. Choose a trace when several original sources are loaded. Reproduction
 steps, expected/actual behavior, client evidence and collection gaps live under
-**Capture details**; raw context remains in **Files → View current imports…**.
+**Capture details**. Find the recorded context in **Files → Capture details**.
 
 Timeline shows flags in its overview and visible range. Click a flag or marker
 row to go to its recorded time and scroll the nearest matching request into view.

@@ -10,12 +10,13 @@ pub enum TraceFormat {
     Saz,
     /// HTTP Archive JSON.
     Har,
-    /// Chromium `NetLog` JSON or typed JSONL.
+    /// Chromium `NetLog` JSON, typed JSONL or trace-event JSON, with optional compression.
     Netlog,
 }
 
 /// Inspect only the first 4 KiB, then fall back to a recognized extension.
 /// JSON signatures require the first top-level key; no search through payloads.
+/// ZIP is inspected as a possible browser log unless its extension selects SAZ.
 pub fn detect_trace_format(path: &Path) -> Option<TraceFormat> {
     detect_trace_format_from(path, File::open(path).ok()?)
 }
@@ -24,6 +25,31 @@ pub fn detect_trace_format(path: &Path) -> Option<TraceFormat> {
 pub(crate) fn detect_trace_format_from(path: &Path, reader: impl Read) -> Option<TraceFormat> {
     let mut start = Vec::with_capacity(4096);
     reader.take(4096).read_to_end(&mut start).ok()?;
+    if is_zip(&start) {
+        // Legacy case and rule packages also use ZIP. Keep their file-open routing.
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+            && path
+                .file_stem()
+                .and_then(|stem| Path::new(stem).extension())
+                .is_some_and(|kind| {
+                    kind.eq_ignore_ascii_case("tmcase") || kind.eq_ignore_ascii_case("tmrules")
+                })
+        {
+            return None;
+        }
+        return Some(
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("saz"))
+            {
+                TraceFormat::Saz
+            } else {
+                TraceFormat::Netlog
+            },
+        );
+    }
     sniff(&start).or_else(
         || match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
             "tmcap" => Some(TraceFormat::Native),
@@ -35,9 +61,20 @@ pub(crate) fn detect_trace_format_from(path: &Path, reader: impl Read) -> Option
     )
 }
 
+pub(crate) fn is_zip(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06")
+}
+
+pub(crate) fn is_gzip(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x1f\x8b")
+}
+
 fn sniff(start: &[u8]) -> Option<TraceFormat> {
     if start.starts_with(b"TMCAP001\0") {
         return Some(TraceFormat::Native);
+    }
+    if is_gzip(start) {
+        return Some(TraceFormat::Netlog);
     }
     let start = start.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(start);
     let text = match std::str::from_utf8(start) {
@@ -55,13 +92,14 @@ fn sniff(start: &[u8]) -> Option<TraceFormat> {
             return Some(TraceFormat::Netlog);
         }
     }
-    for (key, format) in [
-        ("\"log\"", TraceFormat::Har),
-        ("\"constants\"", TraceFormat::Netlog),
+    for (key, opener, format) in [
+        ("\"log\"", '{', TraceFormat::Har),
+        ("\"constants\"", '{', TraceFormat::Netlog),
+        ("\"traceEvents\"", '[', TraceFormat::Netlog),
     ] {
         if let Some(rest) = text.strip_prefix(key) {
             let rest = rest.trim_start().strip_prefix(':')?.trim_start();
-            if rest.starts_with('{') {
+            if rest.starts_with(opener) {
                 return Some(format);
             }
         }
@@ -106,6 +144,18 @@ mod tests {
         );
         assert_eq!(sniff(b"{\"type\":\"event\",\"event\": {"), None);
         assert_eq!(sniff(b"PK\x03\x04"), None);
+        for (name, format) in [
+            ("log.data", TraceFormat::Netlog),
+            ("browser.zip", TraceFormat::Netlog),
+            ("log.SAZ", TraceFormat::Saz),
+        ] {
+            assert_eq!(
+                detect_trace_format_from(Path::new(name), b"PK\x03\x04".as_slice()),
+                Some(format)
+            );
+        }
+        assert_eq!(sniff(b"\x1f\x8b\x08"), Some(TraceFormat::Netlog));
+        assert_eq!(sniff(b"{\"traceEvents\": ["), Some(TraceFormat::Netlog));
         assert_eq!(sniff(b"{\"payload\":\"log\"}"), None);
     }
 }

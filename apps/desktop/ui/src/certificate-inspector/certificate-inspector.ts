@@ -118,7 +118,7 @@ export class CertificateInspector extends WebUIElement {
         inspection.connections.find((connection) => connection.title === "Transmog → server") ??
         inspection.connections[0];
       this.selectConnection(preferred?.id ?? "");
-      this.certificateStatus = "";
+      this.certificateStatus = preferred ? "" : "No certificate details were recorded.";
     } catch (error) {
       if (generation === this.generation) {
         this.certificateStatus = describeError(error);

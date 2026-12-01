@@ -60,6 +60,18 @@ impl SourceReader {
         self.length
     }
 
+    pub(crate) fn check_file_unchanged(&self) -> io::Result<()> {
+        let metadata = self
+            .file
+            .lock()
+            .map_err(|_| io::Error::other("Trace source reader failed"))?
+            .metadata()?;
+        if metadata.len() != self.length || metadata.modified().ok() != self.modified {
+            return Err(io::Error::other("Original trace changed since opening"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn new(file: File) -> io::Result<Self> {
         let metadata = file.metadata()?;
         let length = metadata.len();

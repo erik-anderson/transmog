@@ -2,6 +2,7 @@
 use crate::{AppError, Application, BodyStore, ErrorCategory, traces::TraceEntry};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{HashMap, HashSet},
     io::{Read, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -46,6 +47,8 @@ fn project_sources(
     sources: &[crate::traces::TraceMetadataView],
     context: bool,
     markers: bool,
+    redact: bool,
+    included: &HashMap<String, HashSet<String>>,
 ) -> Vec<crate::traces::TraceMetadataView> {
     sources
         .iter()
@@ -65,6 +68,42 @@ fn project_sources(
             } else if !markers && let Some(object) = source.context.as_object_mut() {
                 object.remove("incidentMarkers");
                 object.remove("markerReview");
+            }
+            if context && redact {
+                crate::netlog_evidence::redact_netlog_context(&mut source.context);
+            }
+            if let Some(summary) = source
+                .context
+                .get_mut("netlog")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                summary.remove("originalEventsAvailable");
+                let keep = |id: &str| {
+                    included
+                        .get(&source.id)
+                        .is_some_and(|requests| requests.contains(id))
+                };
+                if let Some(requests) = summary
+                    .get_mut("requests")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    requests.retain(|id, _| keep(id));
+                }
+                for section in ["dns", "connections"] {
+                    for row in summary
+                        .get_mut(section)
+                        .and_then(serde_json::Value::as_array_mut)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(links) = row
+                            .get_mut("originalRequestIds")
+                            .and_then(serde_json::Value::as_array_mut)
+                        {
+                            links.retain(|id| id.as_str().is_some_and(keep));
+                        }
+                    }
+                }
             }
             source
         })
@@ -348,9 +387,38 @@ fn write(
     }) {
         return Err(error("Export evidence changed; review the selection again"));
     }
+    let browser_sources = original_sources
+        .iter()
+        .filter(|s| options.include_original_context && s.context["netlog"].is_object())
+        .map(|s| s.id.as_str())
+        .collect();
+    let included_requests = application
+        .traces
+        .included_netlog_requests(&sessions, &browser_sources);
+    if matches!(scope, SaveScope::Checkpoint) {
+        // A request-bearing log belongs to its visible requests for retention.
+        // Capture-level notes and logs recorded without requests have independent lifetimes.
+        original_sources.retain(|source| {
+            !source.context["netlog"].is_object()
+                || source.is_requestless_netlog()
+                || included_requests.contains_key(&source.id)
+                || source.context["incidentMarkers"]
+                    .as_array()
+                    .is_some_and(|markers| !markers.is_empty())
+        });
+    }
+    let includes_browser_details = options.include_original_context
+        && format == TraceSaveFormat::Native
+        && original_sources.iter().any(|source| {
+            source
+                .context
+                .get("netlog")
+                .is_some_and(serde_json::Value::is_object)
+        });
     if matches!(scope, SaveScope::Workspace | SaveScope::LiveWorkspace)
         && sessions.is_empty()
         && !(include_markers && marker_count > 0)
+        && !includes_browser_details
     {
         return Err(error("There is no retained traffic to save."));
     }
@@ -359,7 +427,11 @@ fn write(
         .ok_or_else(|| error("Choose a trace destination"))?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)
         .map_err(|_| error("Trace output could not be created"))?;
-    if matches!(scope, SaveScope::Checkpoint) && sessions.is_empty() && marker_count == 0 {
+    if matches!(scope, SaveScope::Checkpoint)
+        && sessions.is_empty()
+        && marker_count == 0
+        && !includes_browser_details
+    {
         // An empty checkpoint remembers the opt-in without importing an empty trace.
         policy.publish(temporary, &destination)?;
         return Ok(TraceSaveResult {
@@ -396,6 +468,8 @@ fn write(
             &original_sources,
             options.include_original_context,
             include_markers,
+            redact,
+            &included_requests,
         ),
     )?;
     let (placeholder_entries, connection_entries) = if let Some(native) = native {

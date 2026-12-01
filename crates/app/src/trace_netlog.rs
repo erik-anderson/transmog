@@ -10,8 +10,30 @@ use super::{BodySpool, Engine, STANDARD};
 use crate::traces::import_failure;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::ops::Deref;
 use std::sync::Arc;
 use transmog_core::{PublicCertificate, TlsEvidence, VerificationResult};
+
+#[path = "trace_netlog_evidence.rs"]
+mod evidence;
+
+#[derive(Clone, Copy)]
+struct IndexedEvent<'a> {
+    index: Option<usize>,
+    value: &'a Value,
+}
+
+fn synthetic_end(event: &Value, trace_events: bool) -> bool {
+    trace_events && event["_transmogSyntheticEnd"].as_bool() == Some(true)
+}
+
+impl Deref for IndexedEvent<'_> {
+    type Target = Value;
+
+    fn deref(&self) -> &Self::Target {
+        self.value
+    }
+}
 
 // Chromium's public NetLog schema records PEM arrays for received and verified
 // paths: net/log/net_log_event_type_list.h, SSL_CERTIFICATES_RECEIVED and
@@ -79,33 +101,110 @@ fn number(value: &Value) -> Option<f64> {
         .or_else(|| value.as_str()?.parse().ok())
         .filter(|n| n.is_finite())
 }
-fn name<'a>(constants: &'a Value, table: &str, value: &'a Value) -> &'a str {
-    value
-        .as_str()
-        .filter(|s| s.parse::<u64>().is_err())
-        .or_else(|| {
-            constants[table]
-                .as_object()?
-                .iter()
-                .find(|(_, id)| *id == value)
-                .map(|(name, _)| name.as_str())
-        })
-        .unwrap_or_default()
+type NameTable<'a> = HashMap<i64, &'a str>;
+
+struct Names<'a> {
+    events: NameTable<'a>,
+    sources: NameTable<'a>,
+    phases: NameTable<'a>,
+    errors: NameTable<'a>,
 }
+
+fn integer(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| value.as_str()?.parse().ok())
+}
+
+fn source_id(value: &Value) -> Option<u64> {
+    value["id"]
+        .as_u64()
+        .or_else(|| value["id"].as_str()?.parse().ok())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DependencyDirection {
+    Forward,
+    Reverse,
+    Ignore,
+}
+
+fn dependency_direction(event: &str) -> DependencyDirection {
+    // A shared resource can report back to the job or request that owns it.
+    match event {
+        "SOCKET_IN_USE"
+        | "HTTP_STREAM_JOB_BOUND_TO_REQUEST"
+        | "HOST_RESOLVER_MANAGER_JOB_REQUEST_DETACH" => DependencyDirection::Ignore,
+        "HOST_RESOLVER_MANAGER_JOB_REQUEST_ATTACH" => DependencyDirection::Reverse,
+        _ => DependencyDirection::Forward,
+    }
+}
+
+impl<'a> Names<'a> {
+    fn new(constants: &'a Value) -> Self {
+        let table = |key: &str| {
+            constants[key]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(name, id)| Some((integer(id)?, name.as_str())))
+                .collect()
+        };
+        Self {
+            events: table("logEventTypes"),
+            sources: table("logSourceType"),
+            phases: table("logEventPhase"),
+            errors: table("netError"),
+        }
+    }
+
+    fn lookup(table: &NameTable<'a>, value: &'a Value) -> &'a str {
+        match integer(value) {
+            Some(code) => table.get(&code).copied().unwrap_or_default(),
+            None => value.as_str().unwrap_or_default(),
+        }
+    }
+
+    fn event(&self, event: &'a Value) -> &'a str {
+        Self::lookup(&self.events, &event["type"])
+    }
+
+    fn source(&self, source: &'a Value) -> &'a str {
+        Self::lookup(&self.sources, &source["type"])
+    }
+
+    fn phase(&self, event: &'a Value) -> &'a str {
+        Self::lookup(&self.phases, &event["phase"])
+    }
+}
+
 type StatusLine = (u16, String, String);
+
+fn header_lines(value: &Value) -> impl Iterator<Item = &str> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .chain(value.as_str())
+        .flat_map(str::lines)
+}
+
+fn recorded_status(value: &Value) -> Option<u16> {
+    header_lines(value).find_map(|line| {
+        if line.starts_with("HTTP/") {
+            line.split_whitespace().nth(1)?.parse().ok()
+        } else {
+            let (label, value) = line.strip_prefix(':')?.split_once(':')?;
+            label
+                .eq_ignore_ascii_case("status")
+                .then(|| value.trim().parse().ok())?
+        }
+    })
+}
+
 fn fields(value: &Value) -> Result<(HeaderBlock, Option<StatusLine>), AppError> {
     let mut headers = HeaderBlock::default();
     let mut status = None;
-    let lines = match value {
-        Value::Array(lines) => lines
-            .iter()
-            .filter_map(Value::as_str)
-            .flat_map(|s| s.lines())
-            .collect::<Vec<_>>(),
-        Value::String(text) => text.lines().collect(),
-        _ => vec![],
-    };
-    for line in lines {
+    for line in header_lines(value) {
         if line.starts_with("HTTP/") {
             let mut parts = line.splitn(3, ' ');
             let protocol = parts.next().unwrap_or_default().into();
@@ -127,11 +226,22 @@ fn fields(value: &Value) -> Result<(HeaderBlock, Option<StatusLine>), AppError> 
     }
     Ok((headers, status))
 }
-fn wall(ticks: f64, offset: Option<f64>) -> SystemTime {
-    offset
-        .and_then(|offset| Duration::try_from_secs_f64((ticks + offset) / 1000.0).ok())
-        .and_then(|duration| SystemTime::UNIX_EPOCH.checked_add(duration))
-        .unwrap_or(SystemTime::UNIX_EPOCH)
+fn wall(ticks: Option<f64>, offset: Option<f64>) -> Option<SystemTime> {
+    let millis = ticks? + offset?;
+    // Converting the full epoch time to floating-point seconds can move a
+    // recorded whole millisecond across the native save format's boundary.
+    let subsecond_millis = millis % 1000.0;
+    let whole_seconds = Duration::try_from_secs_f64((millis - subsecond_millis) / 1000.0).ok()?;
+    let subsecond = Duration::try_from_secs_f64(subsecond_millis / 1000.0).ok()?;
+    SystemTime::UNIX_EPOCH.checked_add(whole_seconds.checked_add(subsecond)?)
+}
+
+fn display_time(value: Option<f64>) -> String {
+    value.map_or_else(|| "Unavailable".into(), |value| value.to_string())
+}
+
+fn redirect_status(status: u16) -> bool {
+    matches!(status, 300..=303 | 305 | 307 | 308)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -141,6 +251,7 @@ pub(super) fn import(
     trace_id: &str,
     canceled: &AtomicBool,
     progress: &dyn Fn(u64, u64),
+    trace_events: bool,
 ) -> Result<ImportData, AppError> {
     let constants = &document["constants"];
     if !constants.is_object() {
@@ -149,19 +260,38 @@ pub(super) fn import(
     let events = document["events"]
         .as_array()
         .ok_or_else(|| invalid("NetLog events must be an array"))?;
-    let mut sources: BTreeMap<u64, Vec<&Value>> = BTreeMap::new();
+    let names = Names::new(constants);
+    let mut sources: BTreeMap<u64, Vec<IndexedEvent<'_>>> = BTreeMap::new();
+    let mut request_sources = HashSet::new();
     let mut source_appearance = HashMap::new();
+    let mut record_count = 0;
     for event in events {
         if canceled.load(Ordering::Acquire) {
             return Err(unavailable("Trace import canceled"));
         }
-        if let Some(id) = event["source"]["id"].as_u64() {
+        let index = (!synthetic_end(event, trace_events)).then(|| {
+            let index = record_count;
+            record_count += 1;
+            index
+        });
+        if let Some(id) = source_id(&event["source"]) {
+            if evidence::request_source(names.source(&event["source"])) {
+                request_sources.insert(id);
+            }
             let next = source_appearance.len();
             source_appearance.entry(id).or_insert(next);
-            sources.entry(id).or_default().push(event);
+            sources.entry(id).or_default().push(IndexedEvent {
+                index,
+                value: event,
+            });
         }
     }
+    let mut evidence = evidence::Builder::new(record_count);
     for group in sources.values_mut() {
+        // An untimed record still belongs at its recorded position within a request.
+        if group.iter().any(|event| number(&event["time"]).is_none()) {
+            continue;
+        }
         group.sort_by(|a, b| {
             number(&a["time"])
                 .partial_cmp(&number(&b["time"]))
@@ -177,13 +307,8 @@ pub(super) fn import(
     let mut spool = BodySpool::new()?;
     let mut certificates = HashMap::new();
     let mut request_order = HashMap::new();
-    for (source_id, group) in &sources {
-        if !group.iter().any(|e| {
-            matches!(
-                name(constants, "logSourceType", &e["source"]["type"]),
-                "URL_REQUEST" | "DOH_URL_REQUEST"
-            )
-        }) {
+    for (source, group) in &sources {
+        if !request_sources.contains(source) {
             continue;
         }
         // A URL_REQUEST source can contain redirect hops. Each start-job owns
@@ -192,10 +317,10 @@ pub(super) fn import(
             .iter()
             .enumerate()
             .filter(|(_, e)| {
-                let event = name(constants, "logEventTypes", &e["type"]);
+                let event = names.event(e);
                 event == "URL_REQUEST_START_JOB"
                     && e["params"]["url"].is_string()
-                    && name(constants, "logEventPhase", &e["phase"]) != "PHASE_END"
+                    && names.phase(e) != "PHASE_END"
             })
             .map(|(i, _)| i)
             .collect::<Vec<_>>();
@@ -223,61 +348,83 @@ pub(super) fn import(
                 if result.issues.len() < 512 {
                     result
                         .issues
-                        .push(format!("Source {source_id}: unsupported request URL"));
+                        .push(format!("Source {source}: unsupported request URL"));
                 }
                 continue;
             };
             position += 1;
             let id = ExchangeId(u128::from(prefix) << 64 | position as u128);
+            let original_id = format!("{source}:{}", hop + 1);
+            let exchange_id = format!("{:032x}", id.0);
+            let next_url = starts
+                .get(hop + 1)
+                .and_then(|&next| group[next]["params"]["url"].as_str());
+            evidence.request(&names, &exchange_id, &original_id, hop + 1, slice, next_url)?;
             request_order.insert(
                 id,
                 (
                     number(&group[*begin]["time"]),
-                    source_appearance[source_id],
+                    source_appearance[source],
                     hop,
                 ),
             );
-            let start_ticks = number(&group[*begin]["time"]).unwrap_or(0.0);
-            let last_ticks = slice
-                .last()
-                .and_then(|e| number(&e["time"]))
-                .unwrap_or(start_ticks);
+            let start_ticks = number(&group[*begin]["time"]);
+            let last_ticks = slice.last().and_then(|event| number(&event["time"]));
             let mut response = None;
             let mut request_protocol = String::new();
             let mut response_protocol = String::new();
             let mut reason = String::new();
             let mut timings = BTreeMap::new();
-            timings.insert("NetLog source".into(), source_id.to_string());
+            timings.insert("NetLog source".into(), source.to_string());
             timings.insert(
                 "NetLog start (monotonic ms)".into(),
-                start_ticks.to_string(),
+                display_time(start_ticks),
             );
-            timings.insert(
-                "NetLog elapsed (ms)".into(),
-                (last_ticks - start_ticks).to_string(),
-            );
-            if offset.is_none() {
-                timings.insert(
-                    "NetLog wall clock".into(),
-                    "Unavailable: timeTickOffset was not recorded".into(),
-                );
+            let started = wall(start_ticks, offset);
+            if started.is_none() {
+                let reason = if offset.is_none() {
+                    "Unavailable: timeTickOffset was not recorded"
+                } else if start_ticks.is_none() {
+                    "Unavailable: request start time was not recorded"
+                } else {
+                    "Unavailable: recorded start time is out of range"
+                };
+                timings.insert("NetLog wall clock".into(), reason.into());
             }
             let mut phase_starts: HashMap<String, f64> = HashMap::new();
             let mut dependencies = Vec::new();
             let mut failed = None;
-            let mut request_bytes = 0;
-            let mut response_bytes = 0;
+            let mut request_bytes = 0_u64;
+            let mut response_bytes = 0_u64;
             let mut decoded_bytes = Vec::new();
             let mut body_recorded = true;
             let mut filtered_seen = false;
             let mut request_finished = false;
+            let mut finished_ticks = None;
+            let mut failure_ticks = None;
             for event in slice {
-                let event_name = name(constants, "logEventTypes", &event["type"]);
+                let event_name = names.event(event);
                 let params = &event["params"];
-                if event_name == "REQUEST_ALIVE"
-                    && name(constants, "logEventPhase", &event["phase"]) == "PHASE_END"
-                {
+                let phase = names.phase(event);
+                if event_name == "REQUEST_ALIVE" && phase == "PHASE_END" {
                     request_finished = true;
+                    finished_ticks = number(&event["time"]);
+                }
+                if let Some(ticks) = number(&event["time"]) {
+                    if phase == "PHASE_BEGIN" {
+                        phase_starts.insert(event_name.into(), ticks);
+                    } else if phase == "PHASE_END"
+                        && let Some(begin) = phase_starts.remove(event_name)
+                        && timings.len() < 128
+                    {
+                        timings.insert(
+                            format!("NetLog {event_name} (ms)"),
+                            (ticks - begin).to_string(),
+                        );
+                    }
+                }
+                if event.index.is_none() {
+                    continue;
                 }
                 if event_name == "URL_REQUEST_JOB_FILTERED_BYTES_READ" {
                     filtered_seen = true;
@@ -291,7 +438,9 @@ pub(super) fn import(
                         body_recorded = false;
                     }
                 }
-                if let Some(dependency) = params["source_dependency"]["id"].as_u64() {
+                if dependency_direction(event_name) == DependencyDirection::Forward
+                    && let Some(dependency) = source_id(&params["source_dependency"])
+                {
                     dependencies.push(dependency);
                 }
                 if event_name.contains("SEND_REQUEST_HEADERS") {
@@ -311,7 +460,8 @@ pub(super) fn import(
                     request.source_version = version(&request_protocol);
                 }
                 if event_name.contains("READ_RESPONSE_HEADERS")
-                    || event_name == "HTTP_TRANSACTION_READ_EARLY_HINTS_RESPONSE_HEADERS"
+                    && recorded_status(&params["headers"])
+                        .is_some_and(|status| status == 101 || status >= 200)
                 {
                     let (head, status) = fields(&params["headers"])?;
                     if let Some((status, proto, text)) = status {
@@ -329,29 +479,46 @@ pub(super) fn import(
                         || matches!(event_name, "URL_REQUEST_START_JOB" | "REQUEST_ALIVE"))
                 {
                     failed = Some(error);
+                    failure_ticks = number(&event["time"]);
                 }
-                if event_name == "URL_REQUEST_JOB_BYTES_READ" {
-                    response_bytes += params["byte_count"].as_u64().unwrap_or(0);
-                }
-                if event_name == "UPLOAD_DATA_STREAM_READ" {
-                    request_bytes += params["byte_count"].as_u64().unwrap_or(0);
-                }
-                let phase = name(constants, "logEventPhase", &event["phase"]);
-                if let Some(ticks) = number(&event["time"]) {
-                    if phase == "PHASE_BEGIN" {
-                        phase_starts.insert(event_name.into(), ticks);
-                    } else if phase == "PHASE_END"
-                        && let Some(begin) = phase_starts.remove(event_name)
-                        && timings.len() < 128
-                    {
-                        timings.insert(
-                            format!("NetLog {event_name} (ms)"),
-                            (ticks - begin).to_string(),
-                        );
-                    }
+                let total = match event_name {
+                    "URL_REQUEST_JOB_BYTES_READ" => Some(&mut response_bytes),
+                    "UPLOAD_DATA_STREAM_READ" => Some(&mut request_bytes),
+                    _ => None,
+                };
+                if let Some(total) = total {
+                    *total = total
+                        .checked_add(params["byte_count"].as_u64().unwrap_or(0))
+                        .ok_or_else(|| invalid("NetLog body byte count exceeds its limit"))?;
                 }
             }
-            let started = wall(start_ticks, offset);
+            // REQUEST_ALIVE ends the whole redirect chain. The redirect and a
+            // subsequent job establish that the browser moved past this hop.
+            let redirect = next_url
+                .filter(|_| {
+                    !request_finished
+                        && failed.is_none()
+                        && response
+                            .as_ref()
+                            .is_some_and(|head| redirect_status(head.status))
+                })
+                .and_then(|_| {
+                    slice.iter().rfind(|event| {
+                        event.index.is_some() && names.event(event) == "URL_REQUEST_REDIRECTED"
+                    })
+                });
+            let hop_finished = request_finished || redirect.is_some();
+            let hop_end = if request_finished {
+                finished_ticks
+            } else {
+                redirect.and_then(|event| number(&event["time"]))
+            };
+            let elapsed_end = if hop_finished { hop_end } else { last_ticks };
+            let elapsed = start_ticks
+                .zip(elapsed_end)
+                .map(|(start, end)| end - start)
+                .filter(|elapsed| elapsed.is_finite() && *elapsed >= 0.0);
+            timings.insert("NetLog elapsed (ms)".into(), display_time(elapsed));
             let mut snapshot = empty_snapshot(
                 metadata(
                     id,
@@ -359,13 +526,18 @@ pub(super) fn import(
                     "127.0.0.1:0".parse().expect("constant endpoint"),
                     ClientIdentity::default(),
                     request.source_version,
-                    started,
+                    started.unwrap_or(SystemTime::UNIX_EPOCH),
                 ),
                 Some(request.clone()),
                 response.clone(),
-                offset.map(|_| wall(last_ticks, offset)),
+                wall(if hop_finished { hop_end } else { failure_ticks }, offset),
             );
-            if !request_finished && failed.is_none() {
+            if redirect.is_some() {
+                timings.insert(
+                    "NetLog completion".into(),
+                    "Browser followed the redirect".into(),
+                );
+            } else if !hop_finished && failed.is_none() {
                 snapshot.terminal = Some(import_failure(snapshot.metadata.clone()));
                 timings.insert(
                     "NetLog completion".into(),
@@ -386,7 +558,7 @@ pub(super) fn import(
             );
             // Dependencies expose physical setup. Follow directed links only,
             // with a fixed traversal bound; shared sockets never supply heads.
-            let mut visited = HashSet::from([*source_id]);
+            let mut visited = HashSet::from([*source]);
             let mut transport = TransportObservation {
                 leg: "upstream".into(),
                 ..TransportObservation::default()
@@ -397,13 +569,19 @@ pub(super) fn import(
                 ..TlsEvidence::default()
             };
             while let Some(dependency) = dependencies.pop() {
-                if visited.len() >= 128 || !visited.insert(dependency) {
+                if visited.len() >= 128 {
+                    break;
+                }
+                if request_sources.contains(&dependency) || !visited.insert(dependency) {
                     continue;
                 }
                 if let Some(group) = sources.get(&dependency) {
                     for event in group {
                         let params = &event["params"];
-                        if let Some(id) = params["source_dependency"]["id"].as_u64() {
+                        let event_name = names.event(event);
+                        if dependency_direction(event_name) == DependencyDirection::Forward
+                            && let Some(id) = source_id(&params["source_dependency"])
+                        {
                             dependencies.push(id);
                         }
                         for (key, target) in [
@@ -421,12 +599,10 @@ pub(super) fn import(
                                 );
                             }
                         }
-                        let source_type =
-                            name(constants, "logSourceType", &event["source"]["type"]);
+                        let source_type = names.source(&event["source"]);
                         if matches!(source_type, "SOCKET" | "HTTP2_SESSION" | "QUIC_SESSION") {
                             transport.connection_id = dependency.to_string();
                         }
-                        let event_name = name(constants, "logEventTypes", &event["type"]);
                         if event_name == "SSL_CERTIFICATES_RECEIVED"
                             && tls.chain_source.as_deref() != Some("verified-path")
                         {
@@ -447,7 +623,7 @@ pub(super) fn import(
                                 tls.server_chain = chain;
                                 tls.chain_source = Some("verified-path".into());
                             }
-                            let phase = name(constants, "logEventPhase", &event["phase"]);
+                            let phase = names.phase(event);
                             if let Some(error) = params["net_error"].as_i64().or_else(|| {
                                 (phase == "PHASE_END" && params.get("verified_cert").is_some())
                                     .then_some(0)
@@ -466,7 +642,9 @@ pub(super) fn import(
                             if let Some(alpn) = params["next_proto"].as_str() {
                                 transport.alpn = Some(alpn.into());
                             }
-                            transport.tls_resumed = params["is_resumed"].as_bool();
+                            if let Some(resumed) = params["is_resumed"].as_bool() {
+                                transport.tls_resumed = Some(resumed);
+                            }
                         }
                         if event_name == "SSL_CLIENT_CERT_PROVIDED"
                             && let Some(count) = params["cert_count"].as_i64()
@@ -505,7 +683,7 @@ pub(super) fn import(
                                 | "HOST_RESOLVER_MANAGER_REQUEST"
                                 | "HOST_RESOLVER_IMPL_REQUEST"
                         ) {
-                            let phase = name(constants, "logEventPhase", &event["phase"]);
+                            let phase = names.phase(event);
                             if let Some(ticks) = number(&event["time"]) {
                                 let key = format!("{dependency}:{event_name}");
                                 if phase == "PHASE_BEGIN" {
@@ -590,12 +768,20 @@ pub(super) fn import(
                 &mut result,
                 &serde_json::json!({"request":request.headers,"response":response.as_ref().map(|r| &r.headers),"timings":timings}),
             )?;
-            result.entries.insert(format!("{:032x}", id.0), TraceEntry { marker_anchor: None, trace_id: trace_id.into(), original_id: format!("{source_id}:{}", hop + 1), original_number: None, raw_headers: None, timings, protocol_known: !request_protocol.is_empty(), target_known: true, diagnostics: vec![if complete { "Response body recovered from Chromium's complete filtered-byte events. Request body bytes are unavailable." } else { "Complete HTTP body bytes are unavailable; socket bytes are not reconstructed as HTTP bodies." }.into()] });
+            result.entries.insert(exchange_id, TraceEntry { marker_anchor: None, trace_id: trace_id.into(), original_id, original_number: None, raw_headers: None, timings, protocol_known: !request_protocol.is_empty(), target_known: true, diagnostics: vec![if complete { "Response body recovered from Chromium's complete filtered-byte events. Request body bytes are unavailable." } else { "Complete HTTP body bytes are unavailable; socket bytes are not reconstructed as HTTP bodies." }.into()] });
             result.sessions.push(snapshot);
             progress(position as u64, sources.len() as u64);
         }
     }
     spool.finish(&mut result);
+    let (evidence, summary) = evidence.finish(events, document, &names, canceled, trace_events)?;
+    result.index_bytes = result.index_bytes.saturating_add(evidence.index_bytes);
+    if result.index_bytes > super::MAX_HEAD_BYTES {
+        return Err(invalid("NetLog diagnostic index exceeds its limit"));
+    }
+    result.context["netlog"] = serde_json::to_value(summary)
+        .map_err(|_| invalid("The NetLog diagnostic summary is invalid"))?;
+    result.netlog_evidence = Some(evidence);
     result.sessions.sort_by(|left, right| {
         let (a, source_a, hop_a) = request_order[&left.exchange_id];
         let (b, source_b, hop_b) = request_order[&right.exchange_id];

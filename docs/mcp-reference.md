@@ -255,7 +255,11 @@ apply when reading imported evidence.
 `path` and `operationId`. Loading and unloading require all-traffic or host scope;
 selected-request scopes cannot authorize these operations.
 Supported sources are native TMCap (including recoverable and encrypted captures),
-standard/extended/encrypted SAZ, HAR, and Chromium NetLog JSON/typed JSONL.
+standard/extended/encrypted SAZ, HAR, and Chromium NetLog JSON, typed JSONL and
+NetLog events in Chromium tracing JSON. Browser logs can be gzip-compressed or
+stored in a ZIP. If a ZIP contains several logs, pass the full member path as
+`archiveMember`. After an `archive_member_required` error, use a new operation
+ID for the selected member.
 `transmog_capture_list` groups each imported file under one `captureId`, including
 empty files and merged source captures. `includeContext` provides complete paged
 source metadata with all-traffic scope and unredacted header/body access.

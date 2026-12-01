@@ -15,6 +15,7 @@ param(
     [switch]$WindowGeometryChecks,
     [switch]$PortableCaseChecks,
     [switch]$ViewerChecks,
+    [switch]$NetlogChecks,
     [switch]$TrafficFavoritesChecks,
     [switch]$BodySourceChecks,
     [switch]$CapturedPageChecks,
@@ -50,6 +51,7 @@ if ($TraceSaveChecks -and (-not $ViewerChecks -or $NativeTracePath)) { throw 'Tr
 if ($KeyRecoveryChecks -and ($StartupOnly -or $ViewerChecks)) { throw 'KeyRecoveryChecks requires the main-window smoke checks.' }
 if ($NativeTracePath -and -not $ViewerChecks) { throw 'NativeTracePath requires ViewerChecks.' }
 if ($NativeTracePath) { $NativeTracePath = (Resolve-Path -LiteralPath $NativeTracePath).Path }
+if ($NetlogChecks -and ($StartupOnly -or $ViewerChecks -or $PortableCaseChecks -or $FormatConverterChecks -or $AuthChecks -or $BinaryChecks -or $ScriptDiagnosticsChecks -or $ScriptDebuggerChecks -or $WindowGeometryChecks -or $KeyRecoveryChecks -or $SoakMinutes)) { throw 'NetlogChecks opens its own browser-log viewer.' }
 if ($HostedRunnerDevToolsPolicy -and ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted')) { throw 'Machine debug policy is limited to disposable GitHub-hosted runners.' }
 if (Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($executable)) -ErrorAction SilentlyContinue) { throw 'Close the existing Transmog instance before running isolated desktop validation.' }
 
@@ -67,7 +69,8 @@ foreach ($imagePath in @($ScreenshotPath, $AutomationScreenshotPath)) {
 
 if (-not $SkipReleaseBuild) { . (Join-Path $PSScriptRoot 'dev-env.ps1') }
 
-if (-not $StartupOnly) {
+# The standalone NetLog check exercises the supplied executable and its embedded UI.
+if (-not $StartupOnly -and -not ($NetlogChecks -and $SkipReleaseBuild)) {
     Push-Location $desktopUi
     try {
         npm run check
@@ -94,13 +97,13 @@ $priorTmp = $env:TMP
 $priorCaseTest = $env:TRANSMOG_DESKTOP_CASE_TEST
 if ($PortableCaseChecks) { $env:TRANSMOG_DESKTOP_CASE_TEST = '1' }
 # Separate captured-page profiles need separate browser debugging endpoints.
-$debugPort = if ($ViewerChecks -or $PortableCaseChecks) { 0 } else { $DevToolsPort }
+$debugPort = if ($ViewerChecks -or $PortableCaseChecks -or $NetlogChecks) { 0 } else { $DevToolsPort }
 $debugArguments = "--remote-debugging-port=$debugPort --remote-debugging-address=127.0.0.1"
 $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $debugArguments
 $probeRoot = Join-Path $repositoryRoot ('artifacts\windows-desktop-validation\' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path (Join-Path $probeRoot 'profile') | Out-Null
 . (Join-Path $PSScriptRoot 'test-output-run.ps1')
-$outputGroup = "startup=$StartupOnly;auth=$AuthChecks;binary=$BinaryChecks;scriptDiagnostics=$ScriptDiagnosticsChecks;scriptDebugger=$ScriptDebuggerChecks;cases=$PortableCaseChecks;converter=$FormatConverterChecks;viewer=$ViewerChecks;body=$BodySourceChecks;trace=$TraceSaveChecks;keys=$KeyRecoveryChecks"
+$outputGroup = "startup=$StartupOnly;auth=$AuthChecks;binary=$BinaryChecks;scriptDiagnostics=$ScriptDiagnosticsChecks;scriptDebugger=$ScriptDebuggerChecks;cases=$PortableCaseChecks;converter=$FormatConverterChecks;viewer=$ViewerChecks;netlog=$NetlogChecks;body=$BodySourceChecks;trace=$TraceSaveChecks;keys=$KeyRecoveryChecks"
 $outputLease = Start-TestOutputRun $probeRoot $outputGroup
 $outputPassed = $false
 $outputStopped = $false
@@ -108,7 +111,7 @@ try {
 $env:LOCALAPPDATA = Join-Path $probeRoot 'profile'
 $extensionSource = $null
 $visualizerTrace = $null
-if (-not $ViewerChecks -and -not $PortableCaseChecks -and -not $StartupOnly -and -not $AuthChecks -and -not $BinaryChecks) {
+if (-not $ViewerChecks -and -not $NetlogChecks -and -not $PortableCaseChecks -and -not $StartupOnly -and -not $AuthChecks -and -not $BinaryChecks) {
     $extensionSource = Join-Path $probeRoot 'extension-source'
     $extensionRegistry = Join-Path $env:LOCALAPPDATA 'Transmog/extensions-v1'
     New-Item -ItemType Directory -Force -Path $extensionSource, $extensionRegistry | Out-Null
@@ -170,7 +173,7 @@ if (-not $ViewerChecks -and -not $PortableCaseChecks -and -not $StartupOnly -and
     $extensionEntry = @{catalog=@{manifest=$extensionManifest;digest=$extensionDigest;enabled=$true;origin='development'};directory=$extensionSource;hotReload=$false}
     [IO.File]::WriteAllText((Join-Path $extensionRegistry 'catalog.json'), (ConvertTo-Json -InputObject @($extensionEntry) -Depth 20 -Compress))
 }
-if ($ViewerChecks -or $PortableCaseChecks) {
+if ($ViewerChecks -or $NetlogChecks -or $PortableCaseChecks) {
     $probeTemp = Join-Path $probeRoot 'temp'
     New-Item -ItemType Directory -Force -Path $probeTemp | Out-Null
     $env:TEMP = $probeTemp
@@ -197,6 +200,18 @@ try {
     }
     $viewerSource = $null
     $pageSource = $null
+    if ($NetlogChecks) {
+        $viewerSource = Join-Path $probeRoot 'dns.netlog'
+        $dnsLog = '{"constants":{},"events":[{"type":"HOST_RESOLVER_MANAGER_REQUEST","source":{"id":9,"type":"HOST_RESOLVER_MANAGER_REQUEST"},"phase":"PHASE_END","time":"10","params":{"net_error":-105,"rawExample":"fixture-only"}}]}'
+        [IO.File]::WriteAllText($viewerSource, $dnsLog)
+        $zip = [IO.Compression.ZipFile]::Open((Join-Path $probeRoot 'two-logs.zip'), [IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($entry in @('one/capture.json', 'two/capture.json')) {
+                $writer = [IO.StreamWriter]::new($zip.CreateEntry($entry).Open())
+                try { $writer.Write($dnsLog) } finally { $writer.Dispose() }
+            }
+        } finally { $zip.Dispose() }
+    }
     if ($KeyRecoveryChecks) {
         # No trust-store changes: seed an owned fixture whose DPAPI blob is corrupt.
         $fixtureDirectory = Join-Path $env:LOCALAPPDATA 'Transmog'
@@ -301,7 +316,7 @@ try {
     $launchArguments = @{ FilePath = $executable; PassThru = $true; WindowStyle = 'Hidden'; RedirectStandardOutput = (Join-Path $probeRoot 'stdout.txt'); RedirectStandardError = (Join-Path $probeRoot 'stderr.txt') }
     if ($viewerSource) { $launchArguments.ArgumentList = ('"' + $viewerSource + '"') }
     $process = Start-Process @launchArguments
-    $startup = Wait-DesktopProbePage -Process $process -ProfileRoot $probeRoot -Port $DevToolsPort -DiscoverPort:($ViewerChecks -or $PortableCaseChecks)
+    $startup = Wait-DesktopProbePage -Process $process -ProfileRoot $probeRoot -Port $DevToolsPort -DiscoverPort:($ViewerChecks -or $PortableCaseChecks -or $NetlogChecks)
     $DevToolsPort = $startup.Port
     $startup | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $probeRoot 'devtools-discovery.json') -Encoding utf8NoBOM
     if (-not $startup.Ready) {
@@ -311,6 +326,15 @@ try {
             ConvertTo-Json | Set-Content -LiteralPath (Join-Path $probeRoot 'startup.json') -Encoding utf8NoBOM
         Get-Content -LiteralPath (Join-Path $probeRoot 'stderr.txt') -Tail 30 | ForEach-Object { Write-Host $_ }
         throw "WebView2 application page did not become ready (reason=$($startup.Reason), exited=$exited, exit=$exitCode); startup diagnostics were retained."
+    }
+    if ($NetlogChecks) {
+        Push-Location $desktopUi
+        try {
+            & node scripts/smoke-netlog.mjs --port "$DevToolsPort" --output $probeRoot
+            if ($LASTEXITCODE -ne 0) { throw 'Native browser log checks failed.' }
+        } finally { Pop-Location }
+        $outputPassed = $true
+        return [pscustomobject]@{ NetlogVerified = $true; EvidenceRoot = $probeRoot }
     }
     if ($ScriptDebuggerChecks) {
         Push-Location $desktopUi

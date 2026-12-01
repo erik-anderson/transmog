@@ -53,6 +53,7 @@ pub mod format_converter;
 pub mod incidents;
 mod inspector;
 mod lifecycle;
+pub mod netlog_evidence;
 mod network_profiles;
 mod preview;
 mod product_state;
@@ -2381,6 +2382,7 @@ impl Application {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         let ids = self.service.catalog().discard_all();
+        self.traces.clear_requestless_netlogs();
         self.traces.forget_entries(&ids);
         if let Some(store) = &self.body_store {
             store.forget_entries(&ids).map_err(|_| {
@@ -2729,7 +2731,49 @@ impl Application {
             .await
     }
 
-    /// Cancels an in-progress saved-file import before catalog publication.
+    /// Imports local Traffic evidence, retaining a validated browser ZIP when a choice is required.
+    ///
+    /// # Errors
+    /// Returns unreadable, malformed, canceled, expired, or bounded import failures.
+    pub async fn import_trace_with_archive_picker(
+        &self,
+        request: TraceImportRequest,
+        archive_member: Option<String>,
+        progress: Arc<dyn Fn(TraceImportProgress) + Send + Sync>,
+    ) -> Result<TraceImportResult, AppError> {
+        let store = self.body_store.clone().ok_or_else(|| {
+            AppError::new(
+                ErrorCategory::Unavailable,
+                "Saved trace body storage is not configured",
+                false,
+            )
+        })?;
+        self.traces
+            .import_with_archive_picker(
+                request,
+                archive_member,
+                self.service.clone(),
+                store,
+                progress,
+            )
+            .await
+    }
+
+    /// Returns the validated browser log member names for one outstanding local chooser.
+    ///
+    /// # Errors
+    /// The operation must still have a pinned archive choice in this workspace.
+    pub fn netlog_archive_choices(&self, operation_id: &str) -> Result<Vec<String>, AppError> {
+        self.traces.archive_members(operation_id)
+    }
+
+    /// Checks whether a local operation is waiting for a browser ZIP member selection.
+    #[must_use]
+    pub fn netlog_archive_choice_pending(&self, operation_id: &str) -> bool {
+        self.traces.archive_choice_pending(operation_id)
+    }
+
+    /// Cancels an in-progress saved-file operation or releases its pending archive choice.
     pub fn cancel_trace_import(&self, operation_id: &str) {
         self.traces.cancel(operation_id);
     }
@@ -3305,7 +3349,34 @@ impl Application {
         &self,
         request: ImportRequest,
     ) -> Result<TraceInspection, AppError> {
-        traces::inspect(request).await
+        traces::inspect(request, None).await
+    }
+
+    /// Inspects local metadata with a browser ZIP chooser scoped to this operation.
+    ///
+    /// # Errors
+    /// Returns source, format, canceled, or expired-choice errors.
+    pub async fn inspect_trace_with_archive_picker(
+        &self,
+        request: ImportRequest,
+        operation_id: String,
+        archive_member: Option<String>,
+    ) -> Result<TraceInspection, AppError> {
+        self.traces
+            .inspect_with_archive_picker(request, operation_id, archive_member)
+            .await
+    }
+
+    /// Inspects a selected browser log inside a ZIP archive.
+    ///
+    /// # Errors
+    /// Returns errors for unreadable archives or unsupported members.
+    pub async fn inspect_trace_member(
+        &self,
+        request: ImportRequest,
+        member: String,
+    ) -> Result<TraceInspection, AppError> {
+        traces::inspect(request, Some(member)).await
     }
 
     /// Exports a recovered native capture to streaming JSONL or finalized SAZ.

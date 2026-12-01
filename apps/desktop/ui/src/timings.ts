@@ -60,6 +60,7 @@ function bytes(value: number | null | undefined): string {
   return value == null ? "Unavailable" : value.toLocaleString() + " bytes";
 }
 export function timingView(detail: SessionDetail): {
+  fromNetlog: boolean;
   summary: string;
   phases: TimingRow[];
   timeline: TimelineRow[];
@@ -73,6 +74,7 @@ export function timingView(detail: SessionDetail): {
 } {
   const points = detail.performance?.points ?? [],
     transports = detail.performance?.transports ?? [];
+  const fromNetlog = Boolean(detail.savedEvidence?.["NetLog source"]);
   const point = (id: string) => points.find((p) => p.milestone === id)?.offsetMicros;
   const headers = point("response-headers"),
     assigned = point("upstream-connected"),
@@ -224,8 +226,11 @@ export function timingView(detail: SessionDetail): {
     });
   const views = transports.map((t) => {
     const fields: TimingRow[] = [];
-    const add = (label: string, value: string, note = "") =>
-      fields.push({ id: label, label, value, note });
+    const add = (label: string, value: string, note = "") => {
+      if (!fromNetlog || value !== "Unavailable") {
+        fields.push({ id: label, label, value, note });
+      }
+    };
     const opaque = isOpaqueConnectTransport(t);
     const setup = t.setupTimings ?? [],
       quic =
@@ -261,7 +266,7 @@ export function timingView(detail: SessionDetail): {
         "Whole connection/session setup, across its measured phases.",
       );
     }
-    add("Peer", t.peer ?? "Unavailable");
+    add(fromNetlog ? "Remote address" : "Peer", t.peer ?? "Unavailable");
     add("Local endpoint", t.local ?? "Unavailable");
     add(
       setup.length ? "DNS wait for this request" : "DNS lookup (connection)",
@@ -386,17 +391,27 @@ export function timingView(detail: SessionDetail): {
       add("Packets declared lost", t.quic.packetsLost.toLocaleString());
       add("Retransmitted stream data", bytes(t.quic.retransmittedBytes));
     }
+    const outcome = t.outcome.replaceAll("-", " ");
+    if (fromNetlog) {
+      return {
+        id: t.leg + ":" + t.connectionId,
+        title: "Browser connection",
+        summary: [
+          t.outcome === "unavailable" ? "Outcome not recorded" : outcome,
+          t.connectionId ? "Source " + t.connectionId : "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        fields,
+      };
+    }
     return {
       id: t.leg + ":" + t.connectionId,
       title: t.leg === "client" ? "Client ↔ proxy" : "Proxy ↔ upstream",
       summary:
-        (detail.savedEvidence?.["NetLog source"]
-          ? "Imported Chromium connection"
-          : t.shared
-            ? "Reused / shared connection"
-            : "First observed exchange on connection") +
+        (t.shared ? "Reused / shared connection" : "First observed exchange on connection") +
         " · " +
-        t.outcome.replaceAll("-", " ") +
+        outcome +
         " · sample at " +
         milliseconds(t.sampledOffsetMicros) +
         " · " +
@@ -458,6 +473,7 @@ export function timingView(detail: SessionDetail): {
       : []),
   ].join("\r\n");
   return {
+    fromNetlog,
     summary,
     phases,
     timeline,

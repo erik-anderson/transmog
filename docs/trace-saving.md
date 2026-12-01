@@ -77,6 +77,11 @@ also offers the saved workspace's own context; network configuration from the
 saving computer does not replace the original machine's configuration. Imported
 source names, paths and session counts describe the original capture.
 
+For a browser log, **Include capture details** preserves its diagnostic summary
+and the browser activity associated with the requests in the copy. TMCap can
+also save a source that contains only name lookups and connection activity.
+Searchable original events and their JSON previews stay with the original log.
+
 Optional capture-level context also survives conventional and extended SAZ
 conversions in a namespaced JSON member ignored by ordinary SAZ readers. Native
 files preserve the full original source associations and measured transport

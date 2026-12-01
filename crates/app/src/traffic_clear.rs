@@ -11,6 +11,8 @@ pub struct TrafficClearResult {
     pub preserved_web_sockets: usize,
     /// Removed entry identifiers.
     pub ids: Vec<String>,
+    /// Browser logs with no request entries whose diagnostics were cleared.
+    pub cleared_browser_logs: usize,
     /// Retained body, header and source-index bytes associated with the removed entries.
     pub bytes: u64,
     /// Whether the removed data can be restored.
@@ -40,6 +42,7 @@ pub(crate) fn clear(
             )
         })?;
     }
+    let _publication = application.traces.lock_publication();
     let ids = application.service.catalog().dismiss_all(terminated);
     let bytes = ids.iter().fold(
         application
@@ -57,6 +60,7 @@ pub(crate) fn clear(
             }))
         },
     );
+    let cleared_browser_logs = application.traces.clear_requestless_netlogs();
     let (undoable, undo_seconds) = if ids.is_empty() {
         // Empty imported archives still own source metadata. There is no row
         // to restore, so release that context immediately as part of Clear.
@@ -84,6 +88,7 @@ pub(crate) fn clear(
     Ok(TrafficClearResult {
         preserved_web_sockets: application.service.catalog().live_websocket_count(),
         ids: ids.iter().map(|id| format!("{:032x}", id.0)).collect(),
+        cleared_browser_logs,
         bytes,
         undoable,
         undo_seconds,

@@ -19,6 +19,7 @@ pub(super) struct Job {
     name: String,
     native_id: String,
     path: Option<PathBuf>,
+    archive_member: Option<String>,
     opens_session: bool,
     cancel: tokio::sync::watch::Sender<bool>,
     state: Mutex<JobState>,
@@ -299,6 +300,10 @@ impl AgentApplication {
             session_id: record.adapter.session_id.clone(),
             native_id,
             path,
+            archive_member: input
+                .get("archiveMember")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             opens_session,
             cancel,
             state: Mutex::new(JobState {
@@ -410,6 +415,10 @@ impl AgentApplication {
         password: Option<String>,
     ) -> Result<Value, Error> {
         let source = source.with_index_limit(self.remaining_capture_budget());
+        let source = match &job.archive_member {
+            Some(member) => source.with_archive_member(member.clone()),
+            None => source,
+        };
         job.lock().source = Some(source.clone());
         let password = password
             .map(|password| parse(json!(password)))
@@ -434,7 +443,13 @@ impl AgentApplication {
                 import.await
             }
         }
-        .map_err(app_error)?;
+        .map_err(|error| {
+            if job.lock().source.as_ref().is_some_and(PreparedTraceImport::archive_member_required) {
+                Error::new("archive_member_required", "Choose a browser log by passing its full path inside the ZIP as archiveMember with a new operationId.")
+            } else {
+                app_error(error)
+            }
+        })?;
         self.finish_import(job, record, &imported)
     }
 

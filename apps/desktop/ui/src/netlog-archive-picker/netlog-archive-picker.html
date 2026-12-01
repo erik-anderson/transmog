@@ -1,0 +1,13 @@
+<template>
+  <dialog w-ref="{dialog}" aria-label="Choose a NetLog file" @cancel="{cancel(e)}">
+    <h2>Choose a NetLog file</h2>
+    <p>{{filename}} contains multiple NetLog files.</p>
+    <form @submit="{submit(e)}">
+      <fieldset>
+        <legend>File in the archive</legend>
+        <for each="member in members"><label key="{{member}}"><input type="radio" name="member" ?checked="{{member == selected}}" @change="{select(member)}"><span>{{member}}</span></label></for>
+      </fieldset>
+      <footer class="actions"><button type="submit" ?disabled="{{!selected}}">Open file</button><button type="button" class="secondary" @click="{cancel()}">Cancel</button></footer>
+    </form>
+  </dialog>
+</template>

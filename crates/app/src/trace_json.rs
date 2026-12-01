@@ -7,24 +7,41 @@ use super::{
     metadata, native_request, timestamp, unavailable,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use transmog_core::performance::{ProtocolObservation, TransportObservation};
 
 #[path = "trace_netlog.rs"]
 mod netlog;
+#[path = "trace_netlog_archive.rs"]
+mod netlog_archive;
+#[path = "trace_netlog_events.rs"]
+mod netlog_events;
 #[path = "trace_netlog_lines.rs"]
 mod netlog_lines;
 
-struct CancelReader<'a> {
-    reader: SourceReader,
+struct CancelReader<'a, R> {
+    reader: R,
     canceled: &'a AtomicBool,
 }
-impl Read for CancelReader<'_> {
-    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
-        if self.canceled.load(Ordering::Acquire) {
-            return Err(std::io::Error::other("Trace import canceled"));
-        }
+impl<R: Read> Read for CancelReader<'_, R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.check()?;
         self.reader.read(bytes)
+    }
+}
+impl<R: Seek> Seek for CancelReader<'_, R> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.check()?;
+        self.reader.seek(position)
+    }
+}
+impl<R> CancelReader<'_, R> {
+    fn check(&self) -> io::Result<()> {
+        if self.canceled.load(Ordering::Acquire) {
+            Err(io::Error::other("Trace import canceled"))
+        } else {
+            Ok(())
+        }
     }
 }
 fn without_fields(value: &Value, excluded: &[&str]) -> Value {
@@ -36,46 +53,96 @@ fn without_fields(value: &Value, excluded: &[&str]) -> Value {
     }))
 }
 
-pub(super) fn import(
-    mut reader: SourceReader,
+fn read_json_input(reader: impl Read, canceled: &AtomicBool) -> Result<impl Read, AppError> {
+    let mut reader = CancelReader { reader, canceled };
+    let mut start = Vec::with_capacity(3);
+    (&mut reader)
+        .take(3)
+        .read_to_end(&mut start)
+        .map_err(|_| json_error(canceled, "JSON trace is unreadable"))?;
+    if start == [0xef, 0xbb, 0xbf] {
+        start.clear();
+    }
+    Ok(io::BufReader::new(io::Cursor::new(start).chain(reader)))
+}
+
+fn json_error(canceled: &AtomicBool, message: &str) -> AppError {
+    if canceled.load(Ordering::Acquire) {
+        unavailable("Trace import canceled")
+    } else {
+        invalid(message)
+    }
+}
+
+struct NetlogDocument {
+    document: Value,
+    notes: Vec<String>,
+    trace_events: bool,
+}
+
+fn decode_netlog(reader: impl Read, canceled: &AtomicBool) -> Result<NetlogDocument, AppError> {
+    let (mut document, notes) = netlog_lines::read(read_json_input(reader, canceled)?, canceled)?;
+    let trace_events = document.get("traceEvents").is_some() && document.get("events").is_none();
+    if trace_events {
+        document = netlog_events::normalize(document, canceled)?;
+    }
+    Ok(NetlogDocument {
+        document,
+        notes,
+        trace_events,
+    })
+}
+
+#[derive(Default)]
+pub(super) struct ArchiveSelection<'a> {
+    pub(super) member: Option<&'a str>,
+    pub(super) expected_digest: Option<&'a [u8; 32]>,
+    pub(super) choices: Option<&'a mut Vec<ValidatedArchiveMember>>,
+    pub(super) required: Option<&'a AtomicBool>,
+}
+
+pub(super) struct ValidatedArchiveMember {
+    pub(super) name: String,
+    pub(super) digest: [u8; 32],
+}
+
+pub(super) fn import_selected(
+    reader: SourceReader,
     prefix: u64,
     trace_id: &str,
     format: crate::TraceFormat,
+    selection: ArchiveSelection<'_>,
     canceled: &AtomicBool,
     progress: &dyn Fn(u64, u64),
 ) -> Result<ImportData, AppError> {
-    let mut bom = [0; 3];
-    let count = reader
-        .read(&mut bom)
-        .map_err(|_| invalid("JSON trace is unreadable"))?;
-    if count != 3 || bom != [0xef, 0xbb, 0xbf] {
-        reader
-            .seek(SeekFrom::Start(0))
-            .map_err(|_| invalid("JSON trace is unreadable"))?;
-    }
-    let reader = std::io::BufReader::new(CancelReader { reader, canceled });
-    let (document, notes) = if format == crate::TraceFormat::Netlog {
-        netlog_lines::read(reader, canceled)?
-    } else {
-        (
-            serde_json::from_reader(reader).map_err(|_| {
-                if canceled.load(Ordering::Acquire) {
-                    unavailable("Trace import canceled")
-                } else {
-                    invalid("The trace is not valid JSON")
-                }
-            })?,
-            Vec::new(),
-        )
-    };
-    if canceled.load(Ordering::Acquire) {
-        return Err(unavailable("Trace import canceled"));
-    }
     match format {
-        crate::TraceFormat::Har => har(&document, prefix, trace_id, canceled, progress),
+        crate::TraceFormat::Har => {
+            if selection.member.is_some() {
+                return Err(invalid("The selected browser log requires a ZIP archive"));
+            }
+            let document = serde_json::from_reader(read_json_input(reader, canceled)?)
+                .map_err(|_| json_error(canceled, "The trace is not valid JSON"))?;
+            if canceled.load(Ordering::Acquire) {
+                return Err(unavailable("Trace import canceled"));
+            }
+            har(&document, prefix, trace_id, canceled, progress)
+        }
         crate::TraceFormat::Netlog => {
-            let mut imported = netlog::import(&document, prefix, trace_id, canceled, progress)?;
-            imported.notes.extend(notes);
+            let (decoded, container) = netlog_archive::read(reader, selection, canceled)?;
+            if canceled.load(Ordering::Acquire) {
+                return Err(unavailable("Trace import canceled"));
+            }
+            let mut imported = netlog::import(
+                &decoded.document,
+                prefix,
+                trace_id,
+                canceled,
+                progress,
+                decoded.trace_events,
+            )?;
+            imported.context["partial"] = Value::Bool(!decoded.notes.is_empty());
+            imported.notes.extend(decoded.notes);
+            container.record(&mut imported.context);
             Ok(imported)
         }
         _ => Err(invalid("Unsupported JSON trace")),
@@ -98,6 +165,7 @@ fn empty(format: &'static str, context: Value) -> ImportData {
         context,
         notes: vec![],
         issues: vec![],
+        netlog_evidence: None,
     }
 }
 fn string<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -595,8 +663,12 @@ mod tests {
     fn har_fixture() -> Value {
         json!({"log":{"version":"1.2","creator":{"name":"Placeholder","version":"1"},"entries":[{"startedDateTime":"2026-01-01T00:00:00.000Z","time":6.5,"request":{"method":"GET","url":"https://placeholder.invalid:443/resource?placeholder=value","httpVersion":"HTTP/2","headers":[{"name":"X-Placeholder","value":"placeholder"}],"cookies":[],"queryString":[{"name":"placeholder","value":"value"}],"headersSize":-1,"bodySize":0},"response":{"status":200,"statusText":"","httpVersion":"HTTP/2","headers":[{"name":"Content-Encoding","value":"gzip"},{"name":"Content-Type","value":"application/octet-stream"}],"cookies":[],"headersSize":-1,"bodySize":24,"redirectURL":"","content":{"size":4,"mimeType":"application/octet-stream","encoding":"base64","text":"AAEC/w=="}},"cache":{},"timings":{"send":1,"wait":3.5,"receive":2,"dns":-1},"serverIPAddress":"192.0.2.1","connection":"placeholder"}]}})
     }
-    async fn load(application: &Application, path: std::path::PathBuf, operation: &str) -> String {
-        let result = application
+    async fn import_trace(
+        application: &Application,
+        path: std::path::PathBuf,
+        operation: &str,
+    ) -> crate::TraceImportResult {
+        application
             .import_trace(
                 TraceImportRequest {
                     path,
@@ -607,7 +679,10 @@ mod tests {
                 Arc::new(|_| {}),
             )
             .await
-            .unwrap();
+            .unwrap()
+    }
+    async fn load(application: &Application, path: std::path::PathBuf, operation: &str) -> String {
+        let result = import_trace(application, path, operation).await;
         assert_eq!(result.trace.sessions, 1);
         application
             .session_service()
@@ -885,6 +960,326 @@ mod tests {
         assert_eq!(detail.bodies[1].observed_bytes, 4);
     }
 
+    #[tokio::test]
+    async fn netlog_missing_times_preserve_heads_and_remain_unavailable_in_copies() {
+        let root = tempfile::tempdir().unwrap();
+        let app = application(root.path());
+        let path = root.path().join("untimed.netlog");
+        std::fs::write(
+            &path,
+            r#"{"constants":{"timeTickOffset":"1767225600000"},"events":[
+                {"source":{"type":"URL_REQUEST","id":1},"type":"URL_REQUEST_START_JOB","params":{"url":"https://example.invalid/missing-start"}},
+                {"source":{"type":"URL_REQUEST","id":1},"type":"BOUND","time":102,"params":{"source_dependency":{"id":3}}},
+                {"source":{"type":"SOCKET","id":3},"type":"TCP_CONNECT","time":102,"params":{"remote_address":"192.0.2.1:443"}},
+                {"source":{"type":"URL_REQUEST","id":1},"type":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS","time":103,"params":{"headers":["HTTP/1.1 200 OK"]}},
+                {"source":{"type":"URL_REQUEST","id":1},"type":"REQUEST_ALIVE","phase":"PHASE_END","time":104},
+                {"source":{"type":"URL_REQUEST","id":2},"type":"URL_REQUEST_START_JOB","time":105,"params":{"url":"https://example.invalid/missing-end"}},
+                {"source":{"type":"URL_REQUEST","id":2},"type":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS","params":{"headers":["HTTP/1.1 204 No Content"]}},
+                {"source":{"type":"URL_REQUEST","id":2},"type":"REQUEST_ALIVE","phase":"PHASE_END"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(import_trace(&app, path, "untimed").await.trace.sessions, 2);
+        let copy = root.path().join("untimed.tmcap");
+        app.save_traffic_trace(copy.clone(), TraceSaveOptions::default())
+            .await
+            .unwrap();
+        let restored = application(root.path());
+        assert_eq!(
+            import_trace(&restored, copy, "untimed-copy")
+                .await
+                .trace
+                .sessions,
+            2
+        );
+        for app in [&app, &restored] {
+            for snapshot in app
+                .session_service()
+                .catalog()
+                .project_retained(Clone::clone)
+            {
+                let id = format!("{:032x}", snapshot.exchange_id.0);
+                let detail = app.session_detail(&id).unwrap();
+                let connection = app.inspect_certificates(&id).unwrap();
+                assert_eq!(detail.saved_evidence["NetLog elapsed (ms)"], "Unavailable");
+                match snapshot.metadata.original_target.as_target().path.as_str() {
+                    "/missing-start" => {
+                        assert_eq!(
+                            detail.saved_evidence["NetLog start (monotonic ms)"],
+                            "Unavailable"
+                        );
+                        assert_eq!(snapshot.metadata.started_at, SystemTime::UNIX_EPOCH);
+                        assert_eq!(detail.responses[0].status, Some(200));
+                        assert!(
+                            connection.connections[0]
+                                .title
+                                .starts_with("Browser → server · ")
+                        );
+                    }
+                    "/missing-end" => {
+                        assert_eq!(detail.saved_evidence["NetLog start (monotonic ms)"], "105");
+                        assert_eq!(snapshot.terminal_at, None);
+                        assert_eq!(detail.responses[0].status, Some(204));
+                        assert!(connection.connections.is_empty());
+                    }
+                    other => panic!("Unexpected request {other}"),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn netlog_followed_http_redirects_keep_recorded_completion_in_copies() {
+        let root = tempfile::tempdir().unwrap();
+        let app = application(root.path());
+        let path = root.path().join("redirects.netlog");
+        let document = json!({"constants":{"timeTickOffset":"1767225600000"},"events":[
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_START_JOB","time":100,"params":{"url":"http://example.invalid/upgrade"}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_FAKE_RESPONSE_HEADERS_CREATED","time":101,"params":{"headers":["HTTP/1.1 307 Internal Redirect","Location: https://example.invalid/redirect","Non-Authoritative-Reason: HSTS"]}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_REDIRECTED","time":102,"params":{"location":"https://example.invalid/redirect"}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_START_JOB","time":104,"params":{"url":"https://example.invalid/redirect"}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS","time":106,"params":{"headers":["HTTP/1.1 302 Found","Location: https://example.invalid/landed"]}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_REDIRECTED","time":107,"params":{"location":"https://example.invalid/landed"}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_SET_PRIORITY","time":108},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_START_JOB","time":109,"params":{"url":"https://example.invalid/landed"}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS","time":111,"params":{"headers":["HTTP/1.1 204 No Content"]}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"REQUEST_ALIVE","phase":"PHASE_END","time":113},
+            {"source":{"id":2,"type":"URL_REQUEST"},"type":"URL_REQUEST_START_JOB","time":114,"params":{"url":"https://example.invalid/deferred"}},
+            {"source":{"id":2,"type":"URL_REQUEST"},"type":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS","time":115,"params":{"headers":["HTTP/1.1 302 Found","Location: https://example.invalid/unseen"]}},
+            {"source":{"id":2,"type":"URL_REQUEST"},"type":"URL_REQUEST_REDIRECTED","time":116,"params":{"location":"https://example.invalid/unseen"}}
+        ]});
+        std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        assert_eq!(
+            import_trace(&app, path, "redirects").await.trace.sessions,
+            4
+        );
+        let copy = root.path().join("redirects.tmcap");
+        app.save_traffic_trace(copy.clone(), TraceSaveOptions::default())
+            .await
+            .unwrap();
+        let restored = application(root.path());
+        assert_eq!(
+            import_trace(&restored, copy, "redirects-copy")
+                .await
+                .trace
+                .sessions,
+            4
+        );
+
+        for app in [&app, &restored] {
+            let source = app
+                .trace_metadata_list()
+                .into_iter()
+                .find(|source| source.context["netlog"].is_object())
+                .unwrap();
+            let upgrade = &source.context["netlog"]["requests"]["1:1"]["redirects"][0];
+            assert_eq!(upgrade["kind"], "browser-https-upgrade");
+            assert_eq!(upgrade["status"], 307);
+            let snapshots = app
+                .session_service()
+                .catalog()
+                .project_retained(Clone::clone);
+            assert_eq!(snapshots.len(), 4);
+            for snapshot in snapshots {
+                let id = format!("{:032x}", snapshot.exchange_id.0);
+                let detail = app.session_detail(&id).unwrap();
+                let (path, status, elapsed, end_tick) =
+                    match snapshot.metadata.original_target.as_target().path.as_str() {
+                        "/upgrade" => ("", None, "2", None),
+                        "/redirect" => ("/landed", Some(302), "3", Some(107)),
+                        "/landed" => ("", Some(204), "4", Some(113)),
+                        "/deferred" => ("/unseen", Some(302), "2", None),
+                        other => panic!("Unexpected imported path {other}"),
+                    };
+                assert_eq!(
+                    detail.responses.first().and_then(|head| head.status),
+                    status
+                );
+                assert_eq!(detail.saved_evidence["NetLog elapsed (ms)"], elapsed);
+                assert_eq!(
+                    matches!(snapshot.terminal, Some(SessionTerminal::Completed(_))),
+                    end_tick.is_some()
+                );
+                assert_eq!(
+                    snapshot.terminal_at,
+                    end_tick.map(|tick| {
+                        SystemTime::UNIX_EPOCH
+                            + std::time::Duration::from_millis(1_767_225_600_000 + tick)
+                    })
+                );
+                if end_tick.is_some() && status == Some(302) {
+                    assert_eq!(
+                        detail.saved_evidence["NetLog completion"],
+                        "Browser followed the redirect"
+                    );
+                }
+                if !path.is_empty() {
+                    assert_eq!(
+                        snapshot.response_heads[0]
+                            .head
+                            .headers
+                            .values("location")
+                            .next(),
+                        Some(format!("https://example.invalid{path}").as_bytes())
+                    );
+                    assert!(snapshot.bodies.iter().any(|body| {
+                        body.boundary == ExchangeBoundary::ClientResponse && body.truncated
+                    }));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn netlog_rejects_overflowing_body_counts_before_publishing() {
+        let root = tempfile::tempdir().unwrap();
+        let app = application(root.path());
+        let path = root.path().join("counts.netlog");
+        for kind in ["UPLOAD_DATA_STREAM_READ", "URL_REQUEST_JOB_BYTES_READ"] {
+            let event = |time, count| {
+                json!({"source":{"id":1,"type":"URL_REQUEST"},"type":kind,
+                    "time":time,"params":{"byte_count":count}})
+            };
+            let document = json!({"constants":{},"events":[
+                {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_START_JOB",
+                    "time":1,"params":{"url":"https://example.invalid/"}},
+                event(2,u64::MAX),
+                event(3,1),
+            ]});
+            std::fs::write(&path, document.to_string()).unwrap();
+            let error = app
+                .import_trace(
+                    TraceImportRequest {
+                        path: path.clone(),
+                        password: None,
+                        operation_id: kind.into(),
+                        max_file_bytes: u64::MAX,
+                    },
+                    Arc::new(|_| {}),
+                )
+                .await
+                .unwrap_err();
+            assert!(error.message.contains("body byte count"), "{error:?}");
+            assert!(app.trace_metadata_list().is_empty());
+            assert_eq!(
+                app.session_service().catalog().ordered_visible_ids(),
+                [] as [ExchangeId; 0]
+            );
+        }
+    }
+
+    #[test]
+    fn netlog_transport_ignores_shared_socket_owners_and_other_requests() {
+        let event = |id, source_type, kind, time, params: Value| json!({"source":{"id":id,"type":source_type},"type":kind,"time":time,"params":params});
+        let link = |id| json!({"source_dependency":{"id":id}});
+        for (kind, id) in [("SOCKET_IN_USE", 20), ("TEST_LINK", 2)] {
+            let document = json!({"constants":{},"events":[
+                event(1,"URL_REQUEST","URL_REQUEST_START_JOB",1,json!({"url":"https://example.invalid/one"})),
+                event(1,"URL_REQUEST","TEST_BIND",2,link(10)),
+                event(2,"URL_REQUEST","URL_REQUEST_START_JOB",3,json!({"url":"https://example.invalid/two"})),
+                event(2,"URL_REQUEST","TEST_BIND",4,link(20)),
+                event(20,"HTTP_STREAM_JOB","TEST_BIND",5,link(30)),
+                event(10,"SOCKET","TCP_CONNECT",6,json!({"remote_address":"192.0.2.1:443"})),
+                event(10,"SOCKET",kind,7,link(id)),
+                event(30,"SOCKET","TCP_CONNECT",8,json!({"remote_address":"192.0.2.2:443"})),
+            ]});
+            let data = netlog::import(
+                &document,
+                1,
+                "source",
+                &AtomicBool::new(false),
+                &|_, _| {},
+                false,
+            )
+            .unwrap();
+            assert_eq!(data.sessions.len(), 2);
+            assert_eq!(
+                data.sessions[0].performance.transports[0].peer.as_deref(),
+                Some("192.0.2.1:443"),
+                "{kind}"
+            );
+            assert_eq!(
+                data.sessions[1].performance.transports[0].peer.as_deref(),
+                Some("192.0.2.2:443"),
+                "{kind}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chromium_trace_events_import_scoped_netlog_requests_without_a_wall_clock() {
+        let root = tempfile::tempdir().unwrap();
+        let app = application(root.path());
+        let path = root.path().join("placeholder.data");
+        std::fs::write(
+            &path,
+            r#"{"traceEvents":[
+                {"cat":"netlog","ph":"b","name":"URL_REQUEST_START_JOB","id2":{"local":"0x4"},"pid":1,"ts":1000,"args":{"source_type":"URL_REQUEST","params":{"url":"https://example.invalid/one","method":"GET"}}},
+                {"cat":"netlog","ph":"b","name":"URL_REQUEST_START_JOB","id2":{"local":"0x4"},"pid":2,"ts":2000,"args":{"source_type":"URL_REQUEST","params":{"url":"https://example.invalid/two","method":"HEAD"}}},
+                {"cat":"netlog","ph":"n","name":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS","id2":{"local":"0x4"},"pid":1,"ts":2250,"args":{"params":{"headers":["HTTP/1.1 200 OK","X-Test: one"]}}},
+                {"cat":"netlog","ph":"X","name":"HTTP_TRANSACTION_SEND_REQUEST_HEADERS","id2":{"local":"0x4"},"pid":2,"ts":2500,"dur":500,"args":{"params":{"headers":["X-Test: sent"]}}},
+                {"cat":"netlog","ph":"n","name":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS","id2":{"local":"0x4"},"pid":2,"ts":3000,"args":{"params":{"headers":["HTTP/1.1 404 Not Found","X-Test: two"]}}},
+                {"cat":"netlog","ph":"e","name":"REQUEST_ALIVE","id2":{"local":"0x4"},"pid":1,"ts":4250},
+                {"cat":"netlog","ph":"e","name":"REQUEST_ALIVE","id2":{"local":"0x4"},"pid":2,"ts":4750}
+            ],"displayTimeUnit":"ns"}"#,
+        )
+        .unwrap();
+        let result = app
+            .import_trace(
+                TraceImportRequest {
+                    path,
+                    password: None,
+                    operation_id: "trace-events".into(),
+                    max_file_bytes: u64::MAX,
+                },
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.trace.sessions, 2);
+        assert_eq!(result.trace.context["fileFormat"], "traceEvents");
+        assert_eq!(result.trace.context["partial"], false);
+        assert_eq!(
+            result.trace.context["constants"]["traceEventTimestampUnit"],
+            "microseconds"
+        );
+        assert!(
+            result.trace.context["constants"]
+                .get("timeTickOffset")
+                .is_none()
+        );
+        let snapshots = app
+            .session_service()
+            .catalog()
+            .project_retained(Clone::clone);
+        for snapshot in snapshots {
+            let path = snapshot.metadata.original_target.as_target().path.as_str();
+            let expected = match path {
+                "/one" => (200, "3.25"),
+                "/two" => (404, "2.75"),
+                _ => panic!("Unexpected imported path {path}"),
+            };
+            let detail = app
+                .session_detail(&format!("{:032x}", snapshot.exchange_id.0))
+                .unwrap();
+            assert_eq!(detail.responses[0].status, Some(expected.0));
+            assert_eq!(detail.saved_evidence["NetLog elapsed (ms)"], expected.1);
+            if path == "/two" {
+                assert_eq!(
+                    snapshot.request_heads[0]
+                        .head
+                        .headers
+                        .values("x-test")
+                        .next(),
+                    Some(b"sent".as_slice())
+                );
+                assert_eq!(
+                    detail.saved_evidence["NetLog HTTP_TRANSACTION_SEND_REQUEST_HEADERS (ms)"],
+                    "0.5"
+                );
+            }
+        }
+    }
+
     #[test]
     fn netlog_request_order_uses_request_evidence_instead_of_source_ids() {
         let document = json!({"constants":{},"events":[
@@ -892,8 +1287,15 @@ mod tests {
             {"source":{"id":90,"type":"URL_REQUEST"},"type":"URL_REQUEST_START_JOB","phase":"PHASE_BEGIN","time":"10","params":{"url":"https://example.invalid/earlier"}},
             {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_START_JOB","phase":"PHASE_BEGIN","params":{"url":"https://example.invalid/unknown"}}
         ]});
-        let data =
-            netlog::import(&document, 1, "source", &AtomicBool::new(false), &|_, _| {}).unwrap();
+        let data = netlog::import(
+            &document,
+            1,
+            "source",
+            &AtomicBool::new(false),
+            &|_, _| {},
+            false,
+        )
+        .unwrap();
         assert_eq!(
             data.sessions
                 .iter()

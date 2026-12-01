@@ -54,9 +54,9 @@ pub(super) fn complete(tools: &mut Vec<ToolSpec>) {
         ),
         (
             "transmog_capture_load",
-            "Load a local TMCap, SAZ, HAR or Chromium NetLog JSON/JSONL file into a private session. Requires Load capture files. Poll the returned operation. Encrypted files pause for a password entered only in Transmog; never send passwords through MCP. Identical operationId retries never import twice.",
+            "Load a local TMCap, SAZ, HAR or Chromium NetLog into a private session. Browser logs may be compressed. For a ZIP containing several logs, pass the full member path in archiveMember. Requires Load capture files. Poll the returned operation. Encrypted files pause for a password entered only in Transmog. Identical operationId retries never import twice.",
             false,
-            json!({"sessionId":id(),"operationId":id(),"path":{"type":"string","minLength":1,"maxLength":4096}}),
+            json!({"sessionId":id(),"operationId":id(),"path":{"type":"string","minLength":1,"maxLength":4096},"archiveMember":{"type":"string","minLength":1,"maxLength":1024}}),
             vec!["sessionId", "operationId", "path"],
         ),
         (

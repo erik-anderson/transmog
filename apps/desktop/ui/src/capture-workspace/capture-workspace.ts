@@ -3,6 +3,8 @@ import initialState from "../initial-state.json";
 import { attr, observable } from "@microsoft/webui-framework";
 import { invoke } from "@tauri-apps/api/core";
 import { WorkspaceElement } from "../workspace-element.js";
+import "../netlog-archive-picker/netlog-archive-picker.js";
+import type { NetlogArchivePicker } from "../netlog-archive-picker/netlog-archive-picker.js";
 import type {
   CaptureReadModel,
   TraceInspection,
@@ -24,6 +26,7 @@ export const storageSize = (bytes: number): string => {
   return value.toLocaleString(undefined, { maximumFractionDigits: 1 }) + " " + units[index];
 };
 export class CaptureWorkspace extends WorkspaceElement {
+  archivePicker!: NetlogArchivePicker;
   @attr view = "traffic";
   @attr lifecycle = "stopped";
   @observable captureTask = "record";
@@ -86,6 +89,7 @@ export class CaptureWorkspace extends WorkspaceElement {
   trafficFilesButton!: HTMLButtonElement;
   private bodyChoiceTouched = false;
   private defaultRevision = 0;
+  private inspectionOperation = "";
   recordBodiesChanged(event: Event): void {
     this.bodyChoiceTouched = true;
     this.recordingContent = (event.currentTarget as HTMLSelectElement).value;
@@ -135,9 +139,13 @@ export class CaptureWorkspace extends WorkspaceElement {
       void this.loadRecordingDefaults();
     } else {
       window.clearTimeout(this.timer);
+      this.cancelInspection();
     }
   }
   showCaptureTask(task: string): void {
+    if (task !== "inspect") {
+      this.cancelInspection();
+    }
     this.captureTask = task;
     this.captureTaskPressed = Object.fromEntries(
       Object.keys(initialState.captureTaskPressed).map((name) => [name, String(name === task)]),
@@ -324,32 +332,79 @@ export class CaptureWorkspace extends WorkspaceElement {
   async inspectCapture(event: Event): Promise<void> {
     event.preventDefault();
     await this.runCapture("Trace metadata inspection failed", async () => {
-      const path = String(new FormData(this.inspectionForm).get("source") ?? "");
-      this.canExportInspected = false;
-      this.inspectedPath = "";
-      const metadata = await this.withTracePassword("Inspect trace metadata", (password) =>
-        invoke<TraceInspection>("inspect_trace_metadata", { request: { path, password } }),
-      );
-      if (metadata === null) {
-        this.captureText = "Inspection canceled.";
-        return;
+      const source = this.inspectionForm.elements.namedItem("source") as HTMLInputElement;
+      const path = source.value;
+      const operationId = crypto.randomUUID();
+      this.inspectionOperation = operationId;
+      const current = () =>
+        this.isConnected &&
+        this.inspectionOperation === operationId &&
+        this.view === "captures" &&
+        this.captureTask === "inspect" &&
+        source.value === path;
+      try {
+        const metadata = await this.withTracePassword(
+          "Inspect trace metadata",
+          async (password) => {
+            if (!current()) {
+              return null;
+            }
+            try {
+              return await this.archivePicker.run(
+                path,
+                operationId,
+                (archiveMember) =>
+                  invoke<TraceInspection>("inspect_trace_metadata", {
+                    request: { path, password },
+                    operationId,
+                    archiveMember,
+                  }),
+                current,
+              );
+            } catch (error: unknown) {
+              if (current()) {
+                throw error;
+              }
+              return null;
+            }
+          },
+        );
+        if (!current()) {
+          return;
+        }
+        if (metadata === null) {
+          this.captureText = "Inspection canceled.";
+          return;
+        }
+        this.captureFacts = [
+          { label: "Full path", value: metadata.path },
+          { label: "Format", value: metadata.format.toUpperCase() },
+          { label: "Exchanges", value: metadata.sessions.toLocaleString() },
+          { label: "File size", value: storageSize(metadata.bytes) },
+        ];
+        this.captureDetails = JSON.stringify(
+          { context: metadata.context, sources: metadata.sources, notes: metadata.notes },
+          null,
+          2,
+        );
+        this.captureMetadataExpanded = true;
+        this.inspectedPath = metadata.path;
+        this.canExportInspected = metadata.format === "native";
+        this.captureText = "Trace metadata inspected. Traffic is unchanged.";
+      } finally {
+        if (this.inspectionOperation === operationId) {
+          this.inspectionOperation = "";
+        }
       }
-      this.captureFacts = [
-        { label: "Full path", value: metadata.path },
-        { label: "Format", value: metadata.format.toUpperCase() },
-        { label: "Exchanges", value: metadata.sessions.toLocaleString() },
-        { label: "File size", value: storageSize(metadata.bytes) },
-      ];
-      this.captureDetails = JSON.stringify(
-        { context: metadata.context, sources: metadata.sources, notes: metadata.notes },
-        null,
-        2,
-      );
-      this.captureMetadataExpanded = true;
-      this.inspectedPath = metadata.path;
-      this.canExportInspected = metadata.format === "native";
-      this.captureText = "Trace metadata inspected. Traffic is unchanged.";
     });
+  }
+  cancelInspection(): void {
+    const operationId = this.inspectionOperation;
+    if (operationId) {
+      this.inspectionOperation = "";
+      this.archivePicker?.cancel();
+      void invoke("cancel_trace_import", { operationId }).catch(() => undefined);
+    }
   }
   async chooseInspectionPath(): Promise<void> {
     await this.runCapture("Could not choose trace", async () => {
@@ -452,6 +507,7 @@ export class CaptureWorkspace extends WorkspaceElement {
   }
   disconnectedCallback(): void {
     this.recordingCanceled = true;
+    this.cancelInspection();
     this.generation++;
     window.clearTimeout(this.timer);
     super.disconnectedCallback();

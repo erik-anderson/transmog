@@ -43,5 +43,6 @@ transmog-key-protection = { version = "=0.1.31", path = "../key-protection" }
 workspace = true
 
 [dev-dependencies]
+zip.workspace = true
 transmog-session = { version = "=0.1.31", path = "../proxy-session" }
 rmcp = { version = "=3.9.0", default-features = false, features = ["client", "server", "transport-io"] }

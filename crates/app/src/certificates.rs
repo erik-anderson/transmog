@@ -201,6 +201,7 @@ impl Application {
     #[allow(clippy::too_many_lines)]
     pub fn inspect_certificates(&self, id: &str) -> Result<CertificateInspection, AppError> {
         let detail = self.session_detail(id)?;
+        let from_netlog = detail.saved_evidence.contains_key("NetLog source");
         let mut certificates = BTreeMap::new();
         let mut connections = Vec::new();
         for transport in &detail.performance.transports {
@@ -216,7 +217,9 @@ impl Application {
             }
             let mut connection = CertificateConnection {
                 id: format!("{}:{}", transport.leg, transport.connection_id),
-                title: if transport.leg == "client" {
+                title: if from_netlog {
+                    "Browser → server"
+                } else if transport.leg == "client" {
                     "Client → Transmog"
                 } else {
                     "Transmog → server"
@@ -391,7 +394,7 @@ impl Application {
                 context::display_text(&transport.connection_id)
             );
         }
-        if connections.is_empty() {
+        if connections.is_empty() && !from_netlog {
             connections.push(CertificateConnection {
                 id: "unavailable".into(),
                 title: "TLS context unavailable".into(),

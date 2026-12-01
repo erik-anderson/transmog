@@ -164,7 +164,7 @@ is available.
 
 In Transmog, use **Files → Import traffic…** to open the leftover `.tmcap`. The viewer recovers
 the valid prefix without changing the original and explains incomplete evidence
-in **Trace metadata**. Use **Save copy…** and choose a new filename such as
+in **Capture details**. Use **Save copy…** and choose a new filename such as
 `recovered-trace.tmcap`; each chunk is already compressed. Choose password
 encryption when the recovered copy also needs protection. Review it, then
 share the recovered copy. Missing bytes cannot be reconstructed.
@@ -229,8 +229,8 @@ To include network configuration for a support investigation, add
 `--include-network-context`. The trace records `ipconfig /all` on Windows,
 interface/DNS/route context on macOS, or `ip` and `resolvectl` output on Linux.
 This is optional because adapter addresses, DNS configuration and computer names
-may be private. Collection is bounded and failures remain in Trace metadata.
-Open the saved trace and use **Trace metadata** before sharing. To list or extract
+may be private. Collection is bounded and records any failures in the capture.
+Open the saved trace and use **Files → Capture details** before sharing. To list or extract
 the original saved context from the standalone CLI, use
 [`context`](cli.md#read-recorded-context). It does not collect new configuration
 or export traffic bodies. Encrypted input accepts `--password TEXT`, a password

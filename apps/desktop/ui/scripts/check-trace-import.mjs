@@ -19,9 +19,7 @@ export async function checkTraceImport(page, root, view) {
   await page.getByRole("button", { name: "Files", exact: true }).click();
   const filesMenu = page.locator("#trace-files-menu");
   assert.equal(
-    await filesMenu
-      .getByRole("button", { name: "View current imports…", exact: true })
-      .isDisabled(),
+    await filesMenu.getByRole("button", { name: "Capture details…", exact: true }).isDisabled(),
     true,
   );
   const menu = await filesMenu.boundingBox(),
@@ -41,9 +39,7 @@ export async function checkTraceImport(page, root, view) {
   ]);
   await page.getByRole("button", { name: "Files", exact: true }).click();
   assert.equal(
-    await filesMenu
-      .getByRole("button", { name: "View current imports…", exact: true })
-      .isDisabled(),
+    await filesMenu.getByRole("button", { name: "Capture details…", exact: true }).isDisabled(),
     true,
     "A separate viewer enabled current-window imports",
   );
@@ -104,7 +100,7 @@ export async function checkTraceImport(page, root, view) {
   await page.waitForFunction(() => !document.querySelector("app-shell").traffic.importingTrace);
   await page.getByRole("button", { name: "Files", exact: true }).click();
   assert.equal(
-    await filesMenu.getByRole("button", { name: "View current imports…", exact: true }).isEnabled(),
+    await filesMenu.getByRole("button", { name: "Capture details…", exact: true }).isEnabled(),
     true,
   );
   await page.keyboard.press("Escape");

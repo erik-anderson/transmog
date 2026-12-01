@@ -1,6 +1,8 @@
-//! Chromium's typed newline-delimited `NetLog` records share the ordinary importer.
+//! Chromium's document and typed newline-delimited `NetLog` readers.
 use super::{AppError, AtomicBool, Ordering, Value, invalid, unavailable};
-use std::io::Read;
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::Map;
+use std::{fmt, io::Read};
 
 fn parse_error(canceled: &AtomicBool) -> AppError {
     if canceled.load(Ordering::Acquire) {
@@ -17,11 +19,27 @@ pub(super) fn read(
     if canceled.load(Ordering::Acquire) {
         return Err(unavailable("Trace import canceled"));
     }
-    let mut records = serde_json::Deserializer::from_reader(reader).into_iter::<Value>();
-    let mut first = records
-        .next()
-        .ok_or_else(|| invalid("The JSON trace is empty"))?
-        .map_err(|_| parse_error(canceled))?;
+    let mut deserializer = serde_json::Deserializer::from_reader(reader);
+    let mut document = Document::default();
+    if let Err(error) = (&mut document).deserialize(&mut deserializer) {
+        if error.is_eof()
+            && !canceled.load(Ordering::Acquire)
+            && document.started_events
+            && document
+                .fields
+                .get("constants")
+                .is_some_and(Value::is_object)
+            && !document.fields.contains_key("type")
+        {
+            return Ok((
+                document.finish(),
+                vec!["NetLog JSON ended before the document was complete. Complete preceding events were recovered; any incomplete final event was ignored.".into()],
+            ));
+        }
+        return Err(parse_error(canceled));
+    }
+    let mut first = document.finish();
+    let mut records = deserializer.into_iter::<Value>();
     if first["type"] != "constants" {
         if records.next().is_some() {
             return Err(parse_error(canceled));
@@ -77,6 +95,86 @@ pub(super) fn read(
     Ok((document, notes))
 }
 
+#[derive(Default)]
+struct Document {
+    fields: Map<String, Value>,
+    events: Vec<Value>,
+    started_events: bool,
+}
+
+impl Document {
+    fn finish(mut self) -> Value {
+        if self.started_events {
+            self.fields
+                .insert("events".into(), Value::Array(self.events));
+        }
+        Value::Object(self.fields)
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for &mut Document {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for &mut Document {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a NetLog object")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "events" {
+                if self.started_events {
+                    return Err(serde::de::Error::duplicate_field("events"));
+                }
+                map.next_value_seed(Events(self))?;
+            } else {
+                if key == "constants" && self.fields.contains_key(&key) {
+                    return Err(serde::de::Error::duplicate_field("constants"));
+                }
+                self.fields.insert(key, map.next_value()?);
+            }
+        }
+        Ok(())
+    }
+}
+
+// Keep only fully deserialized elements when the stream ends inside the array.
+struct Events<'a>(&'a mut Document);
+
+impl<'de> DeserializeSeed<'de> for Events<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Events<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a NetLog event array")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut sequence: S) -> Result<(), S::Error> {
+        self.0.started_events = true;
+        while let Some(event) = sequence.next_element::<Value>()? {
+            if !event.is_object() {
+                return Err(serde::de::Error::custom("A NetLog event must be an object"));
+            }
+            self.0.events.push(event);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,6 +209,33 @@ mod tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn legacy_eof_recovers_complete_events_only() {
+        let prefix = r#"{"constants":{},"events":[{"type":4,"params":{"value":"},["}}"#;
+        for tail in ["", ",{\"type\":", "],\"polledData\":{"] {
+            let (document, notes) = read(
+                format!("{prefix}{tail}").as_bytes(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(document["events"].as_array().unwrap().len(), 1);
+            assert_eq!(document["events"][0]["params"]["value"], "},[");
+            assert_eq!(notes.len(), 1);
+        }
+        for tail in [",{broken}", ",]", ",null,", ",[],", "] } {}", "] } junk"] {
+            assert!(
+                read(
+                    format!("{prefix}{tail}").as_bytes(),
+                    &AtomicBool::new(false)
+                )
+                .is_err()
+            );
+        }
+        for input in [r#"{"constants":{}"#, r#"{"events":[{"type":4},"#] {
+            assert!(read(input.as_bytes(), &AtomicBool::new(false)).is_err());
         }
     }
 }

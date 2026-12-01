@@ -46,6 +46,16 @@ traffic-workspace { display:contents; }
 .trace-open-dialog { max-width:36rem; }
 .trace-metadata-dialog { width:min(64rem,calc(100vw - 3rem)); max-height:calc(100vh - 3rem); overflow:auto; }
 .trace-metadata-dialog select { width:100%; }
+.capture-details-dialog[open] { box-sizing:border-box; width:min(53rem,calc(100vw - 2rem)); max-height:calc(100dvh - 2rem); display:flex; flex-direction:column; gap:.6rem; overflow:hidden; }
+.capture-details-dialog h2 { margin:0; }
+.capture-details-scroll { min-height:0; overflow:auto; overflow-wrap:anywhere; padding:.15rem .2rem .25rem; }
+.capture-details-scroll h3 { margin:.25rem 0; }
+.capture-details-scroll > p { margin:.35rem 0; }
+.capture-details-scroll > label { display:grid; gap:.25rem; margin:0 0 .6rem; }
+.capture-details-scroll select { max-width:100%; min-width:0; }
+.capture-provenance,.request-browser-activity { margin:.65rem 0; }
+.capture-provenance summary { cursor:pointer; }
+.capture-details-dialog > .actions { margin:0; }
 .trace-context { max-height:45vh; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; background:var(--panel-subtle); border:1px solid var(--line); padding:.75rem; font: .8rem/1.5 var(--font-mono,monospace); }
 .traffic-summary .session-status { border:0; }
 .sort-summary { padding:.3rem .7rem; color:var(--muted); font-size:.7rem; white-space:nowrap; }

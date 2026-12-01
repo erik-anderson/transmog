@@ -6463,6 +6463,7 @@ dependencies = [
  "base64 0.22.1",
  "boring",
  "bytes",
+ "flate2",
  "getrandom 0.4.3",
  "hex",
  "http",
@@ -6877,6 +6878,7 @@ dependencies = [
  "transmog-tls",
  "url",
  "zeroize",
+ "zip",
 ]
 
 [[package]]
