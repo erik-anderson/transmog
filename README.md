@@ -4,10 +4,10 @@
   <img src="apps/desktop/icons/transmog-logo.svg" width="160" alt="Transmog logo">
 </p>
 
-Transmog is a web debugging proxy. Capture traffic, inspect requests and
-responses, pause and edit exchanges, replay requests, and save traces for later.
-The desktop runs on Windows with Evergreen WebView2. The engine and command-line
-tools also run in the project’s Linux container tests.
+Transmog is a web debugging proxy. Use it to see what an app sends and what
+the server returns, pause a request or response to edit it, replay a request,
+or save a trace to share. The desktop runs on Windows with Evergreen WebView2.
+The engine and command-line tools also run in the project’s Linux container tests.
 
 **[Download the latest Canary for Windows](https://github.com/erik-anderson/transmog/releases/tag/canary)**
 
@@ -15,31 +15,28 @@ The Canary download page links to signed **x64** (Intel / AMD) and **ARM64**
 prerelease installers. Both include the command-line tool. See [all releases](https://github.com/erik-anderson/transmog/releases)
 for older versions, standalone CLI downloads, checksums and signatures.
 
-> **MCP support:** Let agents inspect live traffic or private capture files and
-> collaborate on rules through local, scoped access keys. [Set up an agent](docs/mcp.md).
+> Use the Model Context Protocol (MCP) to give a local agent access to specific
+> workspaces, requests and actions. [Set up an agent](docs/mcp.md).
 
 ## Features
 
 - Inspect requests and responses, search their contents, identify the calling app
   when available, and see where a request spent its time.
-- Breakpoints, header rules, ordered auto-responses, and sandboxed scripts with
-  audit records of traffic changes.
-- HTTP/1.1 and HTTP/2 interception, WebSockets over H1/H2, server-sent events,
-  and HTTP/3 origin connections.
-- Chromium network profiles with configurable TLS, protocol, and trust settings.
-- Streaming gzip, Brotli, DEFLATE, and zstd processing; text, binary, image, and
-  captured-page viewers.
-- [Protocol visualizer extensions](docs/extensions.md), including MAPI/HTTP, with
-  structured fields linked to their source bytes.
-- Compressed `.tmcap` recording and on-demand body reads, SAZ interoperability,
-  and optional password encryption.
+- Pause matching requests or responses with breakpoints. Change headers, serve a
+  saved response or run a sandboxed script, then inspect the changes in Traffic.
+- Inspect HTTP/1.1, HTTP/2, WebSockets and server-sent events. The proxy can
+  also connect to servers over HTTP/3.
+- Use Chromium network profiles to choose TLS, protocol and trust settings.
+- Decode gzip, Brotli, DEFLATE and zstd bodies. View text, bytes, images or captured pages.
+  For protocols such as MAPI/HTTP, select a decoded field to see its source
+  bytes. [Protocol visualizers](docs/extensions.md)
+- Record compressed `.tmcap` files with optional password encryption. Import
+  SAZ, HAR and Chromium NetLog files, or export to SAZ and HAR.
 
-The proxy binds to loopback by default. The desktop guides HTTPS trust setup and
-restores the Windows proxy settings it changed when you stop it. Traffic is
-transient unless saved or recorded. Sensitive-header redaction is off by default
-in the desktop. You can redact newly captured headers in **Settings →
-Preferences**, or redact an exported copy when you save it. By default, MCP
-access omits known authentication header values and all message bodies. See [current limitations](docs/limitations.md).
+By default, only apps on your computer can connect to the proxy. Closing a
+workspace normally clears its traffic. To keep it, save a capture, record to a
+file, or enable **Keep traffic between launches**. That setting writes an
+unencrypted local copy. [Workspace and capture options](docs/product-shell.md#keep-traffic-when-you-close-a-workspace)
 
 ## Run the Windows desktop
 
@@ -49,7 +46,7 @@ Install the Canary for your PC’s architecture, open Transmog, then follow thes
    certificate installation.
 2. Choose **Start proxy**, then use a browser or application that follows the
    Windows proxy settings.
-3. Inspect captured traffic in the Traffic workspace.
+3. Select a request in **Traffic** to inspect its headers, body and response.
 4. Choose **Stop proxy** to restore proxy settings and let active streams finish.
 
 To capture from one app with its own proxy settings, use [Manual proxy](docs/product-shell.md#start-and-stop).
@@ -66,13 +63,13 @@ guide](docs/cli-support-capture.md) covers download and signature verification.
 .\transmog-cli.exe record --output .\support-trace.tmcap
 ```
 
-Reproduce the issue, then press Ctrl+C to stop and save. Guided recording manages
-the Windows proxy and temporary trust installation; its default private key stays
-in memory. Review the trace before sharing it.
+Wait for **Recording**, reproduce the issue, then press **Ctrl+C** to stop and
+save. Guided recording sets and restores the Windows proxy and asks before
+installing the temporary certificate. Its private key stays in memory by default.
 
 The [CLI guide](docs/cli.md) covers manual proxy setup, inspection, validation,
 recovery, exports, redaction and passwords. Command help is available without
-starting a proxy:
+starting a proxy.
 
 ```powershell
 .\transmog-cli.exe help
@@ -81,11 +78,10 @@ starting a proxy:
 
 ## Embed the engine
 
-Rust crates expose the proxy runtime, streaming content processing, interception,
-automation, capture and application/session services independently of the desktop.
-Start with [embedding](docs/embedding.md) and [architecture](docs/architecture.md).
-The experimental [native SDK](sdk/README.md) exposes the shared application facade
-to C++, C and .NET; the [dependency map](docs/dependencies.md) explains the stack.
+Use the proxy, content processing, automation and capture libraries from Rust,
+or call the experimental native SDK from C, C++ or .NET.
+See the [embedding guide](docs/embedding.md), [architecture](docs/architecture.md)
+and [native SDK](sdk/README.md).
 
 ## Development
 
@@ -95,6 +91,12 @@ container checks. The [documentation index](docs/README.md) lists feature guides
 and technical references.
 
 ## Security and license
+
+Desktop captures include sensitive headers by default. To redact cookie and
+authorization header values in new traffic, enable redaction in **Settings →
+Preferences**. You can also redact a copy when saving it. Review URLs and
+bodies before sharing a trace. MCP has its own setting and hides known
+authentication header values and all message bodies by default.
 
 Clients that trust the interception root can accept certificates Transmog
 signs for HTTPS sites. Protect the root’s private key, inspect only authorized

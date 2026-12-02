@@ -109,8 +109,8 @@ When the key cannot access the active workspace, an unqualified connect
 returns available choices with `attached: null`. An explicit unavailable
 target returns `workspace_unavailable`.
 
-Use `transmog_workspace_list` to search the authorized inventory by name or
-continue from `nextCursor`. Call `transmog_workspace_attach` with
+Use `transmog_workspace_list` to search authorized workspaces by name. For the
+next page, pass the returned `nextCursor` as `cursor`. Call `transmog_workspace_attach` with
 `instanceId` and the target `workspaceId` to get another handle. Pass that
 `sessionId` on the operations you want to run there. Each attachment stays
 bound to its workspace as the desktop changes focus. With a `sessionId`,
@@ -232,7 +232,7 @@ development endpoint that Transmog already trusts upstream.
 desktop workspace. Pass its attachment `sessionId` and `instanceId`. Each item
 has a workspace-scoped `captureId`, a filename, the save time when available,
 and its size in bytes. Results show up to 50 captures per page, newest saves
-first. Pass `nextCursor` with the same attachment to continue. After
+first. Pass the returned `nextCursor` as `cursor` with the same attachment to continue. After
 `stale_cursor`, request the first page again.
 
 `transmog_workspace_capture_open` takes the attachment `sessionId`,
@@ -246,8 +246,8 @@ open with the same arguments and `operationId` to recover its original receipt.
 If a capture was removed, renamed, or replaced, list the workspace's captures
 again and use the ID for the version you want.
 
-Both tools require an authorized workspace attachment, **Inspect traffic**,
-**Load capture files**, and **All traffic** scope. Their responses identify
+Both tools require an authorized workspace attachment, **View request details**,
+**Load capture files**, and **All traffic in selected workspaces**. Their responses identify
 saved files by filename and opaque ID. Existing traffic and disclosure checks
 apply when reading imported evidence.
 
@@ -281,18 +281,24 @@ backend until closed. Key revocation or expiry and MCP disablement preserve
 unsaved human review work while ending agent access. Private sessions do not
 survive app restarts.
 
-`transmog_session_live_subscribe` admits references to the attached workspace's live engine,
-with optional request-side exact host/method filters. `includeExisting` defaults
-to false. `transmog_session_live_unsubscribe` stops new memberships; admitted
-requests continue receiving updates.
+To follow a workspace’s traffic, call `transmog_session_create` with its
+attachment as `workspaceSessionId`. For `transmog_session_live_subscribe` and
+`transmog_session_live_unsubscribe`, pass the private `sessionId`, the attachment
+for that same workspace as `workspaceSessionId`, and the current `instanceId`.
+A subscription can filter by exact request host or method. It starts with new
+requests unless you set `includeExisting` to true. Unsubscribing stops new
+requests from appearing. Requests already included continue to receive updates.
 No subscription starts another proxy, runs another hook pipeline or sends a
 duplicate request. Direct sends retain evidence in their originating session;
 `live-rules` sends traverse the shared proxy once and reach matching subscribers.
 Shared controls and their leases are independent of inspection-session lifetime.
 
-Private rules stay disabled. Prepare/test them in their session and publish an
-exact revision through `transmog_rule_publish` with **Edit shared rules**. Publishing
-creates a disabled shared saved rule. To enable that copy, use
+Private rules stay disabled. Test them in their session. To publish a rule from
+a private offline session with
+**Edit shared rules**, call `transmog_rule_publish` with the private `sessionId`,
+the attachment for its workspace as `workspaceSessionId`, the current `instanceId`,
+and the rule’s `id` and `expectedRevision`. Publishing creates a disabled copy
+in the workspace. To enable that copy, use
 `transmog_rule_update` with the destination workspace's attachment, its current `expectedRevision`,
 its `rule` definition and `enabled: true`. This requires **Edit shared rules** and
 **Change live traffic**; the saved change persists without a control lease.
@@ -498,8 +504,8 @@ Revocation does not roll back shared saved edits.
 When a grant ends or MCP is disabled, its owned recordings are sealed. The shared
 proxy stays under the desktop's ordinary collection controls. Once a recording
 start or stop is admitted, it finishes even if the caller disconnects. Reconnect
-and check `transmog_status` for the main proxy or `transmog_session_list` for a
-private listener before retrying.
+and check `transmog_status` with the workspace attachment’s `sessionId`, or
+`transmog_session_list` for a private listener, before retrying.
 
 Whole-workspace native recording requires all-traffic scope, collection, body and
 credential access. Editable breakpoint envelopes require body and credential

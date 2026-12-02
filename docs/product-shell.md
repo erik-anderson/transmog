@@ -1,48 +1,72 @@
 # Transmog desktop
 
-Use the main window to capture traffic, then select a request to inspect, edit
-or replay it. Capture viewers open saved traffic in separate windows.
-For source code and build instructions, see [desktop development](../apps/desktop/README.md).
-
-## Software updates
-
-Updates use the installer for your configured channel and architecture (x64 or ARM64).
-
-Startup checks run after the window is ready and keep the workspace usable. An
-available release for the installed channel exposes an update action in the toolbar without taking
-keyboard focus or navigating away from work. The user
-can update now, download an update for normal app exit, or pause automatic prompts
-for thirty days. Settings → About shows the installed version, update status, last successful
-check, release notes and manual Check for updates. About also contains the
-transmog.net website link and Credits with complete dependency license texts.
-Offline startup stays quiet; a manual check reports a useful failure.
-
-While a **System proxy** run is active, update checks and installer downloads
-use its listener. With HTTPS decryption enabled, Traffic shows their requests,
-redirects and responses. With decryption disabled, it shows the tunnels. The
-updater uses the public interception root for that connection. In **Manual
-proxy** mode it follows the computer’s normal network settings. Each check or
-download uses the routing in effect when it starts. The updater verifies HTTPS
-certificates and installer signatures.
-
-Downloads show progress and can be cancelled. Installation follows signature and
-version verification, draft resolution, capture sealing, proxy shutdown, and
-Windows host restoration. **Ask to save traffic on close** also applies when
-installing an update. Cancel keeps the workbench open and the update ready to
-install. Close other workbenches and saved traffic viewer
-windows before installing so their drafts can be resolved. For a background
-workspace, choose **Open in new window** from its workspace actions, then close
-that window. A deferred update installs when the user quits Transmog
-and does not reopen it. Crashes and operating-system shutdown do not launch an
-installer. A failed safe handoff keeps the app open with recovery feedback.
-
-Automatic update checks are enabled by default. Settings → About saves this
-choice immediately, independently of ordinary settings and the thirty-day reminder.
-Turning it off prevents startup network checks; manual checks remain available.
-The installer offers the same choice and preserves it on updates and silent
-installs. `/AUTOUPDATECHECKS=0` opts out explicitly; `=1` enables checking.
+Use the main window (the workbench) to capture live traffic. Open a saved file
+in a **Capture viewer** to inspect it separately. To build the app from source,
+see [desktop development](../apps/desktop/README.md).
 
 ## Start and stop
+
+1. Open the routing menu beside **Start proxy**. Choose **System proxy** for
+   apps that use your Windows proxy settings, or **Manual proxy** for an app
+   you configure yourself. The choice takes effect on the next fresh start.
+2. To read HTTPS requests and responses, set up the interception certificate.
+   In **System proxy** mode, choose **Set up HTTPS interception** and approve
+   the Windows trust prompt. In **Manual proxy** mode, choose **Create
+   interception certificate**. Use **Trust for my Windows account…** for apps
+   that use Windows trust, or **Copy public certificate path** to give an app
+   the public certificate for its own trust store. These controls are also in
+   **Settings → Connection → Traffic inspection → Interception certificate**.
+3. Choose **Start proxy**. In Manual proxy mode, copy the displayed address
+   into the app’s HTTP and HTTPS proxy settings. Use the app, then select a
+   request in **Traffic** to inspect it.
+4. Choose **Stop proxy**. Transmog restores the Windows proxy settings it
+   changed, then shows **Finishing requests** while active requests, handshakes
+   and upgraded connections finish. Choose **Start proxy** during this phase
+   to resume the same listener. In manual mode, remove the proxy address from
+   the app when you finish.
+
+Choose **Start with HTTPS tunnels** to capture HTTPS connection details
+without installing a certificate. Plain HTTP is still inspectable. This saves
+HTTPS decryption as off. To read future HTTPS connections, set up the
+certificate, turn on decryption in **Settings → Connection**, and save.
+Turning decryption off lets active requests finish. Existing tunnels and
+upgraded WebSockets continue in their original mode. Use **Inspect traffic
+from** to limit inspection to specific apps.
+
+For an app on another device, enable **Allow remote computers to connect** in
+**Settings → Connection → Advanced proxy setup**, save, and start a new
+listener. Configure the device with the computer’s reachable LAN address and
+the port shown in Transmog. See [network profiles and listener settings](network-profiles.md#listener-and-outbound-settings).
+
+### Recover Windows proxy settings
+
+On startup, Transmog checks for changes left by an interrupted desktop run,
+including when the current workspace uses manual routing. A new System proxy
+run also checks for an interrupted CLI recording. To request recovery yourself,
+choose **Settings → Connection → Recover host settings**. Recovery preserves
+later proxy and VPN changes and leaves an active owner’s settings in place.
+
+Before changing Windows proxy settings, Transmog tries to register a task
+that restores them the next time you sign in after an interruption. If
+registration fails, capture can still proceed. After a successful recovery,
+Transmog removes the task. If restoration fails, it keeps the recovery record
+for another attempt.
+
+### AppContainer loopback access
+
+Some sandboxed Windows apps need a loopback exemption to reach a proxy on
+the same computer. Open **Settings → Connection → Manage loopback exemptions…**
+and search for the app by name. Select it and choose **Add selected exemptions
+(N)**, then approve the Windows prompt. The count shows how many apps will
+change.
+
+Use **Exempt only** to see existing exemptions. **Remove selected exemptions
+(N)** removes the selected apps’ exemptions, including ones added by other
+tools. **Select filtered** selects every match, including rows outside the
+visible list. Check the selected count before applying. Exemptions stay in
+Windows until you remove them.
+
+## Save and switch workspaces
 
 **Save as workspace…** in Traffic’s Files menu or the top-left Transmog menu
 names the current workbench and keeps the running listener and editor drafts.
@@ -60,6 +84,11 @@ Use a closed workspace's actions to rename it or archive it. **Archived
 workspaces → Restore** brings it back with its setup and captures. If an MCP
 client started a recording while it was archived, restoring it keeps the recording running.
 
+Reopened windows restore their saved size, position and maximized state. If a
+window would be entirely offscreen, Transmog moves it to an available display.
+
+### Keep traffic when you close a workspace
+
 Closing a workbench stops its proxy. By default it also clears Traffic.
 Closing the last workbench stops background listeners and seals their
 recordings. If a background workspace has unsaved marker edits,
@@ -70,9 +99,8 @@ Use Traffic’s **Files → Save capture to workspace…** for a named snapshot.
 starts with the selected requests, then the active filter or incident window
 if there is no selection, then all retained traffic. You can change the scope
 before saving. New arrivals do not change the reviewed request count.
-When the workspace reopens with
-empty Traffic, **Resume latest capture** shows the latest saved filename and
-timestamp and opens it in one step. The workspace menu’s **Saved captures…**
+When the workspace reopens with empty Traffic, choose **Resume latest capture**
+to open the file shown with its save time. The workspace menu’s **Saved captures…**
 opens the full library, newest first, with the save time and file size.
 **Share as case…** opens a case review for the workspace or a specific saved
 capture. Choose the evidence and rules before exporting the portable file.
@@ -87,138 +115,27 @@ retained requests with the proxy stopped. **Clear all** updates the automatic
 copy. Turning retention off deletes it and leaves separately saved captures
 available in the library.
 
-With automatic retention off, enable **Ask to save traffic on close** in the workspace’s row actions to offer
-a snapshot of retained live traffic before closing. The setting is off by
+With automatic retention off, enable **Ask to save traffic on close** in the
+workspace’s row actions for a reminder to save live traffic. The setting is off by
 default. Closing the last workbench includes any opted-in background workspaces
 with live traffic. If you choose **Yes**, Transmog stops the listeners before
 writing the snapshots, so requests received while you decide are included.
 Cancel leaves the windows and listeners running. Row actions
 also include pinning, duplicating the saved setup and finding its folder in Explorer.
 
+### Use more than one listener
+
 Each workbench can start a manual listener on its own port. For a running
 manual listener, **Use as system proxy…** in the routing menu moves the
 Windows proxy to that listener. The previous workbench's listener stays
 available for manually routed clients.
-After an interruption, opening Transmog restores its previous Windows proxy
-settings, even if the workbench is configured for manual routing.
-
-Workbenches restore their saved size, position and maximized state at startup
-and when reopening a closed workspace in a separate window. This includes
-displays with Windows scaling. If the restored bounds are entirely outside every
-connected display, Transmog moves the window onto the primary display or another
-available display before showing it, preserving the saved size and maximized
-state. Partially visible windows and valid placements on displays with negative
-coordinates keep their saved position.
-
-The HTTPS setup banner offers certificate setup when a fresh start needs it.
-**Interception certificate** under **Traffic inspection** in **Settings →
-Connection** opens the same controls. Setup creates the desktop's CA. In
-**System proxy** mode it also asks Windows to trust the public certificate.
-For **Manual proxy**, apps that use Windows trust can use **Trust for my
-Windows account…**. For an app with its own trust store, choose **Copy public
-certificate path** and configure the app with that PEM. Starting with HTTPS
-decryption verifies the CA identity before binding. System proxy also verifies
-Windows trust. The target app determines whether it accepts the certificates
-Transmog signs. Windows can ask for consent when adding or removing trust.
-
-**Start with HTTPS tunnels** also works before certificate setup. It saves HTTPS
-decryption as off and forwards encrypted connections without creating, loading,
-or installing a CA. Selected plain HTTP remains inspectable. Certificate setup
-later leaves that saved choice unchanged. Turn decryption on and save to inspect
-new HTTPS connections without restarting capture. Turning it off lets active
-requests finish and makes new requests reconnect without interception; existing
-opaque tunnels and upgraded WebSockets continue. **Inspect traffic from** on
-Connection selects all processes by default, with optional include or exclude
-lists.
-
-Open the routing button beside **Start proxy** and choose **Routing for next
-start**. **System proxy** configures the current user’s Windows proxy settings.
-With **Manual proxy**, start the listener, then copy its address into the target
-app’s HTTP and HTTPS proxy settings. The toolbar shows the running mode.
-Changing the saved mode takes effect on the next fresh start.
-
-For an app on another device, first enable **Allow remote computers to connect**
-under **Settings → Connection → Advanced proxy setup** and save the settings.
-Start a new listener, then configure the device with this computer’s reachable
-LAN address and the port shown in Transmog. [Listener settings](network-profiles.md#listener-and-outbound-settings)
-covers port selection. Recording to a file is a separate action.
-
-**Stop proxy** restores any Windows proxy settings owned by the run first, then
-shows **Finishing requests** while admitted requests, TLS handshakes and upgraded connections
-finish. Idle clients do not delay shutdown. **Start proxy** during this state
-resumes the same listener without disrupting active work. The shared MCP Start
-operation also resumes that listener using its existing routing and certificate.
-Closing the app uses its shutdown flow. A journal supports recovery of interrupted
-host configuration on the next launch in System proxy mode. Before changing proxy
-settings, Transmog also attempts to register a current-user logon recovery task.
-It restores the saved settings after an interrupted run even if Transmog is not
-reopened. A live proxy run prevents background recovery from changing its settings.
-Registration or task cleanup failures are diagnostic warnings and do not block
-proxy use. Successful restoration removes the task. Failed restoration retains
-the journal for retry.
-Desktop and CLI captures share current-user ownership across their journals.
-A new System proxy run first recovers an interrupted owner. Recovery and normal stop preserve
-subsequent proxy, VPN, enable and bypass changes instead of replaying obsolete
-settings over them.
-An idle desktop can close or capture with manual routing while a separate CLI
-run owns the Windows proxy; that live run is not reported as abandoned recovery.
-Use **Recover host settings** in Settings → Connection for an interrupted
-desktop or CLI run. Certificate paths and exact removal are under
-**Interception certificate**.
-
-Once active work finishes, physical connections have a bounded grace period to
-close. An idle HTTP/2 client that does not acknowledge shutdown cannot leave the
-proxy stuck in **Stopping** or prevent a new run.
-**Start proxy** expedites that idle-connection cleanup before binding a new run;
-it does not wait for the grace period to expire.
-
-[Network profiles and connection settings](network-profiles.md) covers HTTPS
-decryption, built-in and custom profiles, trust sources, listener access and
-when changes take effect.
-
-### AppContainer loopback access
-
-Settings → Connection → **Manage loopback exemptions…** lists Windows
-AppContainers with their display name, description, package, AppContainer name,
-SID and users. Filter or sort the inventory, then use checkboxes, Ctrl-click,
-Shift-click or keyboard range selection. **Add selected exemptions (N)** allows
-selected apps that are not already exempt to connect to a proxy on this computer;
-**Remove selected exemptions (N)** removes exemptions only from selected apps
-that currently have one, regardless of which tool added it. Counts describe the
-apps that would change; actions with nothing to change are disabled. For up to
-three removal targets, the app names appear beside the actions. Selection stays
-after applying changes so the same set can be changed again. Transmog does not
-persist exemption ownership or change history.
-
-Use **Exempt only** to find currently exempt apps. **Select all** selects the
-whole inventory without a filter; **Select filtered** selects all matches when
-search or Exempt only is active, including rows outside the scroll viewport.
-Windows requests administrator approval. Canceling approval changes
-nothing; failed or completed operations refresh the authoritative Windows state.
-Saved exemptions with unavailable installed metadata remain visible for removal.
-Selection is independent of exemption status; disclose selected rows hidden by a
-filter and keep bulk actions outside the table scroller. Closing the modal during
-an operation keeps monitoring its result; completion cannot reopen it or move focus.
-
-Exemptions persist in Windows until explicitly removed. Transmog preserves
-unselected exemptions and their attributes rather than replacing them with the
-current selection. This follows the
-[NetworkIsolation configuration contract](https://learn.microsoft.com/en-us/windows/win32/api/netfw/nf-netfw-networkisolationsetappcontainerconfig).
-The verification script `scripts/test-loopback.ps1` exercises change planning
-with fixture SIDs and only reads the real system inventory.
 
 ## Live traffic and saved viewers
 
-The top bar's [Format converter](format-converter.md) opens an anchored scratch
-utility for encodings and hashes. It can detach into independent native windows;
-selected text and header-value context actions supply input without changing
-the inspected traffic. Converter drafts are temporary and independent of proxy
-state and capture-viewer lifetime.
-
-Traffic follows new exchanges until the user selects an entry or scrolls back.
-Capture continues while the view is pinned. Filtering and sorting operate on all
-retained metadata before viewport windowing. Column visibility, inspector arrangement
-and pane sizes are saved preferences.
+Traffic follows incoming requests until you select one or scroll back. Capture
+continues while you inspect an earlier request. Filters and sorting apply to
+the whole retained list, including rows outside the visible area. Transmog
+remembers your columns, inspector layout and pane sizes.
 
 Select a request to inspect its request and response together, or switch between
 them in a narrow pane. The context menu and selection actions provide command
@@ -227,19 +144,19 @@ copying, timing reports, replay and reversible removal. See
 and request-copy behavior, and [request timings](request-timings.md) for how to
 interpret latency and shared transport measurements.
 
+To decode a header value or calculate a hash, use **Format converter** in the
+top bar. You can open it in its own window. [Format converter](format-converter.md)
+
 WebSocket and SSE entries open a live **Messages / Events** inspector. Open streams
 remain Active while quiet, separately from HTTP handshake completion. See
 [stream inspection](stream-inspection.md) for message navigation, retention,
 Stop/Start behavior and capture support.
 
-**Files → Import traffic…** loads TMCap, SAZ, HAR or Chromium NetLog files into the current window. Dropping files onto
-the traffic list always imports them there. The list's drop target highlights
-accepted files, names the formats, and opens a picker with a click or keyboard.
-The initial Traffic helper never returns after clearing or filtering.
-Each entry retains its source trace, with **Details → Capture source** leading to the
-original machine's network context and
-capture metadata. Imported bodies are read on demand from pinned source files;
-they are independent of live buffer eviction.
+**Files → Import traffic…** loads TMCap, SAZ, HAR or Chromium NetLog into the
+current window. You can also drop a file onto the traffic list. Choose
+**Details → Capture source** on an imported request to see its original capture
+details and any recorded network settings. The live body buffer’s limit does
+not evict imported bodies.
 
 **Files → Capture details** opens browser diagnostics without selecting a request.
 The import receipt opens the same view for the file just loaded. When a NetLog
@@ -263,8 +180,8 @@ beside the **View** heading in Traffic's View flyout: **Open new viewer window**
 Shift-clicking or middle-clicking the Windows taskbar icon also opens an empty
 Capture viewer. Launching Transmog again without a file opens a viewer in the
 existing process.
-**Ctrl+W** closes the current viewer through the normal close flow, including
-the unsaved-marker prompt; it does not close the main proxy window.
+**Ctrl+W** closes the current viewer and prompts for unsaved marker edits.
+Capture continues in the workbench.
 **Ctrl+O** opens the import picker for the current window and brings Traffic
 forward. **Ctrl+,** opens Settings in the main window.
 
@@ -305,20 +222,23 @@ See [automation](automation.md) for matching, ordering and sandbox behavior.
 
 ### Pause and edit live traffic
 
-In Traffic, choose **Break on this filter** to copy the current filter into a
-breakpoint rule. You can also start from a request or its identified local app.
-For example, choose **Break on traffic from this app** on a checkout request.
-Choose **Response**, add **Status is 503**, and save the rule. Other apps can
-request the same URL without pausing. You can refine the conditions later
-through **Edit breakpoint rule** on any match.
-In the rule editor, search for **app** and choose **Local app** to match the
-same executable across launches. To limit the rule to a single
-launch, add **Running process instance** and select the app by name and PID.
-An unidentified or remote caller cannot match a local app condition.
-In **Breakpoints**, choose **New breakpoint rule** to start with a different
-scope. Select a request, a response, or both, then choose the next match or
-every match. Choose headers for a quick stop or the complete message to edit
-headers and body together. Other traffic keeps flowing.
+To pause the next **503** response for one app while other traffic keeps flowing,
+start with a request from that app in Traffic.
+
+1. Right-click the request and choose **Break on traffic from this app…**.
+   Transmog must have identified the local caller. Use **Add helper app** if a
+   second executable also sends requests for the app.
+2. Set **Pause on** to **Response**, choose **Next match**, and add a **Status**
+   condition equal to **503**. Choose **Headers** for a quick stop or
+   **Headers and body** to edit both together.
+3. Choose **Save rule**, then reproduce the problem. Open the paused response
+   in **Breakpoints**. Other apps can request the same URL without pausing.
+
+For a different starting point, choose **Break on this filter…** in Traffic
+or **New breakpoint rule…** in Breakpoints. A rule can pause the next match
+or every match. **Local app** matches the executable across launches. Choose
+**Running process instance** to match one launch by name and process ID.
+
 A **GraphQL operation** condition matches `operationName` in the request. Use
 **Headers and body** with **Request**, or choose **Request and its response**
 with **Next match** to pause the matching request and then its response.
@@ -326,7 +246,8 @@ with **Next match** to pause the matching request and then its response.
 Open **Breakpoint rules** to edit an existing rule, preview it against retained
 traffic, or change the time allowed for new pauses. The default is two minutes.
 The preview counts matches and shows how many exchanges lack the information
-needed to decide. If a copied Traffic filter includes a condition that is only
+needed to decide. **Edit breakpoint rule** also opens the editor directly
+from a paused match. If a copied Traffic filter includes a condition that is only
 available after capture, the editor identifies it for removal or replacement.
 Saving applies to future requests. An exchange already in progress keeps its
 original rule, deadline, and message draft. After a one-time rule has matched,
@@ -341,7 +262,8 @@ from the read-only destination. Complete-message pauses also
 offer body editing. **Send edited request** or **Send edited response** forwards
 the draft. From a message field, **Ctrl+Enter** runs the labeled send action,
 including in the expanded body editor or while composing a local reply.
-**Continue original** forwards the original message. A request-side
+**Continue original** forwards the original message. **Abort exchange** ends
+the exchange without forwarding the paused message. A request-side
 pause also lets you pause on its response or choose **Respond locally**. Enter
 a reply or load a saved response, review it, and choose **Send local response**.
 The client gets that reply without contacting the upstream server.
@@ -350,17 +272,44 @@ The client gets that reply without contacting the upstream server.
 continuing several exchanges, the action shows how many unedited messages it
 will send. Discarding edited drafts takes a separate action. Its confirmation
 keeps count of the selected exchanges still waiting while the dialog is open.
-A decision that
-times out closes the exchange. The editor shows that outcome on the selected
-message. Body-dependent rules skip streaming, oversized or unreadable bodies
+If the pause times out, the proxy closes the exchange. The editor shows that
+outcome on the selected message. Body-dependent rules skip streaming, oversized or unreadable bodies
 and record why the message passed.
 
 ## MCP agents
 
-Enable agent access and create scoped keys in **Settings → Integrations**.
-The top MCP indicator shows connection activity; an **Unredacted** countdown
-badge opens temporary-access revocation. Humans review agent rules in
-**Automation → Rules**. See [MCP setup and permissions](mcp.md).
+Enable agent access and create a key in **Settings → Integrations**. The MCP
+indicator shows recent agent activity. If you granted temporary access
+to sensitive data, select the **Unredacted** countdown to revoke it early.
+Review the agent’s shared rules in **Automation → Rules**. [MCP setup and permissions](mcp.md)
+
+## Software updates
+
+Transmog checks for updates after the window opens. When a release is available
+for your channel and architecture, use the toolbar to install it now, download
+it for the next time you quit, or pause prompts for 30 days. You can cancel a
+download. **Settings → About** shows the installed version, last successful
+check and release notes. Use **Check for updates** for a manual check, including
+to see an error if you are offline.
+
+During a System proxy run, checks and downloads go through that listener.
+Traffic shows the update requests when HTTPS decryption is on and their tunnels
+when it is off. In Manual proxy mode, the updater uses the computer’s usual
+network settings. Each operation uses the routing in effect when it starts.
+The updater verifies HTTPS certificates and the installer’s signature and version.
+
+Before installing, close other workbenches and capture viewers and resolve
+their drafts. For a background workspace, choose **Open in new window**, then
+close it. Transmog finishes recordings, stops the proxy and restores Windows
+settings before handing off to the installer. **Ask to save traffic on close**
+applies here too. Cancel keeps the workspace open and the update ready.
+A deferred update runs on normal quit and leaves Transmog closed. A failed
+handoff leaves the app open so you can retry.
+
+Automatic checks are on by default. You can turn them off in **Settings →
+About** and still check manually. The installer preserves this preference
+during updates and silent installs. Pass `/AUTOUPDATECHECKS=0` to turn checks
+off explicitly or `/AUTOUPDATECHECKS=1` to turn them on.
 
 ## Data and presentation boundaries
 

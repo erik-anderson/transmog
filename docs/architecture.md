@@ -1,11 +1,11 @@
 # Architecture
 
-Transmog is a desktop web-debugging application built over a layered exchange
-engine and explicit-proxy listener.
-Browser traffic currently enters as plain absolute-form HTTP or as HTTP/1.1 or
-HTTP/2 inside an intercepted `CONNECT`. HTTP/3 is an origin egress protocol;
-native downstream QUIC is unsupported. With HTTPS decryption disabled, CONNECT
-relays opaque bytes and records only tunnel metadata.
+Transmog’s desktop app and CLI share a proxy engine. A client connects to the
+proxy over HTTP/1.1. For plain HTTP it sends the full URL. For HTTPS it sends
+`CONNECT` and, when decryption is enabled, negotiates HTTP/1.1 or HTTP/2
+inside the tunnel. The proxy can also use HTTP/3 to reach the origin server.
+With decryption off, the proxy forwards encrypted bytes and records tunnel
+metadata such as the destination and byte counts.
 
 ```text
 explicit H1 listener / CONNECT TLS (H1 or H2)
@@ -84,11 +84,10 @@ before reaching application operations. This endpoint is separate from captured
 proxy traffic and the internal control transport. See the
 [MCP connector reference](mcp-reference.md) for disclosure and lifecycle boundaries.
 
-A private MCP session can open saved captures, subscribe to shared traffic, or
-start a loopback listener for one app. A subscription observes requests already
-running through the main proxy. A private listener has its own proxy and traffic.
-Review windows attach to the session’s existing evidence. Keys, permissions,
-expiry and resource limits are described in the [MCP reference](mcp-reference.md).
+An agent can attach to an authorized workspace, open saved captures in a
+private session, or start a private listener for one app. A private session
+can also subscribe to a workspace’s proxy to observe matching traffic. A
+review window lets the user inspect the same evidence as the agent.
 
 ## Interception lifecycle
 
@@ -155,8 +154,9 @@ directions are independently scheduled and backpressured. Disabling those
 hooks preserves the wire bytes. Observers can passively decode messages without
 changing forwarding; without observers the relay performs an exact byte copy.
 
-Automatic routing streams directly when no HTTP/3 alternative is cached. With
-a cached alternative it uses an explicitly bounded replay buffer. Fallback is
-allowed only for replayable requests before response commitment. Hyper pools
+Automatic routing tries a cached HTTP/3 alternative only when the request's
+upper body-size bound fits the replay buffer. Otherwise the request streams
+directly over HTTP/1.1 or HTTP/2. Fallback is allowed only for replayable
+requests before response commitment. Hyper pools
 HTTP/1.1 and HTTP/2 connections; the quiche adapter multiplexes bounded streams
 and segregates pools by origin, advertised peer, and trust generation.

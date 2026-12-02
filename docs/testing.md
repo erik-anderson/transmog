@@ -1,11 +1,8 @@
 # Testing
 
-Local deterministic fixtures are the primary correctness gate. Public sites and
-hosted CI are not required to validate ordinary changes. Generated results are
-per-run evidence, not maintained test-status reports. This guide owns routine
-test selection and commands. Install [build prerequisites](building.md) first;
-[Windows release](windows-release.md#local-release-qualification-before-dispatch)
-owns the mandatory candidate qualification sequence.
+Install the [build prerequisites](building.md), then choose the checks for your
+change. The routine checks use local fixtures. For a signed release, follow
+the [Windows release qualification](windows-release.md#local-release-qualification-before-dispatch).
 
 ## TypeScript lint and source formatting
 
@@ -16,8 +13,9 @@ npm ci --ignore-scripts
 npm run check
 ```
 
-This runs Oxlint on maintained TypeScript and Prettier on TypeScript and `.mjs`
-files, excluding vendored and generated output. Rules live in
+The root check runs Oxlint on maintained TypeScript, checks formatting of
+TypeScript and `.mjs` files, tests the script API, and checks that the generated
+script guide is current. Lint and formatting rules live in
 [.oxlintrc.json](../.oxlintrc.json) and [.prettierrc.json](../.prettierrc.json).
 Oxlint also reports local values used only in `typeof` type queries because their
 initializers can still run in the shipped JavaScript.
@@ -172,6 +170,24 @@ node apps/desktop/ui/scripts/check-workspaces.mjs --proxy-recovery-only
 ```
 
 ## Desktop and capture workflows
+
+After [preparing the UI assets](building.md#ui-assets), run focused browser
+checks from the repository root.
+
+| To check | Command |
+| --- | --- |
+| Edit paused HTTP messages, including by keyboard in a compact window | `node apps/desktop/ui/scripts/check-workspaces.mjs --breakpoints-only` |
+| Create breakpoint rules from Traffic filters and edit their conditions | `node apps/desktop/ui/scripts/check-workspaces.mjs --breakpoint-rules-only` |
+| Inspect imported Chromium NetLog events | `node apps/desktop/ui/scripts/check-workspaces.mjs --netlog-only` |
+| Name, switch and reopen workspaces | `node apps/desktop/ui/scripts/check-workspaces.mjs --named-workspaces-only` |
+
+For a native workspace upgrade check, close Transmog and run
+[`test-workspace-upgrade.ps1`](../scripts/test-workspace-upgrade.ps1) with
+`-OlderCanary` and `-Candidate` pointing to separate desktop executables.
+It opens the same isolated profile with both builds and checks that an older
+capture and preferences survive. It also checks traffic restoration after a
+restart. Add `-CheckMcp` with a matching `transmog-cli.exe` beside the candidate
+to exercise agent access and recording across two running workspaces.
 
 The Windows loopback check lists AppContainer exemptions without changing them.
 It allows 45 seconds for native enumeration plus time to display the result.

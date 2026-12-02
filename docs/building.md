@@ -1,5 +1,11 @@
 # Building and prerequisites
 
+Install Python 3.11 or newer. Check that `python --version` starts the
+interpreter. If it is named `python3`, use that name in the commands below.
+Transmog also builds C and C++ dependencies, including BoringSSL, quiche and
+zstd. Install the native tools for [Windows](#windows), [Linux](#linux) or
+[macOS](#macos) before running Cargo.
+
 ## Build and launch the Windows desktop
 
 After installing the [Windows toolchain](#windows) and
@@ -13,9 +19,10 @@ python scripts/build-desktop.py --configuration Debug --locked-dependencies
 python scripts/dev-env.py --run cargo run --locked -p transmog-desktop
 ```
 
-This checks the native tools, prepares locked dependencies, builds the UI and both
-sandbox helpers, and launches the desktop. Use `--configuration Release` and
-`cargo run --release` for an optimized build. `CARGO_TARGET_DIR` is honored.
+This checks the native tools, fetches locked dependencies, builds the UI,
+desktop, CLI and both sandbox helpers, and launches the desktop. Use
+`--configuration Release` and `cargo run --release` for an optimized build.
+The commands honor `CARGO_TARGET_DIR`.
 Initial dependency downloads require network access.
 
 Registry dependency updates use a three-day minimum publication age, configured
@@ -27,21 +34,8 @@ dependencies. It configures tools, installs npm packages, builds and launches;
 `-Configuration Release` selects the optimized build. `TRANSMOG_PYTHON` selects
 an explicit interpreter for the wrapper.
 
-This guide owns prerequisites and build commands. Use [testing](testing.md) to
-select verification gates and [Windows release qualification](windows-release.md#local-release-qualification-before-dispatch)
-before dispatching a signed release.
-
-Transmog compiles BoringSSL, quiche, and the bundled zstd C sources from
-source. A Rust-only installation is therefore insufficient even for
-`cargo check --workspace`.
-
-Python 3.11 or newer is mandatory on every development platform, including agent
-environments. The portable build, test, Docker, and fuzz runners use only its
-standard library. Verify that `python --version` launches an installed interpreter;
-on systems where the command is named `python3`, use that name. PowerShell
-convenience wrappers accept an explicit interpreter through `TRANSMOG_PYTHON`.
-Windows certificate-store, installer, signing, and WebView2 integration checks
-retain PowerShell where they exercise Windows behavior.
+For the CLI alone, follow [Build the standalone CLI](#build-the-standalone-cli).
+For verification, see [testing](testing.md) or [signed release qualification](windows-release.md#local-release-qualification-before-dispatch).
 
 `python scripts/dev-env.py --check` checks the native toolchain. Python runners
 configure their child processes without changing the parent shell. For a direct
@@ -284,6 +278,7 @@ Release users can download the signed Windows binary and follow
 After installing the prerequisites above, build the CLI in the checkout:
 
 ```powershell
+python scripts/dev-env.py --check
 python scripts/dev-env.py --run cargo build --locked --release -p transmog --bin transmog-cli
 .\target\release\transmog-cli.exe --help
 ```

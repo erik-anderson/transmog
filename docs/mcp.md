@@ -1,12 +1,9 @@
 # Local MCP agent access
 
-Let agents inspect request/response context, control capture, send requests and
-collaborate on traffic rules. MCP is off by default and accepts only local
-loopback connections.
-
-Agents can filter and search traffic, inspect WebSocket/SSE messages, extract JSON
-fields and prepare replay drafts without sending them. Body search, extraction
-and stream payload reads follow the same unredacted-access setting as body reads.
+Use the Model Context Protocol (MCP) to let an agent inspect a capture or
+work with live traffic. You choose which workspaces it can see and whether it
+can start a capture, change rules or send requests. MCP is off by default.
+The connector accepts connections only from your computer.
 
 ## Connect an agent
 
@@ -111,9 +108,10 @@ when available.
 
 Agents can load TMCap, SAZ, HAR and Chromium NetLog files into private sessions
 without changing your workspace. Enable **Load capture files** for that key.
-With **Inspect traffic**, **Load capture files**, **All traffic** scope, and
-access to a workspace, an agent can also list its saved captures and open one
-in a private inspection session. Your Traffic view stays where you left it.
+To let an agent browse a workspace’s saved captures, grant **View request
+details** and **Load capture files** and choose **All traffic in selected
+workspaces**. The agent opens the file in a private session. Your Traffic
+view stays where you left it.
 See the [capture operations reference](mcp-reference.md#capture-operations).
 Encrypted captures wait for a password in the top **MCP** panel; the agent never
 receives the password, and redaction stays unchanged.
@@ -135,9 +133,9 @@ sessions. Resolve unsaved edits before ending an offline session. If agent
 access ends while the app is running, the reviewer can keep working on unsaved
 edits.
 
-A session can also subscribe to the main proxy. Subscribers see the same
-exchanges and rule effects. Starting a private listener is a separate operation
-for capturing one app’s traffic.
+A private offline session can also follow live traffic from a workspace the key can
+access. It sees matching requests and their rule effects as that workspace’s
+proxy handles them.
 
 ## Configuration, keys and restarts
 

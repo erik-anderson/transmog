@@ -1,25 +1,46 @@
 # Current limitations
 
-This page states constraints of the checked-in implementation. Desired
-extensions belong in the [roadmap](roadmap.md).
+## Product and persistence
+
+- The desktop requires Windows and Evergreen WebView2. The engine and CLI also
+  run in Linux container tests. Linux and macOS desktops have yet to be qualified.
+- By default, closing a workspace clears its live traffic. You can save a
+  capture or enable **Keep traffic between launches**, which writes an
+  unencrypted local copy. [Workspace storage](product-shell.md#keep-traffic-when-you-close-a-workspace)
+- The live request list has no count limit by default. If you set a maximum,
+  Transmog evicts older completed requests first. Active requests can
+  temporarily exceed the maximum, and imported requests keep their place.
+  The body buffer has a separate byte limit. [Retention and privacy](product-state-and-support.md#retention-and-privacy)
+- Saved traces have no fixed file-size or record-count limit. Recording can
+  fail if the disk fills or a metadata record is too large. Opening a file also
+  requires enough room in the metadata index. TMCap reads saved bodies on
+  demand. [Capture formats](trace-saving.md#choose-a-format)
+- Auto-response rules can match URLs and request headers for any HTTP method.
+  The editor has no request-body condition. [Automation](automation.md)
+- Captured-page preview reconstructs the resources in the trace. It blocks
+  requests for missing resources and cannot reproduce the original browser's
+  state. [Captured-page preview](captured-page-preview.md)
 
 ## Transport and routing
 
+- By default, only clients on the same computer can connect. For another
+  device, see [remote client setup](cli-support-capture.md#other-platforms-and-manual-setup).
 - Transmog supports HTTP/3 on connections to origin servers. Clients reach the
   proxy over HTTP/1.1. For intercepted HTTPS, the client and proxy can negotiate
   HTTP/1.1 or HTTP/2 inside CONNECT.
-- Disabling HTTPS decryption permits opaque CONNECT tunnels with destination and
-  byte-count evidence only. With decryption enabled, CONNECT accepts intercepted
-  TLS or browser-style H1 WebSocket handshakes bound to the CONNECT target.
+- With HTTPS decryption off, Transmog records connection details such as the
+  destination and byte counts. The contents of the tunnel stay encrypted. With
+  decryption enabled, CONNECT accepts intercepted TLS or browser-style HTTP/1.1
+  WebSocket handshakes for the requested destination.
   CONNECT-UDP, MASQUE and WebTransport are unsupported.
 - WebSocket inspection supports HTTP/1.1 Upgrade and HTTP/2 extended CONNECT.
   HTTP/3 WebSockets and application-owned upstream byte-stream upgrades are not
   implemented. Passive inspection preserves forwarded wire bytes.
 - QUIC 0-RTT and connection migration are disabled.
-- Automatic routing with a cached HTTP/3 alternative uses bounded whole-body
-  buffering so an unsuccessful QUIC attempt can be replayed safely over
-  HTTP/2. Forced routes and automatic routing without a cached alternative
-  stream directly.
+- In automatic mode, the proxy can try a cached HTTP/3 route if the request
+  body has a known upper size that fits the replay buffer. Larger bodies and
+  bodies of unknown size stream over HTTP/1.1 or HTTP/2. Forced routes and
+  automatic routing without a cached alternative also stream directly.
 - Reverse-proxy listeners, ACME, load balancing, and health checks are not
   implemented.
 
@@ -28,14 +49,15 @@ extensions belong in the [roadmap](roadmap.md).
 - A client that pins the origin certificate or public key rejects the
   interception certificate. Use [HTTPS tunnels](network-profiles.md#decryption-and-listener-settings)
   to relay its encrypted connection.
-- The shared BoringSSL PKI verifier enforces public-certificate policy, CT,
-  CRLSet/stapled-OCSP checks and bounded AIA issuer retrieval. Remaining Chrome
-  differences include EV, optional online revocation, browser clock recovery,
-  MTC and QWAC support. See [the verifier contract](chromium-verifier.md).
-- Caller-process attribution is diagnostic and best effort. Windows and Linux
-  have bounded system resolvers. Local callers on macOS and other unsupported
-  platforms are reported as unknown unless an embedder supplies a resolver;
-  non-loopback callers are identified only as remote.
+- Transmog verifies server certificates, checks certificate transparency and
+  revocation evidence, and can fetch a missing issuer certificate. Its behavior
+  differs from Chrome for extended validation, optional online revocation
+  checks and recovery from an incorrect system clock, among other cases.
+  [Certificate verification and remaining differences](chromium-verifier.md)
+- On Windows and Linux, Transmog tries to identify the local app that opened
+  each connection. If it cannot, Traffic shows an unknown caller. Other
+  platforms need an app-supplied resolver to identify local callers. Clients
+  on other computers appear as remote.
 
 ## Content and interception
 
@@ -56,36 +78,13 @@ extensions belong in the [roadmap](roadmap.md).
 - Inspected WebSocket recompression supports the RFC default 15-bit DEFLATE
   window. Explicitly negotiated smaller windows are rejected in inspected mode.
 
-## Product and persistence
+## Library and agent access
 
-- The desktop is Windows-first and relies on Evergreen WebView2. Linux and
-  macOS desktop products have not been qualified.
-- Live metadata stays in memory with no entry-count cap by default. An optional
-  maximum evicts completed live entries; active requests can temporarily exceed
-  it and imported entries are preserved. Body retention has a separate circular
-  budget, not a total application-memory ceiling. Delta subscriptions are lossy
-  hints; consumers recover by querying authoritative state. Native TMCap is the
-  durable format and reads saved bodies on demand; SAZ is a finalized
-  compatibility archive.
-- Persisted automation, scripts, response assets, and preferences are bounded
-  product workspaces, not a durable indexed traffic database or full project
-  model.
-- Saved responses support exact URLs, address patterns and bounded regular
-  expressions, with request-header criteria for every method. Request-body
-  matching is not yet available in the auto-response editor.
-- Experimental control revision 0 is a same-build, in-process contract. There
-  is no public raw decision transport. [Local MCP access](mcp.md) exposes scoped
-  product operations above that internal contract; it does not expose script
-  execution, arbitrary files or an unauthenticated remote listener.
-- `transmog-session` exposes host integration as an injected transaction seam.
-  It does not mutate platform state itself. The Windows desktop supplies the
-  concrete current-user proxy and certificate-store integration. Normal callers
-  must stop explicitly to observe restoration errors; last-owner cleanup is
-  necessarily best effort.
-- Captured-page preview is Windows-only. It reconstructs captured resources,
-  not browser state from the recording device, and blocks uncaptured requests.
-  Preview/search processing budgets remain separate from capture and replay.
-- Saved traces have no fixed file-size or record-count ceiling, but opening them
-  requires bounded metadata indexes. Recording can fail on storage errors or an
-  oversized metadata record; unlimited capture does not remove these constraints.
-- The proxy listens on loopback by default. See [manual and remote client setup](cli-support-capture.md#other-platforms-and-manual-setup) to allow a remote client.
+- Experimental control revision 0 works in process and requires matching builds.
+  Agents use the local MCP connector with an access key. The key limits which
+  workspaces, traffic and operations the agent can access. [MCP permissions](mcp.md#permissions-and-shared-rules)
+- Embedders supply the adapter that changes and restores host settings. Call
+  `stop` explicitly to receive restoration errors. If the last owner is dropped,
+  cleanup is best effort. [Host integration](application-session-service.md#host-integration)
+
+See the [roadmap](roadmap.md) for planned work.

@@ -9,7 +9,7 @@ Examples use PowerShell with `transmog-cli.exe` in the current folder. For the
 standalone ARM64 download, use `.\transmog-cli-arm64.exe`. Quote paths containing spaces. When a binary is on `PATH`, use `transmog-cli`
 instead; on Linux or macOS, a binary in the current directory is invoked as
 `./transmog-cli`. Building the portable CLI from source is covered in
-[Build prerequisites](building.md).
+[Build the standalone CLI](building.md#build-the-standalone-cli).
 
 ## Find a command
 
@@ -58,8 +58,14 @@ normally launch `mcp serve`; for direct status or tool calls:
 
 These examples assume the key is already configured in the process environment.
 `mcp call` reads a JSON object from stdin. `mcp serve --start-app` lets the agent's
-explicit `transmog_connect` call launch the sibling desktop executable; it never
-enables MCP or starts collection. Status and direct calls require a running desktop.
+explicit `transmog_connect` call launch the sibling desktop executable. Status
+and traffic operations require a running desktop with MCP enabled. You can read
+the bundled script help offline, even without a key.
+
+```powershell
+'{"topic":"scripts","section":"overview"}' | .\transmog-cli.exe mcp call transmog_help
+```
+
 CLI and desktop product versions must match exactly. Restart the agent's MCP
 connection after an update to load the replacement CLI.
 
@@ -96,9 +102,11 @@ apply to this invocation and do not read or change desktop preferences.
 .\transmog-cli.exe serve --listen 127.0.0.1:8080 --no-decrypt-https
 ```
 
-Process selection uses exact executable filenames, ignoring case on Windows.
-It matches all instances; add helper executables separately. Unidentified and
-remote callers pass through uninspected while a process filter is active.
+Process filters are available on Windows and Linux. Use executable filenames.
+Windows ignores case and accepts `chrome` for `chrome.exe`. Linux requires the
+exact name, including case. Each name matches all running instances. Add any
+helper executables separately. Unidentified and remote callers pass through
+uninspected while a process filter is active.
 Excluded callers bypass inspection rules and still use the proxy relay.
 Their CONNECT tunnels retain connection summaries without headers or contents;
 other HTTP is not recorded. See [process inspection](network-profiles.md#choose-processes-to-inspect)

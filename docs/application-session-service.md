@@ -55,7 +55,8 @@ host restoration and preserves the failed recording's status and file.
 Manual routing uses `start` and owns no host transaction. Each private MCP
 listener owns a separate session service, catalog, recording manager and runtime.
 Stopping it drains or finalizes its own evidence and releases its port. An offline
-inspection session can instead hold scoped references to the main catalog.
+inspection session can instead subscribe to matching requests in a desktop
+workspace’s catalog. [MCP subscriptions](mcp-reference.md#capture-operations)
 
 After a run ends, the service closes observer admission and drains accepted
 records, including after a force stop. It then finalizes any remaining live
@@ -187,8 +188,8 @@ header/body validation.
 
 ## Host integration
 
-`HostIntegration` is a transactional seam, not an implementation. The caller
-may use it for system-proxy or certificate-store setup. `apply` receives the
+`HostIntegration` lets the caller supply the code that changes and restores
+system proxy or certificate-store settings. `apply` receives the
 already-bound endpoint and returns an opaque restore token containing the exact
 prior state. Apply completes before the runtime is published and must roll back
 its own partial work on error.

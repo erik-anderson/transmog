@@ -1,42 +1,46 @@
 # Transmog documentation
 
-To record a trace for someone investigating a problem, start with [Record a trace
-for support](cli-support-capture.md). To inspect live or saved traffic yourself,
-start with the [Windows desktop guide](product-shell.md).
-
 ## Start here
 
-- [Architecture](architecture.md), [dependencies](dependencies.md) and [embedding](embedding.md)
-- [Current limitations](limitations.md) and [roadmap](roadmap.md)
-- [Build prerequisites](building.md), [testing](testing.md) and [Windows releases](windows-release.md)
-- [UX principles](ux-principles.md) and [quality routine](ux-quality.md)
+| I want to… | Guide |
+| --- | --- |
+| Capture traffic from a Windows app | [Start and stop the desktop proxy](product-shell.md#start-and-stop) |
+| Record a trace for a support contact | [Record a trace from the command line](cli-support-capture.md) |
+| Understand a request or response | [Inspect and search traffic](traffic-inspection.md) |
+| Pause a request and change it before the server receives it | [Pause and edit live traffic](product-shell.md#pause-and-edit-live-traffic) |
+| Pick up an investigation after a restart | [Save and switch workspaces](product-shell.md#save-and-switch-workspaces) |
+| Send a capture to someone else | [Choose a trace format and review the contents](trace-saving.md) |
+| Connect an MCP agent | [Set up local agent access](mcp.md#connect-an-agent) |
+
+For supported platforms and protocols, see [current limitations](limitations.md).
+Planned work is in the [roadmap](roadmap.md).
 
 ## Traffic and automation
 
-- [Traffic inspection](traffic-inspection.md): headers, bodies, search, selection and replay.
-- [Copying inspection values](copying-inspection-values.md): contextual field, subtree, row and report copying.
-- [Auth inspection](auth-inspection.md): HTTP/OAuth/JOSE/SAML and Windows auth evidence, masking and interpretation limits.
-- [Binary viewers](binary-visualizers.md): schema-free fields, source bytes and interpretation limits.
-- [Format converter](format-converter.md): temporary text/byte conversions and independent scratch windows.
-- [Extension contracts](extensions.md): sandboxed visualizers, declared inputs, host rendering, `.tmext` packaging, development reload and bundled MAPI/HTTP.
-- [Request timings](request-timings.md): waterfalls and shared transport evidence.
-- [Streams](stream-inspection.md): WebSocket/SSE inspection and retained messages.
-- [Automation](automation.md): auto-responses, header overrides and scripts.
-- [Script API](scripting.md): callbacks, streaming, samples and debugging.
-- [Local MCP agents](mcp.md): setup, scoped permissions, unredacted access and shared rules.
-- [Safe previews](safe-previews.md) and [captured-page preview](captured-page-preview.md).
-- [Product state and support](product-state-and-support.md): settings, retention, privacy and diagnostics.
-- [Client process attribution](client-process-attribution.md).
+- [Search, filter and replay requests](traffic-inspection.md)
+- [Copy fields, rows and reports](copying-inspection-values.md)
+- [Inspect authentication headers and tokens](auth-inspection.md)
+- [Read binary fields and their source bytes](binary-visualizers.md)
+- [Convert text and bytes or calculate a hash](format-converter.md)
+- [Write and package a protocol visualizer](extensions.md)
+- [Read request timings](request-timings.md)
+- [Inspect WebSocket messages and server-sent events](stream-inspection.md)
+- [Set up automatic responses and header overrides](automation.md)
+- [Write and debug traffic scripts](scripting.md)
+- [Manage agent permissions and shared rules](mcp.md)
+- [Preview captured content](safe-previews.md) or [reopen a captured page](captured-page-preview.md)
+- [Manage retention, privacy settings and support bundles](product-state-and-support.md)
+- [Identify the app that opened a connection](client-process-attribution.md)
 
 ## TLS and transports
 
-- [Network profiles](network-profiles.md): settings, customization and activation.
-- [Certificate model](certificate-model.md): interception CA and recorded evidence.
-- [Root stores](root-stores.md): component discovery, local trust and Trust Anchor IDs.
-- [Chromium verifier](chromium-verifier.md): path building, issuer retrieval, certificate policy, CT and revocation.
-- [Chromium negotiation](chromium-negotiation.md): algorithm offers, GREASE, resumption and ECH.
-- [H2/H3 ALPS](alps.md): settings, Client Hints and captured server contents.
-- [Client certificates](client-certificates.md): authorization, Windows keys and selection.
+- [Choose and customize a network profile](network-profiles.md)
+- [How HTTPS interception certificates work](certificate-model.md)
+- [Where trusted root certificates come from](root-stores.md)
+- [How Transmog verifies a server’s certificate](chromium-verifier.md)
+- [TLS negotiation in Chromium profiles](chromium-negotiation.md)
+- [HTTP/2 and HTTP/3 application settings (ALPS)](alps.md)
+- [Choose a client certificate](client-certificates.md)
 - [Connection racing](networking.md) and [WebSocket transport](websocket-inspection.md).
 - [Local Chromium comparison](chromium-comparison.md) and [remaining alignment](roadmap.md#chromium-transport-alignment).
 
@@ -51,6 +55,7 @@ start with the [Windows desktop guide](product-shell.md).
 
 ## Library contracts and decisions
 
+- [Architecture](architecture.md), [dependencies](dependencies.md) and [embedding in a Rust application](embedding.md).
 - [Interception lifecycle](interception-lifecycle.md): ordering, short circuits and failures.
 - [Application/session service](application-session-service.md): catalog, capture, replay and host integration.
 - [MCP connector](mcp-reference.md): authentication, local transport, disclosure and tool contracts.
@@ -60,6 +65,8 @@ start with the [Windows desktop guide](product-shell.md).
 
 ## Development and qualification
 
+- [Build prerequisites](building.md), [testing](testing.md) and [Windows releases](windows-release.md).
+- [UX principles](ux-principles.md) and [quality routine](ux-quality.md).
 - [Desktop development](../apps/desktop/README.md) and [UI instructions](../apps/desktop/ui/AGENTS.md).
 - [Performance and capture benchmarks](performance.md) and [browser load testing](load-testing.md).
 - [Fuzzing](../fuzz/README.md), [hosted workflows](../ci/README.md), and [verification artifacts](../verification/README.md).
@@ -69,12 +76,11 @@ start with the [Windows desktop guide](product-shell.md).
 
 ## Maintenance
 
-Describe current behavior once in its topic guide and link from overviews.
-Use the [product contract map](ux-principles.md#keep-product-contracts-in-their-topic-guides)
-for feature ownership. Building owns setup, testing owns routine checks, Windows
-release owns candidate qualification/publication, and CI owns hosted execution
-and permissions. The native-capture guide explains storage and recovery; the
-TMCap specification owns wire layouts and cryptographic parameters.
+Describe current behavior in its topic guide and link to it from overviews.
+Put setup instructions in Building, routine checks in Testing, release steps
+in Windows releases, and hosted workflow permissions in CI. Use the native
+capture guide for storage and recovery and the TMCap specification for byte
+layouts and encryption parameters. See the [map of feature guides](ux-principles.md#keep-product-contracts-in-their-topic-guides).
 
 Keep architectural rationale in ADRs and unfinished work in the roadmap. Link
 to source for field inventories, validation, version pins and generated data.

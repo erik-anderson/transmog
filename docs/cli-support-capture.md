@@ -1,5 +1,10 @@
 # Record a trace for support
 
+Use the CLI to record what happens while you reproduce a problem. It saves a
+local `.tmcap` file you can open in Transmog and review before sharing.
+
+## Get the Windows CLI
+
 The Windows installer includes `transmog-cli.exe`. For a standalone copy,
 download `transmog-cli.exe` (x64) or `transmog-cli-arm64.exe` (ARM64) from
 the [release assets](https://github.com/erik-anderson/transmog/releases).
@@ -12,7 +17,7 @@ open the signature details and confirm Windows says it is valid. Compare the
 signer with the publisher named in that release's notes. Resolve a missing or
 invalid signature, or a different publisher, with your support contact first.
 
-For a console check:
+You can also check the signature in PowerShell.
 
 ```powershell
 $signature = Get-AuthenticodeSignature -LiteralPath .\transmog-cli.exe
@@ -26,15 +31,12 @@ also downloaded the release checksums, compare SHA-256 using
 `Get-FileHash -Algorithm SHA256 .\transmog-cli.exe`. A matching checksum checks
 the downloaded bytes; the trusted signature identifies the publisher.
 
-You can check recording options before starting setup.
+## Record the problem
 
-```powershell
-.\transmog-cli.exe record --help
-```
-
-Choose a new `.tmcap` file in a writable folder. To hide common credential
-header values, add `--redact`. See [recording
-preferences](#recording-preferences) for the retained data and defaults.
+Choose a new filename in a writable folder. On a fresh setup, the CLI records
+cookies and credential headers. Add `--redact` to hide the four header values
+listed under [recording preferences](#recording-preferences). This choice
+also applies to later recordings. URLs and bodies can still contain private data.
 
 ```powershell
 .\transmog-cli.exe record --output .\support-trace.tmcap
@@ -57,10 +59,9 @@ preferences](#recording-preferences) for the retained data and defaults.
 
 ## Recording preferences
 
-By default, `record` retains sensitive headers (including cookies and
-credentials), response bodies, byte counts and up to 25,000,000 bytes of each
-request body. A larger request continues forwarding. The trace file has no
-fixed size ceiling.
+On a fresh setup, `record` retains response bodies, byte counts and the first
+25 MB (25,000,000 bytes) of each request body. Larger requests still reach the
+server. The trace file has no fixed size limit.
 
 | Recording preference | Option |
 | --- | --- |
@@ -69,10 +70,8 @@ fixed size ceiling.
 | Limit retained bytes per request body | `--request-body-limit BYTES` (positive integer, default `25000000`) |
 | Remove the request-body capture limit | `--unlimited-request-bodies` |
 
-These four command-line options apply to this and later recordings. The
-console prints the effective privacy and body settings before recording. Use
-a new filename for each trace. URLs, bodies and metadata can contain private
-information even when headers are redacted.
+These four options update your recording preferences. Check the settings
+printed in the console before reproducing the issue.
 
 ## Certificates and interrupted runs
 
@@ -296,11 +295,13 @@ validation checks file integrity rather than completeness of captured traffic.
 
 ## Guided profiles and issue markers
 
-A support contact can provide a bounded [support capture profile](support-capture-profiles.md).
+A support contact can provide a [support capture profile](support-capture-profiles.md)
+with reproduction steps and suggested recording settings.
 Validate it with `profile validate --input issue.json`, then use
-`record --profile issue.json --output customer.tmcap`. Preflight identifies resolved
-privacy/body settings and their origins. Profile-only choices do not overwrite
-your CLI preferences. Relevant hosts are advisory; other traffic can be recorded.
+`record --profile issue.json --output customer.tmcap`. Before recording, the
+CLI shows which privacy and body settings it will use and where they came from.
+Profile settings apply to that run. A profile's list of relevant hosts is a
+guide for the investigation. Traffic from other hosts can also appear in the file.
 
 During interactive recording, type `m` then Enter when the issue happens, or
 `m short note`. Marking is disabled for redirected input. Ctrl+C behavior and

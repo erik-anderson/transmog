@@ -1,37 +1,37 @@
 # Product state, retention and support
 
-`transmog-app` owns preference validation and persistence above the proxy/session
-layers. Desktop and headless callers share those failure and privacy semantics.
+Each desktop workspace keeps its own settings, rules and saved captures.
+The app shares its interception certificate, installed extensions and
+diagnostic log across workspaces.
 
 ## Persisted state
 
 Desktop workspaces use sibling folders beneath
 `%LOCALAPPDATA%\Transmog\Workspaces`. Each named workspace has a
-`workspace.json` manifest, its own preferences and automation generations,
-extension enable choices, assets and saved TMCap files. The first workspace
+`workspace.json` manifest, preferences, saved automation rules, a list of
+enabled extensions, assets and saved TMCap files. The first workspace
 uses the existing `Unnamed` folder when it is named. Folder names stay stable
-through display-name changes so a running workspace's readers and writers keep
-their paths. Owning proxy recovery records, the managed interception CA and
-extension packages live at the application level.
+through display-name changes so open files keep working after a rename. Windows
+proxy recovery records also live outside individual workspaces.
 
 Enabling **Keep traffic between launches** creates `retained-traffic.tmstate`
-in that workspace. It contains the unencrypted traffic checkpoint, including
-available bodies, or is empty when there is no traffic to restore. Each save
-atomically replaces it. Disabling retention removes this file. Setup duplication,
-the saved-capture library and MCP saved-capture discovery omit automatic copies.
-Archiving a workspace keeps its files in place.
+in that workspace. It contains an unencrypted copy of retained traffic and
+available bodies. It can be empty after you clear Traffic. Each successful save
+replaces the previous copy. Turning retention off deletes the file. The copy
+stays out of the saved-capture library, its MCP listing and duplicates of the
+workspace setup. Archiving a workspace keeps its files in place.
 
 An older Canary profile can stay in place. The desktop initializes its
 workspace stores alongside prior settings and leaves earlier captures and
-authored assets available on disk. Create a new access key for the new
-workspace-scoped MCP contract.
+authored assets available on disk. If you used MCP before named workspaces,
+create a new access key and choose which workspaces it can see.
 
 [MCP access grants](mcp.md) use a separate authoritative store for key verifiers,
 permissions, scope, expiry and revocation. New and replaced keys have a Windows
 user-bound encrypted copy for reopening agent configuration. Plaintext keys never
-enter the settings store. Connection discovery contains only a loopback endpoint and
-the current run's certificate pin; control handles and send retry records expire
-with that run.
+enter the settings store. The connector uses local discovery data to locate
+the desktop and verify its certificate. Control handles and send retry
+records expire when that desktop run ends.
 
 Persisted product settings include theme, table/pane layout, window geometry,
 connection configuration, live-entry/body-retention policy and explicit
@@ -167,8 +167,8 @@ privacy choices. Its message history is separate from the HTTP body buffer;
 see [stream inspection](stream-inspection.md) for limits, lazy saved content and
 the distinction between active streams and open-at-capture evidence.
 
-Closing the main window releases its live traffic, removed-entry Undo evidence and
-owned body-cache files. Saved traces and explicitly recorded files remain.
+Closing a workbench releases its live traffic, Undo history and temporary body
+files. Saved traces, recordings and any automatic workspace copy remain on disk.
 Traffic → Clear all acts across the whole list and filters. At 100 MB or more, Undo expires
 after five minutes and releases the data; at 1 GB or more, data is released
 immediately and Undo is unavailable.
@@ -180,7 +180,7 @@ Proxy-Authorization, Cookie and Set-Cookie values for newly received traffic and
 ordering, duplicates and measured original lengths remain available. Changing
 redaction does not rewrite retained traffic or saved files. Export-only redaction
 applies just to the new copy; bodies, URLs and metadata can still contain private
-data. Password encryption is available when saving or exporting traces.
+data. TMCap and SAZ exports offer password encryption. [Trace formats](trace-saving.md#choose-a-format)
 
 Live-entry retention has no count cap by default. An optional maximum evicts
 older completed live entries, preserves imported entries and allows active

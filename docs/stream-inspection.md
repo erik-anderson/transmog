@@ -108,9 +108,10 @@ response body settings control server messages and SSE content. Disabling conten
 retention keeps lifecycle and size metadata. Existing retained traffic is unchanged.
 
 TMCap stores lifecycle, message metadata and independently indexed
-message content. Imported content is authenticated and read lazily from pinned
-source files. Save trace saves the retained history and counters, including eviction
-and open-at-capture state. Persistent SSE IDs are shared on disk and in memory,
+message content. Transmog verifies imported content as it reads it on demand
+from the source file. **Save copy…** in TMCap format keeps the available history
+and counters, including evictions and whether the stream was open when captured.
+Persistent SSE IDs are shared on disk and in memory,
 so heartbeats do not repeatedly store a large earlier ID. File recording writes observed items independently of
 whole-session retention. Headers only omits
 payloads and SSE field content. No compatibility support is provided for earlier

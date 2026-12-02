@@ -1,28 +1,25 @@
 # Saving and inspecting traces
 
-Use **Traffic → Files → Save copy…** in the main window or a Capture viewer.
-Review all retained entries, selected requests, the current filters/incident
-window, or an original source. Removed entries are excluded; undo their removal
-to include them. Imported originals require a new filename. The file dialog
-confirms replacing other exports, which happens only after a complete successful
-write. Failed reads or writes leave the destination intact. A progress
-bar reports writing and SAZ conversion by entry, with indeterminate progress while
-preparing or finalizing. Close the dialog to keep working; Traffic continues to
-show save progress, and **Save progress…** reopens the dialog.
-
-The Save copy dialog shows concise help for the selected format; detailed
-limitations are under **Format details and capture limits**, and the full
-inventory/refresh action is under **Included evidence inventory**. Password,
-context and header-removal choices stay visible.
+1. In the main window or a capture viewer, choose **Traffic → Files → Save
+   copy…**. Choose all retained traffic, selected requests, the current filter
+   or incident window, or one imported source. To include requests you removed,
+   undo their removal first.
+2. Choose a format below. Open **Included evidence inventory** to check what
+   the copy will contain. Review header removal, capture details and password
+   options for that format.
+3. Choose a destination. Use a new filename for an imported capture. If you
+   replace an earlier export, Transmog replaces it only after the write
+   succeeds. You can close the progress dialog and keep working. Choose
+   **Save progress…** in Traffic to reopen it.
 
 ## Choose a format
 
-| Format | Use and limits |
+| Format | When to choose it |
 | --- | --- |
-| [TMCap](native-capture-format.md) | Native evidence, source associations, stream lifecycle and parsed SSE events. Compressed chunks support on-demand body reads and optional encryption. |
-| [SAZ · compatibility](saz-compatibility.md) | Conventional SAZ readers, including retained WebSocket messages reconstructed for Fiddler. Missing heads use labeled placeholders; these are not captured server responses. |
-| [SAZ · extended fidelity](saz-compatibility.md) | Conventional SAZ plus Transmog source associations and additional evidence. Both SAZ modes offer encryption and network context; ZIP member names remain visible. |
-| [HAR](json-archives.md) | HTTP archive interchange with headers, decoded response bodies and available timings. No stream activity, password encryption or computer network-context option. |
+| [TMCap](native-capture-format.md) | Reopen the trace in Transmog. Keeps each request linked to its source, records stream activity and parsed server-sent events, and reads compressed bodies on demand. Supports password encryption. |
+| [SAZ · compatibility](saz-compatibility.md) | Share with Fiddler or another SAZ reader. Includes reconstructed WebSocket messages. A labeled placeholder identifies a missing request or response head. |
+| [SAZ · extended fidelity](saz-compatibility.md) | Keep additional Transmog details and source links in a SAZ file. Both SAZ variants offer encryption and network context. ZIP entry names remain visible. |
+| [HAR](json-archives.md) | Share HTTP headers, decoded response bodies and timings with other tools. HAR omits stream activity and computer network configuration and has no password option. |
 
 The save report discloses missing or incomplete bodies and format-specific
 omissions. TMCap bodies stream from retained storage without collecting the
@@ -142,7 +139,7 @@ for membership, revision checks and unsaved-work handling.
 
 ## Literal response edit evidence
 
-Current TMCap recording and Save trace preserve literal operation outcomes,
+TMCap recording and **Save copy…** in TMCap format preserve literal edit outcomes,
 including explicit count and buffer failures, with historical rule identities,
 match counts, decoded lengths and before/after hashes. Reports exclude body
 values and authored literals. Bodies still follow ordinary retention controls.

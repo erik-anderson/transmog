@@ -7,52 +7,36 @@ switch. In the default request order, new requests appear at the bottom.
 Selecting a request or scrolling away pauses automatic scrolling. Choose
 **Follow newest** to resume.
 
-Right-click a field to copy its value. The [copy guide](copying-inspection-values.md)
-covers complete values, pairs and subtrees. When a message contains
-authentication data, open **Auth** to inspect its structure, masking and source
-coverage. See [Auth inspection](auth-inspection.md).
+Right-click a field to copy its value. Open **Auth** to inspect credentials
+with sensitive values masked. See [copying inspection values](copying-inspection-values.md)
+and [Auth inspection](auth-inspection.md).
 
 **Expand inspector** temporarily fills the Traffic workspace with the selected
-exchange. **Restore** returns to the list and its prior scroll position. Use
-**Ctrl+Shift+Enter** for either action. Selection, message modes and the prior
-inspection scroll position are preserved; expansion and its request/response
-resize do not overwrite saved split positions. Wide windows retain both messages,
-while compact windows retain the Request/Response switch.
-While Traffic is active, the shortcut works from list, inspector and app header
-controls, including focused buttons. Open menus and dialogs retain their keys,
-and text editors can handle the shortcut themselves.
-Outside text editors, the search shortcuts **Ctrl+F** and **Ctrl+Shift+F** restore Traffic before
-focusing the filter or content search field.
+exchange. **Restore** returns to the list with your selection, scroll position
+and saved split intact. **Ctrl+Shift+Enter** toggles between the two from the
+list, inspector or app header. Menus, dialogs and text editors handle their
+own shortcuts. Outside text editors, **Ctrl+F** restores the list and focuses
+the current search field. **Ctrl+Shift+F** switches to content search.
 
-Body's status line identifies the representation, content decoding and displayed
-preview size. Significant preview limits, decoding warnings and unavailable-body
-reasons remain visible. **Body options** contains Decode, the preview byte
-limit, source language, wrapping and Find in one disclosure. Text previews up to
-1 MiB of UTF-8 use a
-read-only source editor with syntax highlighting, line numbers, folding and
-**Ctrl+F** to find text in the loaded preview. Language defaults to the message's
-MIME type; JSON, HTML, XML, CSS, JavaScript and Plain text can be chosen explicitly.
-Captured markup remains inert. Plain text stays usable while the editor loads;
-reading or selecting that fallback postpones the upgrade until focus and selection
-leave it. Choosing **Find** or **Show in source** proceeds despite an earlier
-fallback selection. Hidden editors release their models and restore reading
-position when shown again. These viewers are shared by Traffic and Composer.
-In compact panes, long explanation blocks have their own scroll area. Tab to
-them and use the arrow keys or End to read the rest; **Copy explanation** copies
-their complete wording.
-Larger loaded previews stay in a selectable, scrollable plain-text view with
-wrapping and source-copy actions. A visible notice explains the syntax limit;
-Find is disabled with an explanation in Body options. Lower Preview limit to
-use syntax highlighting, folding and Find. JSON Fields and Show in source remain
-available within their structured limits, with Show in source selecting text in
-the plain view when needed.
+## Read a body
 
-The default preview reads at most 256 KiB; **Body options** can raise the limit
-to 16 MiB. **Copy body preview** copies the entire loaded representation, including
-folded and offscreen text;
-**Copy explanation** copies a warning or missing-body reason, and **Copy body
-metadata** identifies the metadata view. **Save as…** saves the full retained
-response with content decoding, independently of the displayed preview limit.
+The **Body** tab shows how the content was decoded, how much of it is displayed,
+and why any bytes are missing. Open **Body options** to change decoding, preview
+size, language or wrapping, or to find text. The viewer chooses a language from
+the message’s media type. Captured HTML appears as source and stays inert.
+
+Text previews up to 1 MiB of UTF-8 support syntax highlighting, folding, line
+numbers and **Ctrl+F** within the preview. Larger previews open as selectable
+plain text. Lower the preview limit to use highlighting or Find. For JSON,
+**Fields** and **Show in source** can still work in a larger preview within
+the limits below. In compact panes, Tab to a long warning and use the arrow
+keys or End to read the rest.
+
+The default preview reads at most 256 KiB. In **Body options**, you can raise
+the limit to 16 MiB. **Copy body preview** includes folded and offscreen text
+up to that limit. Use **Copy explanation** for a warning or missing-body
+reason and **Copy body metadata** for the metadata view. **Save as…** writes
+the full retained, decoded response even when only part of it is on screen.
 
 Auto formats JSON media types, including `+json`, when the preview contains a
 complete valid JSON value. Auto and **Formatted JSON** also recognize the exact
@@ -84,6 +68,8 @@ Turning Decode off shows the original retained bytes.
 In Auto, Decode remains available while viewing raw binary bytes, so it can be
 turned back on without changing viewers.
 
+## Cancel a request or reuse its response
+
 Use **Actions → Cancel request** to stop an active request, download, SSE stream
 or WebSocket. With several requests selected, **Cancel requests** stops the
 active ones. You can still inspect the row, any HTTP status received, headers,
@@ -110,6 +96,8 @@ Use [choose an editing workflow](automation.md#choose-an-editing-workflow) to
 distinguish saved response replacements from header rules and literal edits to
 fresh origin responses. Saving, previewing and live activation are separate
 actions; a captured-page preview does not run the standalone live editors.
+
+## Read the traffic list
 
 Traffic uses one continuous list and a native scrollbar spanning all matching
 entries. Only rows near the viewport are rendered, so large captures remain
