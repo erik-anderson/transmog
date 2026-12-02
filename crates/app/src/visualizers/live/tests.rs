@@ -557,6 +557,7 @@ async fn final_updates_wait_for_admitted_retention_metadata_without_flushing_unr
     kinds.extend(anchor.response_heads.iter().map(|head| {
         ObserverEventKind::ResponseHeadObserved {
             boundary: head.boundary,
+            ended_at_headers: head.ended_at_headers,
             head: head.head.clone(),
         }
     }));

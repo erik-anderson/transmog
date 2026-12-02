@@ -104,7 +104,7 @@ impl ContentPlan {
         if !self.transforms_representation() {
             return source.clone();
         }
-        repaired_headers(source, None, ContentLength::Streaming)
+        repaired_headers(source, None, ContentLength::Streaming, &[])
     }
 
     /// Removes stale representation validators from decoded trailers.
@@ -116,7 +116,7 @@ impl ContentPlan {
         if !self.transforms_representation() {
             return source.clone();
         }
-        repaired_headers(source, None, ContentLength::Streaming)
+        repaired_headers(source, None, ContentLength::Streaming, &[])
     }
 
     /// Repairs a hook-produced identity head for final output.
@@ -128,6 +128,29 @@ impl ContentPlan {
         decoded_head: &HeaderBlock,
         length: ContentLength,
     ) -> HeaderBlock {
+        self.repair_output(decoded_head, length, &[])
+    }
+
+    /// Preserves a newly authored entity tag or identity byte range from the only message editor.
+    pub(crate) fn headers_after_message_edit(
+        &self,
+        edited_head: &HeaderBlock,
+        partial_response: bool,
+    ) -> HeaderBlock {
+        let preserve: &[&str] = if partial_response && self.original.is_empty() {
+            &["etag", "content-range"]
+        } else {
+            &["etag"]
+        };
+        self.repair_output(edited_head, ContentLength::Streaming, preserve)
+    }
+
+    fn repair_output(
+        &self,
+        decoded_head: &HeaderBlock,
+        length: ContentLength,
+        preserve: &[&str],
+    ) -> HeaderBlock {
         if !self.transforms_representation() {
             return decoded_head.clone();
         }
@@ -135,7 +158,7 @@ impl ContentPlan {
             ContentOutput::Identity => None,
             ContentOutput::PreserveOriginal => self.original.header_value(),
         };
-        repaired_headers(decoded_head, coding.as_deref(), length)
+        repaired_headers(decoded_head, coding.as_deref(), length, preserve)
     }
 }
 
@@ -143,11 +166,14 @@ fn repaired_headers(
     source: &HeaderBlock,
     content_encoding: Option<&str>,
     length: ContentLength,
+    preserve: &[&str],
 ) -> HeaderBlock {
     let mut output = source.clone();
     output.remove_all("content-encoding");
     for field in INVALIDATED_FIELDS {
-        output.remove_all(field);
+        if !preserve.contains(field) {
+            output.remove_all(field);
+        }
     }
     if let Some(content_encoding) = content_encoding {
         output.push(
@@ -168,6 +194,34 @@ pub(crate) fn repaired_raw_output_headers(source: &HeaderBlock) -> HeaderBlock {
     let mut output = source.clone();
     for field in INVALIDATED_FIELDS {
         output.remove_all(field);
+    }
+    output
+}
+
+pub(crate) fn restore_representation_headers(
+    source: &HeaderBlock,
+    edited: &HeaderBlock,
+    decoded: bool,
+) -> HeaderBlock {
+    let mut visible = edited.iter().cloned();
+    let mut output = HeaderBlock::new();
+    for field in source.iter() {
+        let hidden = (decoded && field.name_eq("content-encoding"))
+            || INVALIDATED_FIELDS.iter().any(|name| field.name_eq(name));
+        if hidden {
+            // A field added by the editor supersedes same-named hidden source fields.
+            if !edited
+                .iter()
+                .any(|authored| authored.name().eq_ignore_ascii_case(field.name()))
+            {
+                output.push(field.clone());
+            }
+        } else if let Some(authored) = visible.next() {
+            output.push(authored);
+        }
+    }
+    for field in visible {
+        output.push(field);
     }
     output
 }

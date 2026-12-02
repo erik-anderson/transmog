@@ -123,6 +123,7 @@ fn retained_classifications_use_both_client_heads_without_loading_code_or_bodies
             sequence,
             kind: ObserverEventKind::ResponseHeadObserved {
                 boundary,
+                ended_at_headers: false,
                 head: ResponseHead {
                     status: 200,
                     headers: HeaderBlock::from_fields(vec![

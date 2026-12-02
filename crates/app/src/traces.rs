@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::File,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -12,7 +12,11 @@ use std::{
     },
     time::{Duration, SystemTime},
 };
-use transmog_capture::{CaptureLimits, CaptureReader, CaptureRecordKind, CapturedHeader};
+use transmog_capture::{
+    BREAKPOINT_LOCAL_RESPONSE_KIND, BREAKPOINT_PREVIEW_EFFECTS_KIND,
+    BREAKPOINT_PREVIEW_EVIDENCE_KIND, BreakpointPreviewEffects, BreakpointRequestBodyEvidence,
+    CaptureLimits, CaptureReader, CaptureRecordKind, CapturedHeader, MESSAGE_ADMISSION_KIND,
+};
 use transmog_core::{
     ClientIdentity, ConnectionId, HeaderBlock, HeaderField, HttpLegVersion, RequestHead,
     ResponseHead, SessionId, SessionMetadata, StreamId, Target,
@@ -20,7 +24,7 @@ use transmog_core::{
         CompletedExchange, ExchangeFailure, ExchangeFailureKind, ExchangeId, ExchangeMetadata,
         ExchangeStage,
     },
-    observe::ExchangeBoundary,
+    observe::{ExchangeBoundary, ObservedBreakpointLocalResponse},
 };
 use transmog_saz::{SazArchive, SazImportLimits};
 use transmog_session::{
@@ -185,6 +189,10 @@ impl TraceMetadataView {
     pub(crate) fn is_requestless_netlog(&self) -> bool {
         self.sessions == 0 && self.context["netlog"].is_object()
     }
+
+    pub(crate) fn has_flat_response(&self) -> bool {
+        matches!(self.format, "har" | "netlog" | "saz")
+    }
 }
 
 /// Completed import report. Source files are unchanged.
@@ -269,6 +277,7 @@ pub(crate) async fn inspect(
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)] // Independent source and breakpoint evidence.
 pub(crate) struct TraceEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker_anchor: Option<String>,
@@ -281,7 +290,36 @@ pub(crate) struct TraceEntry {
     pub timings: BTreeMap<String, String>,
     pub protocol_known: bool,
     pub target_known: bool,
+    #[serde(skip)]
+    pub request_head_gaps: RequestHeadGaps,
+    /// The retained UTF-8 request representation does not establish the original body size.
+    #[serde(skip)]
+    pub request_body_utf8: bool,
+    /// The retained UTF-8 response representation does not establish the original body size.
+    #[serde(skip)]
+    pub response_body_utf8: bool,
+    #[serde(skip)]
+    pub saz_response_flattened: bool,
+    #[serde(skip)]
+    pub request_ended_before_breakpoints: bool,
+    #[serde(skip)]
+    pub breakpoint_effects: BreakpointPreviewEffects,
+    #[serde(skip)]
+    pub client_ip: Option<IpAddr>,
     pub diagnostics: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RequestHeadGaps {
+    pub method: bool,
+    pub headers: bool,
+}
+
+impl RequestHeadGaps {
+    pub(crate) fn is_empty(self) -> bool {
+        !self.method && !self.headers
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -526,6 +564,49 @@ impl TraceRegistry {
     }
     pub(crate) fn entry(&self, id: &str) -> Option<TraceEntry> {
         self.lock().entries.get(id).cloned()
+    }
+    pub(crate) fn breakpoint_request_evidence(
+        &self,
+        id: ExchangeId,
+    ) -> (Option<IpAddr>, RequestHeadGaps) {
+        self.lock()
+            .entries
+            .get(&format!("{:032x}", id.0))
+            .map_or_else(Default::default, |entry| {
+                (entry.client_ip, entry.request_head_gaps)
+            })
+    }
+    pub(crate) fn saz_response_flattened(&self, id: ExchangeId) -> bool {
+        self.lock()
+            .entries
+            .get(&format!("{:032x}", id.0))
+            .is_some_and(|entry| entry.saz_response_flattened)
+    }
+    pub(crate) fn request_body_utf8(&self, id: ExchangeId) -> bool {
+        self.lock()
+            .entries
+            .get(&format!("{:032x}", id.0))
+            .is_some_and(|entry| entry.request_body_utf8)
+    }
+    pub(crate) fn response_body_utf8(&self, id: ExchangeId) -> bool {
+        self.lock()
+            .entries
+            .get(&format!("{:032x}", id.0))
+            .is_some_and(|entry| entry.response_body_utf8)
+    }
+    pub(crate) fn request_ended_before_breakpoints(&self, id: ExchangeId) -> bool {
+        self.lock()
+            .entries
+            .get(&format!("{:032x}", id.0))
+            .is_some_and(|entry| entry.request_ended_before_breakpoints)
+    }
+    pub(crate) fn breakpoint_effects(&self, id: ExchangeId) -> BreakpointPreviewEffects {
+        self.lock()
+            .entries
+            .get(&format!("{:032x}", id.0))
+            .map_or_else(BreakpointPreviewEffects::default, |entry| {
+                entry.breakpoint_effects
+            })
     }
     pub(crate) fn entry_occurrence(&self, id: &str) -> Option<u64> {
         self.lock().occurrences.get(id).copied()
@@ -1316,6 +1397,8 @@ fn import_saz(
             continue;
         }
         let evidence = session.evidence.take();
+        let saz_response_projected =
+            evidence.is_some() || session.metadata.flags.contains_key("x-transmog-terminal");
         if let Some(order) = evidence
             .as_ref()
             .and_then(|evidence| evidence.request_order.as_ref())
@@ -1331,16 +1414,6 @@ fn import_saz(
             head_bytes += serde_json::to_vec(evidence)
                 .map_err(|_| invalid("Invalid SAZ evidence"))?
                 .len();
-            if let Some(headers) = &evidence.request_headers
-                && let Some(message) = &mut session.request
-            {
-                message.headers = native_headers(headers.clone())?;
-            }
-            if let Some(headers) = &evidence.response_headers
-                && let Some(message) = &mut session.response
-            {
-                message.headers = native_headers(headers.clone())?;
-            }
         }
         let saved = evidence
             .as_ref()
@@ -1394,6 +1467,15 @@ fn import_saz(
             .map(|request| request.request_head(&session.metadata))
             .transpose()
             .map_err(|_| invalid("Saved request target is unavailable"))?;
+        // The conventional member describes the saved body representation. The
+        // extended fields describe the original request seen by the proxy.
+        if let Some(headers) = evidence
+            .as_ref()
+            .and_then(|evidence| evidence.request_headers.as_ref())
+            && let Some(head) = &mut request
+        {
+            head.headers = native_headers(headers.clone())?;
+        }
         let mut response = session
             .response
             .as_ref()
@@ -1401,6 +1483,13 @@ fn import_saz(
             .map(transmog_saz::ArchiveMessage::response_head)
             .transpose()
             .map_err(|_| invalid("Saved response head is unavailable"))?;
+        if let Some(headers) = evidence
+            .as_ref()
+            .and_then(|evidence| evidence.response_headers.as_ref())
+            && let Some(head) = &mut response
+        {
+            head.headers = native_headers(headers.clone())?;
+        }
         for (boundary, flag, head_version) in [
             (
                 "client-request",
@@ -1432,6 +1521,35 @@ fn import_saz(
                 }
             }
         }
+        let extended_websocket = if let (Some(request), Some(response), Some(status)) = (
+            request.as_mut(),
+            response.as_mut(),
+            session
+                .metadata
+                .flags
+                .get("x-transmog-websocket-original-status")
+                .and_then(|status| status.parse::<u16>().ok())
+                .filter(|status| (200..300).contains(status)),
+        ) && session.metadata.bit_flags & (0x40000 | 0x1000) == 0x40000
+            && session.metadata.flags.contains_key("x-transmog-terminal")
+            && session
+                .metadata
+                .flags
+                .get("x-transmog-websocket-original-method")
+                .is_some_and(|method| method == "CONNECT")
+            && request.source_version == HttpLegVersion::Http2
+            && request.method == "GET"
+            && session.request.as_ref().is_some_and(|message| {
+                transmog_core::stream::is_websocket_upgrade_candidate(&message.headers)
+            })
+            && response.status == 101
+        {
+            request.method = "CONNECT".into();
+            response.status = status;
+            true
+        } else {
+            false
+        };
         let target = request
             .as_ref()
             .map_or_else(unknown_target, |request| request.target.clone());
@@ -1441,27 +1559,31 @@ fn import_saz(
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("x-clientIP"))
             .and_then(|(_, value)| value.parse::<IpAddr>().ok());
-        let client = evidence
+        let saved_client = evidence
             .as_ref()
             .and_then(|evidence| evidence.client_addr.as_ref())
-            .and_then(|addr| addr.parse().ok())
-            .unwrap_or_else(|| {
-                client_ip.map_or_else(
-                    || "127.0.0.1:0".parse().expect("constant peer"),
-                    |ip| {
-                        SocketAddr::new(
-                            ip,
-                            session
-                                .metadata
-                                .flags
-                                .iter()
-                                .find(|(name, _)| name.eq_ignore_ascii_case("x-clientport"))
-                                .and_then(|(_, port)| port.parse::<u16>().ok())
-                                .unwrap_or(0),
-                        )
-                    },
-                )
-            });
+            .and_then(|addr| addr.parse().ok());
+        let client = saved_client.unwrap_or_else(|| {
+            client_ip.map_or_else(
+                || "127.0.0.1:0".parse().expect("constant peer"),
+                |ip| {
+                    SocketAddr::new(
+                        ip,
+                        session
+                            .metadata
+                            .flags
+                            .iter()
+                            .find(|(name, _)| name.eq_ignore_ascii_case("x-clientport"))
+                            .and_then(|(_, port)| port.parse::<u16>().ok())
+                            .unwrap_or(0),
+                    )
+                },
+            )
+        });
+        let recorded_client_ip = saved_client.map_or_else(
+            || client_ip.filter(|ip| !ip.is_unspecified()),
+            recorded_socket_ip,
+        );
         let started = session
             .metadata
             .timers
@@ -1490,7 +1612,7 @@ fn import_saz(
         let version = request
             .as_ref()
             .map_or(HttpLegVersion::Http1, |request| request.source_version);
-        let metadata = metadata(
+        let mut metadata = metadata(
             id,
             target,
             client,
@@ -1513,7 +1635,27 @@ fn import_saz(
             version,
             started,
         );
+        if request.is_some() {
+            let metadata = Arc::make_mut(&mut metadata);
+            metadata.client_body_length = session.metadata.client_request_body_length();
+            metadata.websocket_requested = extended_websocket;
+        }
         let mut snapshot = empty_snapshot(metadata, request.clone(), response.clone(), ended);
+        if let Some((head, ended_at_headers)) = session.metadata.upstream_response_head() {
+            for field in head.headers.iter() {
+                head_bytes = head_bytes.saturating_add(
+                    std::mem::size_of::<HeaderField>() + field.name().len() + field.value().len(),
+                );
+            }
+            if head_bytes > MAX_HEAD_BYTES {
+                return Err(invalid("Saved trace headers exceed the viewer index limit"));
+            }
+            snapshot.response_heads.push(ObservedResponseHead {
+                boundary: ExchangeBoundary::UpstreamResponse,
+                head,
+                ended_at_headers,
+            });
+        }
         if evidence.is_none() {
             for (leg, prefix) in [("client", "https-client-"), ("upstream", "https-server-")] {
                 let mut details =
@@ -1826,11 +1968,15 @@ fn import_saz(
             if missing_head {
                 body_headers = HeaderBlock::default();
             }
+            let storage_response = response_head.map(|mut head| {
+                head.headers = body_headers.clone();
+                head
+            });
             result.bodies.push(ImportedBody {
                 id,
                 boundary,
                 headers: body_headers,
-                response: response_head,
+                response: storage_response,
                 observed,
                 complete,
                 source: Arc::new(SazBodySource::new(
@@ -1875,14 +2021,26 @@ fn import_saz(
                 },
             );
         }
+        let breakpoint_effects = session.metadata.breakpoint_preview_effects();
         let mut timings = session.metadata.timers;
         timings.extend(session.metadata.metrics);
-        let entry = if let Some(mut saved) = saved {
+        let mut entry = if let Some(mut saved) = saved {
             let source = source_namespace(trace_id, &saved.source.trace_id);
-            if !result.sources.contains_key(&source) {
+            let Some(source_metadata) = result.sources.get(&source) else {
                 return Err(invalid("SAZ entry refers to missing source metadata"));
-            }
+            };
+            // An extended copy of an imported flat response keeps its original head.
+            let original_flat_response = source_metadata.has_flat_response()
+                && session
+                    .metadata
+                    .flags
+                    .get("x-transmog-original-response-headers")
+                    .is_some_and(|value| value == "true")
+                && evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.response_headers.is_some());
             saved.source.trace_id = source;
+            saved.source.saz_response_flattened = saz_response_projected && !original_flat_response;
             saved.source
         } else {
             TraceEntry {
@@ -1920,9 +2078,50 @@ fn import_saz(
                     .iter()
                     .any(|item| item.boundary == "client-request"),
                 target_known: request.is_some(),
+                request_head_gaps: RequestHeadGaps::default(),
+                request_body_utf8: false,
+                response_body_utf8: false,
+                saz_response_flattened: saz_response_projected,
+                request_ended_before_breakpoints: false,
+                breakpoint_effects: BreakpointPreviewEffects::default(),
+                client_ip: None,
                 diagnostics: Vec::new(),
             }
         };
+        entry.client_ip = recorded_client_ip;
+        entry.request_head_gaps = RequestHeadGaps {
+            method: session
+                .metadata
+                .flags
+                .get("x-transmog-missing-request-method")
+                .is_some_and(|value| value == "true"),
+            headers: session
+                .metadata
+                .flags
+                .get("x-transmog-missing-request-headers")
+                .is_some_and(|value| value == "true"),
+        };
+        entry.request_body_utf8 = session
+            .metadata
+            .flags
+            .get("x-transmog-request-body-utf8")
+            .is_some_and(|value| value == "true");
+        entry.response_body_utf8 = session
+            .metadata
+            .flags
+            .get("x-transmog-response-body-utf8")
+            .is_some_and(|value| value == "true");
+        entry.saz_response_flattened |= session
+            .metadata
+            .flags
+            .get("x-transmog-saz-response-flattened")
+            .is_some_and(|value| value == "true");
+        entry.request_ended_before_breakpoints = session
+            .metadata
+            .flags
+            .get("x-transmog-request-ended-before-breakpoints")
+            .is_some_and(|value| value == "true");
+        entry.breakpoint_effects = breakpoint_effects;
         result.entries.insert(format!("{:032x}", id.0), entry);
         snapshot.request_number = request_order.get(&position).copied().unwrap_or_default();
         result.sessions.push(snapshot);
@@ -2004,21 +2203,73 @@ fn generated_connection_outcomes(
     outcomes
 }
 
+pub(crate) const OBSERVED_CLIENT_IP_KIND: &str = "observed-client-ip";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativeMessageAdmission {
+    version: u8,
+    client_body_length: Option<u64>,
+    upstream_response_ended_at_headers: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativeBreakpointLocalResponse {
+    version: u8,
+    status: u16,
+    headers: Vec<CapturedHeader>,
+    #[serde(default)]
+    body_length: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "the archived observations are independent"
+)]
+struct NativeBreakpointPreviewEvidence {
+    version: u8,
+    request_head_gaps: RequestHeadGaps,
+    #[serde(default)]
+    request_body_utf8: bool,
+    #[serde(default)]
+    response_body_utf8: bool,
+    saz_response_flattened: bool,
+    #[serde(default)]
+    request_ended_before_breakpoints: bool,
+    #[serde(default)]
+    extended_websocket_handshake: bool,
+}
+
 #[derive(Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "retained capture facts are independent"
+)]
 struct NativeSession {
     response_effects: Vec<transmog_core::intercept::HookEffect>,
     source_order: Option<u64>,
     stream: Option<transmog_core::stream::StreamState>,
     stream_history: transmog_core::stream::StreamHistory,
     provenance: Option<SavedEntry>,
+    breakpoint_preview: Option<NativeBreakpointPreviewEvidence>,
+    breakpoint_effects: BreakpointPreviewEffects,
+    breakpoint_request_body: BreakpointRequestBodyEvidence,
+    request_ended_before_breakpoints: bool,
     performance_bytes: usize,
     performance: transmog_core::performance::PerformanceEvidence,
     route_selection: Option<(Arc<str>, Arc<str>)>,
     client: Option<SocketAddr>,
+    explicit_client_ip: Option<IpAddr>,
+    client_body_length: Option<u64>,
+    upstream_response_ended_at_headers: bool,
     caller: ClientIdentity,
     started: Option<SystemTime>,
     requests: Vec<ObservedRequestHead>,
     responses: Vec<ObservedResponseHead>,
+    breakpoint_local_response: Option<ObservedBreakpointLocalResponse>,
     bodies: BTreeMap<String, NativeBody>,
     completed: bool,
     failed: bool,
@@ -2256,9 +2507,15 @@ fn validate_native_scope(record: &transmog_capture::CaptureRecord) -> Result<(),
         CaptureRecordKind::Unknown { kind, .. } => match kind.as_str() {
             "incident-marker" | "trace-metadata" | "trace-source" | "circular-retention"
             | "public-certificate" | "connection-context" => Some(true),
-            "body-representation" | "body-completed" | "entry-provenance" | "request-order" => {
-                Some(false)
-            }
+            "body-representation"
+            | "body-completed"
+            | "entry-provenance"
+            | "request-order"
+            | BREAKPOINT_LOCAL_RESPONSE_KIND
+            | BREAKPOINT_PREVIEW_EFFECTS_KIND
+            | BREAKPOINT_PREVIEW_EVIDENCE_KIND
+            | MESSAGE_ADMISSION_KIND
+            | OBSERVED_CLIENT_IP_KIND => Some(false),
             _ => None, // Future extensions can belong to either scope.
         },
         _ => Some(false),
@@ -2278,6 +2535,11 @@ fn apply_native_frame(
     certificates: &mut HashSet<String>,
 ) -> Result<(), AppError> {
     let old_diagnostics = row.diagnostics.len();
+    row.request_ended_before_breakpoints |=
+        transmog_capture::request_ended_before_breakpoints(&frame.record.kind);
+    if row.breakpoint_request_body.observe(&frame.record.kind) {
+        charge_native_index(budget, 64)?;
+    }
     match frame.record.kind {
         CaptureRecordKind::StreamState(state) => {
             let old = row
@@ -2412,6 +2674,20 @@ fn apply_native_frame(
             *budget = budget.saturating_add(bytes);
             row.provenance = Some(provenance);
         }
+        CaptureRecordKind::Unknown { kind, payload }
+            if kind == BREAKPOINT_PREVIEW_EVIDENCE_KIND =>
+        {
+            let evidence: NativeBreakpointPreviewEvidence = serde_json::from_value(payload)
+                .map_err(|_| invalid("Invalid breakpoint preview evidence"))?;
+            if evidence.version != 1 || row.breakpoint_preview.replace(evidence).is_some() {
+                return Err(invalid("Invalid or repeated breakpoint preview evidence"));
+            }
+        }
+        CaptureRecordKind::Unknown { kind, payload } if kind == BREAKPOINT_PREVIEW_EFFECTS_KIND => {
+            let effects = BreakpointPreviewEffects::from_payload(&payload)
+                .ok_or_else(|| invalid("Invalid breakpoint hook preview evidence"))?;
+            row.breakpoint_effects.merge(effects);
+        }
         CaptureRecordKind::Unknown { kind, payload } if kind == "request-order" => {
             let order = payload["ordinal"]
                 .as_str()
@@ -2426,6 +2702,57 @@ fn apply_native_frame(
                 return Err(invalid("Invalid or repeated saved request order"));
             }
             row.source_order = order;
+        }
+        CaptureRecordKind::Unknown { kind, payload } if kind == OBSERVED_CLIENT_IP_KIND => {
+            let ip = payload["ip"]
+                .as_str()
+                .and_then(|ip| ip.parse::<IpAddr>().ok())
+                .filter(|ip| !ip.is_unspecified());
+            if payload["version"].as_u64() != Some(1)
+                || ip.is_none()
+                || row.explicit_client_ip.is_some()
+            {
+                return Err(invalid("Invalid or repeated observed client IP"));
+            }
+            row.explicit_client_ip = ip;
+        }
+        CaptureRecordKind::Unknown { kind, payload } if kind == MESSAGE_ADMISSION_KIND => {
+            let admission: NativeMessageAdmission = serde_json::from_value(payload)
+                .map_err(|_| invalid("Invalid message admission evidence"))?;
+            if admission.version != 1
+                || (admission.client_body_length.is_some() && row.client_body_length.is_some())
+                || (admission.upstream_response_ended_at_headers
+                    && row.upstream_response_ended_at_headers)
+                || (admission.client_body_length.is_none()
+                    && !admission.upstream_response_ended_at_headers)
+            {
+                return Err(invalid("Invalid or repeated message admission evidence"));
+            }
+            row.client_body_length = admission.client_body_length.or(row.client_body_length);
+            row.upstream_response_ended_at_headers |= admission.upstream_response_ended_at_headers;
+        }
+        CaptureRecordKind::Unknown { kind, payload } if kind == BREAKPOINT_LOCAL_RESPONSE_KIND => {
+            let evidence: NativeBreakpointLocalResponse = serde_json::from_value(payload)
+                .map_err(|_| invalid("Invalid breakpoint local response evidence"))?;
+            if evidence.version != 1
+                || !(200..=599).contains(&evidence.status)
+                || evidence.headers.len() > 1024
+                || row.breakpoint_local_response.is_some()
+            {
+                return Err(invalid(
+                    "Invalid or repeated breakpoint local response evidence",
+                ));
+            }
+            let headers = native_headers(evidence.headers)?;
+            charge_native_headers(budget, &headers)?;
+            row.breakpoint_local_response = Some(ObservedBreakpointLocalResponse {
+                head: ResponseHead {
+                    status: evidence.status,
+                    headers,
+                    source_version: HttpLegVersion::Http1,
+                },
+                body_length: evidence.body_length,
+            });
         }
         CaptureRecordKind::Performance(evidence) => {
             if !evidence.valid() {
@@ -2528,7 +2855,11 @@ fn apply_native_frame(
             };
             row.responses
                 .retain(|response| response.boundary != boundary);
-            row.responses.push(ObservedResponseHead { boundary, head });
+            row.responses.push(ObservedResponseHead {
+                boundary,
+                head,
+                ended_at_headers: false,
+            });
         }
         CaptureRecordKind::BodySegment {
             boundary,
@@ -2696,6 +3027,11 @@ fn apply_native_frame(
                 use transmog_core::intercept::{
                     HookEffect, HookEffectAction, HookPhase, InterceptorId, InterceptorIdentity,
                 };
+                let body_limit = if hook_id == transmog_session::INTERACTIVE_CONTROL_HOOK_ID {
+                    crate::breakpoints::DESKTOP_BODY_LIMIT
+                } else {
+                    1024 * 1024
+                };
                 if phase != "response-body"
                     || action != "body-edit"
                     || header_edit.is_some()
@@ -2717,7 +3053,7 @@ fn apply_native_frame(
                     || [report.before_bytes, report.after_bytes]
                         .into_iter()
                         .flatten()
-                        .any(|v| v > 1024 * 1024)
+                        .any(|v| v > body_limit)
                     || [&report.before_sha256, &report.after_sha256]
                         .into_iter()
                         .flatten()
@@ -2930,7 +3266,7 @@ fn append_native(
     let target = request
         .as_ref()
         .map_or_else(unknown_target, |head| head.target.clone());
-    let metadata = metadata(
+    let mut metadata = metadata(
         id,
         target,
         row.client
@@ -2939,12 +3275,43 @@ fn append_native(
         ingress,
         row.started.unwrap_or(SystemTime::UNIX_EPOCH),
     );
+    // A direct recording can stop after admitting the exchange but before observing its head.
+    if let Some(length) = row.client_body_length
+        && row
+            .requests
+            .iter()
+            .any(|head| head.boundary == ExchangeBoundary::ClientRequest)
+    {
+        Arc::make_mut(&mut metadata).client_body_length = Some(length);
+    }
+    if row
+        .breakpoint_preview
+        .as_ref()
+        .is_some_and(|evidence| evidence.extended_websocket_handshake)
+        && request.as_ref().is_some_and(|head| {
+            head.method == "CONNECT" && head.source_version == HttpLegVersion::Http2
+        })
+        && response
+            .as_ref()
+            .is_some_and(|head| (200..300).contains(&head.status))
+    {
+        Arc::make_mut(&mut metadata).websocket_requested = true;
+    }
+    if row.upstream_response_ended_at_headers {
+        let head = row
+            .responses
+            .iter_mut()
+            .find(|head| head.boundary == ExchangeBoundary::UpstreamResponse)
+            .ok_or_else(|| invalid("Message admission evidence lacks an upstream response"))?;
+        head.ended_at_headers = true;
+    }
     let mut snapshot = empty_snapshot(metadata, request.clone(), response.clone(), None);
     snapshot.hook_effects = row.response_effects;
     snapshot.stream = row.stream;
     snapshot.stream_history = row.stream_history;
     snapshot.request_heads = row.requests;
     snapshot.response_heads = row.responses;
+    snapshot.breakpoint_local_response = row.breakpoint_local_response;
     snapshot.sequence_loss = row.loss;
     snapshot.last_sequence = row.sequence;
     snapshot.terminal_at = row
@@ -3132,7 +3499,7 @@ fn append_native(
             complete,
         });
     }
-    let entry = if let Some(mut saved) = row.provenance {
+    let mut entry = if let Some(mut saved) = row.provenance {
         let source = source_namespace(trace_id, &saved.source.trace_id);
         if !result.sources.contains_key(&source) {
             return Err(invalid("Saved entry refers to missing source metadata"));
@@ -3149,9 +3516,30 @@ fn append_native(
             timings: BTreeMap::new(),
             protocol_known,
             target_known: request.is_some(),
+            request_head_gaps: RequestHeadGaps::default(),
+            request_body_utf8: false,
+            response_body_utf8: false,
+            saz_response_flattened: false,
+            request_ended_before_breakpoints: false,
+            breakpoint_effects: BreakpointPreviewEffects::default(),
+            client_ip: None,
             diagnostics: row.diagnostics,
         }
     };
+    entry.client_ip = row
+        .client
+        .and_then(recorded_socket_ip)
+        .or(row.explicit_client_ip);
+    entry.request_ended_before_breakpoints = row.request_ended_before_breakpoints;
+    entry.breakpoint_effects = row.breakpoint_effects;
+    entry.breakpoint_effects.request_body_changed |= row.breakpoint_request_body.changed();
+    if let Some(evidence) = row.breakpoint_preview {
+        entry.request_head_gaps = evidence.request_head_gaps;
+        entry.request_body_utf8 = evidence.request_body_utf8;
+        entry.response_body_utf8 = evidence.response_body_utf8;
+        entry.saz_response_flattened = evidence.saz_response_flattened;
+        entry.request_ended_before_breakpoints |= evidence.request_ended_before_breakpoints;
+    }
     result.entries.insert(format!("{:032x}", id.0), entry);
     result.sessions.push(snapshot);
     Ok(())
@@ -3268,6 +3656,13 @@ fn native_request(
         .map_err(|_| invalid("Saved trace contains an invalid request target"))
 }
 
+pub(crate) fn recorded_socket_ip(address: SocketAddr) -> Option<IpAddr> {
+    let ip = address.ip();
+    // Older exports could record the ambiguous endpoint used when imports had no client address.
+    (!ip.is_unspecified() && (ip != IpAddr::V4(Ipv4Addr::LOCALHOST) || address.port() != 0))
+        .then_some(ip)
+}
+
 fn metadata(
     id: ExchangeId,
     target: Target,
@@ -3326,8 +3721,10 @@ fn empty_snapshot(
             .map(|head| ObservedResponseHead {
                 boundary: ExchangeBoundary::ClientResponse,
                 head,
+                ended_at_headers: false,
             })
             .collect(),
+        breakpoint_local_response: None,
         bodies: Vec::new(),
         initialization_diagnostics: Vec::new(),
         hook_effects: Vec::new(),
@@ -3932,6 +4329,13 @@ mod tests {
                 timings: BTreeMap::new(),
                 protocol_known: true,
                 target_known: false,
+                request_head_gaps: RequestHeadGaps::default(),
+                request_body_utf8: false,
+                response_body_utf8: false,
+                saz_response_flattened: false,
+                request_ended_before_breakpoints: false,
+                breakpoint_effects: BreakpointPreviewEffects::default(),
+                client_ip: None,
                 diagnostics: Vec::new(),
             },
         );

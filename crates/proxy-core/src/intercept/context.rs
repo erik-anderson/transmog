@@ -59,6 +59,9 @@ pub struct ExchangeMetadata {
     pub listener_addr: SocketAddr,
     /// Browser-facing HTTP version.
     pub ingress_version: HttpLegVersion,
+    /// Exact request body size known at ingress, if any. This runtime hint is
+    /// not serialized into saved capture metadata.
+    pub client_body_length: Option<u64>,
     /// Immutable target supplied by the client.
     pub original_target: OriginalTarget,
     /// Wall-clock exchange start for operator evidence.
@@ -88,6 +91,7 @@ impl ExchangeMetadata {
             client_identity: session.client_identity.clone(),
             listener_addr: session.proxy_addr,
             ingress_version: session.ingress_version,
+            client_body_length: None,
             original_target: OriginalTarget::new(original_target),
             started_at,
             websocket_requested: false,
@@ -148,7 +152,33 @@ pub struct HookContext {
     timeout: Duration,
 }
 
+struct RetainedOriginalRequest(Arc<crate::RequestHead>);
+
 impl HookContext {
+    pub(super) fn retain_original_request_head(&self, head: &crate::RequestHead) {
+        self.extensions
+            .insert(RetainedOriginalRequest(Arc::new(head.clone())));
+    }
+
+    /// Original client-facing head retained for interceptors that requested it.
+    pub fn original_request_head(&self) -> Option<Arc<crate::RequestHead>> {
+        self.extensions
+            .get::<RetainedOriginalRequest>()
+            .map(|head| Arc::clone(&head.0))
+    }
+    /// Takes a bounded local response contributed by the request body pipeline.
+    pub fn take_buffered_local_response(&self) -> Option<crate::CanonicalResponse> {
+        self.extensions
+            .remove::<super::body::BufferedLocalResponse>()
+            .map(|value| value.0.clone())
+    }
+
+    /// Whether a complete request decision prevents contacting the upstream.
+    pub fn has_buffered_local_response(&self) -> bool {
+        self.extensions
+            .get::<super::body::BufferedLocalResponse>()
+            .is_some()
+    }
     /// Creates context with exchange-local extensions and cancellation.
     pub fn new(metadata: ExchangeMetadata, timeout: Duration) -> Self {
         Self {

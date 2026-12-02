@@ -1,5 +1,12 @@
 //! Conventional XML timers are projections of local observations, never remote receipt.
-use crate::{Session, xml_text};
+use crate::{
+    SazImportLimits, SazMode, Session,
+    evidence::{
+        BREAKPOINT_PREVIEW_EFFECTS_FLAG, CLIENT_BODY_LENGTH_FLAG, HEAD_ENDED_RESPONSE_FLAG,
+        UPSTREAM_RESPONSE_FLAG,
+    },
+    xml_text,
+};
 use std::{collections::BTreeMap, fmt::Write};
 use transmog_core::performance::Milestone;
 
@@ -63,7 +70,10 @@ pub(crate) fn render(
     id: usize,
     request_incomplete: bool,
     response_incomplete: bool,
+    request_headers_projected: bool,
+    mode: SazMode,
 ) -> String {
+    const END: &str = "</SessionFlags></Session>";
     let mut timers = BTreeMap::new();
     if let Some(source) = session
         .evidence
@@ -189,6 +199,40 @@ pub(crate) fn render(
         flags.insert("x-transmog-missing-request-head", "true".into());
         missing.push("request");
     }
+    for (missing, flag) in [
+        (
+            session.request_method_missing,
+            "x-transmog-missing-request-method",
+        ),
+        (
+            session.request_headers_missing || request_headers_projected,
+            "x-transmog-missing-request-headers",
+        ),
+    ] {
+        if missing {
+            flags.insert(flag, "true".into());
+        }
+    }
+    if session.request_ended_before_breakpoints {
+        flags.insert("x-transmog-request-ended-before-breakpoints", "true".into());
+    }
+    if session.request_body_utf8 {
+        flags.insert("x-transmog-request-body-utf8", "true".into());
+    }
+    if session.response_body_utf8 {
+        flags.insert("x-transmog-response-body-utf8", "true".into());
+    }
+    if session.saz_response_flattened {
+        flags.insert("x-transmog-saz-response-flattened", "true".into());
+    }
+    if mode == SazMode::Extended && session.response.is_some() {
+        flags.insert("x-transmog-original-response-headers", "true".into());
+    }
+    if !session.breakpoint_effects.is_empty()
+        && let Ok(effects) = serde_json::to_string(&session.breakpoint_effects)
+    {
+        flags.insert(BREAKPOINT_PREVIEW_EFFECTS_FLAG, effects);
+    }
     if session.response.is_none() {
         flags.insert("x-transmog-missing-response-head", "true".into());
         if session.response_body.is_empty() {
@@ -259,7 +303,11 @@ pub(crate) fn render(
         .and_then(|addr| addr.parse::<std::net::SocketAddr>().ok())
     {
         flags.insert("x-clientIP", addr.ip().to_string());
-        flags.insert("x-clientport", addr.port().to_string());
+        if addr.port() != 0 {
+            flags.insert("x-clientport", addr.port().to_string());
+        }
+    } else if let Some(ip) = session.client_ip_without_port {
+        flags.insert("x-clientIP", ip.to_string());
     }
     if let Some(transmog_core::ClientIdentity::LocalProcess { pid, name }) =
         &session.evidence.client_identity
@@ -480,9 +528,36 @@ pub(crate) fn render(
         }
         tunnel_info = format!("<TunnelInfo{tunnel_info}/>");
     }
-    format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?><Session SID=\"{id}\" BitFlags=\"{bit_flags:x}\"{projection_attribute}><SessionTimers{attributes}/>{tunnel_info}<SessionFlags>{rendered_flags}</SessionFlags></Session>"
-    )
+    let mut metadata = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><Session SID=\"{id}\" BitFlags=\"{bit_flags:x}\"{projection_attribute}><SessionTimers{attributes}/>{tunnel_info}<SessionFlags>{rendered_flags}"
+    );
+    let limit = SazImportLimits::default().max_metadata_bytes;
+    let client_length = session
+        .client_body_length
+        .filter(|_| session.request.is_some())
+        .map(|length| length.to_string());
+    let response = session.upstream_response_head.as_ref();
+    let response_flag = if response.is_some_and(|(_, ended)| *ended) {
+        HEAD_ENDED_RESPONSE_FLAG
+    } else {
+        UPSTREAM_RESPONSE_FLAG
+    };
+    for (name, value) in [
+        (CLIENT_BODY_LENGTH_FLAG, client_length.as_deref()),
+        (response_flag, response.map(|(head, _)| head.as_str())),
+    ] {
+        if let Some(value) = value {
+            let flag = format!(
+                "<SessionFlag N=\"{name}\" V=\"{}\"/>",
+                xml(value, projected)
+            );
+            if metadata.len() + flag.len() + END.len() <= limit {
+                metadata.push_str(&flag);
+            }
+        }
+    }
+    metadata.push_str(END);
+    metadata
 }
 
 #[cfg(test)]

@@ -18,7 +18,8 @@ pub(super) fn established(session: &Session) -> bool {
                         .as_ref()
                         .is_some_and(|value| value.eq_ignore_ascii_case(b"websocket"))
             })
-            || session.stream == Some(StreamProtocol::WebSocket)
+            || (session.stream == Some(StreamProtocol::WebSocket)
+                || session.extended_websocket_handshake)
                 && (200..300).contains(&response.status)
                 && session
                     .request

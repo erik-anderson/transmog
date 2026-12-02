@@ -1354,6 +1354,15 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // Verify active visibility and saved/reopened context for selected and excluded callers together.
     async fn tunnel_only_proxy_starts_without_loading_interception_files() {
+        let all_requests = transmog_session::BreakpointRule {
+            id: "all-requests".into(),
+            name: "All requests".into(),
+            enabled: true,
+            mode: transmog_session::BreakpointMode::Every,
+            direction: transmog_session::BreakpointDirection::Request,
+            capture: transmog_session::BreakpointCapture::Head,
+            filter: transmog_session::BreakpointFilter::default(),
+        };
         for excluded in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let application = crate::Application::new(crate::AppConfig {
@@ -1412,11 +1421,7 @@ mod tests {
                     let rows = application
                         .query_sessions(crate::SessionQueryInput::default())
                         .unwrap();
-                    if rows
-                        .sessions
-                        .first()
-                        .is_some_and(|row| row.method == "CONNECT")
-                    {
+                    if rows.sessions.first().is_some_and(|row| row.opaque_connect) {
                         break rows;
                     }
                     tokio::task::yield_now().await;
@@ -1426,6 +1431,11 @@ mod tests {
             .unwrap();
             assert_eq!(rows.sessions.len(), 1);
             assert_eq!(rows.sessions[0].terminal, "active");
+            let preview = application
+                .preview_breakpoint_rule(all_requests.clone())
+                .await
+                .unwrap();
+            assert_eq!((preview.matched, preview.unavailable), (0, 0));
             client.write_all(&[0xff, 0x00, 0x80]).await.unwrap();
             client.shutdown().await.unwrap();
             let mut echoed = Vec::new();
@@ -1461,6 +1471,12 @@ mod tests {
                 .query_sessions(crate::SessionQueryInput::default())
                 .unwrap();
             assert_eq!(rows.sessions.len(), 1);
+            assert!(rows.sessions[0].opaque_connect);
+            let preview = reopened
+                .preview_breakpoint_rule(all_requests.clone())
+                .await
+                .unwrap();
+            assert_eq!((preview.matched, preview.unavailable), (0, 0));
             let detail = reopened.session_detail(&rows.sessions[0].id).unwrap();
             assert_eq!(detail.requests[0].method.as_deref(), Some("CONNECT"));
             assert_eq!(detail.terminal_state, "completed");

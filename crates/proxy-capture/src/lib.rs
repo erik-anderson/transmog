@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use transmog_core::{
     ClientIdentity, HeaderBlock,
-    intercept::{HookEffectAction, HookPhase},
+    intercept::{BodyEditReport, BodyPlanKind, HookEffect, HookEffectAction, HookPhase},
     observe::{ExchangeBoundary, ObserverEvent, ObserverEventKind},
 };
 
@@ -42,6 +42,222 @@ pub const DEFAULT_REQUEST_BODY_CAPTURE_BYTES: u64 = 25_000_000;
 /// Durable record schema revision, independent of the container header version.
 /// Remains one while experimental layouts have no compatibility requirement.
 pub const CAPTURE_FORMAT_REVISION: u32 = 1;
+
+/// Optional native evidence for framing known before a complete-message stop.
+pub const MESSAGE_ADMISSION_KIND: &str = "message-admission";
+
+/// Optional native evidence for a breakpoint-generated reply before response hooks.
+pub const BREAKPOINT_LOCAL_RESPONSE_KIND: &str = "breakpoint-local-response";
+
+/// Optional native evidence for missing breakpoint preview boundaries and fields.
+pub const BREAKPOINT_PREVIEW_EVIDENCE_KIND: &str = "breakpoint-preview-evidence";
+
+/// Optional evidence about hook changes that make an archived message ambiguous.
+pub const BREAKPOINT_PREVIEW_EFFECTS_KIND: &str = "breakpoint-preview-effects";
+
+/// Stable hook identity used by the interactive controller.
+pub const INTERACTIVE_CONTROL_HOOK_ID: &str = "transmog.session.interactive-control";
+
+/// Hook changes relevant to previewing the message that preceded their effects.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)] // Each flag describes independent boundary evidence.
+pub struct BreakpointPreviewEffects {
+    /// Other request-head hooks changed complete-message admission.
+    pub request_message_changed: bool,
+    /// Other response-head hooks changed complete-message admission.
+    pub response_message_changed: bool,
+    /// The retained client request body can differ from the body at the breakpoint.
+    #[serde(default)]
+    pub request_body_changed: bool,
+    /// Interactive control changed the response body retained at the client boundary.
+    pub breakpoint_response_body_changed: bool,
+}
+
+impl BreakpointPreviewEffects {
+    /// Extracts preview evidence without storing additional header or body values.
+    pub fn from_effect(effect: &HookEffect) -> Self {
+        if effect.interceptor.id.as_str() == INTERACTIVE_CONTROL_HOOK_ID {
+            return Self {
+                breakpoint_response_body_changed: effect.phase == HookPhase::ResponseBody
+                    && effect.changed
+                    && matches!(effect.action, HookEffectAction::BodyEdit(_)),
+                ..Self::default()
+            };
+        }
+        if !matches!(
+            effect.phase,
+            HookPhase::RequestHead | HookPhase::ResponseHead
+        ) {
+            return Self::default();
+        }
+        let headers_changed = |changes: &transmog_core::intercept::HeaderChanges| {
+            changes
+                .added
+                .iter()
+                .chain(&changes.removed)
+                .chain(&changes.changed)
+                .any(|name| {
+                    matches!(
+                        name.as_str(),
+                        "content-type"
+                            | "content-length"
+                            | "transfer-encoding"
+                            | "content-encoding"
+                    ) || (effect.phase == HookPhase::RequestHead && name == "upgrade")
+                })
+        };
+        let admission_changed = match &effect.action {
+            HookEffectAction::ReplaceRequestHead(changes)
+            | HookEffectAction::Reroute { changes, .. } => {
+                changes.method_changed || headers_changed(&changes.headers)
+            }
+            HookEffectAction::ReplaceResponseHead(changes) => {
+                changes.status_changed || headers_changed(&changes.headers)
+            }
+            HookEffectAction::Respond { .. } | HookEffectAction::Abort(_) => true,
+            _ => false,
+        };
+        Self {
+            request_message_changed: admission_changed && effect.phase == HookPhase::RequestHead,
+            response_message_changed: admission_changed && effect.phase == HookPhase::ResponseHead,
+            ..Self::default()
+        }
+    }
+
+    /// Retains evidence from each observed effect.
+    pub fn merge(&mut self, other: Self) {
+        self.request_message_changed |= other.request_message_changed;
+        self.response_message_changed |= other.response_message_changed;
+        self.request_body_changed |= other.request_body_changed;
+        self.breakpoint_response_body_changed |= other.breakpoint_response_body_changed;
+    }
+
+    /// Whether the available evidence proves a change at the given head phase.
+    pub fn admission_changed(self, phase: HookPhase) -> bool {
+        match phase {
+            HookPhase::RequestHead => self.request_message_changed,
+            HookPhase::ResponseHead => self.response_message_changed,
+            _ => false,
+        }
+    }
+
+    /// Encodes a backward-compatible optional record when an effect changed the evidence.
+    pub fn record_kind(self) -> Option<CaptureRecordKind> {
+        (!self.is_empty()).then(|| CaptureRecordKind::Unknown {
+            kind: BREAKPOINT_PREVIEW_EFFECTS_KIND.into(),
+            payload: serde_json::json!({"version": 1, "effects": self}),
+        })
+    }
+
+    /// Whether none of the preview values were changed.
+    pub fn is_empty(self) -> bool {
+        !self.request_message_changed
+            && !self.response_message_changed
+            && !self.request_body_changed
+            && !self.breakpoint_response_body_changed
+    }
+
+    /// Decodes a supported optional breakpoint effect record.
+    pub fn from_payload(payload: &Value) -> Option<Self> {
+        if payload["version"].as_u64() != Some(1) {
+            return None;
+        }
+        Self::deserialize(&payload["effects"]).ok()
+    }
+}
+
+/// Reduces recorded request body hook effects to the evidence needed by rule preview.
+#[derive(Default)]
+pub struct BreakpointRequestBodyEvidence {
+    breakpoint_position: Option<usize>,
+    first_possible_change: Option<usize>,
+    pending_buffers: BTreeSet<usize>,
+}
+
+impl BreakpointRequestBodyEvidence {
+    /// Records a hook's position without retaining any payload or header values.
+    /// Returns whether the imported record added a position to the buffer set.
+    pub fn observe(&mut self, kind: &CaptureRecordKind) -> bool {
+        let CaptureRecordKind::HookEffect {
+            hook_id,
+            phase,
+            action,
+            chain_position,
+            ..
+        } = kind
+        else {
+            return false;
+        };
+        let position = *chain_position;
+        if hook_id == INTERACTIVE_CONTROL_HOOK_ID {
+            self.breakpoint_position = Some(position);
+            return false;
+        }
+        if phase != "request-body" {
+            return false;
+        }
+        match action.as_str() {
+            "body-plan-buffer" if self.pending_buffers.len() < 64 => {
+                return self.pending_buffers.insert(position);
+            }
+            "body-plan-change" | "body-plan-buffer" | "request-body-edit-changed" => {
+                self.first_possible_change = Some(
+                    self.first_possible_change
+                        .map_or(position, |previous| previous.min(position)),
+                );
+            }
+            "request-body-edit-unchanged" => {
+                self.pending_buffers.remove(&position);
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Whether a hook could have changed the request body before interactive control.
+    pub fn changed(&self) -> bool {
+        self.first_possible_change
+            .into_iter()
+            .chain(self.pending_buffers.first().copied())
+            .any(|position| self.breakpoint_position.is_none_or(|stop| position < stop))
+    }
+}
+
+/// Returns body-edit details accepted by revision-one readers.
+pub fn compatible_body_edit_report(effect: &HookEffect) -> Option<&BodyEditReport> {
+    let HookEffectAction::BodyEdit(report) = &effect.action else {
+        return None;
+    };
+    if effect.phase == HookPhase::RequestBody {
+        return None;
+    }
+    if effect.interceptor.id.as_str() == INTERACTIVE_CONTROL_HOOK_ID
+        && [report.before_bytes, report.after_bytes]
+            .into_iter()
+            .flatten()
+            .any(|bytes| bytes > 1024 * 1024)
+    {
+        // Preserve the fact of the edit in the optional breakpoint preview record.
+        return None;
+    }
+    Some(report)
+}
+
+/// Whether a durable hook record proves the request ended before interactive control.
+pub fn request_ended_before_breakpoints(kind: &CaptureRecordKind) -> bool {
+    matches!(
+        kind,
+        CaptureRecordKind::HookEffect {
+            hook_id, phase, action, effect_sequence, changed: true, ..
+        } if !hook_id.is_empty()
+            && hook_id.len() <= 512
+            && hook_id != INTERACTIVE_CONTROL_HOOK_ID
+            && phase == "request-head"
+            && matches!(action.as_str(), "abort" | "respond")
+            && *effect_sequence != 0
+    )
+}
 
 /// Writer/recovery limits; artifact size and record count default to no maximum.
 #[derive(Clone, Copy, Debug)]
@@ -1439,7 +1655,69 @@ pub(crate) fn read_scratch_frame_with_codec(
     Ok(frame.record)
 }
 
-/// Converts one already-redacted core observer event into the durable schema.
+/// Builds the optional native proof for the request length or an upstream response ending at headers.
+pub fn message_admission_record_kind(
+    client_body_length: Option<u64>,
+    upstream_response_ended_at_headers: bool,
+) -> Option<CaptureRecordKind> {
+    (client_body_length.is_some() || upstream_response_ended_at_headers).then(|| {
+        CaptureRecordKind::Unknown {
+            kind: MESSAGE_ADMISSION_KIND.into(),
+            payload: serde_json::json!({
+                "version": 1,
+                "clientBodyLength": client_body_length,
+                "upstreamResponseEndedAtHeaders": upstream_response_ended_at_headers,
+            }),
+        }
+    })
+}
+
+/// Builds the native record for a breakpoint-generated reply before response hooks.
+pub fn breakpoint_local_response_record_kind(
+    status: u16,
+    headers: &[CapturedHeader],
+    body_length: Option<u64>,
+) -> CaptureRecordKind {
+    CaptureRecordKind::Unknown {
+        kind: BREAKPOINT_LOCAL_RESPONSE_KIND.into(),
+        payload: serde_json::json!({
+            "version": 1,
+            "status": status,
+            "headers": headers,
+            "bodyLength": body_length,
+        }),
+    }
+}
+
+/// Converts one redacted event and any accompanying breakpoint evidence into native records.
+pub fn records_from_observer(
+    event: &ObserverEvent,
+    policy: &CapturePolicy,
+) -> impl Iterator<Item = CaptureRecord> {
+    let evidence = match &event.kind {
+        ObserverEventKind::ExchangeStarted { metadata } => {
+            message_admission_record_kind(metadata.client_body_length, false)
+        }
+        ObserverEventKind::ResponseHeadObserved {
+            boundary: ExchangeBoundary::UpstreamResponse,
+            ended_at_headers: true,
+            ..
+        } => message_admission_record_kind(None, true),
+        ObserverEventKind::HookEffect(effect) => {
+            BreakpointPreviewEffects::from_effect(effect).record_kind()
+        }
+        _ => None,
+    };
+    record_from_observer(event, policy)
+        .into_iter()
+        .chain(evidence.map(|kind| CaptureRecord {
+            exchange_id: event.exchange_id.0,
+            sequence: event.sequence,
+            kind,
+        }))
+}
+
+/// Converts one already-redacted core observer event into its primary durable record.
 #[allow(clippy::too_many_lines)]
 pub fn record_from_observer(
     event: &ObserverEvent,
@@ -1480,18 +1758,25 @@ pub fn record_from_observer(
                 headers: request_headers(&head.headers),
             }
         }
-        ObserverEventKind::ResponseHeadObserved { boundary, head } => {
+        ObserverEventKind::ResponseHeadObserved { boundary, head, .. } => {
             CaptureRecordKind::ResponseHead {
                 boundary: *boundary,
                 status: head.status,
                 headers: response_headers(&head.headers),
             }
         }
+        ObserverEventKind::BreakpointLocalResponse(response) => {
+            breakpoint_local_response_record_kind(
+                response.head.status,
+                &response_headers(&response.head.headers),
+                response.body_length,
+            )
+        }
         ObserverEventKind::HookEffect(effect) => CaptureRecordKind::HookEffect {
             hook_id: effect.interceptor.id.as_str().to_owned(),
             hook_name: effect.interceptor.name.to_string(),
             phase: hook_phase(effect.phase).to_owned(),
-            action: hook_action(&effect.action).to_owned(),
+            action: recorded_hook_action(effect).to_owned(),
             changed: effect.changed,
             chain_position: effect.interceptor.chain_position,
             effect_sequence: effect.sequence,
@@ -1509,10 +1794,7 @@ pub fn record_from_observer(
                 }
                 _ => None,
             },
-            body_edit: match &effect.action {
-                HookEffectAction::BodyEdit(report) => Some(Box::new(report.clone())),
-                _ => None,
-            },
+            body_edit: compatible_body_edit_report(effect).cloned().map(Box::new),
             response_snapshot: match &effect.action {
                 HookEffectAction::Respond { snapshot, .. } => snapshot.clone(),
                 _ => None,
@@ -1665,6 +1947,22 @@ const fn hook_action(value: &HookEffectAction) -> &'static str {
         HookEffectAction::BodyEdit(_) => "body-edit",
         HookEffectAction::ScriptReport(_) => "script-report",
     }
+}
+
+const fn recorded_hook_action(effect: &HookEffect) -> &'static str {
+    if matches!(effect.phase, HookPhase::RequestBody) {
+        return match &effect.action {
+            HookEffectAction::BodyPlan {
+                kind: BodyPlanKind::Buffer,
+                ..
+            } => "body-plan-buffer",
+            HookEffectAction::BodyPlan { .. } => "body-plan-change",
+            HookEffectAction::BodyEdit(_) if effect.changed => "request-body-edit-changed",
+            HookEffectAction::BodyEdit(_) => "request-body-edit-unchanged",
+            action => hook_action(action),
+        };
+    }
+    hook_action(&effect.action)
 }
 
 fn json<T: Serialize>(value: T) -> Result<Value, CaptureError> {
@@ -2336,6 +2634,74 @@ mod tests {
         )
         .unwrap();
         assert_eq!(recovered.records, vec![record]);
+    }
+
+    #[test]
+    fn recorded_request_body_evidence_keeps_known_no_ops_and_hook_order() {
+        use transmog_core::intercept::{BodyRepresentation, InterceptorId, InterceptorIdentity};
+
+        let record = |id, position, action, changed| {
+            record_from_observer(
+                &ObserverEvent {
+                    exchange_id: ExchangeId(7),
+                    sequence: 1,
+                    kind: ObserverEventKind::HookEffect(HookEffect {
+                        sequence: 1,
+                        interceptor: InterceptorIdentity {
+                            id: InterceptorId::new(id),
+                            name: "Fixture".into(),
+                            chain_position: position,
+                        },
+                        phase: HookPhase::RequestBody,
+                        action,
+                        changed,
+                    }),
+                },
+                &CapturePolicy::default(),
+            )
+            .unwrap()
+            .kind
+        };
+        let plan = |kind| HookEffectAction::BodyPlan {
+            kind,
+            representation: BodyRepresentation::Neutral,
+            buffer_limit: None,
+            replacement_bytes: None,
+        };
+        let mut evidence = BreakpointRequestBodyEvidence::default();
+        evidence.observe(&record("after", 2, plan(BodyPlanKind::Replace), true));
+        evidence.observe(&record(
+            INTERACTIVE_CONTROL_HOOK_ID,
+            1,
+            plan(BodyPlanKind::Buffer),
+            true,
+        ));
+        assert!(!evidence.changed());
+        evidence.observe(&record("before", 0, plan(BodyPlanKind::Buffer), true));
+        assert!(evidence.changed());
+        let report = record(
+            "before",
+            0,
+            HookEffectAction::BodyEdit(BodyEditReport {
+                outcome: "unchanged".into(),
+                matches: None,
+                replacements: 0,
+                before_bytes: None,
+                after_bytes: None,
+                before_sha256: None,
+                after_sha256: None,
+            }),
+            false,
+        );
+        assert!(matches!(
+            report,
+            CaptureRecordKind::HookEffect {
+                body_edit: None,
+                ..
+            }
+        ));
+        evidence.observe(&report);
+        assert!(!evidence.changed());
     }
 
     #[test]

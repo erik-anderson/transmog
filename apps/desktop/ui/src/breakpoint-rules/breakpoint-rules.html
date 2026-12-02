@@ -1,0 +1,150 @@
+<template>
+  <section class="breakpoint-rule-controls" aria-label="Breakpoint rules">
+    <div class="breakpoint-rule-toolbar">
+      <button w-ref="{newRuleButton}" type="button" class="secondary compact-button" ?disabled="{{rulesBusy}}" @click="{newRule()}">New breakpoint rule…</button>
+      <button type="button" class="secondary compact-button" ?hidden="{{!accepting && !hasEnabledRules}}" ?disabled="{{rulesBusy}}" @click="{togglePausing()}"><if condition="accepting">Stop pausing new traffic</if><if condition="!accepting">Resume pausing new traffic</if></button>
+    </div>
+    <details class="breakpoint-rule-list">
+      <summary>Breakpoint rules ({{ruleRows.length}})</summary>
+      <if condition="!configuration && !rulesError"><p role="status">Loading breakpoint rules…</p></if>
+      <if condition="configuration && !ruleRows.length"><p>Create a rule to pause matching traffic.</p></if>
+      <if condition="ruleRows.length">
+        <ul class="breakpoint-saved-rules">
+          <for each="rule in ruleRows">
+            <li key="{{rule.id}}">
+              <div class="breakpoint-saved-description"><strong>{{rule.name}}</strong><span>{{rule.summary}}</span></div>
+              <span class="breakpoint-rule-state">{{rule.status}}</span>
+              <div class="breakpoint-rule-actions">
+                <button type="button" class="secondary compact-button" ?disabled="{{rulesBusy}}" aria-label="Edit breakpoint rule {{rule.name}}" @click="{editRule(rule.id)}">Edit breakpoint rule…</button>
+                <button type="button" class="secondary compact-button" ?disabled="{{rulesBusy}}" @click="{toggleRule(rule)}" aria-label="{{rule.activationLabel}}">{{rule.activation}}</button>
+                <if condition="rule.enabled && rule.spent"><button type="button" class="secondary compact-button" ?disabled="{{rulesBusy || !accepting}}" aria-label="Pause on next match for {{rule.name}}" @click="{rearmRule(rule.id)}">Pause on next match</button></if>
+              </div>
+            </li>
+          </for>
+        </ul>
+      </if>
+      <if condition="configuration">
+        <form class="breakpoint-rule-timeout" w-ref="{timeoutForm}" @submit="{saveTimeout(e)}">
+          <label>Pause limit (seconds)<input type="number" min="1" max="300" step="0.001" required value="{{timeoutSeconds}}" @input="{changeTimeout(e)}"></label>
+          <button type="submit" class="secondary compact-button" ?disabled="{{rulesBusy || !timeoutDirty}}">Save pause limit</button>
+        </form>
+      </if>
+    </details>
+    <if condition="rulesError"><div class="breakpoint-rules-error" role="status">{{rulesError}} <button type="button" class="secondary compact-button" @click="{refreshRules()}">Refresh rules</button></div></if>
+  </section>
+  <dialog class="breakpoint-rule-dialog" aria-labelledby="breakpoint-rule-dialog-title" @cancel="{cancel(e)}" @close="{onDialogClose()}" w-ref="{dialog}">
+    <if condition="draft">
+      <form class="breakpoint-rule-form" @submit="{saveRule(e)}" @keydown="{dialogKey(e)}">
+        <header class="breakpoint-rule-dialog-header">
+          <h2 id="breakpoint-rule-dialog-title"><if condition="editing">Edit breakpoint rule</if><if condition="!editing">New breakpoint rule</if></h2>
+          <p>{{draftSummary}}</p>
+          <if condition="ruleEditFromPause && rulePauseContext">
+            <p class="rule-pause-context">{{rulePauseContext.label}}<if condition="!rulePauseContext.outcome"> · {{rulePauseContext.deadline}}</if><if condition="rulePauseContext.outcome"> · <span role="status">{{rulePauseContext.outcome}}</span></if></p>
+          </if>
+        </header>
+        <div class="breakpoint-rule-scroll">
+          <fieldset class="breakpoint-rule-settings" ?disabled="{{draftBusy || dialogPrompt != 'none'}}">
+            <legend class="sr-only">Pause settings</legend>
+            <label class="breakpoint-rule-name">Rule name<input id="breakpoint-rule-name" w-ref="{nameInput}" type="text" maxlength="120" value="{{draft.name}}" @input="{updateDraft('name',e)}" autofocus></label>
+            <label>Pause on<select @change="{updateDraft('direction',e)}"><option value="request" ?selected="{{draft.direction == 'request'}}">Request</option><option value="response" ?selected="{{draft.direction == 'response'}}">Response</option><option value="both" ?selected="{{draft.direction == 'both'}}">Request and its response</option></select></label>
+            <label>How often<select @change="{updateDraft('mode',e)}"><option value="next" ?selected="{{draft.mode == 'next'}}">Next match</option><option value="every" ?selected="{{draft.mode == 'every'}}">Every match</option></select></label>
+            <label>Edit<select @change="{updateDraft('capture',e)}"><option value="head" ?selected="{{draft.capture == 'head'}}">Headers</option><option value="message" ?selected="{{draft.capture == 'message'}}">Headers and body</option></select></label>
+            <label>Scope<select @change="{changeScope(e)}"><option value="conditions" ?selected="{{!allTraffic}}">Matching conditions</option><option value="all" ?selected="{{allTraffic}}">All traffic</option></select></label>
+            <if condition="!editing">
+              <p class="breakpoint-rule-new-note">
+                <if condition="hasEnabledRules && !accepting">This rule will be saved as enabled. Choose <strong>Resume pausing new traffic</strong> after saving to pause matching traffic.</if>
+                <if condition="!hasEnabledRules || accepting">Saving a new rule enables it.</if>
+              </p>
+            </if>
+          </fieldset>
+          <if condition="!allTraffic">
+            <fieldset class="breakpoint-rule-conditions" ?disabled="{{draftBusy || dialogPrompt != 'none'}}">
+              <legend>Conditions</legend>
+              <for id="breakpoint-condition-group" each="group in rootGroups">
+                <div key="{{group.key}}" class="breakpoint-condition-group" ?data-nested="{{group.level}}">
+                  <div class="breakpoint-group-actions">
+                    <label>Match<select @change="{setGroupMode(group.key,e)}"><option value="all" ?selected="{{group.mode == 'all'}}">All conditions</option><option value="any" ?selected="{{group.mode == 'any'}}">Any condition</option></select></label>
+                    <label class="breakpoint-negation"><input type="checkbox" ?checked="{{group.negate}}" @change="{setGroupNegation(group.key,e)}"> Exclude matches</label>
+                    <if condition="group.level"><button type="button" class="secondary compact-button" @click="{removeGroup(group.key,group.parent)}">Remove group</button></if>
+                  </div>
+                  <for each="condition in group.conditions">
+                    <div key="{{condition.key}}" class="breakpoint-condition">
+                      <span class="breakpoint-condition-label">{{condition.label}}</span>
+                      <if condition="condition.field != 'traffic-unavailable' && condition.field != 'process-instance'">
+                        <div class="breakpoint-condition-inputs">
+                          <if condition="condition.named"><label><span>Name</span><input type="text" aria-label="{{condition.label}} name" maxlength="256" value="{{condition.name}}" @input="{updateCondition(group.key,condition.key,'name',e)}"></label></if>
+                          <label><span>Comparison</span><select id="breakpoint-condition-{{condition.key}}" aria-label="{{condition.label}} comparison" @change="{updateCondition(group.key,condition.key,'op',e)}"><for each="operator in condition.operators"><option key="{{operator.value}}" value="{{operator.value}}" ?selected="{{operator.value == condition.op}}">{{operator.label}}</option></for></select></label>
+                          <if condition="condition.op != 'present'"><label><span>Value</span><input type="text" inputmode="{{condition.inputMode}}" maxlength="4096" aria-label="{{condition.label}} value" placeholder="{{condition.hint}}" value="{{condition.value}}" @input="{updateCondition(group.key,condition.key,'value',e)}"></label></if>
+                          <if condition="condition.op == 'range'"><label><span>Upper value</span><input type="text" inputmode="numeric" maxlength="20" aria-label="{{condition.label}} upper value" value="{{condition.upper}}" @input="{updateCondition(group.key,condition.key,'upper',e)}"></label></if>
+                        </div>
+                        <label class="breakpoint-negation"><input type="checkbox" aria-label="Exclude matches for {{condition.label}}" ?checked="{{condition.negate}}" @change="{updateCondition(group.key,condition.key,'negate',e)}"> Exclude</label>
+                      </if>
+                      <if condition="condition.field == 'process-instance'">
+                        <if condition="condition.processLabel"><span>{{condition.processLabel}}</span></if>
+                        <button type="button" id="breakpoint-condition-{{condition.key}}" class="secondary compact-button" aria-expanded="{{processTarget.key == condition.key}}" @click="{openProcessPicker(group.key,condition.key)}">Choose running process…</button>
+                        <label class="breakpoint-negation"><input type="checkbox" aria-label="Exclude matches for running process instance" ?checked="{{condition.negate}}" @change="{updateCondition(group.key,condition.key,'negate',e)}"> Exclude</label>
+                        <if condition="processTarget.key == condition.key">
+                          <section class="breakpoint-field-picker breakpoint-process-picker" aria-label="Choose a running process">
+                            <div class="breakpoint-field-search"><input id="breakpoint-process-search-{{condition.key}}" type="search" aria-label="Search running processes" placeholder="Search by app name or PID" value="{{processSearch}}" @input="{searchProcesses(e)}" @keydown="{processSearchKey(e)}"><button type="button" class="secondary compact-button" @click="{openProcessPicker(group.key,condition.key)}" ?disabled="{{processStatus == 'Loading running processes…'}}">Refresh</button><button type="button" class="secondary compact-button" @click="{closeProcessPicker()}">Close</button></div>
+                            <p role="status">{{processStatus}}</p>
+                            <if condition="processOptions.length"><div class="breakpoint-process-results"><for each="process in processOptions"><button key="{{process.instance}}" type="button" class="secondary compact-button" @click="{selectProcess(process.instance)}">{{process.label}}</button></for></div></if>
+                          </section>
+                        </if>
+                      </if>
+                      <if condition="condition.field == 'traffic-unavailable'"><span class="breakpoint-unsupported-value">{{condition.value}}</span></if>
+                      <button type="button" class="secondary compact-button" aria-label="Remove {{condition.label}}" @click="{removeCondition(group.key,condition.key)}">Remove</button>
+                      <if condition="condition.issue"><p class="breakpoint-condition-issue">{{condition.issue}}</p></if>
+                      <if condition="condition.field == 'method'"><p class="breakpoint-condition-note">Matching and preview use the client’s original method. Traffic can show an edited method.</p></if>
+                      <if condition="condition.field == 'status' || condition.field == 'status-class'"><p class="breakpoint-condition-note">Matching and preview use the status before response edits. Traffic can show an edited status.</p></if>
+                      <if condition="condition.field == 'response-content-type'"><p class="breakpoint-condition-note">Matching and preview use the content type before response edits. Traffic can show an edited content type.</p></if>
+                      <if condition="condition.field == 'process-instance' && !condition.issue"><p class="breakpoint-condition-note">Matches while this process instance can be identified.</p></if>
+                    </div>
+                  </for>
+                  <for id="breakpoint-condition-group" each="group in group.groups" />
+                  <div class="breakpoint-group-add">
+                    <button type="button" id="breakpoint-add-condition-{{group.key}}" class="secondary compact-button" aria-expanded="{{pickerGroup == group.key}}" @click="{openFields(group.key)}">Add condition</button>
+                    <if condition="group.appAlternatives"><button type="button" class="secondary compact-button" @click="{addCondition(group.key,'executable')}">Add helper app</button></if>
+                    <if condition="group.level < 3"><button type="button" class="secondary compact-button" @click="{addGroup(group.key,group.level)}">Add group</button></if>
+                  </div>
+                  <if condition="pickerGroup == group.key">
+                    <section class="breakpoint-field-picker" aria-label="Add condition">
+                      <div class="breakpoint-field-search"><input id="breakpoint-field-search-{{group.key}}" type="search" placeholder="Search conditions" aria-label="Search conditions" value="{{fieldSearch}}" @input="{searchFields(e)}" @keydown="{searchFieldsKey(group.key,e)}"><button type="button" class="secondary compact-button" @click="{closeFields(group.key)}">Close</button></div>
+                      <div class="breakpoint-field-results">
+                        <if condition="!fieldResults.length"><p>No matching conditions.</p></if>
+                        <for each="category in fieldResults"><section key="{{category.label}}"><h3>{{category.label}}</h3><div><for each="field in category.fields"><button key="{{field.id}}" type="button" class="secondary compact-button" @click="{addCondition(group.key,field.id)}">{{field.label}}</button></for></div></section></for>
+                      </div>
+                    </section>
+                  </if>
+                </div>
+              </for>
+            </fieldset>
+          </if>
+          <section class="breakpoint-rule-preview" aria-label="Retained traffic preview">
+            <button type="button" class="secondary compact-button" ?disabled="{{draftIssue || previewBusy || draftBusy || dialogPrompt != 'none'}}" @click="{previewRule()}">Preview matches</button>
+            <span role="status">{{previewStatus}}</span>
+            <if condition="preview.examples.length"><ul><for each="example in preview.examples"><li>{{example.method}} {{example.url}}</li></for></ul></if>
+          </section>
+        </div>
+        <footer class="breakpoint-rule-footer">
+          <if condition="draftError"><p class="breakpoint-condition-issue" role="alert">{{draftError}}</p></if>
+          <if condition="dialogPrompt == 'discard'">
+            <p role="status">Discard unsaved changes to this breakpoint rule?</p>
+            <div class="breakpoint-rule-actions"><button id="keep-breakpoint-draft" type="button" class="secondary compact-button" @click="{keepEditing()}">Keep editing</button><button type="button" class="compact-button" @click="{discard()}">Discard changes</button></div>
+          </if>
+          <if condition="dialogPrompt == 'remove'">
+            <p role="status">Remove this breakpoint rule? Continue any waiting exchanges in Breakpoints.</p>
+            <div class="breakpoint-rule-actions"><button id="keep-breakpoint-rule" type="button" class="secondary compact-button" ?disabled="{{draftBusy}}" @click="{keepEditing()}">Keep rule</button><button type="button" class="compact-button" ?disabled="{{draftBusy}}" @click="{removeRule()}"><if condition="draftBusy">Removing…</if><if condition="!draftBusy">Remove rule</if></button></div>
+          </if>
+          <if condition="dialogPrompt == 'none'">
+            <p id="breakpoint-save-help"><if condition="draftIssue">{{draftIssue}}</if><if condition="!draftIssue">Applies to requests that arrive after you save.</if></p>
+            <div class="breakpoint-rule-actions">
+              <if condition="editing"><button id="remove-breakpoint-rule" type="button" class="secondary compact-button" ?disabled="{{draftBusy}}" @click="{confirmRemoval()}">Remove rule…</button></if>
+              <button type="button" class="secondary compact-button" ?disabled="{{draftBusy}}" @click="{cancel()}"><if condition="draftDirty">Discard changes…</if><if condition="!draftDirty">Cancel</if></button>
+              <button type="submit" class="compact-button" aria-describedby="breakpoint-save-help" aria-keyshortcuts="Control+S" title="Save rule (Ctrl+S)" ?disabled="{{draftIssue || draftBusy || !canSave}}"><if condition="draftBusy">Saving…</if><if condition="!draftBusy">Save rule</if></button>
+            </div>
+          </if>
+        </footer>
+      </form>
+    </if>
+  </dialog>
+</template>

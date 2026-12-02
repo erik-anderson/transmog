@@ -38,6 +38,27 @@ fn header(block: &HeaderBlock, name: &str) -> String {
         .next()
         .map_or_default(|value| String::from_utf8_lossy(value).into_owned())
 }
+fn body_mime_type(
+    store: &BodyStore,
+    snapshot: &SessionSnapshot,
+    boundary: &str,
+    normalized: bool,
+    headers: &HeaderBlock,
+) -> String {
+    if normalized
+        && let Some(body) = store
+            .metadata(snapshot.exchange_id)
+            .into_iter()
+            .find(|body| body.boundary == boundary)
+        && let Some(media_type) = body.media_type
+    {
+        return match body.charset {
+            Some(charset) => format!("{media_type}; charset={charset}"),
+            None => media_type,
+        };
+    }
+    header(headers, "content-type")
+}
 fn bytes(
     store: &BodyStore,
     snapshot: &SessionSnapshot,
@@ -238,10 +259,23 @@ fn entry(
     });
     let mut req = json!({"method":request.map_or("GET", |r| r.head.method.as_str()),"url":url,"httpVersion":protocol("client-request"),"cookies":[],"headers":headers(req_headers,redact),"queryString":query,"headersSize":-1,"bodySize":req_size.map_or(-1_i128, i128::from)});
     if let Some(body) = request_body {
-        if !body.is_empty() {
+        let normalized = application.traces.request_body_utf8(snapshot.exchange_id);
+        if !body.is_empty() || normalized {
             if let Ok(text) = std::str::from_utf8(&body) {
-                req["postData"] =
-                    json!({"mimeType":header(req_headers,"content-type"),"text":text});
+                let mime_type =
+                    body_mime_type(store, snapshot, "client-request", normalized, req_headers);
+                req["postData"] = json!({"mimeType":mime_type,"text":text});
+                if normalized {
+                    let reconstruction = application
+                        .traces
+                        .breakpoint_effects(snapshot.exchange_id)
+                        .request_body_changed;
+                    req["_transmogRequestBodyRepresentation"] = json!(if reconstruction {
+                        "reconstructed-form"
+                    } else {
+                        "normalized-text"
+                    });
+                }
             } else {
                 req["_transmogBodyBase64"] = json!(STANDARD.encode(body));
                 req["comment"] = json!(
@@ -253,7 +287,15 @@ fn entry(
         *incomplete += 1;
         req["comment"] = json!("Complete request body unavailable.");
     }
-    let mut content = json!({"size":0,"mimeType":header(resp_headers,"content-type")});
+    let normalized_response = application.traces.response_body_utf8(snapshot.exchange_id);
+    let mime_type = body_mime_type(
+        store,
+        snapshot,
+        "client-response",
+        normalized_response,
+        resp_headers,
+    );
+    let mut content = json!({"size":0,"mimeType":mime_type});
     let id = format!("{:032x}", snapshot.exchange_id.0);
     if let Ok(file) = application.prepare_response_file(&id, "client-response") {
         let decoded = tempfile::tempdir().map_err(|_| error("HAR decoding cache unavailable"))?;
@@ -264,6 +306,9 @@ fn entry(
             content["size"] = json!(result.bytes);
             content["text"] = json!(STANDARD.encode(body));
             content["encoding"] = json!("base64");
+            if normalized_response {
+                content["_transmogResponseBodyRepresentation"] = json!("normalized-text");
+            }
             if let Some(wire) = size(ExchangeBoundary::ClientResponse) {
                 content["compression"] = json!(i128::from(result.bytes) - i128::from(wire));
             }

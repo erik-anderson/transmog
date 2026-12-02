@@ -2,12 +2,13 @@
 use super::{
     AppError, Arc, AtomicBool, BTreeMap, BodySnapshot, ClientIdentity, Duration, ExchangeBoundary,
     ExchangeId, HashMap, HeaderBlock, HeaderField, HttpLegVersion, ImportData, ImportedBody,
-    MAX_HEAD_BYTES, MAX_SESSIONS, Ordering, ResponseHead, SavedBodySource, SessionSnapshot,
-    SessionTerminal, SourceReader, SystemTime, TraceEntry, Value, empty_snapshot, invalid,
-    metadata, native_request, timestamp, unavailable,
+    MAX_HEAD_BYTES, MAX_SESSIONS, Ordering, RequestHeadGaps, ResponseHead, SavedBodySource,
+    SessionSnapshot, SessionTerminal, SourceReader, SystemTime, TraceEntry, Value, empty_snapshot,
+    invalid, metadata, native_request, timestamp, unavailable,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use transmog_capture::BreakpointPreviewEffects;
 use transmog_core::performance::{ProtocolObservation, TransportObservation};
 
 #[path = "trace_netlog.rs"]
@@ -214,6 +215,29 @@ fn headers(value: &Value) -> Result<HeaderBlock, AppError> {
             .collect::<Result<Vec<_>, _>>()?,
     ))
 }
+
+fn normalized_har_content_type(mime_type: &str, headers: &HeaderBlock) -> HeaderField {
+    let original_types = headers
+        .values("content-type")
+        .filter_map(|value| std::str::from_utf8(value).ok());
+    std::iter::once(mime_type)
+        .chain(original_types)
+        .filter_map(|value| value.split(';').next())
+        .map(str::trim)
+        .filter(|value| {
+            // HTTP field names and media type components use the same token grammar.
+            value.split_once('/').is_some_and(|(media, subtype)| {
+                http::HeaderName::from_bytes(media.as_bytes()).is_ok()
+                    && http::HeaderName::from_bytes(subtype.as_bytes()).is_ok()
+            })
+        })
+        .chain(["text/plain"])
+        .find_map(|value| {
+            HeaderField::try_new("Content-Type", format!("{value}; charset=utf-8")).ok()
+        })
+        .expect("static UTF-8 content type")
+}
+
 fn charge(result: &mut ImportData, value: &Value) -> Result<(), AppError> {
     result.index_bytes = result.index_bytes.saturating_add(
         serde_json::to_vec(value)
@@ -346,6 +370,8 @@ fn har(
     if entries.len() > MAX_SESSIONS {
         return Err(invalid("HAR exceeds the viewer session limit"));
     }
+    let transmog_har =
+        log.get("_transmogCertificates").is_some() && string(&log["creator"], "name") == "Transmog";
     let capture_context = without_fields(log, &["entries", "_transmogCertificates"]);
     let mut certificates = HashMap::<String, Arc<[u8]>>::new();
     let mut certificate_bytes = 0_usize;
@@ -534,27 +560,33 @@ fn har(
                 );
             }
         }
-        let request_body = if let Some(text) = req["_transmogBodyBase64"].as_str() {
-            Some(
-                STANDARD
+        let (request_body, request_body_utf8, reconstructed_request_body) =
+            if let Some(text) = req["_transmogBodyBase64"].as_str() {
+                let bytes = STANDARD
                     .decode(text)
-                    .map_err(|_| invalid("Invalid saved binary request body"))?,
-            )
-        } else if let Some(text) = req["postData"]["text"].as_str() {
-            Some(text.as_bytes().to_vec())
-        } else if req["bodySize"].as_i64() == Some(0) {
-            Some(vec![])
-        } else if string(&req["postData"], "mimeType") == "application/x-www-form-urlencoded" {
-            req["postData"]["params"].as_array().map(|fields| {
+                    .map_err(|_| invalid("Invalid saved binary request body"))?;
+                (Some(bytes), false, false)
+            } else if let Some(text) = req["postData"]["text"].as_str() {
+                // Older Transmog exports placed exact request bytes in the JSON string.
+                let representation = string(req, "_transmogRequestBodyRepresentation");
+                (
+                    Some(text.as_bytes().to_vec()),
+                    !transmog_har || !representation.is_empty(),
+                    representation == "reconstructed-form",
+                )
+            } else if req["bodySize"].as_i64() == Some(0) {
+                (Some(vec![]), false, false)
+            } else if string(&req["postData"], "mimeType") == "application/x-www-form-urlencoded"
+                && let Some(fields) = req["postData"]["params"].as_array()
+            {
                 let mut serializer = url::form_urlencoded::Serializer::new(String::new());
                 for field in fields {
                     serializer.append_pair(string(field, "name"), string(field, "value"));
                 }
-                serializer.finish().into_bytes()
-            })
-        } else {
-            None
-        };
+                (Some(serializer.finish().into_bytes()), true, true)
+            } else {
+                (None, false, false)
+            };
         // Multipart params do not contain framing bytes; retain metadata, not invented bodies.
         if req.get("postData").is_some() {
             timings.insert("HAR post data metadata".into(), serde_json::json!({"mimeType":req["postData"]["mimeType"],"params":req["postData"]["params"]}).to_string());
@@ -562,16 +594,35 @@ fn har(
         let request_observed = req["bodySize"]
             .as_u64()
             .unwrap_or_else(|| request_body.as_ref().map_or(0, |b| b.len() as u64));
+        let mut request_body_headers = request.headers.clone();
+        if request_body_utf8 {
+            for name in [
+                "content-type",
+                "content-encoding",
+                "content-length",
+                "transfer-encoding",
+            ] {
+                request_body_headers.remove_all(name);
+            }
+            request_body_headers.push(normalized_har_content_type(
+                string(&req["postData"], "mimeType"),
+                &request.headers,
+            ));
+        }
         spool.add(
             &mut result,
             &mut snapshot,
             ExchangeBoundary::ClientRequest,
-            request.headers.clone(),
+            request_body_headers,
             None,
             request_body,
             request_observed,
         )?;
         let content = &resp["content"];
+        let response_body_utf8 = content["text"].is_string()
+            && (string(content, "encoding").is_empty()
+                || transmog_har
+                    && string(content, "_transmogResponseBodyRepresentation") == "normalized-text");
         let body = match content["text"].as_str() {
             Some(text) if string(content, "encoding") == "base64" => Some(
                 STANDARD
@@ -598,16 +649,11 @@ fn har(
                     .expect("decimal length"),
             );
         }
-        if content["text"].is_string() && string(content, "encoding").is_empty() {
+        if response_body_utf8 {
+            let content_type =
+                normalized_har_content_type(string(content, "mimeType"), &body_headers);
             body_headers.remove_all("content-type");
-            let mime = string(content, "mimeType")
-                .split(';')
-                .next()
-                .unwrap_or("text/plain");
-            body_headers.push(
-                HeaderField::try_new("Content-Type", format!("{mime}; charset=utf-8"))
-                    .map_err(|_| invalid("Invalid HAR content type"))?,
-            );
+            body_headers.push(content_type);
         }
         let observed = resp["bodySize"]
             .as_u64()
@@ -636,6 +682,16 @@ fn har(
                 timings,
                 protocol_known: !string(req, "httpVersion").is_empty(),
                 target_known: true,
+                request_head_gaps: RequestHeadGaps::default(),
+                request_body_utf8,
+                response_body_utf8,
+                saz_response_flattened: false,
+                request_ended_before_breakpoints: false,
+                breakpoint_effects: BreakpointPreviewEffects {
+                    request_body_changed: reconstructed_request_body,
+                    ..BreakpointPreviewEffects::default()
+                },
+                client_ip: None,
                 diagnostics: vec![],
             },
         );

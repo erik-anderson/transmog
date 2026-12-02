@@ -15,8 +15,8 @@ use transmog_core::{
         ExchangeStage, HookEffect, InitializationDiagnostic,
     },
     observe::{
-        ExchangeBoundary, ObservedBodyChunk, ObservedBodyTrailers, ObservedRouteAttempt,
-        ObserverEvent, ObserverEventKind,
+        ExchangeBoundary, ObservedBodyChunk, ObservedBodyTrailers, ObservedBreakpointLocalResponse,
+        ObservedRouteAttempt, ObserverEvent, ObserverEventKind,
     },
 };
 use transmog_runtime::WebSocketSessionEvidence;
@@ -78,6 +78,8 @@ pub struct ObservedResponseHead {
     pub boundary: ExchangeBoundary,
     /// Already-redacted canonical head.
     pub head: ResponseHead,
+    /// Live upstream transport evidence that no body frames followed this head.
+    pub ended_at_headers: bool,
 }
 
 /// Accumulated body evidence for one boundary.
@@ -125,6 +127,8 @@ pub struct SessionSnapshot {
     pub request_heads: Vec<ObservedRequestHead>,
     /// Heads observed at response boundaries.
     pub response_heads: Vec<ObservedResponseHead>,
+    /// A breakpoint-generated local response before any response hooks ran.
+    pub breakpoint_local_response: Option<ObservedBreakpointLocalResponse>,
     /// At most four boundary body summaries.
     pub bodies: Vec<BodySnapshot>,
     /// Bounded optional-hook initialization diagnostics.
@@ -345,6 +349,7 @@ struct MutableSession {
     sequence_loss: u64,
     request_heads: Vec<ObservedRequestHead>,
     response_heads: Vec<ObservedResponseHead>,
+    breakpoint_local_response: Option<ObservedBreakpointLocalResponse>,
     bodies: Vec<MutableBody>,
     retained_body_bytes: usize,
     initialization_diagnostics: Vec<InitializationDiagnostic>,
@@ -435,6 +440,7 @@ impl MutableSession {
             sequence_loss: self.sequence_loss,
             request_heads: self.request_heads.clone(),
             response_heads: self.response_heads.clone(),
+            breakpoint_local_response: self.breakpoint_local_response.clone(),
             bodies: self
                 .bodies
                 .iter()
@@ -578,6 +584,7 @@ impl SessionCatalog {
                     sequence_loss: 0,
                     request_heads: Vec::with_capacity(2),
                     response_heads: Vec::with_capacity(2),
+                    breakpoint_local_response: None,
                     bodies: Vec::with_capacity(4),
                     retained_body_bytes: 0,
                     initialization_diagnostics: Vec::new(),
@@ -922,6 +929,7 @@ impl SessionCatalog {
                     sequence_loss: snapshot.sequence_loss,
                     request_heads: snapshot.request_heads,
                     response_heads: snapshot.response_heads,
+                    breakpoint_local_response: snapshot.breakpoint_local_response,
                     bodies,
                     retained_body_bytes: 0,
                     initialization_diagnostics: snapshot.initialization_diagnostics,
@@ -1112,6 +1120,12 @@ impl SessionCatalog {
                     .iter()
                     .map(|h| &h.head.headers)
                     .chain(session.response_heads.iter().map(|h| &h.head.headers))
+                    .chain(
+                        session
+                            .breakpoint_local_response
+                            .iter()
+                            .map(|h| &h.head.headers),
+                    )
             })
             .flat_map(transmog_core::HeaderBlock::iter)
             .fold(0_u64, |sum, field| {
@@ -1608,6 +1622,10 @@ fn retain_stream_content(kind: &mut ObserverEventKind, retention: [bool; 2]) {
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "keeps observer event dispatch together"
+)]
 fn apply_kind(
     session: &mut MutableSession,
     kind: ObserverEventKind,
@@ -1635,8 +1653,18 @@ fn apply_kind(
         ObserverEventKind::RequestHeadObserved { boundary, head } => {
             upsert_request_head(&mut session.request_heads, boundary, head);
         }
-        ObserverEventKind::ResponseHeadObserved { boundary, head } => {
-            upsert_response_head(&mut session.response_heads, boundary, head);
+        ObserverEventKind::ResponseHeadObserved {
+            boundary,
+            head,
+            ended_at_headers,
+        } => upsert_response_head(
+            &mut session.response_heads,
+            boundary,
+            head,
+            ended_at_headers,
+        ),
+        ObserverEventKind::BreakpointLocalResponse(response) => {
+            session.breakpoint_local_response = Some(response);
         }
         ObserverEventKind::HookEffect(effect) => push_bounded(
             &mut session.hook_effects,
@@ -1662,13 +1690,12 @@ fn apply_kind(
             limits.route_attempts_per_session,
             detail_dropped,
         ),
-        ObserverEventKind::ResponseHeadFinalized(head) => {
-            upsert_response_head(
-                &mut session.response_heads,
-                ExchangeBoundary::ClientResponse,
-                head,
-            );
-        }
+        ObserverEventKind::ResponseHeadFinalized(head) => upsert_response_head(
+            &mut session.response_heads,
+            ExchangeBoundary::ClientResponse,
+            head,
+            false,
+        ),
         ObserverEventKind::Completed(completed) => {
             session.terminal = Some(SessionTerminal::Completed(completed));
             session.terminal_at = Some(SystemTime::now());
@@ -1732,11 +1759,17 @@ fn upsert_response_head(
     heads: &mut Vec<ObservedResponseHead>,
     boundary: ExchangeBoundary,
     head: ResponseHead,
+    ended_at_headers: bool,
 ) {
+    let observed = ObservedResponseHead {
+        boundary,
+        head,
+        ended_at_headers,
+    };
     if let Some(existing) = heads.iter_mut().find(|item| item.boundary == boundary) {
-        existing.head = head;
+        *existing = observed;
     } else {
-        heads.push(ObservedResponseHead { boundary, head });
+        heads.push(observed);
     }
 }
 

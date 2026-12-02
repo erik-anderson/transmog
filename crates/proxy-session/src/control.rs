@@ -31,8 +31,10 @@ use transmog_core::{
     observe::{ExchangeBoundary, ObserverEvent, ObserverEventKind},
 };
 
-/// Stable Hooks v2 identity used for every interactive controller effect.
-pub const INTERACTIVE_CONTROL_HOOK_ID: &str = "transmog.session.interactive-control";
+mod live;
+pub use live::{LiveBreakpointRules, validate_breakpoint_action};
+
+pub use transmog_capture::INTERACTIVE_CONTROL_HOOK_ID;
 
 /// One explicitly enabled interactive breakpoint phase.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -118,6 +120,7 @@ struct Attachment {
     generation: u64,
     producer: ControlProducer,
     policy: ControlPolicy,
+    live: Option<LiveBreakpointRules>,
     next_event: u64,
 }
 
@@ -173,7 +176,31 @@ impl ControlConnector {
         &self,
         peer: &Handshake,
         transport: TransportConfig,
+        policy: ControlPolicy,
+    ) -> Result<AttachedController, ControlConnectionError> {
+        self.attach(peer, transport, policy, None)
+    }
+
+    /// Attaches an interactive desktop lease with mutable admission snapshots.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::connect`].
+    pub fn connect_rules(
+        &self,
+        peer: &Handshake,
+        transport: TransportConfig,
+        policy: ControlPolicy,
+        rules: LiveBreakpointRules,
+    ) -> Result<AttachedController, ControlConnectionError> {
+        self.attach(peer, transport, policy, Some(rules))
+    }
+
+    fn attach(
+        &self,
+        peer: &Handshake,
+        transport: TransportConfig,
         mut policy: ControlPolicy,
+        live: Option<LiveBreakpointRules>,
     ) -> Result<AttachedController, ControlConnectionError> {
         let mut state = self.lock_state();
         if state.attachment.is_some() {
@@ -195,6 +222,7 @@ impl ControlConnector {
             generation,
             producer,
             policy,
+            live,
             next_event: 0,
         });
         Ok(AttachedController {
@@ -247,11 +275,24 @@ impl ControlConnector {
         }
     }
 
-    fn current(&self) -> Option<(ControlProducer, ControlPolicy)> {
-        self.lock_state()
+    fn current(&self) -> Option<Attachment> {
+        self.lock_state().attachment.clone()
+    }
+
+    fn publish_skip(&self, generation: u64, exchange_id: ControlExchangeId, kind: EventKind) {
+        let mut state = self.lock_state();
+        if let Some(attachment) = state
             .attachment
-            .as_ref()
-            .map(|attachment| (attachment.producer.clone(), attachment.policy.clone()))
+            .as_mut()
+            .filter(|value| value.generation == generation)
+        {
+            attachment.next_event = attachment.next_event.saturating_add(1);
+            let _ = attachment.producer.publish(ControlEvent {
+                sequence: attachment.next_event,
+                exchange_id,
+                kind,
+            });
+        }
     }
 
     fn detach(&self, generation: u64) {
@@ -319,13 +360,26 @@ impl InterceptorFactory for ControlInterceptorFactory {
         &self,
         metadata: &ExchangeMetadata,
     ) -> Result<Arc<dyn ExchangeInterceptor>, HookInitError> {
+        let current = self.connector.current();
+        let live = current.as_ref().and_then(|attachment| {
+            attachment
+                .live
+                .as_ref()
+                .and_then(|rules| rules.admit(self.connector.clone(), attachment, metadata))
+        });
         Ok(Arc::new(ControlInterceptor {
-            attachment: self.connector.current().filter(|(_, policy)| {
-                policy.hosts.is_empty()
-                    || policy.hosts.iter().any(|host| {
-                        host.eq_ignore_ascii_case(&metadata.original_target.as_target().host)
-                    })
-            }),
+            live,
+            attachment: current
+                .filter(|attachment| {
+                    attachment.live.is_none()
+                        && (attachment.policy.hosts.is_empty()
+                            || attachment.policy.hosts.iter().any(|host| {
+                                host.eq_ignore_ascii_case(
+                                    &metadata.original_target.as_target().host,
+                                )
+                            }))
+                })
+                .map(|attachment| (attachment.producer, attachment.policy)),
         }))
     }
 }
@@ -333,10 +387,22 @@ impl InterceptorFactory for ControlInterceptorFactory {
 #[derive(Clone, Debug)]
 struct ControlInterceptor {
     attachment: Option<(ControlProducer, ControlPolicy)>,
+    live: Option<live::LiveExchange>,
 }
 
 impl ExchangeInterceptor for ControlInterceptor {
+    fn retains_original_request_head(&self) -> bool {
+        self.live.is_some()
+    }
+
+    fn interactive_decision_timeout(&self) -> Option<std::time::Duration> {
+        self.live.as_ref().map(live::LiveExchange::timeout)
+    }
+
     fn on_request_head(&self, event: RequestHeadEvent) -> BoxHookFuture<'_, RequestHeadAction> {
+        if let Some(live) = &self.live {
+            return Box::pin(live.request_head(event));
+        }
         let Some((producer, policy)) = self.attachment.clone() else {
             return Box::pin(async { RequestHeadAction::Continue });
         };
@@ -369,6 +435,9 @@ impl ExchangeInterceptor for ControlInterceptor {
     }
 
     fn on_request_body(&self, event: RequestBodyEvent) -> BoxHookFuture<'_, RequestBodyAction> {
+        if let Some(live) = &self.live {
+            return Box::pin(async move { live.request_body(event) });
+        }
         let Some((producer, policy)) = self.attachment.clone() else {
             return Box::pin(async { RequestBodyAction::pass_through() });
         };
@@ -390,6 +459,9 @@ impl ExchangeInterceptor for ControlInterceptor {
     }
 
     fn on_response_head(&self, event: ResponseHeadEvent) -> BoxHookFuture<'_, ResponseHeadAction> {
+        if let Some(live) = &self.live {
+            return Box::pin(live.response_head(event));
+        }
         let Some((producer, policy)) = self.attachment.clone() else {
             return Box::pin(async { ResponseHeadAction::Continue });
         };
@@ -421,7 +493,26 @@ impl ExchangeInterceptor for ControlInterceptor {
         })
     }
 
+    fn needs_response_head_finalization(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(live::LiveExchange::needs_response_head_finalization)
+    }
+
+    fn on_response_head_finalized(
+        &self,
+        event: ResponseHeadEvent,
+    ) -> BoxHookFuture<'_, ResponseHeadAction> {
+        if let Some(live) = &self.live {
+            return Box::pin(live.response_head_finalized(event));
+        }
+        Box::pin(async { ResponseHeadAction::Continue })
+    }
+
     fn on_response_body(&self, event: ResponseBodyEvent) -> BoxHookFuture<'_, ResponseBodyAction> {
+        if let Some(live) = &self.live {
+            return Box::pin(async move { live.response_body(event) });
+        }
         let Some((producer, policy)) = self.attachment.clone() else {
             return Box::pin(async { ResponseBodyAction::pass_through() });
         };
@@ -625,6 +716,7 @@ fn event_kind(kind: &ObserverEventKind) -> Option<EventKind> {
         ObserverEventKind::StreamMessage(_)
         | ObserverEventKind::StreamState(_)
         | ObserverEventKind::Performance(_)
+        | ObserverEventKind::BreakpointLocalResponse(_)
         | ObserverEventKind::HookInitializationSkipped(_)
         | ObserverEventKind::RequestHeadFinalized(_)
         | ObserverEventKind::BodyTrailers(_)
@@ -683,6 +775,7 @@ mod tests {
         intercept::{
             BodyPipelineLimits, HookContext, HookLimits, InterceptorChainFactory,
             InterceptorRegistration, InterceptorRequirement, RequestHeadOutcome,
+            ResponseHeadOutcome,
         },
     };
 
@@ -719,10 +812,14 @@ mod tests {
     }
 
     fn context() -> HookContext {
+        context_for(7)
+    }
+
+    fn context_for(id: u128) -> HookContext {
         HookContext::new(
             ExchangeMetadata::from_session(
                 &SessionMetadata {
-                    session_id: SessionId(7),
+                    session_id: SessionId(id),
                     downstream_connection_id: ConnectionId(8),
                     stream_id: StreamId(9),
                     client_addr: "127.0.0.1:1000".parse::<SocketAddr>().unwrap(),
@@ -743,6 +840,395 @@ mod tests {
             exchange_id: pending.request().exchange_id,
             action,
         }
+    }
+
+    fn authored_rules() -> Vec<crate::BreakpointRule> {
+        serde_json::from_value(serde_json::json!([
+            {"id":"once","name":"Request and its response","enabled":true,"mode":"next","direction":"both","capture":"head",
+            "filter":{"mode":"all","conditions":[{"field":"path","op":"is","value":"/before"}]}},
+            {"id":"every","name":"Matching response","enabled":true,"mode":"every","direction":"response","capture":"head",
+            "filter":{"mode":"all","conditions":[{"field":"path","op":"is","value":"/before"},{"field":"status","op":"is","value":"500"}]}}
+        ])).unwrap()
+    }
+
+    fn apply(rules: &LiveBreakpointRules, authored: Vec<crate::BreakpointRule>) {
+        rules.apply(
+            authored
+                .into_iter()
+                .map(|rule| {
+                    let compiled = rule.compile().unwrap();
+                    (rule, compiled)
+                })
+                .collect(),
+            Duration::from_secs(2),
+            true,
+        );
+    }
+
+    fn error_response(context: HookContext) -> ResponseHeadEvent {
+        ResponseHeadEvent {
+            context,
+            request_head: head(),
+            head: ResponseHead {
+                status: 500,
+                headers: HeaderBlock::new(),
+                source_version: HttpLegVersion::Http2,
+            },
+            local_response: false,
+            local_body_length: None,
+        }
+    }
+
+    async fn next_pause(controller: &mut AttachedController) -> PendingDecision {
+        tokio::time::timeout(Duration::from_secs(1), controller.recv_decision())
+            .await
+            .expect("expected a breakpoint before the wait expired")
+            .expect("expected the controller to stay attached")
+    }
+
+    async fn assert_request_continues(
+        interceptor: &dyn ExchangeInterceptor,
+        context: &HookContext,
+    ) {
+        let action = interceptor
+            .on_request_head(RequestHeadEvent {
+                context: context.clone(),
+                head: head(),
+            })
+            .await;
+        assert!(matches!(action, RequestHeadAction::Continue));
+    }
+
+    fn assert_invalid_edit_leaves_pause(pause: &PendingDecision) {
+        let mut invalid = pause.request().request_head.clone().unwrap();
+        invalid.path_and_query = "/before#fragment".into();
+        assert!(
+            pause
+                .reply(command(
+                    pause,
+                    DecisionAction::ReplaceRequestHead { head: invalid }
+                ))
+                .is_err()
+        );
+        assert!(pause.is_pending());
+    }
+
+    #[tokio::test]
+    async fn one_shot_claims_one_transaction_and_response_keeps_admitted_rule_revisions() {
+        let connector = ControlConnector::new("build").unwrap();
+        let policy = ControlPolicy::default();
+        let rules = LiveBreakpointRules::default();
+        let authored = authored_rules();
+        apply(&rules, authored.clone());
+        let transport = TransportConfig {
+            decision_capacity: NonZeroUsize::new(8).unwrap(),
+            ..config()
+        };
+        let mut controller = connector
+            .connect_rules(&handshake(&policy), transport, policy, rules.clone())
+            .unwrap();
+        let factory = connector.interceptor_factory();
+        let mut tasks = tokio::task::JoinSet::new();
+        let (head_done_tx, mut head_done) = tokio::sync::mpsc::channel(8);
+        let release_responses = Arc::new(tokio::sync::Barrier::new(9));
+        for id in 1..=8 {
+            let context = context_for(id);
+            let interceptor = factory.create(context.metadata()).unwrap();
+            let done = head_done_tx.clone();
+            let release_responses = release_responses.clone();
+            tasks.spawn(async move {
+                assert_request_continues(&*interceptor, &context).await;
+                done.send(()).await.unwrap();
+                release_responses.wait().await;
+                interceptor.on_response_head(error_response(context)).await
+            });
+        }
+        let pause = next_pause(&mut controller).await;
+        let winner = pause.request().exchange_id;
+        assert_eq!(pause.request().context.matched_rules.len(), 1);
+        assert_eq!(pause.request().context.matched_rules[0].id, "once");
+        let once_revision = pause.request().context.matched_rules[0].revision;
+        assert_invalid_edit_leaves_pause(&pause);
+        pause
+            .reply(command(&pause, DecisionAction::Continue))
+            .unwrap();
+        for _ in 0..8 {
+            tokio::time::timeout(Duration::from_secs(1), head_done.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(rules.spent(), ["once"]);
+
+        let mut changed = authored;
+        changed[1].name = "New responses".into();
+        changed[1].filter.conditions[1].value = Some("503".into());
+        apply(&rules, changed);
+        let context = context_for(50);
+        let new = factory.create(context.metadata()).unwrap();
+        assert_request_continues(&*new, &context).await;
+        assert!(matches!(
+            new.on_response_head(error_response(context)).await,
+            ResponseHeadAction::Continue
+        ));
+
+        release_responses.wait().await;
+        let mut saw_winner = false;
+        for _ in 0..8 {
+            let pause = next_pause(&mut controller).await;
+            assert_eq!(pause.request().phase, BreakpointPhase::ResponseHead);
+            let reasons = &pause.request().context.matched_rules;
+            assert!(
+                reasons
+                    .iter()
+                    .any(|reason| reason.id == "every" && reason.name == "Matching response")
+            );
+            if pause.request().exchange_id == winner {
+                assert_eq!(reasons.len(), 2);
+                assert!(
+                    reasons
+                        .iter()
+                        .any(|reason| reason.id == "once" && reason.revision == once_revision)
+                );
+                saw_winner = true;
+            } else {
+                assert_eq!(reasons.len(), 1);
+            }
+            pause
+                .reply(command(&pause, DecisionAction::Continue))
+                .unwrap();
+        }
+        assert!(saw_winner);
+        while let Some(result) = tasks.join_next().await {
+            assert!(matches!(result.unwrap(), ResponseHeadAction::Continue));
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_admission_keeps_the_claimed_response_and_releases_new_traffic() {
+        let connector = ControlConnector::new("build").unwrap();
+        let policy = ControlPolicy::default();
+        let rules = LiveBreakpointRules::default();
+        apply(&rules, authored_rules());
+        let mut controller = connector
+            .connect_rules(&handshake(&policy), config(), policy, rules.clone())
+            .unwrap();
+        let factory = connector.interceptor_factory();
+        let context = context_for(11);
+        let interceptor = factory.create(context.metadata()).unwrap();
+        let task = tokio::spawn(async move {
+            assert!(matches!(
+                interceptor
+                    .on_request_head(RequestHeadEvent {
+                        context: context.clone(),
+                        head: head()
+                    })
+                    .await,
+                RequestHeadAction::Continue
+            ));
+            interceptor
+                .on_response_head(ResponseHeadEvent {
+                    context,
+                    request_head: head(),
+                    head: ResponseHead {
+                        status: 500,
+                        headers: HeaderBlock::new(),
+                        source_version: HttpLegVersion::Http2,
+                    },
+                    local_response: false,
+                    local_body_length: None,
+                })
+                .await
+        });
+        let request = tokio::time::timeout(Duration::from_secs(1), controller.recv_decision())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.request().phase, BreakpointPhase::RequestHead);
+        rules.stop();
+        let new_context = context_for(12);
+        let new = factory.create(new_context.metadata()).unwrap();
+        assert!(matches!(
+            new.on_request_head(RequestHeadEvent {
+                context: new_context.clone(),
+                head: head()
+            })
+            .await,
+            RequestHeadAction::Continue
+        ));
+        request
+            .reply(command(&request, DecisionAction::Continue))
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(1), controller.recv_decision())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.request().phase, BreakpointPhase::ResponseHead);
+        assert_eq!(
+            response.request().exchange_id,
+            request.request().exchange_id
+        );
+        assert_eq!(
+            response
+                .request()
+                .context
+                .matched_rules
+                .iter()
+                .map(|rule| rule.id.as_str())
+                .collect::<Vec<_>>(),
+            ["once", "every"]
+        );
+        response
+            .reply(command(&response, DecisionAction::Continue))
+            .unwrap();
+        assert!(matches!(task.await.unwrap(), ResponseHeadAction::Continue));
+        assert!(matches!(
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                new.on_response_head(error_response(new_context))
+            )
+            .await,
+            Ok(ResponseHeadAction::Continue)
+        ));
+        assert!(!rules.accepting());
+    }
+
+    #[tokio::test]
+    async fn a_response_made_streaming_by_another_hook_still_pauses_at_headers() {
+        struct EventStreamHeaders;
+
+        impl InterceptorFactory for EventStreamHeaders {
+            fn create(
+                &self,
+                _: &ExchangeMetadata,
+            ) -> Result<Arc<dyn ExchangeInterceptor>, HookInitError> {
+                Ok(Arc::new(Self))
+            }
+        }
+
+        impl ExchangeInterceptor for EventStreamHeaders {
+            fn on_response_head(
+                &self,
+                event: ResponseHeadEvent,
+            ) -> BoxHookFuture<'_, ResponseHeadAction> {
+                Box::pin(async move {
+                    let mut head = event.head;
+                    head.headers.replace_all(
+                        transmog_core::HeaderField::try_new("content-type", "text/event-stream")
+                            .unwrap(),
+                    );
+                    ResponseHeadAction::Replace(head)
+                })
+            }
+        }
+
+        let connector = ControlConnector::new("build").unwrap();
+        let policy = ControlPolicy::default();
+        let rules = LiveBreakpointRules::default();
+        let authored = serde_json::from_value(serde_json::json!([
+            {"id":"headers","name":"Response headers","enabled":true,"mode":"every","direction":"response","capture":"head","filter":{"mode":"all"}},
+            {"id":"message","name":"Complete response","enabled":true,"mode":"every","direction":"response","capture":"message","filter":{"mode":"all"}}
+        ])).unwrap();
+        apply(&rules, authored);
+        let mut controller = connector
+            .connect_rules(&handshake(&policy), config(), policy, rules)
+            .unwrap();
+        let factory = InterceptorChainFactory::new(
+            vec![
+                InterceptorRegistration::named(
+                    "event-stream-test",
+                    "Event stream test",
+                    Arc::new(EventStreamHeaders),
+                    InterceptorRequirement::Required,
+                ),
+                InterceptorRegistration::named(
+                    INTERACTIVE_CONTROL_HOOK_ID,
+                    "Interactive controller",
+                    connector.interceptor_factory(),
+                    InterceptorRequirement::Required,
+                ),
+            ],
+            HookLimits::default(),
+        );
+        let context = context_for(18);
+        let mut chain = factory
+            .create_exchange(context.metadata().as_ref().clone())
+            .unwrap();
+        let mut response = error_response(context).head;
+        response
+            .headers
+            .push(transmog_core::HeaderField::try_new("content-length", "7").unwrap());
+        chain.request_head(head()).await.unwrap();
+        let task =
+            tokio::spawn(async move { chain.response_head(&head(), response, None, false).await });
+
+        let pause = next_pause(&mut controller).await;
+        let request = pause.request();
+        assert_eq!(request.phase, BreakpointPhase::ResponseHead);
+        assert_eq!(request.context.matched_rules.len(), 1);
+        assert_eq!(request.context.matched_rules[0].id, "headers");
+        assert!(request.response_head.as_ref().unwrap().headers.iter().any(|header|
+            header.name == "content-type" && header.value == b"text/event-stream"
+        ));
+        pause
+            .reply(command(&pause, DecisionAction::Continue))
+            .unwrap();
+        assert!(matches!(
+            task.await.unwrap().unwrap(),
+            ResponseHeadOutcome::Continue { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn scoped_pause_leaves_the_shared_callback_permit_for_unrelated_requests() {
+        let connector = ControlConnector::new("build").unwrap();
+        let policy = ControlPolicy::default();
+        let rules = LiveBreakpointRules::default();
+        apply(&rules, authored_rules());
+        let mut controller = connector
+            .connect_rules(&handshake(&policy), config(), policy, rules)
+            .unwrap();
+        let factory = InterceptorChainFactory::new(
+            vec![InterceptorRegistration::named(
+                INTERACTIVE_CONTROL_HOOK_ID,
+                "Interactive controller",
+                connector.interceptor_factory(),
+                InterceptorRequirement::Required,
+            )],
+            HookLimits {
+                max_paused_exchanges: NonZeroUsize::MIN,
+                ..HookLimits::default()
+            },
+        );
+        let mut matching = factory
+            .create_exchange(context_for(21).metadata().as_ref().clone())
+            .unwrap();
+        let paused = tokio::spawn(async move { matching.request_head(head()).await });
+        let request = tokio::time::timeout(Duration::from_secs(1), controller.recv_decision())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut unrelated = factory
+            .create_exchange(context_for(22).metadata().as_ref().clone())
+            .unwrap();
+        let mut unrelated_head = head();
+        unrelated_head.target.path = "/other".into();
+        assert!(matches!(
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                unrelated.request_head(unrelated_head)
+            )
+            .await,
+            Ok(Ok(RequestHeadOutcome::Continue { .. }))
+        ));
+        assert!(request.is_pending());
+        request
+            .reply(command(&request, DecisionAction::Continue))
+            .unwrap();
+        assert!(matches!(
+            paused.await.unwrap().unwrap(),
+            RequestHeadOutcome::Continue { .. }
+        ));
     }
 
     #[tokio::test]

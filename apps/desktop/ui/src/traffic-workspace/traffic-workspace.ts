@@ -133,6 +133,10 @@ import type {
 
 import { traceMarkers, type MarkerReview, type TraceMarker } from "../markers.js";
 import { MeasuredMenu, menuAnchor, navigateMenu, type MenuPoint } from "../context-menu.js";
+import {
+  breakpointFromTrafficFilter,
+  breakpointFromTrafficRow,
+} from "../breakpoint-rules/traffic-draft.js";
 
 type PickerOption = FilterChoice & {
   selected: boolean;
@@ -196,6 +200,7 @@ type Row = SessionSummary & {
   tone: string;
   selectionState: string;
   rowLabel: string;
+  paused: boolean;
   markerLabel: string;
   activeStreamLabel: string;
   streamLabel: string;
@@ -209,6 +214,7 @@ type Row = SessionSummary & {
     numeric: boolean;
     offsetCss: string;
     tone: string;
+    showPaused: boolean;
   }>;
 };
 const NO_EXTENSION_KEYS: string[] = [];
@@ -218,6 +224,10 @@ type PreviewPageChoices = {
   more: boolean;
 };
 type AuthReturn = { id: string; boundary: string; interpretation: string; scrollTop: number };
+
+function canSeedBreakpointApp(row: SessionSummary): boolean {
+  return row.caller.kind === "local-process" && Boolean(row.caller.processName);
+}
 
 function pickerFieldChoice(
   field: (typeof filterDimensions)[number],
@@ -1312,6 +1322,64 @@ export class TrafficWorkspace extends WorkspaceElement {
   detailsButton!: HTMLButtonElement;
   actionsButton!: HTMLButtonElement;
   requestActionsMenu!: HTMLElement;
+  @observable selectedTrafficPaused = false;
+  @observable menuTrafficPaused = false;
+  @observable inspectorBreakpointApp = false;
+  @observable contextBreakpointApp = false;
+  private pausedTraffic = new Set<string>();
+
+  updatePausedTraffic(ids: readonly string[]): void {
+    if (ids.length === this.pausedTraffic.size && ids.every((id) => this.pausedTraffic.has(id))) {
+      return;
+    }
+    this.pausedTraffic = new Set(ids);
+    this.updateSelectedPause();
+    this.rebuildRows(this.sessions);
+  }
+
+  private updateSelectedPause(): void {
+    this.selectedTrafficPaused = this.pausedTraffic.has(this.selectedSessionId ?? "");
+    const menuId = this.actionSource(false);
+    this.menuTrafficPaused = Boolean(menuId && this.pausedTraffic.has(menuId));
+  }
+
+  openPausedTraffic(id: string | null, event?: Event): void {
+    event?.stopPropagation();
+    if (!this.viewerMode && id && this.pausedTraffic.has(id)) {
+      this.$emit("paused-traffic-request", id);
+    }
+  }
+
+  openPausedTrafficFromMenu(inspected: boolean): void {
+    const id = this.actionSource(inspected);
+    this.closePopover(
+      inspected ? this.requestActionsMenu : this.trafficMenu,
+      inspected ? this.actionsButton : this.trafficTable,
+    );
+    this.openPausedTraffic(id ?? null);
+  }
+
+  beginBreakpointFromRow(inspected: boolean, fromApp: boolean): void {
+    const id = this.actionSource(inspected);
+    const row =
+      this.rowCache.get(id ?? "") ??
+      (inspected && this.inspectorContextRow?.id === id ? this.inspectorContextRow : null);
+    this.closePopover(
+      inspected ? this.requestActionsMenu : this.trafficMenu,
+      inspected ? this.actionsButton : this.trafficTable,
+    );
+    if (!this.viewerMode && row && (!fromApp || canSeedBreakpointApp(row))) {
+      this.$emit("traffic-breakpoint-request", breakpointFromTrafficRow(row, fromApp));
+    }
+  }
+
+  beginBreakpointFromFilter(): void {
+    const filter = this.filteredCaptureScope();
+    this.closePopover(this.filterPicker, this.filterButton);
+    if (!this.viewerMode && filter) {
+      this.$emit("traffic-breakpoint-request", breakpointFromTrafficFilter(filter.query));
+    }
+  }
   private closePopover(menu: HTMLElement, trigger: HTMLElement): void {
     const active = (this.getRootNode() as ShadowRoot).activeElement;
     const restore = !!active && menu.contains(active);
@@ -3910,6 +3978,7 @@ export class TrafficWorkspace extends WorkspaceElement {
   }
   private prepareContextValues(row: SessionSummary): void {
     this.contextValues = this.contextFilterValues(row);
+    this.contextBreakpointApp = canSeedBreakpointApp(row);
   }
   private async loadInspectorContext(id: string): Promise<SessionSummary | null> {
     const cached = this.rowCache.get(id);
@@ -3932,6 +4001,7 @@ export class TrafficWorkspace extends WorkspaceElement {
         this.rowCache.get(id ?? "") ??
         (this.inspectorContextRow?.id === id ? this.inspectorContextRow : null);
     this.inspectorContextReady = !!row;
+    this.inspectorBreakpointApp = !!row && canSeedBreakpointApp(row);
     this.inspectorContextValues = row
       ? this.contextFilterValues(row)
       : (structuredClone(initialState.inspectorContextValues) as ContextValue[]);
@@ -4133,7 +4203,7 @@ export class TrafficWorkspace extends WorkspaceElement {
   }
   @observable trafficSearchKind = "filter";
   @observable searchPlaceholder = "Filter URLs and processes";
-  private liveFilter = "";
+  @observable liveFilter = "";
   @observable searchText = "";
   @observable searchingTraffic = false;
   @observable searchMode = "text";
@@ -5050,6 +5120,7 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.scheduleViewport();
   }
   async selectedSessionIdChanged(): Promise<void> {
+    this.updateSelectedPause();
     if (!this.selectedSessionId && this.inspectorExpanded) {
       await this.toggleInspector();
     }
@@ -5089,6 +5160,7 @@ export class TrafficWorkspace extends WorkspaceElement {
   private rebuildRows(rows: SessionSummary[]): void {
     this.sessions = rows.map((row) => {
       const loading = !this.rowCache.has(row.id),
+        paused = this.pausedTraffic.has(row.id),
         extensionCells = this.extensionTableColumns.length
           ? this.classifications.cells(row.id)
           : NO_EXTENSION_CELLS,
@@ -5115,6 +5187,7 @@ export class TrafficWorkspace extends WorkspaceElement {
           : "";
       return {
         ...row,
+        paused,
         extensionCells: loading
           ? extensionCells.map((cell) => ({ ...cell, title: "" }))
           : extensionCells,
@@ -5136,13 +5209,15 @@ export class TrafficWorkspace extends WorkspaceElement {
         rowLabel: loading
           ? "Loading traffic entry"
           : (streamLabel ? streamLabel + " · " + stateText(row.terminal) + ": " : "") +
+            (paused ? "Paused: " : "") +
             (row.topLevelNavigation ? "Top-level navigation: " : "") +
             row.method +
             " " +
             row.host +
             row.path,
-        cells: this.columns.map((column) => ({
+        cells: this.columns.map((column, index) => ({
           id: column.id,
+          showPaused: index === 0 && paused,
           text: column.id === "status" && row.status === 304 ? "304" : cellText(row, column.id),
           title: loading
             ? ""
@@ -6894,6 +6969,7 @@ export class TrafficWorkspace extends WorkspaceElement {
   }
   private updateTrafficSelection(): void {
     this.trafficSelectionRevision++;
+    this.updateSelectedPause();
     this.canCancelRequests = [...this.trafficSelection.ids].some((id) => {
       const row = this.rowCache.get(id);
       return !row || (row.terminal === "active" && !row.traceId);
@@ -7795,14 +7871,20 @@ export class TrafficWorkspace extends WorkspaceElement {
     window.clearTimeout(this.searchTimer);
     const focus = this.trackNavigationFocus(),
       restoreFocus = () => focus.unchanged() && canFocus();
-    const inspection = this.inspectionGeneration,
-      selection = this.trafficSelectionRevision;
-    let revision = ++this.queryRevision;
+    let inspection = this.inspectionGeneration,
+      selection = this.trafficSelectionRevision,
+      revision = ++this.queryRevision;
+    const current = () =>
+      revision === this.queryRevision &&
+      this.isConnected &&
+      canApply() &&
+      inspection === this.inspectionGeneration &&
+      selection === this.trafficSelectionRevision;
     try {
       const view = await invoke<TrafficView>("query_traffic_view", {
         query: { sort: this.sort, focusId: id },
       });
-      if (revision !== this.queryRevision || !this.isConnected || !canApply()) {
+      if (!current()) {
         this.releaseView(view);
         return false;
       }
@@ -7833,13 +7915,7 @@ export class TrafficWorkspace extends WorkspaceElement {
       this.followLatest = false;
       this.closeMatches();
       await this.applyView(view);
-      if (
-        revision !== this.queryRevision ||
-        !this.isConnected ||
-        !canApply() ||
-        inspection !== this.inspectionGeneration ||
-        selection !== this.trafficSelectionRevision
-      ) {
+      if (!current()) {
         return false;
       }
       this.queryLoaded = true;
@@ -7847,68 +7923,49 @@ export class TrafficWorkspace extends WorkspaceElement {
       this.renderSessionState();
       this.renderFollowState();
       await this.$whenRendered();
-      if (
-        revision !== this.queryRevision ||
-        !this.isConnected ||
-        !canApply() ||
-        inspection !== this.inspectionGeneration ||
-        selection !== this.trafficSelectionRevision
-      ) {
+      if (!current()) {
         return false;
       }
       this.measurePinnedColumns();
       if (this.timelineMode) {
         this.trafficSelection.replace(id);
         this.updateTrafficSelection();
-        await this.inspectTimelineRequest(id);
-        if (revision !== this.queryRevision || this.selectedSessionId !== id) {
+        const pending = this.inspectTimelineRequest(id);
+        inspection = this.inspectionGeneration;
+        selection = this.trafficSelectionRevision;
+        await pending;
+        if (!current() || this.selectedSessionId !== id) {
           return true;
         }
         await this.refreshTimeline();
-        if (revision !== this.queryRevision || this.selectedSessionId !== id) {
+        if (!current() || this.selectedSessionId !== id) {
           return true;
         }
         if (this.timelineMode) {
           await this.$whenRendered();
-          if (
-            revision !== this.queryRevision ||
-            !this.isConnected ||
-            !canApply() ||
-            !this.timelineMode ||
-            this.selectedSessionId !== id
-          ) {
+          if (!current() || !this.timelineMode || this.selectedSessionId !== id) {
             return true;
           }
           await this.timeline.resetRange();
           await this.timeline.$whenRendered();
-          if (
-            revision === this.queryRevision &&
-            this.isConnected &&
-            canApply() &&
-            this.timelineMode &&
-            this.selectedSessionId === id &&
-            restoreFocus()
-          ) {
+          if (current() && this.timelineMode && this.selectedSessionId === id && restoreFocus()) {
             await this.timeline.reveal(id);
           }
         }
       } else {
-        const row = await this.revealCurrent(id, false);
-        if (
-          revision !== this.queryRevision ||
-          !this.isConnected ||
-          !canApply() ||
-          inspection !== this.inspectionGeneration ||
-          selection !== this.trafficSelectionRevision
-        ) {
+        const row = await this.revealCurrent(id, false, current);
+        if (!current()) {
           return false;
         }
         if (!row) {
           throw new Error("Source no longer in Traffic.");
         }
-        await this.inspectSession(row);
+        const pending = this.inspectSession(row);
+        inspection = this.inspectionGeneration;
+        selection = this.trafficSelectionRevision;
+        await pending;
       }
-      if (revision !== this.queryRevision || this.selectedSessionId !== id) {
+      if (!current() || this.selectedSessionId !== id) {
         return true;
       }
       const element = (this.getRootNode() as ShadowRoot).getElementById("session-" + id);
@@ -7921,7 +7978,7 @@ export class TrafficWorkspace extends WorkspaceElement {
       }
       return true;
     } catch (error: unknown) {
-      if (revision !== this.queryRevision || !this.isConnected || !canApply()) {
+      if (!current()) {
         return false;
       }
       this.showNotice("Source unavailable", describeError(error), null, null);

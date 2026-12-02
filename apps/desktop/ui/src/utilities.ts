@@ -167,10 +167,37 @@ export function editableCharacterEncoding(declared: string | null): string | nul
   }
 }
 
+export function responseCharset(mediaType: string | null): string | null {
+  if (mediaType === null) {
+    return null;
+  }
+  let parameterStart = 0;
+  let quoted = false;
+  for (let index = 0; index <= mediaType.length; index += 1) {
+    const character = mediaType[index];
+    if (character === "\\" && quoted && index + 1 < mediaType.length) {
+      index += 1;
+    } else if (character === '"') {
+      quoted = !quoted;
+    } else if (character === undefined || (character === ";" && !quoted)) {
+      const parameter = mediaType.slice(parameterStart, index);
+      const charset = /^\s*charset\s*=\s*(?:"((?:[^"\\]|\\[\s\S])*)"|([^;\s]*))/i.exec(parameter);
+      if (charset) {
+        return (charset[1]?.replace(/\\([\s\S])/g, "$1") ?? charset[2] ?? "").trim().toLowerCase();
+      }
+      parameterStart = index + 1;
+    }
+  }
+  return null;
+}
+
 /** Encoding for newly authored text when a linked body has no decoded preview. */
-export function responseTextEncoding(mediaType: string | null): string | null {
-  const charset = mediaType?.match(/(?:^|;)\s*charset\s*=\s*(?:"([^"]*)"|([^;\s]*))/i);
-  return editableCharacterEncoding(charset ? (charset[1] ?? charset[2] ?? "") : null);
+export function responseTextEncoding(
+  mediaType: string | null,
+  fallback: string | null = "utf-8",
+): string | null {
+  const charset = responseCharset(mediaType);
+  return charset === null ? fallback : editableCharacterEncoding(charset);
 }
 
 export function encodeEditedText(value: string, encoding: string | null): number[] {

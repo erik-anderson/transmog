@@ -7,7 +7,7 @@ use super::{
     version,
 };
 use super::{BodySpool, Engine, STANDARD};
-use crate::traces::import_failure;
+use crate::traces::{RequestHeadGaps, import_failure};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::ops::Deref;
@@ -188,6 +188,18 @@ fn header_lines(value: &Value) -> impl Iterator<Item = &str> {
         .flat_map(str::lines)
 }
 
+fn request_method(params: &Value) -> Option<&str> {
+    params["line"]
+        .as_str()
+        .and_then(|line| line.split_ascii_whitespace().next())
+        .into_iter()
+        .chain(
+            header_lines(&params["headers"])
+                .filter_map(|line| line.strip_prefix(":method:").map(str::trim)),
+        )
+        .find(|method| http::Method::from_bytes(method.as_bytes()).is_ok())
+}
+
 fn recorded_status(value: &Value) -> Option<u16> {
     header_lines(value).find_map(|line| {
         if line.starts_with("HTTP/") {
@@ -201,7 +213,41 @@ fn recorded_status(value: &Value) -> Option<u16> {
     })
 }
 
-fn fields(value: &Value) -> Result<(HeaderBlock, Option<StatusLine>), AppError> {
+fn stripped_header_size(name: &str, value: &str) -> Option<usize> {
+    let (prefix, byte_count) = value
+        .strip_suffix(" bytes were stripped]")?
+        .rsplit_once('[')?;
+    let bytes = byte_count
+        .parse::<usize>()
+        .ok()
+        .filter(|bytes| *bytes > 0)?;
+    if !byte_count.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    match name.to_ascii_lowercase().as_str() {
+        "cookie" | "set-cookie" | "set-cookie2" | "authorization" | "proxy-authorization"
+            if prefix.is_empty() =>
+        {
+            Some(bytes)
+        }
+        "www-authenticate" | "proxy-authenticate" => {
+            let (scheme, spacing) = prefix.split_once(|ch: char| ch.is_ascii_whitespace())?;
+            // Authentication challenges keep their scheme and replace the parameters.
+            (!scheme.is_empty()
+                && !scheme.contains(',')
+                && !scheme.eq_ignore_ascii_case("basic")
+                && !scheme.eq_ignore_ascii_case("digest")
+                && spacing.trim_ascii().is_empty())
+            .then_some(bytes.checked_add(prefix.len())?)
+        }
+        _ => None,
+    }
+}
+
+fn fields(
+    value: &Value,
+    headers_may_be_redacted: bool,
+) -> Result<(HeaderBlock, Option<StatusLine>), AppError> {
     let mut headers = HeaderBlock::default();
     let mut status = None;
     for line in header_lines(value) {
@@ -218,10 +264,14 @@ fn fields(value: &Value) -> Result<(HeaderBlock, Option<StatusLine>), AppError> 
         } else if !line.starts_with(':')
             && let Some((key, value)) = line.split_once(':')
         {
-            headers.push(
-                HeaderField::try_new(key.trim(), value.trim())
-                    .map_err(|_| invalid("NetLog contains an invalid HTTP header"))?,
-            );
+            let (name, value) = (key.trim(), value.trim());
+            let field =
+                if headers_may_be_redacted && let Some(bytes) = stripped_header_size(name, value) {
+                    HeaderField::from_redacted(name, Some(bytes))
+                } else {
+                    HeaderField::try_new(name, value)
+                };
+            headers.push(field.map_err(|_| invalid("NetLog contains an invalid HTTP header"))?);
         }
     }
     Ok((headers, status))
@@ -257,6 +307,10 @@ pub(super) fn import(
     if !constants.is_object() {
         return Err(invalid("NetLog constants are missing"));
     }
+    let headers_may_be_redacted = !matches!(
+        constants["logCaptureMode"].as_str(),
+        Some("IncludeSensitive" | "Everything")
+    );
     let events = document["events"]
         .as_array()
         .ok_or_else(|| invalid("NetLog events must be an array"))?;
@@ -343,8 +397,10 @@ pub(super) fn import(
             let end = starts.get(hop + 1).copied().unwrap_or(group.len());
             let slice = &group[*begin..end];
             let params = &group[*begin]["params"];
-            let method = params["method"].as_str().unwrap_or("GET");
-            let Ok(mut request) = native_request(method, string(params, "url"), vec![]) else {
+            let method = params["method"].as_str();
+            let Ok(mut request) =
+                native_request(method.unwrap_or("GET"), string(params, "url"), vec![])
+            else {
                 if result.issues.len() < 512 {
                     result
                         .issues
@@ -373,6 +429,10 @@ pub(super) fn import(
             let mut response = None;
             let mut request_protocol = String::new();
             let mut response_protocol = String::new();
+            let mut request_head_gaps = RequestHeadGaps {
+                method: method.is_none(),
+                headers: true,
+            };
             let mut reason = String::new();
             let mut timings = BTreeMap::new();
             timings.insert("NetLog source".into(), source.to_string());
@@ -444,8 +504,21 @@ pub(super) fn import(
                     dependencies.push(dependency);
                 }
                 if event_name.contains("SEND_REQUEST_HEADERS") {
-                    let (head, _) = fields(&params["headers"])?;
-                    request.headers = head;
+                    let headers = &params["headers"];
+                    if headers.is_string()
+                        || headers
+                            .as_array()
+                            .is_some_and(|lines| lines.iter().all(Value::is_string))
+                    {
+                        (request.headers, _) = fields(headers, headers_may_be_redacted)?;
+                        request_head_gaps.headers = false;
+                    }
+                    if request_head_gaps.method
+                        && let Some(method) = request_method(params)
+                    {
+                        request.method = method.into();
+                        request_head_gaps.method = false;
+                    }
                     request_protocol = if event_name.contains("HTTP2") {
                         "HTTP/2".into()
                     } else if event_name.contains("QUIC") || event_name.contains("HTTP3") {
@@ -463,7 +536,7 @@ pub(super) fn import(
                     && recorded_status(&params["headers"])
                         .is_some_and(|status| status == 101 || status >= 200)
                 {
-                    let (head, status) = fields(&params["headers"])?;
+                    let (head, status) = fields(&params["headers"], headers_may_be_redacted)?;
                     if let Some((status, proto, text)) = status {
                         response_protocol = proto;
                         reason = text;
@@ -768,7 +841,7 @@ pub(super) fn import(
                 &mut result,
                 &serde_json::json!({"request":request.headers,"response":response.as_ref().map(|r| &r.headers),"timings":timings}),
             )?;
-            result.entries.insert(exchange_id, TraceEntry { marker_anchor: None, trace_id: trace_id.into(), original_id, original_number: None, raw_headers: None, timings, protocol_known: !request_protocol.is_empty(), target_known: true, diagnostics: vec![if complete { "Response body recovered from Chromium's complete filtered-byte events. Request body bytes are unavailable." } else { "Complete HTTP body bytes are unavailable; socket bytes are not reconstructed as HTTP bodies." }.into()] });
+            result.entries.insert(exchange_id, TraceEntry { marker_anchor: None, trace_id: trace_id.into(), original_id, original_number: None, raw_headers: None, timings, protocol_known: !request_protocol.is_empty(), target_known: true, request_head_gaps, request_body_utf8: false, response_body_utf8: false, saz_response_flattened: false, request_ended_before_breakpoints: false, breakpoint_effects: transmog_capture::BreakpointPreviewEffects::default(), client_ip: None, diagnostics: vec![if complete { "Response body recovered from Chromium's complete filtered-byte events. Request body bytes are unavailable." } else { "Complete HTTP body bytes are unavailable; socket bytes are not reconstructed as HTTP bodies." }.into()] });
             result.sessions.push(snapshot);
             progress(position as u64, sources.len() as u64);
         }

@@ -44,6 +44,59 @@ pub fn running_process_names() -> std::io::Result<Vec<String>> {
     }
 }
 
+/// One identifiable instance of a local executable in a process snapshot.
+#[derive(Debug)]
+pub struct RunningProcessInstance {
+    /// The executable basename exposed by native attribution.
+    pub name: String,
+    /// The process identifier used when displaying the instance.
+    pub pid: u32,
+    /// The process ID qualified by its birth identity, used for exact matching.
+    pub instance: String,
+}
+
+/// Lists identifiable running local processes for explicit instance selection.
+///
+/// The snapshot omits inaccessible or exiting processes and never returns paths.
+/// A selected instance can expire after this snapshot as the process exits.
+///
+/// # Errors
+/// Returns a native enumeration error or an unsupported-platform error.
+pub fn running_process_instances() -> std::io::Result<Vec<RunningProcessInstance>> {
+    #[cfg(target_os = "linux")]
+    use linux::{process_name, running_process_ids};
+    #[cfg(windows)]
+    use windows::{process_name, running_process_ids};
+
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let mut processes: Vec<_> = running_process_ids()?
+            .into_iter()
+            .filter_map(|pid| {
+                let instance = process_instance_id(pid)?;
+                let name = process_name(pid)?;
+                // Ensure the name and token did not come from different owners of the PID.
+                (process_instance_id(pid).as_ref() == Some(&instance)).then_some(
+                    RunningProcessInstance {
+                        name,
+                        pid,
+                        instance,
+                    },
+                )
+            })
+            .collect();
+        processes.sort_by(|left, right| left.name.cmp(&right.name).then(left.pid.cmp(&right.pid)));
+        Ok(processes)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Running process instances are supported on Windows and Linux.",
+        ))
+    }
+}
+
 /// Identifies the current process using the same native image lookup as sockets.
 ///
 /// The known PID is retained when its executable name is inaccessible or
@@ -68,6 +121,24 @@ pub fn current_process_identity() -> ClientIdentity {
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         ClientIdentity::LocalUnknown
+    }
+}
+
+/// Returns a local PID qualified by the running process's birth identity.
+pub fn process_instance_id(pid: u32) -> Option<String> {
+    #[cfg(windows)]
+    let birth = windows::process_birth(pid)?;
+    #[cfg(target_os = "linux")]
+    let birth = linux::process_birth(pid)?;
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        Some(format!("{pid}:{birth}"))
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = pid;
+        None
     }
 }
 
@@ -107,6 +178,31 @@ impl ClientIdentityResolver for SystemClientIdentityResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn running_process_identity_has_a_stable_birth_on_this_platform() {
+        let pid = std::process::id();
+        let token = process_instance_id(pid).expect("current process has a birth identity");
+        let (recorded_pid, birth) = token.split_once(':').unwrap();
+        assert_eq!(recorded_pid.parse::<u32>().unwrap(), pid);
+        assert_ne!(birth.parse::<u64>().unwrap(), 0);
+        assert_eq!(process_instance_id(pid).as_deref(), Some(token.as_str()));
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn running_inventory_identifies_the_current_instance() {
+        let pid = std::process::id();
+        let processes = running_process_instances().expect("native process inventory");
+        let process = processes.iter().find(|process| process.pid == pid).unwrap();
+        assert_ne!(process.name, "");
+        assert!(!process.name.contains(['/', '\\']));
+        assert_eq!(
+            process_instance_id(pid).as_deref(),
+            Some(process.instance.as_str())
+        );
+    }
 
     #[cfg(any(windows, target_os = "linux"))]
     #[test]

@@ -1,7 +1,101 @@
 //! Bounded namespaced evidence accompanying normalized SAZ message members.
 use serde::{Deserialize, Serialize};
-use transmog_capture::CapturedHeader;
-use transmog_core::performance::PerformanceEvidence;
+use transmog_capture::{BreakpointPreviewEffects, CapturedHeader};
+use transmog_core::{
+    HeaderBlock, HeaderField, HttpLegVersion, ResponseHead, performance::PerformanceEvidence,
+};
+
+pub(crate) const CLIENT_BODY_LENGTH_FLAG: &str = "x-transmog-client-request-body-length";
+pub(crate) const HEAD_ENDED_RESPONSE_FLAG: &str = "x-transmog-head-ended-upstream-response";
+pub(crate) const UPSTREAM_RESPONSE_FLAG: &str = "x-transmog-upstream-response-head";
+pub(crate) const BREAKPOINT_PREVIEW_EFFECTS_FLAG: &str = "x-transmog-breakpoint-preview-effects-v1";
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct UpstreamResponseEvidence {
+    status: u16,
+    version: HttpLegVersion,
+    headers: Vec<CapturedHeader>,
+}
+
+impl UpstreamResponseEvidence {
+    pub(crate) fn encode(
+        status: u16,
+        version: HttpLegVersion,
+        headers: &[CapturedHeader],
+    ) -> Option<String> {
+        let limit = crate::import::MAX_XML_ATTRIBUTE_BYTES;
+        let header_bytes = headers
+            .iter()
+            .map(|field| field.name.len() + field.value.as_ref().map_or(0, Vec::len))
+            .sum::<usize>();
+        if header_bytes > limit {
+            return None;
+        }
+        let encoded = serde_json::to_string(&Self {
+            status,
+            version,
+            headers: headers.to_vec(),
+        })
+        .ok()?;
+        (encoded.len() <= limit).then_some(encoded)
+    }
+}
+
+impl crate::ArchiveMetadata {
+    /// Known hook changes that affect evaluation of a reconstructed message.
+    pub fn breakpoint_preview_effects(&self) -> BreakpointPreviewEffects {
+        self.flags
+            .get(BREAKPOINT_PREVIEW_EFFECTS_FLAG)
+            .and_then(|value| serde_json::from_str(value).ok())
+            .unwrap_or_default()
+    }
+
+    /// Exact client body length available to the proxy when it received the request head.
+    pub fn client_request_body_length(&self) -> Option<u64> {
+        self.flags.get(CLIENT_BODY_LENGTH_FLAG)?.parse().ok()
+    }
+
+    /// Original upstream response head and whether it ended without body frames.
+    pub fn upstream_response_head(&self) -> Option<(ResponseHead, bool)> {
+        let (encoded, ended_at_headers) = self
+            .flags
+            .get(HEAD_ENDED_RESPONSE_FLAG)
+            .map(|value| (value, true))
+            .or_else(|| {
+                self.flags
+                    .get(UPSTREAM_RESPONSE_FLAG)
+                    .map(|value| (value, false))
+            })?;
+        if encoded.len() > crate::import::MAX_XML_ATTRIBUTE_BYTES {
+            return None;
+        }
+        let UpstreamResponseEvidence {
+            status,
+            version,
+            headers,
+        } = serde_json::from_str(encoded).ok()?;
+        if !(100..=999).contains(&status) || ended_at_headers && version == HttpLegVersion::Http1 {
+            return None;
+        }
+        let fields = headers
+            .into_iter()
+            .map(|field| match field.value {
+                Some(value) => HeaderField::try_new(field.name, value),
+                None => HeaderField::from_redacted(field.name, field.original_value_bytes),
+            })
+            .collect::<Result<_, _>>()
+            .ok()?;
+        Some((
+            ResponseHead {
+                status,
+                source_version: version,
+                headers: HeaderBlock::from_fields(fields),
+            },
+            ended_at_headers,
+        ))
+    }
+}
 
 /// Optional Transmog evidence for one conventional SAZ session.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

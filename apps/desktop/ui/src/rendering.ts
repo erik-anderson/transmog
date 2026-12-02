@@ -13,7 +13,7 @@ export function captureRenderScope(owner: Element, read: () => readonly unknown[
   };
 }
 
-function activeElement(document: Document): Element | null {
+export function activeElement(document: Document): Element | null {
   let active = document.activeElement;
   while (active?.shadowRoot?.activeElement) {
     active = active.shadowRoot.activeElement;

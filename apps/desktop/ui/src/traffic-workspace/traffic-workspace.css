@@ -116,6 +116,8 @@ traffic-workspace { display:contents; }
 .cell-value[data-tone="cancelled"], .status-badge[data-tone="cancelled"] { color:var(--muted); background:var(--panel-raised); }
 .auto-badge { display:inline-block; margin-left:.2rem; color:var(--accent-strong); font-size:.55rem; font-weight:750; }
 .navigation-badge { display:inline-block; margin-inline-end:.4rem; padding:.08rem .3rem; border:1px solid var(--line); border-radius:.25rem; color:var(--muted); font-size:.62rem; font-weight:600; vertical-align:baseline; }
+.traffic-paused-marker { min-width:1.15rem; min-height:1.25rem; padding:0 .1rem; margin-inline-end:.28rem; color:var(--warning); background:var(--warning-soft); border:1px solid currentColor; border-radius:.2rem; font-size:.7rem; line-height:1; }
+.traffic-paused-inspector { color:var(--warning); }
 .active-stream-badge { display:inline-block; margin-inline-start:.4rem; padding:.08rem .3rem; border:1px solid var(--accent-strong); border-radius:.25rem; color:var(--accent-strong); background:var(--accent-soft); font-size:.62rem; font-weight:650; white-space:nowrap; vertical-align:baseline; }
 @media (forced-colors:active) { .active-stream-badge { border-color:CanvasText; color:CanvasText; background:Canvas; } }
 .details-pane { container-type:inline-size; display:flex; flex-direction:column; }

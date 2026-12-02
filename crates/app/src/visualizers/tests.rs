@@ -107,6 +107,7 @@ pub(super) fn snapshot(app: &Application) -> SessionSnapshot {
             4,
             ObserverEventKind::ResponseHeadObserved {
                 boundary: ExchangeBoundary::ClientResponse,
+                ended_at_headers: false,
                 head: ResponseHead {
                     status: 200,
                     headers: HeaderBlock::from_fields(vec![

@@ -1,186 +1,710 @@
-import initialState from "../initial-state.json";
-import "../editor-surface/editor-surface.js";
 import { attr, observable } from "@microsoft/webui-framework";
-import type * as Monaco from "monaco-editor/editor/editor.api";
+import { invoke } from "@tauri-apps/api/core";
+import "../header-editor/header-editor.js";
+import "../paused-body-editor/paused-body-editor.js";
+import "../query-editor/query-editor.js";
+import type {
+  HeaderConstraint,
+  HeaderDraft,
+  HeaderEditor,
+} from "../header-editor/header-editor.js";
+import { boundedCopy, CopyError } from "../inspection-copy.js";
+import type {
+  AutomationStatus,
+  BreakpointCorrelation,
+  PausedExchange,
+  ResponseAsset,
+} from "../models.js";
+import type { BreakpointBodyDraft } from "../paused-body-editor/body-draft.js";
+import type { PausedBodyEditor } from "../paused-body-editor/paused-body-editor.js";
+import type { QueryChangeDetail } from "../query-editor/query-editor.js";
+import { captureFocus } from "../rendering.js";
+import { describeError } from "../utilities.js";
 import { WorkspaceElement } from "../workspace-element.js";
-import type { PausedExchange } from "../models.js";
-import { loadMonaco, waitForStyles } from "../editor-runtime.js";
-import { describeError, parseHex } from "../utilities.js";
+import { breakpointAddress } from "./address.js";
+import {
+  draftContentType,
+  editedAction,
+  localDraftChanged,
+  localResponseAction,
+  localResponseFromAsset,
+  messageChanges,
+  validateRequestHost,
+  type BreakpointAction,
+  type LocalResponseDraft,
+  type PausedMessage,
+  type PausedMessageDraft,
+  type SavedBreakpointResponse,
+} from "./draft.js";
+import { savedResponseChoices, type PauseSavedResponseChoice } from "./saved-responses.js";
+
+export interface BreakpointEditorChange {
+  correlation: BreakpointCorrelation;
+  draft: PausedMessageDraft;
+  dirty: boolean;
+}
+
+export interface BreakpointEditorDecision {
+  correlation: BreakpointCorrelation;
+  action: BreakpointAction;
+}
 
 export class PausedExchangeElement extends WorkspaceElement {
   @attr theme = "system";
+  @observable message: PausedMessage | null = null;
   @observable busy = false;
   @observable expired = false;
-  @observable phaseLabel = "";
-  @observable paused: PausedExchange | null = initialState.paused;
-  @observable draftText = initialState.draftText;
-  @observable editorLoaded = initialState.editorLoaded;
-  @observable editorReady = initialState.editorReady;
-  @observable editorError = initialState.editorError;
-  monacoStyles!: HTMLLinkElement;
-  editorHost!: HTMLDivElement;
-  draftInput!: HTMLTextAreaElement;
-  private editor: Monaco.editor.IStandaloneCodeEditor | null = null;
-  private originalDraft = "";
-  private drafts = new Map<number, string>();
-  private loading: Promise<void> | null = null;
-  private monaco: typeof Monaco | null = null;
-  private model: Monaco.editor.ITextModel | null = null;
-  private visibility: IntersectionObserver | null = null;
-  private readonly systemTheme = window.matchMedia("(prefers-color-scheme: dark)");
-  private readonly systemThemeChanged = (): void => {
-    this.themeChanged();
-  };
+  @observable pauseDeadline = "";
+  @observable pauseOutcome = "";
+  @observable pauseDecisionError = "";
+  @observable pauseBodyLimit = 4 * 1024 * 1024;
+  @observable pausedIdentity = "";
+  @observable pausedFullUrl = "";
+  @observable pausedUrlCopyStatus = "";
+  @observable pausedContext = "";
+  @observable pausedDirection = "Request";
+  @observable pausedOrigin = "";
+  @observable pausedMethod = "";
+  @observable pausedPath = "";
+  @observable pausedStatus = "";
+  @observable pausedHasHead = false;
+  @observable pausedHasBody = false;
+  @observable pausedCanFollow = false;
+  @observable pausedFollow = false;
+  @observable pausedChanged = false;
+  @observable pausedDirty = false;
+  @observable pausedChanges = "";
+  @observable pausedHeaders: HeaderDraft | null = null;
+  @observable pausedHeaderConstraint: HeaderConstraint | null = null;
+  @observable pausedBody: BreakpointBodyDraft | null = null;
+  @observable pausedBodyType = "";
+  @observable pausedBodyInfo = "";
+  @observable pausedLocalOpen = false;
+  @observable pausedLocalStatus = "200";
+  @observable pausedLocalHeaders: HeaderDraft | null = null;
+  @observable pausedLocalBody: BreakpointBodyDraft | null = null;
+  @observable pausedLocalBodyType = "";
+  @observable pausedValidationError = "";
+  @observable pausedPrimaryLabel = "";
+  @observable pauseSavedResponsesOpen = false;
+  @observable pauseSavedResponsesBusy = false;
+  @observable pauseSavedResponses: PauseSavedResponseChoice[] = [];
+  @observable pauseSavedResponseReference = "";
+  @observable pauseSavedResponseText = "";
+  @observable pauseSavedResponseError = "";
+  @observable pauseSavedResponseCanLoad = false;
+  @observable pauseLocalDirty = false;
+  pausedHeading!: HTMLHeadingElement;
+  pausedOutcome!: HTMLParagraphElement;
+  pausedUrlButton?: HTMLButtonElement;
+  pausedUrlPopover?: HTMLElement;
+  pausedUrlField?: HTMLTextAreaElement;
+  pausedMethodInput?: HTMLInputElement;
+  pausedStatusInput?: HTMLInputElement;
+  pausedLocalStatusInput?: HTMLInputElement;
+  pausedContinueButton?: HTMLButtonElement;
+  pausedAbortButton?: HTMLButtonElement;
+  pausedBodyEditor?: PausedBodyEditor;
+  pausedHeadersEditor?: HeaderEditor;
+  pausedLocalHeadersEditor?: HeaderEditor;
+  pausedLocalButton?: HTMLButtonElement;
+  private draft: PausedMessageDraft | null = null;
+  private savedResponsesGeneration = 0;
+  private pausedUrlPresentation = 0;
+  private restorePausedUrlFocus: (() => boolean) | null = null;
+  private cancelMountVisibilityWait: (() => void) | null = null;
 
-  protected hydratedCallback(): void {
-    this.systemTheme.addEventListener("change", this.systemThemeChanged);
-    // Client-created rows mount eagerly; allocating an editor still waits for visibility.
-    this.visibility = new IntersectionObserver((entries) => {
-      if (!entries.some((entry) => entry.isIntersecting)) {
-        return;
-      }
-      this.visibility?.disconnect();
-      this.visibility = null;
-      void this.ensureEditor();
-    });
-    this.visibility.observe(this);
+  messageChanged(): void {
+    this.closeFullUrl();
+    const message = this.message;
+    if (!message) {
+      return;
+    }
+    const { detail } = message;
+    this.pausedLocalOpen = false;
+    this.closeSavedResponses();
+    this.pausedValidationError = "";
+    const address = breakpointAddress(detail);
+    this.pausedIdentity = address.label;
+    this.pausedFullUrl = address.url;
+    this.pausedOrigin = address.destination;
+    this.pausedDirection = detail.phase.startsWith("request") ? "Request" : "Response";
+    const { requestHead } = detail;
+    this.pausedHeaderConstraint =
+      this.pausedDirection === "Request" && requestHead
+        ? (fields) => validateRequestHost(fields, requestHead)
+        : null;
+    const phase = detail.phase.endsWith("-message")
+      ? "headers and body"
+      : detail.phase.endsWith("-head")
+        ? "headers"
+        : "body";
+    this.pausedContext = [
+      this.pausedDirection + " " + phase,
+      detail.status,
+      detail.caller ?? "Caller unknown",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    this.pausedHasHead =
+      this.pausedDirection === "Request"
+        ? Boolean(detail.requestHead)
+        : Boolean(detail.responseHead);
+    this.pausedHasBody = detail.bodyHex !== null;
+    this.pausedCanFollow = detail.phase === "request-head" || detail.phase === "request-message";
+    this.pausedBodyInfo = this.bodyInfo(detail);
+    this.loadDraft(message.draft);
   }
 
-  pausedChanged(previous: PausedExchange | undefined, paused: PausedExchange | null): void {
-    if (paused && paused.decisionId !== previous?.decisionId) {
-      const edited = this.editor?.getValue() ?? this.draftInput?.value ?? this.draftText;
-      if (previous && edited !== this.originalDraft) {
-        this.drafts.set(previous.decisionId, edited);
-      }
-      while (this.drafts.size > 64) {
-        this.drafts.delete(this.drafts.keys().next().value!);
-      }
-      this.editorError = "";
-      this.phaseLabel = paused.phase.replace("-head", " headers").replace("-body", " body");
-      this.draftText =
-        paused.bodyHex ??
-        JSON.stringify(
-          paused.phase.startsWith("response") ? paused.responseHead : paused.requestHead,
-          null,
-          2,
-        );
-      this.originalDraft = this.draftText;
-      this.draftText = this.drafts.get(paused.decisionId) ?? this.draftText;
-      this.editor?.setValue(this.draftText);
+  expiredChanged(): void {
+    if (this.expired && this.pauseSavedResponsesBusy) {
+      this.savedResponsesGeneration++;
+      this.finishSavedResponseRead();
     }
   }
 
-  themeChanged(): void {
-    this.monaco?.editor.setTheme(this.editorTheme());
+  closeFullUrl(): void {
+    if (this.pausedUrlPopover?.matches(":popover-open")) {
+      this.pausedUrlPopover.hidePopover();
+    }
+    this.restorePausedUrlFocus = null;
   }
-  private editorTheme(): "vs" | "vs-dark" {
-    return this.theme === "dark" || (this.theme === "system" && this.systemTheme.matches)
-      ? "vs-dark"
-      : "vs";
+
+  urlPopoverChanging(event: ToggleEvent): void {
+    this.pausedUrlPresentation++;
+    this.pausedUrlCopyStatus = "";
+    if (event.newState === "open" && this.pausedUrlField) {
+      this.pausedUrlField.setSelectionRange(0, 0);
+      this.pausedUrlField.scrollTo(0, 0);
+    }
+    const active = this.shadowRoot?.activeElement ?? null;
+    this.restorePausedUrlFocus =
+      event.newState === "closed" && this.pausedUrlPopover?.contains(active)
+        ? captureFocus(this)
+        : null;
   }
-  updateDraft(event: Event): void {
-    this.draftText = (event.currentTarget as HTMLTextAreaElement).value;
-  }
-  focusEditor(): void {
-    if (this.editor) {
-      this.editor.layout();
-      this.editor.focus();
-    } else {
-      this.draftInput.focus();
+
+  urlPopoverToggled(event: ToggleEvent): void {
+    if (event.newState !== "closed") {
+      return;
+    }
+    const restore = this.restorePausedUrlFocus;
+    this.restorePausedUrlFocus = null;
+    if (restore?.() && this.pausedUrlButton?.getClientRects().length) {
+      this.pausedUrlButton.focus({ preventScroll: true });
     }
   }
 
-  private async ensureEditor(): Promise<void> {
-    if (this.editor || this.loading) {
-      return this.loading ?? undefined;
-    }
-    this.loading = (async () => {
-      try {
-        this.monaco = (await loadMonaco()).monaco;
-        if (!this.isConnected) {
-          return;
-        }
-        this.editorLoaded = true;
-        await this.$whenRendered();
-        await waitForStyles(this.monacoStyles);
-        if (!this.isConnected || !this.paused) {
-          return;
-        }
-        this.editorReady = true;
-        await this.$whenRendered();
-        if (!this.isConnected || !this.paused) {
-          return;
-        }
-        this.model = this.monaco.editor.createModel(
-          this.draftText,
-          this.paused.phase.endsWith("body") ? "plaintext" : "json",
-        );
-        this.editor = this.monaco.editor.create(this.editorHost, {
-          model: this.model,
-          automaticLayout: true,
-          accessibilitySupport: "on",
-          ariaLabel: "Edit paused " + this.paused.phase,
-          minimap: { enabled: false },
-          tabFocusMode: true,
-          theme: this.editorTheme(),
-        });
-      } catch (error: unknown) {
-        this.model?.dispose();
-        this.model = null;
-        this.editorReady = false;
-        this.editorError =
-          "Editor unavailable: " +
-          describeError(error) +
-          ". The replacement draft remains editable.";
-      }
-    })();
+  async copyFullUrl(): Promise<void> {
+    const message = this.message;
+    const presentation = this.pausedUrlPresentation;
+    let status: string;
     try {
-      await this.loading;
-    } finally {
-      this.loading = null;
+      await navigator.clipboard.writeText(boundedCopy(this.pausedFullUrl));
+      status = "URL copied.";
+    } catch (error: unknown) {
+      status = error instanceof CopyError ? error.message : "Select the URL and use Copy.";
+    }
+    if (
+      this.isConnected &&
+      this.message === message &&
+      this.pausedUrlPresentation === presentation &&
+      this.pausedUrlPopover?.matches(":popover-open")
+    ) {
+      this.pausedUrlCopyStatus = status;
     }
   }
-  decide(action: "continue" | "abort"): void {
-    this.submit(
-      action === "continue" ? { action } : { action, reason: "aborted by Transmog operator" },
+
+  private bodyInfo({
+    bodySize: size,
+    wireBodySize: wireSize,
+    bodyEncodings: encodings,
+    contentType,
+  }: PausedExchange): string {
+    const sizeText =
+      size === null ? "" : `${size.toLocaleString()} ${size === 1 ? "byte" : "bytes"}`;
+    const type = contentType || "No content type";
+    if (!encodings.length) {
+      return [type, sizeText].filter(Boolean).join(" · ");
+    }
+    const wire = wireSize === null ? "" : ` · ${wireSize.toLocaleString()} wire bytes`;
+    return `${type} · ${sizeText} decoded · ${encodings.join(", ")} on wire${wire}`;
+  }
+
+  private loadDraft(draft: PausedMessageDraft): void {
+    this.draft = draft;
+    this.pausedMethod = draft.method;
+    this.pausedPath = draft.path;
+    this.pausedStatus = draft.status;
+    this.pausedFollow = draft.pauseResponse;
+    this.pausedHeaders = { ...draft.headers };
+    this.pausedBody = draft.body ? { ...draft.body } : null;
+    this.pausedBodyType = this.pausedHasHead
+      ? draftContentType(draft.headers)
+      : (this.message?.detail.contentType ?? "");
+    this.loadLocalDraft(draft.local);
+    if (this.pausedMethodInput) {
+      this.pausedMethodInput.value = draft.method;
+    }
+    if (this.pausedStatusInput) {
+      this.pausedStatusInput.value = draft.status;
+    }
+    this.updateChanges();
+  }
+
+  private loadLocalDraft(local: LocalResponseDraft): void {
+    this.pausedLocalStatus = local.status;
+    this.pausedLocalHeaders = { ...local.headers };
+    this.pausedLocalBody = { ...local.body };
+    this.pausedLocalBodyType = draftContentType(local.headers);
+    if (this.pausedLocalStatusInput) {
+      this.pausedLocalStatusInput.value = local.status;
+    }
+  }
+
+  private canEdit(): boolean {
+    return Boolean(
+      this.message &&
+      this.draft &&
+      !this.busy &&
+      !this.expired &&
+      Date.now() < this.message.detail.expiresAtUnixMs,
     );
   }
-  replaceDraft(): void {
-    if (!this.paused) {
+
+  private updateChanges(): void {
+    if (!this.message || !this.draft) {
+      return;
+    }
+    const changes = messageChanges(this.draft, this.message.original, this.pausedBodyType);
+    this.pausedChanged = changes.length > 0;
+    if (this.draft.pauseResponse) {
+      changes.push("pause on response");
+    }
+    this.pauseLocalDirty = localDraftChanged(this.draft.local, this.message.original.local);
+    if (this.pauseLocalDirty) {
+      changes.push("local response draft");
+    }
+    this.pausedDirty = changes.length > 0;
+    this.pausedChanges = changes.join(", ");
+    this.pausedPrimaryLabel = this.pausedChanged
+      ? `Send edited ${this.pausedDirection.toLowerCase()}`
+      : this.draft.pauseResponse
+        ? "Continue and pause response"
+        : "";
+  }
+
+  private changeDraft(draft: PausedMessageDraft): boolean {
+    if (!this.message || !this.canEdit()) {
+      return false;
+    }
+    this.draft = draft;
+    this.pausedValidationError = "";
+    this.updateChanges();
+    this.$emit("breakpoint-draft-change", {
+      correlation: this.message.correlation,
+      draft,
+      dirty: this.pausedDirty,
+    } satisfies BreakpointEditorChange);
+    return true;
+  }
+
+  input(field: "method" | "path" | "status", event: Event): void {
+    if (!this.draft || !this.canEdit()) {
+      return;
+    }
+    const value = (event.currentTarget as HTMLInputElement).value;
+    if (field === "method") {
+      this.pausedMethod = value;
+    }
+    if (field === "path") {
+      this.pausedPath = value;
+    }
+    if (field === "status") {
+      this.pausedStatus = value;
+    }
+    this.changeDraft({ ...this.draft, [field]: value });
+  }
+
+  queryChanged(event: CustomEvent<QueryChangeDetail>): void {
+    if (!this.draft || !this.canEdit()) {
+      return;
+    }
+    this.pausedPath = event.detail.value;
+    this.changeDraft({ ...this.draft, path: this.pausedPath });
+  }
+
+  headersChanged(local: boolean): void {
+    if (!this.draft || !this.canEdit()) {
+      return;
+    }
+    const editor = local ? this.pausedLocalHeadersEditor : this.pausedHeadersEditor;
+    if (!editor) {
+      return;
+    }
+    const headers = editor.captureDraft();
+    if (local) {
+      this.pausedLocalBodyType = draftContentType(headers);
+    } else if (this.pausedHasBody) {
+      this.pausedBodyType = draftContentType(headers);
+    }
+    this.changeDraft(
+      local
+        ? { ...this.draft, local: { ...this.draft.local, headers } }
+        : { ...this.draft, headers },
+    );
+  }
+
+  bodyChanged(local: boolean, event: CustomEvent<BreakpointBodyDraft>): void {
+    if (!this.draft || !this.canEdit()) {
+      return;
+    }
+    const body = event.detail;
+    this.changeDraft(
+      local ? { ...this.draft, local: { ...this.draft.local, body } } : { ...this.draft, body },
+    );
+  }
+
+  followChanged(event: Event): void {
+    if (!this.draft || !this.canEdit()) {
+      return;
+    }
+    this.pausedFollow = (event.currentTarget as HTMLInputElement).checked;
+    this.changeDraft({ ...this.draft, pauseResponse: this.pausedFollow });
+  }
+
+  localStatusChanged(event: Event): void {
+    if (!this.draft || !this.canEdit()) {
+      return;
+    }
+    this.pausedLocalStatus = (event.currentTarget as HTMLInputElement).value;
+    this.changeDraft({
+      ...this.draft,
+      local: { ...this.draft.local, status: this.pausedLocalStatus },
+    });
+  }
+
+  async toggleLocal(open: boolean): Promise<void> {
+    if (!this.draft || (open && !this.canEdit())) {
+      return;
+    }
+    const message = this.message;
+    const focus = captureFocus(this);
+    this.pausedLocalOpen = open;
+    if (!open) {
+      this.closeSavedResponses();
+    }
+    this.pausedValidationError = "";
+    this.pausedHeaders = { ...this.draft.headers };
+    this.pausedBody = this.draft.body ? { ...this.draft.body } : null;
+    this.loadLocalDraft(this.draft.local);
+    await this.$whenRendered();
+    if (
+      !this.isConnected ||
+      message !== this.message ||
+      this.pausedLocalOpen !== open ||
+      !focus()
+    ) {
+      return;
+    }
+    (open ? this.pausedLocalStatusInput : this.pausedLocalButton)?.focus();
+  }
+
+  closeSavedResponses(): void {
+    this.savedResponsesGeneration++;
+    this.pauseSavedResponsesOpen = false;
+    this.pauseSavedResponsesBusy = false;
+    this.pauseSavedResponses = [];
+    this.pauseSavedResponseReference = "";
+    this.pauseSavedResponseText = "";
+    this.pauseSavedResponseError = "";
+    this.pauseSavedResponseCanLoad = false;
+  }
+
+  private finishSavedResponseRead(): void {
+    if (!this.canEdit()) {
+      this.pauseSavedResponseText = "";
+    }
+    this.pauseSavedResponsesBusy = false;
+  }
+
+  toggleSavedResponses(): void {
+    if (this.pauseSavedResponsesOpen) {
+      this.closeSavedResponses();
+    } else {
+      void this.readSavedResponses();
+    }
+  }
+
+  async readSavedResponses(): Promise<void> {
+    if (!this.canEdit() || !this.pausedLocalOpen || this.pauseSavedResponsesBusy) {
+      return;
+    }
+    const generation = ++this.savedResponsesGeneration;
+    const current = (): boolean =>
+      this.isConnected && generation === this.savedResponsesGeneration && this.pausedLocalOpen;
+    this.pauseSavedResponsesOpen = true;
+    this.pauseSavedResponsesBusy = true;
+    this.pauseSavedResponseText = "Loading saved responses…";
+    this.pauseSavedResponseError = "";
+    try {
+      const [assets, automation] = await Promise.all([
+        invoke<ResponseAsset[]>("response_assets"),
+        invoke<AutomationStatus>("automation_status"),
+      ]);
+      if (current() && this.canEdit()) {
+        this.pauseSavedResponses = savedResponseChoices(assets, automation, this.pauseBodyLimit);
+        this.pauseSavedResponseText = this.pauseSavedResponses.length
+          ? "Load a copy into this draft. Review it before sending."
+          : "There are no saved responses in this workspace.";
+      }
+    } catch (error: unknown) {
+      if (current() && this.canEdit()) {
+        this.pauseSavedResponseText = "";
+        this.pauseSavedResponseError = "Could not list saved responses. " + describeError(error);
+      }
+    } finally {
+      if (current()) {
+        this.finishSavedResponseRead();
+      }
+    }
+  }
+
+  chooseSavedResponse(event: Event): void {
+    this.pauseSavedResponseReference = (event.currentTarget as HTMLSelectElement).value;
+    this.pauseSavedResponseCanLoad = this.pauseSavedResponses.some(
+      (choice) => choice.reference === this.pauseSavedResponseReference && !choice.unavailable,
+    );
+    this.pauseSavedResponseError = "";
+  }
+
+  async loadSavedResponse(): Promise<void> {
+    if (!this.canEdit() || !this.message || !this.draft || this.pauseSavedResponsesBusy) {
+      return;
+    }
+    const choice = this.pauseSavedResponses.find(
+      (item) => item.reference === this.pauseSavedResponseReference && !item.unavailable,
+    );
+    if (!choice) {
+      return;
+    }
+    const { correlation } = this.message;
+    const previous = this.draft.local;
+    const generation = ++this.savedResponsesGeneration;
+    const current = (): boolean =>
+      this.isConnected && generation === this.savedResponsesGeneration && this.pausedLocalOpen;
+    this.pauseSavedResponsesBusy = true;
+    this.pauseSavedResponseText = "Loading the selected response…";
+    this.pauseSavedResponseError = "";
+    try {
+      const asset = await invoke<SavedBreakpointResponse>("breakpoint_saved_response", {
+        correlation,
+        reference: choice.reference,
+      });
+      if (!current() || !this.canEdit() || !this.draft) {
+        return;
+      }
+      if (this.draft.local !== previous) {
+        throw new Error(
+          "Your local draft changed while the response loaded. Load it again to replace those edits.",
+        );
+      }
+      const local = localResponseFromAsset(asset, this.pauseBodyLimit);
+      if (this.changeDraft({ ...this.draft, local })) {
+        this.loadLocalDraft(local);
+        this.pauseSavedResponseText = `Loaded ${choice.label}. Review the response before sending.`;
+      }
+    } catch (error: unknown) {
+      if (current() && this.canEdit()) {
+        this.pauseSavedResponseText = "";
+        this.pauseSavedResponseError = describeError(error);
+      }
+    } finally {
+      if (current()) {
+        this.finishSavedResponseRead();
+      }
+    }
+  }
+
+  resetDraft(): void {
+    if (!this.message || !this.canEdit()) {
+      return;
+    }
+    this.loadDraft(this.message.original);
+    this.changeDraft(this.message.original);
+  }
+
+  focusEditor(): void {
+    if (this.expired) {
+      this.focusOutcome(true);
+    } else if (this.pausedMethodInput?.getClientRects().length) {
+      this.pausedMethodInput.focus();
+    } else if (this.pausedStatusInput?.getClientRects().length) {
+      this.pausedStatusInput.focus();
+    } else if (this.pausedBodyEditor) {
+      this.pausedBodyEditor.focusEditor();
+    } else {
+      this.pausedHeading?.focus();
+    }
+  }
+
+  focusOutcome(expiredAction = false): void {
+    if (this.pausedBodyEditor?.breakpointExpanded) {
+      if (expiredAction) {
+        this.pausedBodyEditor.focusOutcome();
+      }
+      return;
+    }
+    (expiredAction ? this.pausedOutcome : this.pausedHeading)?.focus();
+  }
+
+  focusOriginalDecision(kind: "continue" | "abort"): void {
+    const button = kind === "continue" ? this.pausedContinueButton : this.pausedAbortButton;
+    if (button?.getClientRects().length && !button.disabled) {
+      button.focus();
+    }
+  }
+
+  waitForEditorVisibility(): Promise<boolean> {
+    const bodySurface =
+      !this.expired &&
+      !this.pausedMethodInput?.getClientRects().length &&
+      !this.pausedStatusInput?.getClientRects().length
+        ? this.pausedBodyEditor?.bodySurface
+        : undefined;
+    return this.waitForVisibility(bodySurface, true);
+  }
+
+  waitForMountVisibility(): Promise<boolean> {
+    return this.waitForVisibility();
+  }
+
+  private waitForVisibility(bodySurface?: HTMLElement, editorEntry = false): Promise<boolean> {
+    this.cancelMountVisibilityWait?.();
+    const visible = (): boolean => {
+      if (getComputedStyle(this).visibility !== "visible") {
+        return false;
+      }
+      if (editorEntry && this.expired) {
+        return Boolean(this.pausedOutcome?.getClientRects().length);
+      }
+      return !bodySurface || getComputedStyle(bodySurface).visibility === "visible";
+    };
+    if (visible()) {
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      // The mounted Shadow DOM can stay hidden while its component stylesheet loads.
+      const observer = new MutationObserver(() => {
+        if (visible()) {
+          finish(true);
+        } else if (bodySurface && !bodySurface.isConnected && !this.expired) {
+          finish(false);
+        }
+      });
+      const finish = (ready: boolean): void => {
+        observer.disconnect();
+        this.cancelMountVisibilityWait = null;
+        resolve(ready);
+      };
+      this.cancelMountVisibilityWait = () => finish(false);
+      observer.observe(this, { attributeFilter: ["style"] });
+      if (this.shadowRoot) {
+        observer.observe(
+          this.shadowRoot,
+          editorEntry
+            ? { childList: true, subtree: true, attributeFilter: ["hidden"] }
+            : { childList: true },
+        );
+      }
+      if (bodySurface) {
+        observer.observe(bodySurface, { attributeFilter: ["style"] });
+        if (bodySurface.shadowRoot) {
+          observer.observe(bodySurface.shadowRoot, { childList: true });
+        }
+      }
+    });
+  }
+
+  connectedCallback(): void {
+    super.connectedCallback();
+    // The body editor and header textareas both have their own Enter commands.
+    this.addEventListener("keydown", this.sendShortcut, true);
+  }
+
+  disconnectedCallback(): void {
+    this.cancelMountVisibilityWait?.();
+    this.removeEventListener("keydown", this.sendShortcut, true);
+    super.disconnectedCallback();
+  }
+
+  private readonly sendShortcut = (event: KeyboardEvent): void => {
+    if (
+      event.key !== "Enter" ||
+      !event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey ||
+      event.metaKey ||
+      event.isComposing ||
+      event.defaultPrevented
+    ) {
+      return;
+    }
+    const path = event.composedPath();
+    const target = path[0];
+    if (!(target instanceof HTMLElement)) {
+      return;
+    }
+    const canSendFromTarget = target.closest(".monaco-editor")
+      ? this.pausedBodyEditor?.hasTextFocus()
+      : target.matches(':read-write, button[aria-keyshortcuts="Control+Enter"]');
+    if (
+      !canSendFromTarget ||
+      path.some((node) => node instanceof HTMLElement && node.matches(":popover-open")) ||
+      !this.canEdit() ||
+      this.pauseSavedResponsesBusy ||
+      (!this.pausedLocalOpen && !this.pausedPrimaryLabel)
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) {
+      this.decide(this.pausedLocalOpen ? "local" : "edited");
+    }
+  };
+
+  bodyDecision(event: CustomEvent<"continue" | "edited" | "abort" | "local">): void {
+    this.decide(event.detail);
+  }
+
+  decide(kind: "continue" | "edited" | "abort" | "local"): void {
+    if (!this.message || !this.draft || !this.canEdit()) {
       return;
     }
     try {
-      const value = this.editor?.getValue() ?? this.draftText;
-      this.submit(
-        this.paused.phase.endsWith("body")
-          ? { action: "replace-body", body: parseHex(value) }
-          : {
-              action:
-                this.paused.phase === "request-head"
-                  ? "replace-request-head"
-                  : "replace-response-head",
-              head: JSON.parse(value) as unknown,
-            },
-      );
+      let action: BreakpointAction;
+      if (kind === "edited") {
+        action = editedAction({ ...this.message, draft: this.draft }, this.pauseBodyLimit);
+      } else if (kind === "local") {
+        action = localResponseAction(
+          this.draft.local,
+          this.message.detail.method,
+          this.pauseBodyLimit,
+        );
+      } else if (kind === "abort") {
+        action = { action: "abort", reason: "aborted by Transmog operator" };
+      } else {
+        action = { action: "continue" };
+      }
+      this.pausedValidationError = "";
+      this.$emit("breakpoint-decision", {
+        correlation: this.message.correlation,
+        action,
+      } satisfies BreakpointEditorDecision);
     } catch (error: unknown) {
-      this.editorError = "Invalid replacement draft: " + describeError(error);
+      this.pausedValidationError = describeError(error);
     }
-  }
-  private submit(action: object): void {
-    if (this.paused && !this.busy && !this.expired) {
-      this.$emit("breakpoint-decision", { paused: this.paused, action });
-    }
-  }
-  disconnectedCallback(): void {
-    this.systemTheme.removeEventListener("change", this.systemThemeChanged);
-    this.visibility?.disconnect();
-    this.visibility = null;
-    this.drafts.clear();
-    this.editor?.dispose();
-    this.model?.dispose();
-    this.model = null;
-    this.editor = null;
-    super.disconnectedCallback();
   }
 }
 

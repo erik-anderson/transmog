@@ -13,6 +13,8 @@ mod automation;
 mod autoresponse_batch;
 mod body_ranges;
 mod body_store;
+/// Saved interactive breakpoint rules and matching previews.
+pub mod breakpoint_rules;
 mod breakpoints;
 mod build_info;
 mod captured_page;
@@ -135,7 +137,9 @@ pub use body_store::{
     RetentionMode, StoredBodyMetadata,
 };
 pub use breakpoints::{
-    BreakpointDecision, BreakpointPhaseInput, BreakpointSettings, BreakpointStatus, PausedExchange,
+    BreakpointCorrelation, BreakpointDecision, BreakpointDetail, BreakpointOutcome,
+    BreakpointOutcomeKind, BreakpointPhaseInput, BreakpointQueueStatus, BreakpointSettings,
+    BreakpointSkip, BreakpointStatus, PausedExchange, PausedSummary,
 };
 pub use build_info::{BuildDependency, BuildIdentity, BuildInfo, BundledSource, HostBuildInfo};
 pub use captured_page::{CapturedPage, CapturedResource};
@@ -202,6 +206,7 @@ pub use traces::{
     PreparedTraceImport, TraceImportProgress, TraceImportRequest, TraceImportResult,
     TraceInspection, TraceMetadataView,
 };
+pub use transmog_control_model::DecisionAction as BreakpointAction;
 pub use transmog_core::client_authentication::ClientCertificatePolicy;
 pub use transmog_core::connection_policy::AllowedHttpProtocols;
 pub use transmog_core::process_inspection::{ProcessInspectionMode, ProcessInspectionPolicy};
@@ -494,6 +499,7 @@ pub struct Application {
     runtime_limits: Option<transmog_runtime::RuntimeLimits>,
     cursors: Arc<std::sync::Mutex<sessions::CursorRegistry>>,
     breakpoints: breakpoints::BreakpointManager,
+    breakpoint_rules: breakpoint_rules::Library,
     composer: composer::ComposerManager,
     product_state: product_state::ProductStateManager,
     product_settings_operation: Arc<std::sync::Mutex<()>>,
@@ -556,6 +562,8 @@ impl Application {
             traffic_favorites::Library::load(config.script_workspace_path.as_deref());
         let debugger_workspace =
             debugger_workspace::Workspace::load(config.script_workspace_path.as_deref());
+        let breakpoint_rules =
+            breakpoint_rules::Library::new(config.script_workspace_path.as_deref());
         let (product_state, mut warning) =
             product_state::ProductStateManager::load(config.product_state_path);
         let initial_state = product_state.snapshot();
@@ -708,6 +716,7 @@ impl Application {
             runtime_limits: None,
             cursors: Arc::new(std::sync::Mutex::new(sessions::CursorRegistry::default())),
             breakpoints: breakpoints::BreakpointManager::new(service, build_id),
+            breakpoint_rules,
             composer: composer::ComposerManager::with_protocols(
                 config.replay_executor,
                 initial_state.preferences.allowed_outbound_protocols,
@@ -3115,6 +3124,80 @@ impl Application {
         settings: &BreakpointSettings,
     ) -> Result<BreakpointStatus, AppError> {
         self.breakpoints.enable(settings)
+    }
+
+    /// Applies validated saved rules after writing the durable snapshot.
+    /// # Errors
+    /// Preserves the active snapshot if validation, attachment, or persistence fails.
+    pub fn apply_breakpoint_rules_after(
+        &self,
+        rules: &[transmog_session::BreakpointRule],
+        timeout_ms: u64,
+        persist: impl FnOnce() -> Result<(), AppError>,
+    ) -> Result<BreakpointQueueStatus, AppError> {
+        self.set_breakpoint_rules_after(rules, timeout_ms, None, persist)
+    }
+
+    /// Applies saved rules with an optional explicit arming change.
+    /// # Errors
+    /// Preserves the active snapshot if validation, attachment, or persistence fails.
+    pub fn set_breakpoint_rules_after(
+        &self,
+        rules: &[transmog_session::BreakpointRule],
+        timeout_ms: u64,
+        arm: Option<bool>,
+        persist: impl FnOnce() -> Result<(), AppError>,
+    ) -> Result<BreakpointQueueStatus, AppError> {
+        self.breakpoints
+            .set_rules_after(rules, timeout_ms, arm, persist)
+    }
+
+    /// Rearms an enabled one-shot rule for its next matching exchange.
+    /// # Errors
+    /// Returns an error for an unavailable one-shot rule.
+    pub fn rearm_live_breakpoint_rule(&self, id: &str) -> Result<BreakpointQueueStatus, AppError> {
+        self.breakpoints.rearm_rule(id)
+    }
+
+    /// Stops automatic matching and leaves current decisions available.
+    pub fn stop_pausing_breakpoints(&self) -> BreakpointQueueStatus {
+        self.breakpoints.stop_pausing()
+    }
+
+    /// Reads the desktop queue without transferring editable bodies or headers.
+    pub fn breakpoint_queue_status(&self) -> BreakpointQueueStatus {
+        self.breakpoints.queue_status()
+    }
+
+    /// Reads full content for one correlated current pause.
+    /// # Errors
+    /// Returns an error if the requested pause or controller is no longer current.
+    pub fn breakpoint_detail(
+        &self,
+        correlation: &BreakpointCorrelation,
+    ) -> Result<BreakpointDetail, AppError> {
+        self.breakpoints.detail(correlation)
+    }
+
+    /// Submits a phase-specific desktop action to the correlated current pause.
+    /// # Errors
+    /// Returns an error for an invalid edit or a stale controller, phase, or exchange.
+    pub fn decide_desktop_breakpoint(
+        &self,
+        correlation: &BreakpointCorrelation,
+        action: BreakpointAction,
+    ) -> Result<BreakpointQueueStatus, AppError> {
+        self.breakpoints.decide_desktop(correlation, action)
+    }
+
+    /// Continues the whole correlated selection with its original input.
+    /// # Errors
+    /// Verifies each selected exchange remains current before submitting replies.
+    pub fn continue_breakpoints(
+        &self,
+        correlations: &[BreakpointCorrelation],
+    ) -> Result<BreakpointQueueStatus, AppError> {
+        self.breakpoints.continue_paused(correlations)
     }
 
     /// Detaches control and fails all unresolved decisions closed.

@@ -969,6 +969,8 @@ fn parse_metadata(bytes: &[u8]) -> Result<ArchiveMetadata, SazError> {
     Ok(result)
 }
 
+pub(crate) const MAX_XML_ATTRIBUTE_BYTES: usize = 16 * 1024;
+
 fn validate_metadata_attribute_sizes(
     name: &str,
     attributes: &BTreeMap<String, String>,
@@ -981,8 +983,7 @@ fn validate_metadata_attribute_sizes(
                 "x-transmog-failure-category" | "x-transmog-failure-message"
             )
         });
-    let maximum = 16
-        * 1024
+    let maximum = MAX_XML_ATTRIBUTE_BYTES
         * if projected {
             crate::xml_text::MAX_EXPANSION
         } else {

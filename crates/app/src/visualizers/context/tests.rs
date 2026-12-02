@@ -53,6 +53,7 @@ pub(in crate::visualizers) fn publish(
     kinds.extend(snapshot.response_heads.iter().map(|head| {
         ObserverEventKind::ResponseHeadObserved {
             boundary: head.boundary,
+            ended_at_headers: head.ended_at_headers,
             head: head.head.clone(),
         }
     }));

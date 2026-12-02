@@ -8,7 +8,7 @@ use std::{
 };
 use transmog_capture::{
     CaptureBodyRetention, CaptureEncoding, CaptureLimits, CapturePolicy, CaptureRecordKind,
-    CircularCapture, loss_record, record_from_observer,
+    CircularCapture, loss_record, records_from_observer,
 };
 use transmog_core::observe::{
     BodyObservation, BoxObserverFuture, ObservationInterest, Observer, ObserverConfig,
@@ -230,7 +230,7 @@ impl Observer for CircularObserver {
                     ))?;
                 }
                 let evicted = state.ring.evicted_exchanges();
-                if let Some(mut record) = record_from_observer(&event, &policy) {
+                for mut record in records_from_observer(&event, &policy) {
                     state.retention.apply(&mut record, &policy);
                     state.ring.append(&record)?;
                 }

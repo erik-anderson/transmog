@@ -154,6 +154,10 @@ pub struct SessionQueryInput {
 /// One bounded row in the live-session browser.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "row states describe independent observations"
+)]
 pub struct SessionSummary {
     /// Script annotation metadata used for whole-catalog filtering, omitted from row payloads.
     #[serde(skip)]
@@ -168,6 +172,11 @@ pub struct SessionSummary {
     pub caller: ClientIdentityView,
     /// Last observed request method.
     pub method: String,
+    /// Original method received by the proxy, when retained.
+    pub client_method: Option<String>,
+    /// Recorded CONNECT tunnel that bypassed the HTTP interception chain.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub opaque_connect: bool,
     /// Original target host.
     pub host: String,
     /// Original path and query.
@@ -518,32 +527,37 @@ pub(crate) fn subscribe(
     })
 }
 
+fn client_body_bytes(snapshot: &SessionSnapshot) -> (u64, u64) {
+    use transmog_core::observe::ExchangeBoundary;
+    snapshot.bodies.iter().fold(
+        (0_u64, 0_u64),
+        |(request_total, response_total), body| match body.boundary {
+            ExchangeBoundary::ClientRequest => (
+                request_total.saturating_add(body.observed_bytes),
+                response_total,
+            ),
+            ExchangeBoundary::ClientResponse => (
+                request_total,
+                response_total.saturating_add(body.observed_bytes),
+            ),
+            ExchangeBoundary::UpstreamRequest | ExchangeBoundary::UpstreamResponse => {
+                (request_total, response_total)
+            }
+        },
+    )
+}
+
 fn summarize(snapshot: &SessionSnapshot, now: SystemTime, capturing: bool) -> SessionSummary {
     let (fetch_destination, top_level_navigation) = fetch_context(snapshot);
     let target = snapshot.metadata.original_target.as_target();
     let request = snapshot.request_heads.last().map(|head| &head.head);
+    let client_request = snapshot
+        .request_heads
+        .iter()
+        .find(|head| head.boundary == transmog_core::observe::ExchangeBoundary::ClientRequest)
+        .map(|head| &head.head);
     let duration_ms = http_duration(snapshot, now);
-    let (request_bytes, response_bytes) =
-        snapshot
-            .bodies
-            .iter()
-            .fold(
-                (0_u64, 0_u64),
-                |(request_total, response_total), body| match body.boundary {
-                    transmog_core::observe::ExchangeBoundary::ClientRequest => (
-                        request_total.saturating_add(body.observed_bytes),
-                        response_total,
-                    ),
-                    transmog_core::observe::ExchangeBoundary::ClientResponse => (
-                        request_total,
-                        response_total.saturating_add(body.observed_bytes),
-                    ),
-                    transmog_core::observe::ExchangeBoundary::UpstreamRequest
-                    | transmog_core::observe::ExchangeBoundary::UpstreamResponse => {
-                        (request_total, response_total)
-                    }
-                },
-            );
+    let (request_bytes, response_bytes) = client_body_bytes(snapshot);
     let terminal = snapshot.state();
     let http_duration_ms = duration_ms;
     let stream_lifetime = crate::streams::StreamLifetime::from_snapshot(snapshot);
@@ -591,6 +605,11 @@ fn summarize(snapshot: &SessionSnapshot, now: SystemTime, capturing: bool) -> Se
         id: format!("{:032x}", snapshot.exchange_id.0),
         caller: client_identity_view(&snapshot.metadata.client_identity),
         method: request.map_or_else(|| "—".to_owned(), |head| head.method.clone()),
+        client_method: client_request.map(|head| head.method.clone()),
+        opaque_connect: is_opaque_connect(
+            snapshot,
+            client_request.is_some_and(|head| head.method == "CONNECT"),
+        ),
         host: target.host.clone(),
         path: target.query.as_ref().map_or_else(
             || target.path.clone(),
@@ -619,6 +638,37 @@ fn summarize(snapshot: &SessionSnapshot, now: SystemTime, capturing: bool) -> Se
         capturing: capturing && !snapshot.imported,
         auto_response: auto_response_match(snapshot),
     }
+}
+
+pub(crate) fn is_opaque_connect(snapshot: &SessionSnapshot, client_connect: bool) -> bool {
+    if !client_connect {
+        return false;
+    }
+    if snapshot
+        .route_selection
+        .as_ref()
+        .is_some_and(|(policy, _)| {
+            matches!(policy.as_ref(), "connect-tunnel" | "process-bypass-tunnel")
+        })
+    {
+        return true;
+    }
+    // Imported traces can retain the tunnel's transport without a route policy.
+    snapshot.imported
+        && !snapshot.metadata.websocket_requested
+        && !snapshot.performance.transports.iter().any(|transport| {
+            transport.leg == "client"
+                && (transport.tls_version.is_some() || transport.tls.is_some())
+        })
+        && snapshot.performance.transports.iter().any(|transport| {
+            transport.leg == "upstream"
+                && transport
+                    .tunnel_destination
+                    .as_ref()
+                    .is_some_and(|destination| !destination.is_empty())
+                && transport.tls_version.is_none()
+                && transport.tls.is_none()
+        })
 }
 
 pub(crate) fn http_duration(snapshot: &SessionSnapshot, now: SystemTime) -> Option<u64> {
@@ -806,6 +856,10 @@ pub(crate) fn summarize_with_trace(
         }
         if !entry.target_known {
             row.url = "Unavailable".into();
+        }
+        if entry.request_head_gaps.method {
+            row.method = "—".into();
+            row.client_method = None;
         }
     }
     row
@@ -1917,6 +1971,7 @@ mod tests {
         // including older captures which only retained the upstream response.
         snapshot.response_heads.push(ObservedResponseHead {
             boundary: transmog_core::observe::ExchangeBoundary::UpstreamResponse,
+            ended_at_headers: false,
             head: transmog_core::ResponseHead {
                 status: 200,
                 headers: HeaderBlock::default(),
@@ -2216,6 +2271,7 @@ mod tests {
                 sequence: 2,
                 kind: ObserverEventKind::ResponseHeadObserved {
                     boundary: transmog_core::observe::ExchangeBoundary::ClientResponse,
+                    ended_at_headers: false,
                     head: transmog_core::ResponseHead {
                         status,
                         headers: transmog_core::HeaderBlock::default(),
@@ -2523,6 +2579,7 @@ mod tests {
                 sequence: 3,
                 kind: ObserverEventKind::ResponseHeadObserved {
                     boundary: transmog_core::observe::ExchangeBoundary::ClientResponse,
+                    ended_at_headers: false,
                     head: transmog_core::ResponseHead {
                         status: if id % 2 == 0 { 200 } else { 404 },
                         headers: transmog_core::HeaderBlock::default(),

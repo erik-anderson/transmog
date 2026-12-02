@@ -1,16 +1,102 @@
-<template shadowrootmode="open" w-render="lazy" w-reserve-block-size="34rem">
-  <if condition="editorLoaded"><link w-ref="{monacoStyles}" rel="stylesheet" href="/monaco.css"></if>
-  <article class="paused-card">
-    <strong>{{phaseLabel}}</strong><p class="field-error" ?hidden="{{!expired}}">This request has expired.</p>
-    <editor-surface label="Replacement draft" @editor-expanded="{focusEditor()}" @editor-restored="{focusEditor()}">
-      <div slot="actions" class="actions">
-        <button type="button" ?disabled="{{busy || expired}}" @click="{decide('continue')}">Continue</button>
-        <button type="button" ?disabled="{{busy || expired}}" @click="{decide('abort')}">Abort</button>
-        <button type="button" ?disabled="{{busy || expired}}" @click="{replaceDraft()}">Apply replacement</button>
+<template shadowrootmode="open">
+  <article class="paused-card" aria-busy="{{busy}}">
+    <header class="paused-card-header">
+      <div class="paused-card-title">
+        <h2 w-ref="{pausedHeading}" tabindex="-1">{{pausedIdentity}}</h2>
+        <button type="button" class="secondary compact-button paused-url-trigger" w-ref="{pausedUrlButton}" popovertarget="paused-url-full">Show full URL</button>
+        <span ?hidden="{{expired}}" class="pause-deadline">{{pauseDeadline}}</span>
       </div>
-      <textarea w-ref="{draftInput}" aria-label="Replacement draft" @input="{updateDraft(e)}" ?hidden="{{editorReady}}">{{draftText}}</textarea>
-      <div w-ref="{editorHost}" class="monaco-editor-host" ?hidden="{{!editorReady}}"></div>
-    </editor-surface>
-    <p role="status">{{editorError}}</p>
+      <p class="paused-context">{{pausedContext}}</p>
+      <p class="pause-outcome" w-ref="{pausedOutcome}" tabindex="-1" role="status" ?hidden="{{!pauseOutcome}}">{{pauseOutcome}}</p>
+      <section id="paused-url-full" class="paused-url-popover" w-ref="{pausedUrlPopover}" popover="auto" role="dialog" aria-labelledby="paused-url-heading" @beforetoggle="{urlPopoverChanging(e)}" @toggle="{urlPopoverToggled(e)}">
+        <h3 id="paused-url-heading">Full URL</h3>
+        <textarea w-ref="{pausedUrlField}" aria-label="Full URL" value="{{pausedFullUrl}}" rows="4" wrap="soft" readonly autofocus></textarea>
+        <div class="paused-url-actions">
+          <button type="button" class="secondary compact-button" @click="{copyFullUrl()}">Copy URL</button>
+          <button type="button" class="secondary compact-button" popovertarget="paused-url-full" popovertargetaction="hide">Close</button>
+          <span role="status" ?hidden="{{!pausedUrlCopyStatus}}">{{pausedUrlCopyStatus}}</span>
+        </div>
+      </section>
+    </header>
+    <div class="paused-fields">
+      <if condition="!pausedLocalOpen">
+        <if condition="pausedCanFollow">
+          <div class="paused-request-line">
+            <label>Method <input w-ref="{pausedMethodInput}" value="{{pausedMethod}}" spellcheck="false" autocapitalize="off" ?readonly="{{busy || expired}}" @input="{input('method',e)}"></label>
+            <label>Path and query <input value="{{pausedPath}}" spellcheck="false" autocapitalize="off" ?readonly="{{busy || expired}}" @input="{input('path',e)}"></label>
+          </div>
+          <p class="paused-origin">Destination <code>{{pausedOrigin}}</code></p>
+          <query-editor :value="{{pausedPath}}" ?disabled="{{busy || expired}}" @query-change="{queryChanged(e)}"></query-editor>
+        </if>
+        <if condition="pausedDirection == 'Response' && pausedHasHead">
+          <label class="paused-status">Status <input w-ref="{pausedStatusInput}" value="{{pausedStatus}}" inputmode="numeric" maxlength="3" ?readonly="{{busy || expired}}" @input="{input('status',e)}"></label>
+        </if>
+        <if condition="pausedHasHead">
+          <header-editor allow-bytes label="{{pausedDirection}} headers" :draftState="{{pausedHeaders}}" :headerConstraint="{{pausedHeaderConstraint}}" ?readonly="{{busy || expired}}" w-ref="{pausedHeadersEditor}" @header-change="{headersChanged(false)}" @header-view-change="{headersChanged(false)}"></header-editor>
+          <p class="paused-help"><if condition="pausedDirection == 'Request'">The proxy sets Host from the destination. </if>The proxy manages Content-Length, Transfer-Encoding and Content-Encoding.</p>
+        </if>
+        <if condition="pausedHasBody">
+          <section class="paused-body">
+            <p class="paused-help">{{pausedBodyInfo}}</p>
+            <paused-body-editor w-ref="{pausedBodyEditor}" label="{{pausedDirection}} body" theme="{{theme}}" :draftState="{{pausedBody}}" :contentType="{{pausedBodyType}}" ?disabled="{{busy || expired}}" :breakpointExpandedPrimaryLabel="{{pausedPrimaryLabel}}" :breakpointExpandedAbort="{{pausedHasBody}}" :breakpointExpandedDeadline="{{pauseDeadline}}" :breakpointExpandedOutcome="{{pauseOutcome}}" :breakpointExpandedValidation="{{pausedValidationError}}" :breakpointExpandedError="{{pauseDecisionError}}" @breakpoint-body-change="{bodyChanged(false,e)}" @breakpoint-body-decision="{bodyDecision(e)}"></paused-body-editor>
+          </section>
+        </if>
+      </if>
+      <if condition="pausedLocalOpen">
+        <section class="paused-local" aria-label="Respond locally">
+          <p class="paused-help">The client receives this response. The upstream server is skipped.</p>
+          <div class="paused-local-source">
+            <button type="button" class="secondary compact-button" aria-expanded="{{pauseSavedResponsesOpen}}" ?disabled="{{busy || expired}}" @click="{toggleSavedResponses()}">Use saved response…</button>
+            <if condition="pauseSavedResponsesOpen">
+              <div class="paused-saved-response-picker">
+                <if condition="pauseSavedResponses.length">
+                  <label>Saved response <select ?disabled="{{pauseSavedResponsesBusy || busy || expired}}" @change="{chooseSavedResponse(e)}">
+                    <option value="" ?selected="{{!pauseSavedResponseReference}}">Select a response</option>
+                    <for each="saved in pauseSavedResponses"><option key="{{saved.reference}}" value="{{saved.reference}}" ?selected="{{saved.reference == pauseSavedResponseReference}}" ?disabled="{{saved.unavailable}}">{{saved.label}}</option></for>
+                  </select></label>
+                  <button type="button" class="secondary compact-button" ?disabled="{{!pauseSavedResponseCanLoad || pauseSavedResponsesBusy || busy || expired}}" @click="{loadSavedResponse()}">
+                    <if condition="pauseLocalDirty">Replace local draft</if><if condition="!pauseLocalDirty">Load saved response</if>
+                  </button>
+                </if>
+                <div class="paused-saved-response-status">
+                  <p class="paused-help" role="status" ?hidden="{{!pauseSavedResponseText}}">{{pauseSavedResponseText}}</p>
+                  <p class="field-error" role="status" ?hidden="{{!pauseSavedResponseError}}">{{pauseSavedResponseError}}</p>
+                  <button type="button" class="secondary compact-button" ?hidden="{{pauseSavedResponses.length || !pauseSavedResponseError}}" ?disabled="{{pauseSavedResponsesBusy || busy || expired}}" @click="{readSavedResponses()}">Retry</button>
+                </div>
+              </div>
+            </if>
+          </div>
+          <label class="paused-status">Status <input w-ref="{pausedLocalStatusInput}" value="{{pausedLocalStatus}}" inputmode="numeric" maxlength="3" ?readonly="{{busy || expired}}" @input="{localStatusChanged(e)}"></label>
+          <header-editor allow-bytes label="Local response headers" :draftState="{{pausedLocalHeaders}}" ?readonly="{{busy || expired}}" w-ref="{pausedLocalHeadersEditor}" @header-change="{headersChanged(true)}" @header-view-change="{headersChanged(true)}"></header-editor>
+          <paused-body-editor w-ref="{pausedBodyEditor}" label="Local response body" theme="{{theme}}" :draftState="{{pausedLocalBody}}" :contentType="{{pausedLocalBodyType}}" ?disabled="{{busy || expired || pauseSavedResponsesBusy}}" :breakpointExpandedLocal="{{pausedLocalOpen}}" :breakpointExpandedDeadline="{{pauseDeadline}}" :breakpointExpandedOutcome="{{pauseOutcome}}" :breakpointExpandedValidation="{{pausedValidationError}}" :breakpointExpandedError="{{pauseDecisionError}}" @breakpoint-body-change="{bodyChanged(true,e)}" @breakpoint-body-decision="{bodyDecision(e)}"></paused-body-editor>
+        </section>
+      </if>
+    </div>
+    <footer class="paused-footer">
+      <div class="paused-feedback">
+        <p class="paused-help" ?hidden="{{!pausedDirty}}">Draft changes · {{pausedChanges}}</p>
+        <p class="field-error" role="status" ?hidden="{{!pausedValidationError}}">{{pausedValidationError}}</p>
+        <p class="field-error" role="status" ?hidden="{{!pauseDecisionError}}">{{pauseDecisionError}}</p>
+      </div>
+      <if condition="pausedLocalOpen">
+        <div class="paused-actions">
+          <button type="button" aria-keyshortcuts="Control+Enter" @click="{decide('local')}" ?disabled="{{busy || expired || pauseSavedResponsesBusy}}">Send local response <kbd aria-hidden="true">Ctrl+Enter</kbd></button>
+          <button type="button" class="secondary" @click="{toggleLocal(false)}">Back to paused request</button>
+        </div>
+      </if>
+      <if condition="!pausedLocalOpen">
+        <label class="paused-follow" ?hidden="{{!pausedCanFollow}}"><input type="checkbox" ?checked="{{pausedFollow}}" ?disabled="{{busy || expired}}" @change="{followChanged(e)}">Pause on this request’s response</label>
+        <div class="paused-actions">
+          <if condition="pausedChanged">
+            <button type="button" aria-keyshortcuts="Control+Enter" @click="{decide('edited')}" ?disabled="{{busy || expired}}"><if condition="pausedDirection == 'Request'">Send edited request</if><if condition="pausedDirection == 'Response'">Send edited response</if> <kbd aria-hidden="true">Ctrl+Enter</kbd></button>
+          </if>
+          <if condition="pausedFollow && !pausedChanged"><button type="button" aria-keyshortcuts="Control+Enter" @click="{decide('edited')}" ?disabled="{{busy || expired}}">Continue and pause response <kbd aria-hidden="true">Ctrl+Enter</kbd></button></if>
+          <button type="button" w-ref="{pausedContinueButton}" ?data-secondary="{{pausedChanged || pausedFollow}}" @click="{decide('continue')}" ?disabled="{{busy || expired}}">Continue original</button>
+          <button type="button" class="secondary" w-ref="{pausedLocalButton}" ?hidden="{{!pausedCanFollow}}" ?disabled="{{busy || expired}}" @click="{toggleLocal(true)}">Respond locally</button>
+          <button type="button" class="secondary" ?hidden="{{!pausedDirty}}" ?disabled="{{busy || expired}}" @click="{resetDraft()}">Reset draft</button>
+          <button type="button" class="secondary pause-abort" w-ref="{pausedAbortButton}" @click="{decide('abort')}" ?disabled="{{busy || expired}}">Abort exchange</button>
+        </div>
+      </if>
+    </footer>
   </article>
 </template>

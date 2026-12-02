@@ -11,6 +11,145 @@ The [topic guides](README.md) describe current behavior. This page lists planned
 - Extend headless tooling for persisted automation and script-workspace
   management.
 
+### Editing live HTTP breakpoints
+
+This single-release plan covers the workflow documented in [Pause and edit live traffic](product-shell.md#pause-and-edit-live-traffic).
+Set a breakpoint from a Traffic row, the active Traffic
+filter, or the Breakpoints workspace. For example, pause only JSON error
+responses under `/checkout`, or pause requests from one local app. Open a match
+in the dedicated Breakpoints editor, change headers and body together, and
+continue. Other traffic proceeds under the current Connection settings.
+
+1. **Make the current pauses usable.** Lead each row with method, host and path.
+   Put direction, status when known and caller on a second line. Align the time
+   remaining at the right. Keep the deadline visible inside the editor without
+   announcing every tick. In a compact window use a full-width editor with
+   **Back to paused traffic**.
+   Carry that context with the pause so it works before the capture is complete.
+   For request headers, show the method and editable path/query alongside the
+   read-only scheme, host and port. For responses, show an editable status.
+   Reuse the [Composer header and query editors](traffic-inspection.md#edit-and-replay).
+   Show readable header values in Name/Value rows, with bulk header text and a
+   byte editor for individual opaque values. Preserve duplicate fields, order,
+   empty values, untouched bytes, and original query spelling in every view.
+   For a body pause, show its content type and size. Start in Text for lossless
+   encodings, offer explicit JSON formatting and use Hex for binary content.
+   Distinguish decoded body bytes from wire encoding. Verify framing and
+   content encoding at the receiver after an edit.
+2. **Make each decision explicit.** Pin **Continue original** on a clean draft
+   and **Send edited request** or **Send edited response** on a changed draft.
+   Keep **Continue original** available after editing and place **Abort exchange** separately. Show what
+   changed and provide a reset while the exchange is still paused. Validate
+   changes in the app and at the proxy boundary before consuming the decision,
+   so an invalid field can be corrected. Explain timeout, client disconnect,
+   and successful continuation where the user was editing. On timeout say
+   **Request closed when time ran out** when that is the observed outcome.
+   An expiring row or
+   a new arrival must never redirect a keystroke to another exchange. Keep
+   drafts in memory per controller, exchange and phase. Fetch full editable
+   detail only for the selected pause so queue refreshes stay small.
+3. **Choose and refine what pauses.** Use the same filter editor for a new rule
+   and **Edit breakpoint rule** on an existing rule. Offer it from the breakpoint list
+   and the matching rule shown beside a paused exchange. **Break on this
+   filter** copies the current [Traffic filter](traffic-inspection.md#filter-traffic)
+   into a rule draft with its grouping intact. Later Traffic view changes
+   affect only the view. Let users choose the next match or every match, on the
+   request, response, or both. **Next matching request and its response** claims
+   one transaction even under concurrency. Overlapping rules produce one pause
+   at each matching stage with all matching reasons. Offer all traffic as an
+   explicit scope choice.
+   Mark paused rows in Traffic and open them in the Breakpoints editor.
+   Add **Stop pausing new traffic** so users can finish
+   existing pauses. Bulk continuation offers **Continue 3 unedited** for a
+   selection containing three clean and two changed messages. Put **Discard 2
+   drafts and continue all 5** in a separate deliberate action. Default to a
+   configurable two-minute window with the effective deadline visible. Align the proxy and editor deadlines,
+   retain the current close-on-expiry behavior, and surface an earlier client
+   disconnect promptly.
+4. **Extend the message editor.** Offer a single request or response stop for
+   editing headers and a complete body together. This requires a proxy decision
+   that applies both before forwarding, with explicit size and streaming
+   limits. Keep header-only stops fast. Add URL-encoded form rows and an option
+   to pause on the response to this particular request. Include a request-side
+   **Respond locally** action that reuses saved-response authoring and shows
+   that the upstream server was skipped.
+
+#### Breakpoint filter conditions
+
+| Scope | Conditions available to the editor |
+| --- | --- |
+| Caller and connection | Local executable or running instance, client IP, scheme, destination host and port, and observed HTTP version. |
+| Request | Method, full URL, path, named query parameter, header or cookie presence/value, and request content type. |
+| Response | Exact status, status class or range, named header or cookie presence/value, and response content type. Combine these with request conditions. |
+| Message content | Body size, decoded body text, and the `operationName` of a GraphQL request. Evaluate body-dependent conditions at a complete-body stop within the configured limit. |
+
+Start with a sentence such as **Pause the next response when host is api.example.test**.
+Show the selected conditions. A searchable **Add condition** groups fields by
+Caller, Request, Response and Body. Offer operators for the selected field.
+Support all/any groups and exclusions, with exact, contains, wildcard, regex
+and numeric comparisons where they make sense. Keep exact matching easy to
+choose. Preview the number of matching retained exchanges and show examples.
+Distinguish missing evidence from a definite mismatch, including for exclusions.
+Explain any criterion unavailable at the selected phase before the rule can be
+enabled. A response status needs a response stop. GraphQL operation matching
+uses `operationName` in a JSON request or in the query string of a bodyless
+request. With **Next match** and **Request and its response**, the operation
+qualifies the request and the response stop follows from that match. Apply cheap
+caller and request conditions first. Only buffer a candidate body when the
+rule requires it. When a body-dependent condition cannot be evaluated, forward
+the complete message unchanged and report **Skipped · body too large** or
+**Skipped · streaming body**. Verify all bytes at the receiving endpoint.
+
+**Break on traffic from this app** uses the executable that owns the connection,
+with explicit additional helper names and the [existing caller attribution](client-process-attribution.md).
+An app-specific rule skips unidentified or remote callers. Save an executable
+name across launches. A temporary single-instance rule expires when that
+process instance can no longer be identified.
+
+#### Editing an existing breakpoint filter
+
+Open **Edit breakpoint rule** in its own surface while the rule is enabled or
+disabled. Add, remove, or change conditions, preview matches, and discard the draft or save it. While
+editing an enabled rule, the last applied filter stays active. **Save rule**
+explains “Applies to requests that arrive after you save.” It validates the
+draft and replaces the filter in one step for newly
+arriving exchanges, including those on reused connections. A validation or
+save failure keeps the draft available and the previous rule active. **Save rule**
+on a disabled rule keeps it disabled. Editing a spent one-shot rule requires
+an explicit **Pause on next match** to pause another exchange.
+
+Each exchange keeps the rule revision in effect when its request arrived.
+Already-paused exchanges keep their matching reason, message edits, and
+deadline. Closing the filter editor returns to the same paused exchange if it
+is still waiting.
+
+**Acceptance walkthrough.** Send the same method, URL, and headers from two
+different local executables. Arm a breakpoint for one. With its request open
+in the editor, verify the other reaches the server immediately with its
+original content and remains visible in Traffic. Repeat with an unresolved
+caller and a one-shot rule under concurrent matches. Change the Traffic view
+filter after arming and verify the original breakpoint still governs pauses.
+With a response paused and a header edit pending, change its active rule from
+all JSON errors to only 503 responses under `/checkout`. Verify that a new
+500 passes and a new matching 503 pauses on the same connection while the
+first draft and deadline are preserved. Repeat after discarding the filter
+edit and after a failed save. Exercise named GraphQL operations on a shared
+URL and unknown or over-limit bodies under an exclusion. Find the
+paused request by caller, method and URL, change a header as text, and verify
+the value at the server. Edit a JSON response and verify the
+body, encoding and framing at the client. Exercise duplicate headers, an opaque
+value, a binary body, size limits, invalid edits, expiry while typing and
+controller replacement. Check original, edited and aborted outcomes separately.
+Use the real pause message shape in browser fixtures. Repeat queue selection,
+editing and submission by keyboard in wide and compact desktop layouts using
+the [UX quality routine](ux-quality.md).
+
+At 800×600, use only the keyboard. With a header edit and 15 seconds left,
+open the matching rule, narrow it, and save as another request arrives. Verify
+which rule is active, that the header draft was not submitted by saving the
+rule, and the outcome of the first request. Exercise both returning before
+expiry and expiry while the rule editor owns focus.
+
 ### Optional named workspaces
 
 The desktop and MCP implementation is documented in [the product shell](product-shell.md)

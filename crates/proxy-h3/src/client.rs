@@ -192,6 +192,21 @@ impl H3OriginClient {
         peer_port: u16,
         max_response_bytes: usize,
     ) -> Result<H3OriginResponse, H3OriginError> {
+        self.execute_with_response_end(request, peer_port, max_response_bytes)
+            .await
+            .map(|(response, _)| response)
+    }
+
+    /// Buffers one response and reports if its final head ended the stream.
+    ///
+    /// # Errors
+    /// Returns the same transport and body errors as [`Self::execute`].
+    pub async fn execute_with_response_end(
+        &self,
+        request: CanonicalRequest,
+        peer_port: u16,
+        max_response_bytes: usize,
+    ) -> Result<(H3OriginResponse, bool), H3OriginError> {
         let host = request.head.target.host.clone();
         let origin_port = request.head.target.port;
         let prepared = PreparedRequest::new(request)?;
@@ -219,6 +234,7 @@ impl H3OriginClient {
         let prepared = PreparedRequest::streaming(request)?;
         self.execute_prepared_buffered(host, origin_port, prepared, peer_port, max_response_bytes)
             .await
+            .map(|(response, _)| response)
     }
 
     /// Streams both sides of an exchange over one pooled HTTP/3 request
@@ -259,9 +275,18 @@ impl H3OriginClient {
             },
         )
         .await?;
-        let (head, telemetry) = head_result
+        let StreamingHead {
+            head,
+            telemetry,
+            ended_at_headers,
+        } = head_result
             .await
             .map_err(|_| H3OriginError::PoolDriverStopped)??;
+        let body = if ended_at_headers {
+            body.with_end_at_headers()
+        } else {
+            body
+        };
         Ok(H3StreamingResponse {
             response: StreamingResponse { head, body },
             telemetry,
@@ -275,7 +300,7 @@ impl H3OriginClient {
         prepared: PreparedRequest,
         peer_port: u16,
         max_response_bytes: usize,
-    ) -> Result<H3OriginResponse, H3OriginError> {
+    ) -> Result<(H3OriginResponse, bool), H3OriginError> {
         self.tls.prepare_trust().await?;
         let key = self.pool_key(host, origin_port, peer_port);
         let (completion, result) = oneshot::channel();
@@ -622,14 +647,19 @@ struct ActiveRequest {
     lease: Option<RequestLease>,
 }
 
+struct StreamingHead {
+    head: ResponseHead,
+    telemetry: H3Telemetry,
+    ended_at_headers: bool,
+}
+
 enum ResponseTarget {
     Buffered {
         accumulator: ResponseAccumulator,
-        completion: oneshot::Sender<Result<H3OriginResponse, H3OriginError>>,
+        completion: oneshot::Sender<Result<(H3OriginResponse, bool), H3OriginError>>,
     },
     Streaming {
-        head_completion:
-            Option<oneshot::Sender<Result<(ResponseHead, H3Telemetry), H3OriginError>>>,
+        head_completion: Option<oneshot::Sender<Result<StreamingHead, H3OriginError>>>,
         body_sender: BodyStreamSender,
         bytes: usize,
         limit: usize,
@@ -1412,7 +1442,7 @@ fn poll_responses(
 ) -> Result<(), H3OriginError> {
     loop {
         match http3.poll(connection) {
-            Ok((stream_id, quiche::h3::Event::Headers { list, .. })) => {
+            Ok((stream_id, quiche::h3::Event::Headers { list, more_frames })) => {
                 if let Some(request) = active.get(&stream_id)
                     && response_head(&list)?.is_some()
                     && let Some(performance) = &request.performance
@@ -1425,9 +1455,11 @@ fn poll_responses(
                     });
                     performance.transport(quic_observation(connection, &request.transport));
                 }
-                let result = active
-                    .get_mut(&stream_id)
-                    .map(|request| request.response.headers(&list, connection, peer_addr, tls));
+                let result = active.get_mut(&stream_id).map(|request| {
+                    request
+                        .response
+                        .headers(&list, !more_frames, connection, peer_addr, tls)
+                });
                 if let Some(Err(error)) = result {
                     fail_stream(connection, active, stream_id, error);
                 }
@@ -1534,12 +1566,13 @@ impl ResponseTarget {
     fn headers(
         &mut self,
         headers: &[quiche::h3::Header],
+        ended_at_headers: bool,
         connection: &quiche::Connection,
         peer_addr: SocketAddr,
         tls: &UpstreamTlsContextFactory,
     ) -> Result<(), H3OriginError> {
         match self {
-            Self::Buffered { accumulator, .. } => accumulator.headers(headers),
+            Self::Buffered { accumulator, .. } => accumulator.headers(headers, ended_at_headers),
             Self::Streaming {
                 head_completion,
                 pending,
@@ -1554,8 +1587,11 @@ impl ResponseTarget {
                         *limit = usize::MAX;
                     }
                     let completion = head_completion.take().expect("checked above");
-                    let evidence = telemetry(connection, peer_addr, tls)?;
-                    let _ = completion.send(Ok((head, evidence)));
+                    let _ = completion.send(Ok(StreamingHead {
+                        head,
+                        telemetry: telemetry(connection, peer_addr, tls)?,
+                        ended_at_headers,
+                    }));
                 } else {
                     pending.push_back(Ok(BodyFrame::Trailers(regular_block(headers)?)));
                 }
@@ -1646,12 +1682,17 @@ impl ResponseTarget {
             completion,
         } = self
         {
-            let result = accumulator.finish().and_then(|response| {
-                Ok(H3OriginResponse {
-                    response,
-                    telemetry: telemetry(connection, peer_addr, tls)?,
-                })
-            });
+            let result = accumulator
+                .finish()
+                .and_then(|(response, ended_at_headers)| {
+                    Ok((
+                        H3OriginResponse {
+                            response,
+                            telemetry: telemetry(connection, peer_addr, tls)?,
+                        },
+                        ended_at_headers,
+                    ))
+                });
             let _ = completion.send(result);
         }
     }
@@ -1893,6 +1934,7 @@ async fn flush_packets(
 
 struct ResponseAccumulator {
     head: Option<ResponseHead>,
+    ended_at_headers: bool,
     body: Vec<BodyFrame>,
     bytes: usize,
     limit: usize,
@@ -1902,19 +1944,25 @@ impl ResponseAccumulator {
     fn new(limit: usize) -> Self {
         Self {
             head: None,
+            ended_at_headers: false,
             body: Vec::new(),
             bytes: 0,
             limit,
         }
     }
 
-    fn headers(&mut self, headers: &[quiche::h3::Header]) -> Result<(), H3OriginError> {
+    fn headers(
+        &mut self,
+        headers: &[quiche::h3::Header],
+        ended_at_headers: bool,
+    ) -> Result<(), H3OriginError> {
         if self.head.is_some() {
             self.body.push(BodyFrame::Trailers(regular_block(headers)?));
             return Ok(());
         }
         if let Some(head) = response_head(headers)? {
             self.head = Some(head);
+            self.ended_at_headers = ended_at_headers;
         }
         Ok(())
     }
@@ -1935,11 +1983,14 @@ impl ResponseAccumulator {
         Ok(())
     }
 
-    fn finish(self) -> Result<CanonicalResponse, H3OriginError> {
-        Ok(CanonicalResponse {
-            head: self.head.ok_or(H3OriginError::MissingStatus)?,
-            body: self.body,
-        })
+    fn finish(self) -> Result<(CanonicalResponse, bool), H3OriginError> {
+        Ok((
+            CanonicalResponse {
+                head: self.head.ok_or(H3OriginError::MissingStatus)?,
+                body: self.body,
+            },
+            self.ended_at_headers,
+        ))
     }
 }
 
@@ -2984,6 +3035,62 @@ mod tests {
         let result = client.execute(request, origin.port(), 1024).await.unwrap();
         assert_eq!(result.response.head.status, 200);
         assert_eq!(result.telemetry.trust_generation, 44);
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn final_response_head_preserves_fin_evidence_in_both_h3_apis() {
+        let ca = ProxyCa::generate("Transmog H3 final head origin", 2).unwrap();
+        let leaf = ca
+            .issue(EndpointIdentity::parse("localhost").unwrap(), 1)
+            .unwrap();
+        let (origin, server) =
+            spawn_origin_with_requests(leaf, "127.0.0.1".parse().unwrap(), 4).await;
+        let trust = Arc::new(
+            TrustSnapshot::load(&StaticTrust(vec![ca.certificate().to_der().unwrap()]), 1).unwrap(),
+        );
+        let client = H3OriginClient::new(
+            UpstreamTlsContextFactory::new(trust, UpstreamTlsPolicy::default()),
+            H3TransportLimits::default(),
+        );
+        let expected_headers = HeaderBlock::from_fields(vec![
+            HeaderField::try_new("content-type", "text/plain").unwrap(),
+        ]);
+        for (path, fin) in [("/final-head", true), ("/followed-by-body", false)] {
+            let (buffered, ended_at_headers) = client
+                .execute_with_response_end(h3_request(origin, path), origin.port(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(ended_at_headers, fin);
+            assert_eq!(buffered.response.head.headers, expected_headers);
+            assert_eq!(buffered.response.body.is_empty(), fin);
+
+            let capacity = NonZeroUsize::MIN;
+            let (sender, body) = BodyStream::channel(capacity);
+            drop(sender);
+            let streamed = client
+                .execute_duplex_streaming(
+                    StreamingRequest {
+                        head: h3_request(origin, path).head,
+                        body,
+                    },
+                    origin.port(),
+                    1024,
+                    capacity,
+                )
+                .await
+                .unwrap();
+            let mut streamed = streamed.response;
+            assert_eq!(streamed.body.ended_at_headers(), fin);
+            assert_eq!(streamed.head.headers, expected_headers);
+            if !fin {
+                assert_eq!(
+                    streamed.body.recv().await.unwrap().unwrap(),
+                    BodyFrame::Data(Bytes::from_static(b"h3-ok"))
+                );
+            }
+            assert!(streamed.body.recv().await.is_none());
+        }
         server.finish().await;
     }
 
@@ -4061,9 +4168,11 @@ mod tests {
             quiche::h3::Header::new(b"content-type", b"text/plain"),
         ];
         http3
-            .send_response(connection, stream_id, &headers, false)
+            .send_response(connection, stream_id, &headers, body.is_empty())
             .unwrap();
-        http3.send_body(connection, stream_id, body, true).unwrap();
+        if !body.is_empty() {
+            http3.send_body(connection, stream_id, body, true).unwrap();
+        }
     }
 
     async fn run_origin(
@@ -4128,16 +4237,13 @@ mod tests {
                             assert!(list.iter().any(|header| {
                                 header.name() == b"x-h3-proof" && header.value() == b"yes"
                             }));
-                            let headers = [
-                                quiche::h3::Header::new(b":status", b"200"),
-                                quiche::h3::Header::new(b"content-type", b"text/plain"),
-                            ];
-                            http3
-                                .send_response(connection, stream_id, &headers, false)
-                                .unwrap();
-                            http3
-                                .send_body(connection, stream_id, b"h3-ok", true)
-                                .unwrap();
+                            let path = pseudo_value(&list, b":path").unwrap().unwrap();
+                            let body: &[u8] = if path == b"/final-head" {
+                                &[]
+                            } else {
+                                b"h3-ok"
+                            };
+                            send_fixture_response(http3, connection, stream_id, body);
                             response_sent += 1;
                         }
                         Ok((stream_id, quiche::h3::Event::Data)) => loop {

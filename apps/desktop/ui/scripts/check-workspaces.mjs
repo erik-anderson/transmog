@@ -1,4 +1,8 @@
 import { createBrowserCheckRunner, reportBrowserCheckFailure } from "./browser-check-report.mjs";
+import { checkBreakpointEditing } from "./check-breakpoint-editing.mjs";
+import { checkBreakpointBulkConfirmation } from "./check-breakpoint-bulk-confirmation.mjs";
+import { checkBreakpointShortcut } from "./check-breakpoint-shortcut.mjs";
+import { checkBreakpointRules } from "./check-breakpoint-rules.mjs";
 import { transformSync } from "esbuild";
 import { checkCaptureTools } from "./check-capture-tools.mjs";
 import { checkResponseSetFollowups } from "./check-response-set-followups.mjs";
@@ -53,7 +57,6 @@ import { checkScriptDiagnostics } from "./check-script-diagnostics.mjs";
 import { installDebuggerFixture } from "./debugger-fixture.mjs";
 import { installDebuggerWorkspaceFixture } from "./debugger-workspace-fixture.mjs";
 import { checkDebuggerWorkspace } from "./check-debugger-workspace.mjs";
-import { checkMonacoIcons } from "./check-monaco-icons.mjs";
 import { checkAutoResponseDragging } from "./check-autoresponse-dragging.mjs";
 import { checkTrafficFilters } from "./check-traffic-filters.mjs";
 import { checkTrafficAdvanced } from "./check-traffic-advanced.mjs";
@@ -3649,6 +3652,9 @@ await page.addInitScript(
             };
           }
           case "automation_status":
+            if (state.breakpointSavedFixture) {
+              return structuredClone(state.breakpointSavedFixture.automation);
+            }
             if (state.deferAutomationStatus) {
               state.deferAutomationStatus = false;
               await new Promise((resolve) => (state.releaseAutomationStatus = resolve));
@@ -3883,7 +3889,7 @@ await page.addInitScript(
                 })),
             );
           case "response_assets":
-            return structuredClone(state.assets ?? []);
+            return structuredClone(state.breakpointSavedFixture?.assets ?? state.assets ?? []);
           case "inspect_response_asset": {
             if (state.deferAssetInspection) {
               state.deferAssetInspection = false;
@@ -5243,12 +5249,118 @@ await page.addInitScript(
               historyCount: 0,
             };
           case "breakpoint_status":
-            return { enabled: true, paused: structuredClone(state.paused) };
-          case "decide_breakpoint":
-            state.paused = state.paused.filter(
-              (item) => item.decisionId !== args.decision.decisionId,
+            return {
+              controllerId: "desktop-test",
+              enabled: true,
+              accepting: state.breakpointAccepting ?? true,
+              paused: structuredClone(state.paused),
+              outcomes: structuredClone(state.breakpointOutcomes ?? []),
+              skips: [],
+              spentRuleIds: [],
+              bodyLimit: 4 * 1024 * 1024,
+            };
+          case "breakpoint_detail": {
+            const paused = state.paused.find((p) => p.decisionId === args.correlation.decisionId);
+            if (!paused) throw new Error("The request is no longer paused");
+            const headers = [{ name: "x-checkout", value: [111, 108, 100] }];
+            return {
+              ...structuredClone(paused),
+              requestHead: paused.phase.startsWith("request")
+                ? {
+                    method: paused.method,
+                    scheme: paused.scheme,
+                    authority: paused.host,
+                    path_and_query: paused.pathAndQuery,
+                    headers,
+                  }
+                : null,
+              responseHead: paused.phase.startsWith("response")
+                ? { status: paused.status, headers }
+                : null,
+              bodyHex: null,
+              contentType: "application/json",
+              bodySize: null,
+              bodyEncodings: [],
+              wireBodySize: null,
+              hookId: "interactive-control",
+            };
+          }
+          case "breakpoint_rules":
+            return structuredClone(
+              state.breakpointBook ?? { revision: 0, rules: [], timeoutMs: 120000 },
             );
-            return { enabled: true, paused: structuredClone(state.paused) };
+          case "breakpoint_saved_response": {
+            const paused = state.paused.find(
+              (item) =>
+                item.decisionId === args.correlation.decisionId &&
+                item.exchangeId === args.correlation.exchangeId &&
+                item.phase === args.correlation.phase,
+            );
+            if (!paused || args.correlation.controllerId !== "desktop-test")
+              throw new Error("The request is no longer paused");
+            if (state.breakpointSavedFixture?.fail)
+              throw new Error("The response body is unavailable.");
+            if (args.reference !== "checkout-fallback@2")
+              throw new Error("A different saved response revision was requested");
+            return {
+              status: 503,
+              headers: [
+                { name: "x-source", value: [128, 255] },
+                { name: "x-source", value: [65] },
+              ],
+              bodyBase64: "/wCA",
+              contentType: "application/octet-stream",
+            };
+          }
+          case "save_breakpoint_rules":
+            if (args.expectedRevision !== state.breakpointBook.revision)
+              throw new Error("Rules changed");
+            state.breakpointBook = {
+              revision: args.expectedRevision + 1,
+              rules: structuredClone(args.rules),
+              timeoutMs: args.timeoutMs,
+            };
+            return structuredClone(state.breakpointBook);
+          case "preview_breakpoint_rule":
+            return {
+              matched: 1,
+              unavailable: 0,
+              examples: [{ method: "POST", url: "https://api.example.test/checkout" }],
+            };
+          case "stop_pausing_breakpoints":
+          case "resume_pausing_breakpoints":
+            state.breakpointAccepting = command === "resume_pausing_breakpoints";
+            return window.__TAURI_INTERNALS__.invoke("breakpoint_status");
+          case "decide_desktop_breakpoint":
+          case "continue_breakpoints": {
+            const correlations = args.correlations ?? [args.correlation];
+            state.breakpointDecisions ??= [];
+            state.breakpointOutcomes ??= [];
+            for (const correlation of correlations) {
+              const i = state.paused.findIndex(
+                (p) =>
+                  p.decisionId === correlation.decisionId &&
+                  p.exchangeId === correlation.exchangeId &&
+                  p.phase === correlation.phase,
+              );
+              if (correlation.controllerId !== "desktop-test" || i < 0)
+                throw new Error("This request is no longer paused");
+              state.paused.splice(i, 1);
+              state.breakpointDecisions.push(structuredClone(args));
+              state.breakpointOutcomes.push({
+                ...correlation,
+                kind:
+                  !args.action || args.action.action === "continue"
+                    ? "continued"
+                    : args.action.action === "respond-locally"
+                      ? "responded-locally"
+                      : args.action.action === "abort"
+                        ? "aborted"
+                        : "edited",
+              });
+            }
+            return window.__TAURI_INTERNALS__.invoke("breakpoint_status");
+          }
           default:
             throw new Error("Unexpected fixture command: " + command);
         }
@@ -5363,6 +5475,22 @@ const cancelRule = async () => {
 const runBrowserCheck = createBrowserCheckRunner();
 
 try {
+  if (process.argv.includes("--breakpoint-rules-only")) {
+    await runBrowserCheck(checkBreakpointRules, page, root);
+    assert.deepEqual(errors, []);
+    await browser.close();
+    process.stdout.write("Breakpoint rule editing and Traffic filters verified.\n");
+    process.exit(0);
+  }
+  if (process.argv.includes("--breakpoints-only")) {
+    await runBrowserCheck(checkBreakpointBulkConfirmation, page, root);
+    await runBrowserCheck(checkBreakpointShortcut, page, root);
+    await runBrowserCheck(checkBreakpointEditing, page, root);
+    assert.deepEqual(errors, []);
+    await browser.close();
+    process.stdout.write("Breakpoint editing and compact keyboard walkthrough verified.\n");
+    process.exit(0);
+  }
   if (process.argv.includes("--settings-startup-only")) {
     await runBrowserCheck(checkSettingsStartupFailures);
     assert.deepEqual(errors, []);
@@ -9557,117 +9685,13 @@ try {
     .click();
   await runBrowserCheck(checkScripts, page, root);
   await runBrowserCheck(checkScriptDiagnostics, page, root);
-  const editorsBefore = await page.evaluate(
-    () =>
-      document
-        .querySelector("app-shell")
-        .shadowRoot.querySelector("script-editor")
-        .monaco.editor.getModels().length,
-  );
-  await page.evaluate(() => {
-    globalThis.__workspaceFixture.paused = Array.from({ length: 20 }, (_, index) => ({
-      decisionId: index + 1,
-      exchangeId: "paused-" + index,
-      phase: index % 2 ? "response-head" : "request-head",
-      requestHead: { method: "GET", target: "https://example.test/paused/" + index },
-      responseHead: index % 2 ? { status: 200, headers: [] } : null,
-      bodyHex: null,
-      hookId: "fixture",
-      expiresAtUnixMs: Date.now() + 60000,
-    }));
-  });
-  await view("breakpoints");
-  await page.getByRole("button", { name: "Phases", exact: true }).click();
-  const phaseButton = await page.getByRole("button", { name: "Phases", exact: true }).boundingBox();
-  const phaseMenu = await page.locator("#breakpoint-phases").boundingBox();
-  assert.ok(
-    phaseMenu.x < phaseButton.x + phaseButton.width &&
-      phaseMenu.x + phaseMenu.width > phaseButton.x &&
-      Math.abs(phaseMenu.y - phaseButton.y - phaseButton.height) < 12,
-    "Phases menu is detached from its button",
-  );
-  await page.keyboard.press("Escape");
-  await page
-    .locator("paused-exchange")
-    .first()
-    .getByRole("button", { name: "Continue", exact: true })
-    .waitFor({ state: "visible" });
-  await page.waitForFunction(
-    () =>
-      document.querySelector("app-shell").shadowRoot.querySelector("paused-exchange")?.editorReady,
-  );
-  await runBrowserCheck(checkMonacoIcons, page.locator("paused-exchange .monaco-editor-host"));
-  await page.setViewportSize({ width: 760, height: 520 });
-  await page.locator('tr[data-decision-id="1"]').click();
-  await page.screenshot({ path: resolve(root, "../../../target/ui-check/breakpoints-small.png") });
-  const pausedBounds = await page.locator("paused-exchange").first().boundingBox();
-  const expandBounds = await page
-    .locator("paused-exchange")
-    .first()
-    .getByRole("button", { name: "Expand editor", exact: true })
-    .boundingBox();
-  assert.ok(
-    pausedBounds.x + pausedBounds.width <= 760,
-    "Paused editor exceeds the narrow viewport",
-  );
-  assert.ok(expandBounds.x + expandBounds.width <= 760, "Expand editor control is clipped");
-  await page.setViewportSize({ width: 1280, height: 800 });
-  await page.screenshot({ path: resolve(root, "../../../target/ui-check/breakpoints-wide.png") });
-  assert.equal(
-    await page.locator("paused-exchange").count(),
-    1,
-    "The queue allocated an editor for every request",
-  );
-  await page.evaluate(() =>
-    document
-      .querySelector("app-shell")
-      .shadowRoot.querySelector("paused-exchange")
-      .editor.setValue('{\"method\":\"PATCH\"}'),
-  );
-  await page.locator('tr[data-decision-id="2"]').click();
-  await page.waitForFunction(() =>
-    document
-      .querySelector("app-shell")
-      .shadowRoot.querySelector("paused-exchange")
-      .draftText.includes("status"),
-  );
-  assert.equal(await page.locator('a[data-view="breakpoints"] .nav-count').textContent(), "20");
-  await page.locator('tr[data-decision-id="1"]').click();
-  assert.match(
-    await page.evaluate(() =>
-      document
-        .querySelector("app-shell")
-        .shadowRoot.querySelector("paused-exchange")
-        .editor.getValue(),
-    ),
-    /PATCH/,
-    "Queue navigation lost a replacement draft",
-  );
-  const editorsVisible = await page.evaluate(
-    () =>
-      document
-        .querySelector("app-shell")
-        .shadowRoot.querySelector("script-editor")
-        .monaco.editor.getModels().length,
-  );
-  assert.ok(
-    editorsVisible > editorsBefore && editorsVisible <= editorsBefore + 2,
-    "Offscreen breakpoint editors were eagerly created",
-  );
-  await page.evaluate(async () => {
-    globalThis.__workspaceFixture.paused = [];
-    await document
-      .querySelector("app-shell")
-      .shadowRoot.querySelector("breakpoint-workspace")
-      .refreshBreakpoints();
-  });
-  await page.waitForFunction(
-    (expected) =>
-      document
-        .querySelector("app-shell")
-        .shadowRoot.querySelector("script-editor")
-        .monaco.editor.getModels().length === expected,
-    editorsBefore,
+  await runBrowserCheck(checkBreakpointRules, page, root);
+  await runBrowserCheck(checkBreakpointBulkConfirmation, page, root);
+  await runBrowserCheck(checkBreakpointShortcut, page, root);
+  const { editorsBefore, editorsVisible } = await runBrowserCheck(
+    checkBreakpointEditing,
+    page,
+    root,
   );
   await page.evaluate(async () => {
     globalThis.__workspaceFixture.lifecycle = "running";

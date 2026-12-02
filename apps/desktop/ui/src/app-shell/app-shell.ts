@@ -16,6 +16,8 @@ import type { ResponseSetPagePicker } from "../response-set-page-picker/response
 import type { ResponseSetIntake } from "../response-set-intake/response-set-intake.js";
 import type { ResponseSetIntakeRequest } from "../models.js";
 import type { SavedDemoPreviewIntent } from "../saved-demo-models.js";
+import type { BreakpointRuleDraft } from "../breakpoint-rules/rule-model.js";
+import type { BreakpointWorkspace } from "../breakpoint-workspace/breakpoint-workspace.js";
 import { WebUIElement, attr, observable } from "@microsoft/webui-framework";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -26,6 +28,8 @@ import { debuggerToggleKey } from "../debugger-workspace/shortcuts.js";
 import type {
   TrafficRuleRequest,
   AppStatus,
+  BreakpointStatus,
+  BreakpointPauseSummary,
   AutomationStatus,
   Notice,
   NoticeAction,
@@ -1389,8 +1393,50 @@ export class AppShell extends WebUIElement {
   @observable workspace = defaultWorkspace();
   @observable proxyPending = "";
   @observable pausedCount = 0;
-  onBreakpointState(event: CustomEvent<{ count: number }>): void {
-    this.pausedCount = event.detail.count;
+  breakpoints?: BreakpointWorkspace;
+  private breakpointPoll: number | undefined;
+  private breakpointReading = false;
+  onBreakpointState(event: CustomEvent<{ count: number; paused: BreakpointPauseSummary[] }>): void {
+    window.clearTimeout(this.breakpointPoll);
+    this.updateBreakpointState(event.detail.paused, event.detail.count);
+  }
+  private updateBreakpointState(paused: BreakpointPauseSummary[], count = paused.length): void {
+    this.pausedCount = count;
+    this.traffic.updatePausedTraffic([...new Set(paused.map((item) => item.exchangeId))]);
+  }
+  private async refreshBreakpointsBeforeMount(): Promise<void> {
+    window.clearTimeout(this.breakpointPoll);
+    if (
+      this.viewerMode ||
+      this.breakpointReading ||
+      this.loadedWorkspaces.breakpoints ||
+      !this.traffic
+    ) {
+      return;
+    }
+    let attached = false;
+    this.breakpointReading = true;
+    try {
+      const status = await invoke<BreakpointStatus>("breakpoint_status");
+      if (this.isConnected && !this.loadedWorkspaces.breakpoints) {
+        attached = status.enabled;
+        this.updateBreakpointState(status.paused);
+      }
+    } catch {
+      // A background status failure keeps the last confirmed pause state.
+    } finally {
+      this.breakpointReading = false;
+      if (
+        this.isConnected &&
+        !this.loadedWorkspaces.breakpoints &&
+        (attached || this.lifecycleKind === "running")
+      ) {
+        this.breakpointPoll = window.setTimeout(
+          () => void this.refreshBreakpointsBeforeMount(),
+          1000,
+        );
+      }
+    }
   }
   @observable navigationExpanded = "true";
   traffic!: TrafficWorkspace;
@@ -1670,6 +1716,7 @@ export class AppShell extends WebUIElement {
         });
     } else {
       void this.refreshAutoresponses();
+      void this.refreshBreakpointsBeforeMount();
     }
   }
   async openMainWindow(): Promise<void> {
@@ -1808,9 +1855,13 @@ export class AppShell extends WebUIElement {
     this.settings.acceptAppStatus(event.detail);
   }
   private applyStatus(status: AppStatus): void {
+    const previous = this.lifecycleKind;
     this.lifecycleLabel =
       status.lifecycle === "draining" ? status.summary : lifecycleLabel(status.lifecycle);
     this.lifecycleKind = status.lifecycle;
+    if (previous !== this.lifecycleKind) {
+      void this.refreshBreakpointsBeforeMount();
+    }
     this.listener = status.listener ? proxyClientAddress(status.listener) : "Not listening";
     this.listenerOnAllInterfaces = listensOnAllInterfaces(status.listener);
     this.activeRoutingMode = status.routingMode ?? null;
@@ -1996,26 +2047,38 @@ export class AppShell extends WebUIElement {
     }
   }
 
-  private async activateView(view: ViewName): Promise<boolean> {
+  private async activateView(
+    view: ViewName,
+    canActivate = () => true,
+    beforeActivate?: (current: () => boolean) => Promise<boolean>,
+  ): Promise<boolean> {
     if (this.viewerMode && view !== "traffic" && view !== "composer") {
       return false;
     }
     const generation = ++this.navigationGeneration;
+    const current = () =>
+      generation === this.navigationGeneration && this.isConnected && canActivate();
     try {
       if (view in loaders) {
         await loaders[view as keyof typeof loaders]();
       }
-      if (generation !== this.navigationGeneration || !this.isConnected) {
+      if (!current()) {
         return false;
       }
       if (view in loaders) {
         this.loadedWorkspaces = { ...this.loadedWorkspaces, [view]: true };
       }
+      if (beforeActivate) {
+        await this.$whenRendered();
+        if (!current() || !(await beforeActivate(current)) || !current()) {
+          return false;
+        }
+      }
       this.activeView = view;
       await this.$whenRendered();
-      return generation === this.navigationGeneration && this.isConnected;
+      return current();
     } catch (error: unknown) {
-      if (generation === this.navigationGeneration && this.isConnected) {
+      if (current()) {
         this.diagnosticText = "Workspace could not be loaded: " + describeError(error);
       }
       return false;
@@ -2103,6 +2166,45 @@ export class AppShell extends WebUIElement {
     event.stopPropagation();
     if (!this.viewerMode && (await this.activateView("automation"))) {
       await this.automation.beginRule(event.detail);
+    }
+  }
+  async onTrafficBreakpoint(event: CustomEvent<BreakpointRuleDraft>): Promise<void> {
+    event.stopPropagation();
+    const intent = capturePresentationIntent(this);
+    try {
+      if (await this.activateView("breakpoints", intent.current)) {
+        await this.breakpoints?.openRule(event.detail);
+      }
+    } finally {
+      intent.dispose();
+    }
+  }
+  async onPausedTraffic(event: CustomEvent<string>): Promise<void> {
+    event.stopPropagation();
+    const intent = capturePresentationIntent(this);
+    try {
+      const activated = await this.activateView("breakpoints", intent.current, async (current) => {
+        const workspace = this.breakpoints;
+        const refreshed = await workspace?.refreshBreakpoints();
+        if (!current()) {
+          return false;
+        }
+        if (!refreshed || !workspace) {
+          this.diagnosticText =
+            workspace?.breakpointError || "Could not check whether the exchange is still paused.";
+          return false;
+        }
+        if (!workspace.selectPaused(event.detail)) {
+          this.diagnosticText = "This exchange is no longer paused.";
+          return false;
+        }
+        return true;
+      });
+      if (activated) {
+        await this.breakpoints?.focusSelectedPause();
+      }
+    } finally {
+      intent.dispose();
     }
   }
   async onResponseText(event: CustomEvent<SelectedResponse>): Promise<void> {
@@ -2193,13 +2295,18 @@ export class AppShell extends WebUIElement {
     }
   }
   async onSourceTraffic(event: CustomEvent<string>): Promise<void> {
-    if (await this.activateView("traffic")) {
-      if (this.traffic.previewReportDialog.open) {
-        this.traffic.closePreviewReport();
-      }
-      if (!(await this.traffic.revealSession(event.detail))) {
-        await this.automation?.refreshSourceAvailability?.();
-      }
+    const activation = this.activateView("traffic");
+    const navigation = this.navigationGeneration;
+    const current = () =>
+      this.isConnected && navigation === this.navigationGeneration && this.activeView === "traffic";
+    if (!(await activation) || !current()) {
+      return;
+    }
+    if (this.traffic.previewReportDialog.open) {
+      this.traffic.closePreviewReport();
+    }
+    if (!(await this.traffic.revealSession(event.detail, current, current)) && current()) {
+      await this.automation?.refreshSourceAvailability?.();
     }
   }
   private async revealDebuggerRequest(id: string): Promise<void> {
@@ -2465,6 +2572,7 @@ export class AppShell extends WebUIElement {
     }
   }
   disconnectedCallback(): void {
+    window.clearTimeout(this.breakpointPoll);
     this.workspaceRoutingListener?.();
     this.workspaceRetentionListener?.();
     this.debuggerListener?.();

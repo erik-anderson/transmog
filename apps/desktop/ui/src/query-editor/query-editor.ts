@@ -2,8 +2,10 @@ import { captureFocus, captureRenderScope } from "../rendering.js";
 import { attr, observable, WebUIElement } from "@microsoft/webui-framework";
 import {
   editQueryParameter,
+  formatParameterRows,
   formatQueryUrl,
   newQueryParameter,
+  parseParameterRows,
   parseQueryUrl,
   type QueryParameterField,
   type QueryUrlDraft,
@@ -30,6 +32,9 @@ let editorSequence = 0;
 /** Optional structured URL editing; merely opening it never changes the URL. */
 export class QueryEditor extends WebUIElement {
   @attr({ mode: "boolean" }) disabled = false;
+  @attr({ attribute: "form-body", mode: "boolean" }) formBody = false;
+  @attr({ attribute: "label" }) queryEditorLabel = "Query parameters";
+  @attr({ attribute: "row-label" }) queryEditorRowLabel = "Query parameter";
   @observable queryEditorRows: QueryRow[] = [];
   @observable queryEditorCanUndo = false;
   addButton!: HTMLButtonElement;
@@ -40,7 +45,7 @@ export class QueryEditor extends WebUIElement {
   private removed: { row: QueryRow; index: number } | null = null;
 
   get value(): string {
-    return formatQueryUrl(this.draft);
+    return this.formBody ? formatParameterRows(this.draft.rows) : formatQueryUrl(this.draft);
   }
 
   set value(value: string) {
@@ -63,7 +68,7 @@ export class QueryEditor extends WebUIElement {
         : active?.id === previous?.equalsId
           ? "equalsId"
           : "nameId";
-    this.draft = parseQueryUrl(value);
+    this.draft = this.parseValue(value);
     if (this.ready) {
       this.loadRows();
     }
@@ -84,6 +89,12 @@ export class QueryEditor extends WebUIElement {
   protected hydratedCallback(): void {
     this.ready = true;
     this.loadRows();
+  }
+
+  private parseValue(value: string): QueryUrlDraft {
+    return this.formBody
+      ? { prefix: "", fragment: "", hasQuery: false, rows: parseParameterRows(value) }
+      : parseQueryUrl(value);
   }
 
   private row(field: QueryParameterField): QueryRow {
@@ -117,7 +128,7 @@ export class QueryEditor extends WebUIElement {
   }
 
   restoreDraft(draft: QueryEditorDraft): void {
-    this.draft = { ...parseQueryUrl(draft.value), rows: draft.rows.map((row) => ({ ...row })) };
+    this.draft = { ...this.parseValue(draft.value), rows: draft.rows.map((row) => ({ ...row })) };
     if (this.ready) {
       this.loadRows();
     }
@@ -155,7 +166,7 @@ export class QueryEditor extends WebUIElement {
       return;
     }
     this.queryEditorRows = this.queryEditorRows.map((row) =>
-      row.id === id ? { ...row, ...editQueryParameter(row, field, value) } : row,
+      row.id === id ? { ...row, ...editQueryParameter(row, field, value, this.formBody) } : row,
     );
     this.changed();
   }

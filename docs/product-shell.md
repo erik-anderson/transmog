@@ -298,15 +298,62 @@ verifying HTTP adapters even when the proxy is stopped. See
 [editing and replay](traffic-inspection.md#edit-and-replay) for draft preservation,
 acknowledgements, body streaming and history.
 
-Breakpoints presents one selected editor beside the waiting-request queue.
-Remaining decision time stays visible, replacement drafts survive selection
-changes and expired requests cannot be continued. Losing the controller,
-disabling breakpoints or timing out fails unresolved decisions closed.
-
 Automation separates auto-responses, header overrides and scripts. Captured
 responses are the primary path to reusable auto-responses. Property edits remain
 drafts until saved; active rule/script revisions and pause state are distinct.
 See [automation](automation.md) for matching, ordering and sandbox behavior.
+
+### Pause and edit live traffic
+
+In Traffic, choose **Break on this filter** to copy the current filter into a
+breakpoint rule. You can also start from a request or its identified local app.
+For example, choose **Break on traffic from this app** on a checkout request.
+Choose **Response**, add **Status is 503**, and save the rule. Other apps can
+request the same URL without pausing. You can refine the conditions later
+through **Edit breakpoint rule** on any match.
+In the rule editor, search for **app** and choose **Local app** to match the
+same executable across launches. To limit the rule to a single
+launch, add **Running process instance** and select the app by name and PID.
+An unidentified or remote caller cannot match a local app condition.
+In **Breakpoints**, choose **New breakpoint rule** to start with a different
+scope. Select a request, a response, or both, then choose the next match or
+every match. Choose headers for a quick stop or the complete message to edit
+headers and body together. Other traffic keeps flowing.
+A **GraphQL operation** condition matches `operationName` in the request. Use
+**Headers and body** with **Request**, or choose **Request and its response**
+with **Next match** to pause the matching request and then its response.
+
+Open **Breakpoint rules** to edit an existing rule, preview it against retained
+traffic, or change the time allowed for new pauses. The default is two minutes.
+The preview counts matches and shows how many exchanges lack the information
+needed to decide. If a copied Traffic filter includes a condition that is only
+available after capture, the editor identifies it for removal or replacement.
+Saving applies to future requests. An exchange already in progress keeps its
+original rule, deadline, and message draft. After a one-time rule has matched,
+choose **Pause on next match** to arm it again.
+
+Select a paused exchange by method, address and caller. The editor includes
+non-default ports in the address. **Show full URL** reveals a shortened address
+for inspection or copying. In a narrow window,
+**Back to paused traffic** returns to the queue. Edit readable headers as text,
+and use Hex for a value containing opaque bytes. The proxy sets request `Host`
+from the read-only destination. Complete-message pauses also
+offer body editing. **Send edited request** or **Send edited response** forwards
+the draft. From a message field, **Ctrl+Enter** runs the labeled send action,
+including in the expanded body editor or while composing a local reply.
+**Continue original** forwards the original message. A request-side
+pause also lets you pause on its response or choose **Respond locally**. Enter
+a reply or load a saved response, review it, and choose **Send local response**.
+The client gets that reply without contacting the upstream server.
+
+**Stop pausing new traffic** leaves current pauses available to finish. When
+continuing several exchanges, the action shows how many unedited messages it
+will send. Discarding edited drafts takes a separate action. Its confirmation
+keeps count of the selected exchanges still waiting while the dialog is open.
+A decision that
+times out closes the exchange. The editor shows that outcome on the selected
+message. Body-dependent rules skip streaming, oversized or unreadable bodies
+and record why the message passed.
 
 ## MCP agents
 

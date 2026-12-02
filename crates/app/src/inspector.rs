@@ -7,6 +7,7 @@ use transmog_content::{
     ContentCodingStack, ContentDecoder, ContentDecoderOptions, ContentEncoder, ContentLimits,
     DeflateCompatibility,
 };
+pub(crate) use transmog_core::decode_body_text as decode_unicode;
 use transmog_core::{
     BodyFrame, HeaderBlock, HeaderField, intercept::HookEffectAction, observe::ExchangeBoundary,
 };
@@ -1550,73 +1551,6 @@ fn format_json(text: Option<&str>, offset: u64) -> Option<(String, Option<String
         "XSSI prefix omitted from this formatted view; the original body is unchanged.".to_owned()
     });
     Some((formatted, warning))
-}
-
-pub(crate) fn decode_unicode(bytes: &[u8], declared: Option<&str>) -> Option<String> {
-    let normalized = declared.map(|value| value.trim().to_ascii_lowercase());
-    let text = if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
-        String::from_utf8(bytes[3..].to_vec()).ok()?
-    } else if bytes.starts_with(&[0xff, 0xfe, 0x00, 0x00]) {
-        decode_utf32(&bytes[4..], true)?
-    } else if bytes.starts_with(&[0x00, 0x00, 0xfe, 0xff]) {
-        decode_utf32(&bytes[4..], false)?
-    } else if bytes.starts_with(&[0xff, 0xfe]) {
-        decode_utf16(&bytes[2..], true)?
-    } else if bytes.starts_with(&[0xfe, 0xff]) {
-        decode_utf16(&bytes[2..], false)?
-    } else {
-        match normalized.as_deref() {
-            Some("utf-16" | "utf-16le") => decode_utf16(bytes, true)?,
-            Some("utf-16be") => decode_utf16(bytes, false)?,
-            Some("utf-32" | "utf-32le") => decode_utf32(bytes, true)?,
-            Some("utf-32be") => decode_utf32(bytes, false)?,
-            Some("us-ascii") if bytes.iter().all(u8::is_ascii) => {
-                String::from_utf8(bytes.to_vec()).ok()?
-            }
-            Some("utf-8") | None => String::from_utf8(bytes.to_vec()).ok()?,
-            Some(_) => return None,
-        }
-    };
-    text.chars()
-        .all(|character| {
-            !character.is_control() || matches!(character, '\r' | '\n' | '\t' | '\u{000c}')
-        })
-        .then_some(text)
-}
-
-fn decode_utf16(bytes: &[u8], little_endian: bool) -> Option<String> {
-    if !bytes.len().is_multiple_of(2) {
-        return None;
-    }
-    let units = bytes.as_chunks::<2>().0.iter().map(|chunk| {
-        if little_endian {
-            u16::from_le_bytes([chunk[0], chunk[1]])
-        } else {
-            u16::from_be_bytes([chunk[0], chunk[1]])
-        }
-    });
-    char::decode_utf16(units)
-        .collect::<Result<String, _>>()
-        .ok()
-}
-
-fn decode_utf32(bytes: &[u8], little_endian: bool) -> Option<String> {
-    if !bytes.len().is_multiple_of(4) {
-        return None;
-    }
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| {
-            let value = if little_endian {
-                u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
-            } else {
-                u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
-            };
-            char::from_u32(value)
-        })
-        .collect()
 }
 
 fn hex_dump(bytes: &[u8], offset: u64) -> String {

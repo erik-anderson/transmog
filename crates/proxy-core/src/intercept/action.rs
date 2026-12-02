@@ -31,6 +31,8 @@ pub struct ResponseHeadEvent {
     pub head: ResponseHead,
     /// Whether the response was generated locally.
     pub local_response: bool,
+    /// Exact body length for a local response that has already been buffered.
+    pub local_body_length: Option<u64>,
 }
 
 /// Typed response-body planning input.

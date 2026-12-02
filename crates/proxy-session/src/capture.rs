@@ -12,7 +12,7 @@ use std::{
 use thiserror::Error;
 use transmog_capture::{
     CaptureBodyRetention, CaptureLimits, CapturePolicy, CaptureWriter, loss_record,
-    record_from_observer,
+    records_from_observer,
 };
 use transmog_core::observe::ObserverEvent;
 
@@ -639,7 +639,7 @@ fn append_event(
         )
         .into());
     }
-    if let Some(mut record) = record_from_observer(event, &capture.policy) {
+    for mut record in records_from_observer(event, &capture.policy) {
         capture.retention.apply(&mut record, &capture.policy);
         capture.writer.append(&record)?;
     }

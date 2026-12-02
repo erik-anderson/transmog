@@ -13,6 +13,8 @@ import {
 
 export { HeaderValidationError, type HeaderField } from "./headers.js";
 
+export type HeaderConstraint = (fields: HeaderField[]) => void;
+
 export interface HeaderChangeDetail {
   value: string;
   valid: boolean;
@@ -37,9 +39,24 @@ interface HeaderRow extends HeaderDraftRow {
   enabled: boolean;
   nameInvalid: boolean;
   valueInvalid: boolean;
+  locked: boolean;
+  byteMode: boolean;
+  editValue: string;
+  valueLabel: string;
+  byteActionLabel: string;
 }
 
 let editorSequence = 0;
+
+function lockedHeaderKey({ name, value, valueHex }: HeaderField): string {
+  const bytes =
+    valueHex === undefined
+      ? Array.from(new TextEncoder().encode(value), (byte) =>
+          byte.toString(16).padStart(2, "0"),
+        ).join("")
+      : valueHex.replace(/\s/g, "").toLowerCase();
+  return `${name}:${bytes}`;
+}
 
 /** A lossless ordered header draft with structured and bulk text editing. */
 export class HeaderEditor extends WebUIElement {
@@ -48,6 +65,7 @@ export class HeaderEditor extends WebUIElement {
   @attr({ mode: "boolean" }) disabled = false;
   /** Opt in only when the owning workspace retains HeaderDraft metadata. */
   @attr({ attribute: "allow-disable", mode: "boolean" }) allowDisable = false;
+  @attr({ attribute: "allow-bytes", mode: "boolean" }) allowBytes = false;
   @attr({ attribute: "maxlength" }) maxLength = "";
   @observable headerEditorRows: HeaderRow[] = [];
   @observable headerEditorMode = "rows";
@@ -65,7 +83,9 @@ export class HeaderEditor extends WebUIElement {
   private ready = false;
   private draft = "";
   private customError = "";
+  private constraint: HeaderConstraint | null = null;
   private pendingDraft: HeaderDraft | null = null;
+  private suppliedDraft: HeaderDraft | null = null;
   private removed: { row: HeaderRow; index: number } | null = null;
 
   get value(): string {
@@ -77,6 +97,20 @@ export class HeaderEditor extends WebUIElement {
       return;
     }
     this.replaceValue(value);
+  }
+
+  set draftState(draft: HeaderDraft | null) {
+    if (draft && this.suppliedDraft !== draft) {
+      this.suppliedDraft = draft;
+      this.restoreDraft(draft);
+    }
+  }
+
+  set headerConstraint(constraint: HeaderConstraint | null) {
+    this.constraint = constraint;
+    if (this.ready) {
+      this.validate();
+    }
   }
 
   /** Authoritative load/reset; unlike a binding echo, equal text replaces row boundaries. */
@@ -143,6 +177,11 @@ export class HeaderEditor extends WebUIElement {
       enabledId: `${id}-enabled`,
       nameInvalid: false,
       valueInvalid: false,
+      locked: header.locked === true,
+      byteMode: header.valueHex !== undefined,
+      editValue: header.valueHex ?? header.value,
+      valueLabel: "",
+      byteActionLabel: "",
     };
   }
 
@@ -153,7 +192,9 @@ export class HeaderEditor extends WebUIElement {
     this.customError = "";
     this.headerEditorRows = [];
     try {
-      this.headerEditorRows = parseHeaderText(this.draft).map((header) => this.row(header));
+      this.headerEditorRows = parseHeaderText(this.draft, this.allowBytes).map((header) =>
+        this.row(header),
+      );
     } catch {
       this.headerEditorMode = "text";
     }
@@ -165,9 +206,13 @@ export class HeaderEditor extends WebUIElement {
   }
 
   private draftRows(): HeaderDraftRow[] {
-    return this.headerEditorRows.map(({ name, value, enabled }) =>
-      enabled ? { name, value } : { name, value, enabled: false },
-    );
+    return this.headerEditorRows.map(({ name, value, valueHex, enabled, locked }) => ({
+      name,
+      value,
+      ...(valueHex === undefined ? {} : { valueHex }),
+      ...(enabled ? {} : { enabled: false }),
+      ...(locked ? { locked: true } : {}),
+    }));
   }
 
   captureDraft(): HeaderDraft {
@@ -214,13 +259,17 @@ export class HeaderEditor extends WebUIElement {
         1,
       );
     }
-    const headers = this.headerEditorMode === "text" ? parseHeaderText(this.draft) : this.fields();
+    const headers =
+      this.headerEditorMode === "text"
+        ? parseHeaderText(this.draft, this.allowBytes)
+        : this.fields();
     if (this.headerEditorMode !== "text") {
       validateHeaderDraftRows(this.headerEditorRows);
     }
     if (this.customError) {
       throw new HeaderValidationError(this.customError, 1);
     }
+    this.constraint?.(headers);
     return headers;
   }
 
@@ -250,6 +299,10 @@ export class HeaderEditor extends WebUIElement {
       number: index + 1,
       nameInvalid: invalid?.line === index + 1 && invalid.field === "name",
       valueInvalid: invalid?.line === index + 1 && invalid.field === "value",
+      byteMode: row.valueHex !== undefined,
+      editValue: row.valueHex ?? row.value,
+      valueLabel: `Header value ${index + 1}${row.valueHex === undefined ? "" : " hex bytes"}`,
+      byteActionLabel: `Edit header ${index + 1} as ${row.valueHex === undefined ? "hex" : "text"}`,
     }));
     return {
       value: this.draft,
@@ -305,7 +358,7 @@ export class HeaderEditor extends WebUIElement {
   private focusRawError(): void {
     this.rawInput.focus();
     try {
-      parseHeaderText(this.draft);
+      parseHeaderText(this.draft, this.allowBytes);
     } catch (error) {
       if (error instanceof HeaderValidationError) {
         const lines = this.draft.split("\n");
@@ -322,9 +375,14 @@ export class HeaderEditor extends WebUIElement {
       return;
     }
     const value = (event.target as HTMLInputElement | HTMLTextAreaElement).value;
-    this.headerEditorRows = this.headerEditorRows.map((row) =>
-      row.id === id ? { ...row, [field]: value } : row,
-    );
+    this.headerEditorRows = this.headerEditorRows.map((row) => {
+      if (row.id !== id || row.locked) {
+        return row;
+      }
+      return field === "value" && row.byteMode
+        ? { ...row, valueHex: value }
+        : { ...row, [field]: value };
+    });
     this.changed(formatHeaderText(this.fields()));
   }
 
@@ -354,6 +412,42 @@ export class HeaderEditor extends WebUIElement {
     this.$emit("header-change", this.validate());
   }
 
+  toggleBytes(id: string): void {
+    const row = this.headerEditorRows.find((candidate) => candidate.id === id);
+    if (!this.allowBytes || this.readOnly || this.disabled || !row || row.locked) {
+      return;
+    }
+    let replacement: HeaderField;
+    try {
+      validateHeaderDraftRows([row]);
+      if (row.valueHex === undefined) {
+        const valueHex = Array.from(new TextEncoder().encode(row.value), (byte) =>
+          byte.toString(16).padStart(2, "0"),
+        ).join(" ");
+        replacement = { name: row.name, value: "", valueHex };
+      } else {
+        const bytes = (row.valueHex.replace(/\s/g, "").match(/../g) ?? []).map((value) =>
+          Number.parseInt(value, 16),
+        );
+        const value = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+          Uint8Array.from(bytes),
+        );
+        replacement = { name: row.name, value };
+      }
+    } catch {
+      this.headerEditorError = "This value cannot be switched without losing bytes.";
+      return;
+    }
+    this.headerEditorRows = this.headerEditorRows.map((entry) => {
+      if (entry.id !== id) {
+        return entry;
+      }
+      const { valueHex: _valueHex, ...rest } = entry;
+      return { ...rest, ...replacement };
+    });
+    this.changed(formatHeaderText(this.fields()));
+  }
+
   async addHeader(): Promise<void> {
     const focus = captureFocus(this);
     if (this.readOnly || this.disabled) {
@@ -377,7 +471,7 @@ export class HeaderEditor extends WebUIElement {
     }
     const index = this.headerEditorRows.findIndex((row) => row.id === id);
     const row = this.headerEditorRows[index];
-    if (!row) {
+    if (!row || row.locked) {
       return;
     }
     this.removed = { row, index };
@@ -431,6 +525,7 @@ export class HeaderEditor extends WebUIElement {
       }
       this.headerEditorMode = "text";
       this.validate();
+      this.$emit("header-view-change", this.captureDraft());
       const current = this.renderScope();
       await this.$whenRendered();
       if (!current() || !focus()) {
@@ -440,16 +535,30 @@ export class HeaderEditor extends WebUIElement {
       return;
     }
     try {
-      this.headerEditorRows = mergeHeaderDraftRows(
-        this.draftRows(),
-        parseHeaderText(this.draft),
-      ).map((header) => this.row(header));
+      const headers = parseHeaderText(this.draft, this.allowBytes);
+      this.constraint?.(headers);
+      const locked = new Map<string, number>();
+      for (const row of this.headerEditorRows) {
+        if (row.locked) {
+          const key = lockedHeaderKey(row);
+          locked.set(key, (locked.get(key) ?? 0) + 1);
+        }
+      }
+      this.headerEditorRows = mergeHeaderDraftRows(this.draftRows(), headers).map((header) => {
+        const key = locked.size ? lockedHeaderKey(header) : "";
+        const remaining = locked.get(key) ?? 0;
+        if (remaining) {
+          locked.set(key, remaining - 1);
+        }
+        return this.row({ ...header, locked: remaining > 0 });
+      });
     } catch {
       await this.reportValidity();
       return;
     }
     this.headerEditorMode = "rows";
     this.validate();
+    this.$emit("header-view-change", this.captureDraft());
     const current = this.renderScope();
     await this.$whenRendered();
     if (!current() || !focus()) {

@@ -159,7 +159,12 @@ fn validate_framing(headers: &HeaderBlock) -> Result<(), TranslationError> {
     Ok(())
 }
 
-fn connection_nominations(headers: &HeaderBlock) -> Result<HashSet<Vec<u8>>, TranslationError> {
+/// Returns the lowercase field names nominated by the `Connection` headers.
+///
+/// # Errors
+///
+/// Returns [`TranslationError::InvalidConnection`] for invalid field names.
+pub fn connection_nominations(headers: &HeaderBlock) -> Result<HashSet<Vec<u8>>, TranslationError> {
     let mut result = HashSet::new();
     for value in headers.values("connection") {
         let text = std::str::from_utf8(value).map_err(|_| TranslationError::InvalidConnection)?;

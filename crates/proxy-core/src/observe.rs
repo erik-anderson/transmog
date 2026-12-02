@@ -198,6 +198,15 @@ pub struct ObservedRouteAttempt {
     pub outcome: Arc<str>,
 }
 
+/// Pre-hook evidence for a reply produced by a breakpoint.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObservedBreakpointLocalResponse {
+    /// Status and headers at the time of the reply decision.
+    pub head: ResponseHead,
+    /// Complete reply length when recorded.
+    pub body_length: Option<u64>,
+}
+
 /// Immutable observer lifecycle payload.
 #[derive(Clone, Debug)]
 pub enum ObserverEventKind {
@@ -227,7 +236,11 @@ pub enum ObserverEventKind {
         boundary: ExchangeBoundary,
         /// Protocol-neutral response head.
         head: ResponseHead,
+        /// Whether the upstream transport proved the response ended at this head.
+        ended_at_headers: bool,
     },
+    /// Local reply produced by an interactive breakpoint before response hooks.
+    BreakpointLocalResponse(ObservedBreakpointLocalResponse),
     /// One centrally attributed hook effect.
     HookEffect(HookEffect),
     /// The final request head after all request hooks.
@@ -302,6 +315,10 @@ impl ObserverEvent {
                 .saturating_add(head.target.host.len())
                 .saturating_add(head.target.scheme.len()),
             ObserverEventKind::ResponseHeadObserved { head, .. }
+            | ObserverEventKind::BreakpointLocalResponse(ObservedBreakpointLocalResponse {
+                head,
+                ..
+            })
             | ObserverEventKind::ResponseHeadFinalized(head) => headers(&head.headers),
             ObserverEventKind::BodyTrailers(trailers) => headers(&trailers.trailers),
             ObserverEventKind::HookEffect(effect) => match &effect.action {
@@ -880,13 +897,25 @@ fn redact(kind: ObserverEventKind) -> ObserverEventKind {
             redact_headers(&mut head.headers, false);
             ObserverEventKind::ResponseHeadFinalized(head)
         }
+        ObserverEventKind::BreakpointLocalResponse(mut response) => {
+            redact_headers(&mut response.head.headers, false);
+            ObserverEventKind::BreakpointLocalResponse(response)
+        }
         ObserverEventKind::RequestHeadObserved { boundary, mut head } => {
             redact_headers(&mut head.headers, true);
             ObserverEventKind::RequestHeadObserved { boundary, head }
         }
-        ObserverEventKind::ResponseHeadObserved { boundary, mut head } => {
+        ObserverEventKind::ResponseHeadObserved {
+            boundary,
+            mut head,
+            ended_at_headers,
+        } => {
             redact_headers(&mut head.headers, false);
-            ObserverEventKind::ResponseHeadObserved { boundary, head }
+            ObserverEventKind::ResponseHeadObserved {
+                boundary,
+                head,
+                ended_at_headers,
+            }
         }
         ObserverEventKind::BodyTrailers(mut trailers) => {
             redact_headers(

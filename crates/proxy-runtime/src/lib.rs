@@ -23,7 +23,29 @@ pub use proxy::{
 };
 pub use transmog_client_identity::{
     ClientIdentityResolver, SystemClientIdentityResolver, current_process_identity,
+    process_instance_id,
 };
+
+/// Process birth identity captured at downstream connection admission.
+#[derive(Clone, Debug)]
+pub struct ClientProcessInstance(
+    /// PID qualified by the observed birth identity.
+    pub std::sync::Arc<str>,
+);
+
+/// Exact downstream HTTP version, including the minor version for HTTP/1.
+#[derive(Clone, Copy, Debug)]
+pub struct ClientHttpVersion(
+    /// Observed protocol token, such as `HTTP/1.0`.
+    pub &'static str,
+);
+
+/// The upstream response body was known to be empty when its head arrived.
+pub struct UpstreamResponseEndedAtHeaders;
+
+/// The interactive breakpoint generated the exchange's local reply.
+pub struct BreakpointLocalResponse;
+
 pub use transmog_network::{HappyEyeballsConfig, HappyEyeballsConfigError};
 
 /// Network exposure configuration.

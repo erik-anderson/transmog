@@ -1,13 +1,87 @@
 <template>
-<section id="breakpoints" class="app-view tool-view" aria-labelledby="breakpoints-heading" ?hidden="{{view != 'breakpoints'}}" ?data-active="{{view == 'breakpoints'}}">
- <div class="breakpoint-page">
-  <header class="workspace-header"><h1 id="breakpoints-heading">Breakpoints</h1><div class="actions"><button type="button" @click="{toggleBreakpoints()}" ?disabled="{{decisionBusy}}"><if condition="controllerEnabled">Pause breakpoints</if><if condition="!controllerEnabled">Enable breakpoints</if></button><button type="button" class="secondary" popovertarget="breakpoint-phases">Phases</button><span role="status">{{breakpointText}}</span></div></header>
-  <p class="field-error" role="status" ?hidden="{{!breakpointError}}">{{breakpointError}}</p>
-  <div class="breakpoint-manager" ?data-detail="{{detailsOpen}}">
-   <div class="paused-queue" w-ref="{pausedQueue}"><table class="paused-table" role="grid" aria-label="Paused requests"><thead><tr><th>Request</th><th>Phase</th><th>Deadline</th></tr></thead><tbody><for each="item in pausedExchanges"><tr key="{{item.decisionId}}" data-decision-id="{{item.decisionId}}" ?data-selected="{{item.selected}}" aria-selected="{{item.selected}}" tabindex="{{item.tabIndex}}" @click="{choosePaused(item.decisionId)}" @keydown="{queueKeyboard(item.decisionId,e)}"><td title="{{item.exchangeId}}">{{item.name}}</td><td>{{item.phaseLabel}}</td><td>{{item.expirationText}}</td></tr></for><if condition="!pausedExchanges.length"><tr><td colspan="3">{{breakpointText}}</td></tr></if></tbody></table></div>
-   <div class="paused-detail"><header class="paused-detail-header" ?hidden="{{!selectedPaused}}"><button type="button" class="secondary compact-button queue-back" @click="{backToQueue()}">← Back to queue</button><button type="button" class="secondary compact-button" ?hidden="{{!pausedSourceAvailable}}" @click="{showSource()}">Show in Traffic</button></header><if condition="selectedPaused"><paused-exchange w-ref="{pausedEditor}" :paused="{{selectedPaused}}" :busy="{{decisionBusy}}" :expired="{{selectedExpired}}" theme="{{theme}}" @breakpoint-decision="{onDecision(e)}"></paused-exchange></if><if condition="!selectedPaused"><p class="inspector-empty">Select a paused request to inspect or modify it.</p></if></div>
-  </div>
-  <div id="breakpoint-phases" class="table-popover phases-popover" popover="auto"><strong class="popover-title">Interception phases</strong><form w-ref="{breakpointForm}" @submit="{enableBreakpoints(e)}"><fieldset ?disabled="{{controllerEnabled || decisionBusy}}"><label><input name="requestHead" type="checkbox" checked> Request headers</label><label><input name="requestBody" type="checkbox"> Request body</label><label><input name="responseHead" type="checkbox" checked> Response headers</label><label><input name="responseBody" type="checkbox"> Response body</label><button type="submit" ?hidden="{{controllerEnabled}}">Enable selected phases</button></fieldset><p>Paused requests close on timeout or controller loss. Pause interception before changing phases; this closes pending requests.</p></form></div>
- </div>
-</section>
+  <section id="breakpoints" class="app-view tool-view" aria-labelledby="breakpoints-heading" ?hidden="{{view != 'breakpoints'}}" ?data-active="{{view == 'breakpoints'}}">
+    <div class="breakpoint-page">
+      <header class="breakpoint-header">
+        <h1 id="breakpoints-heading">Breakpoints</h1>
+        <breakpoint-rules w-ref="{ruleControls}" :accepting="{{breakpointAccepting}}" :spentRuleIds="{{breakpointSpentRuleIds}}" :rulePauseContext="{{rulePauseContext}}" @breakpoint-rules-changed="{onRulesChanged(e)}"></breakpoint-rules>
+      </header>
+      <p class="field-error breakpoint-refresh-error" role="status" ?hidden="{{!breakpointError}}">{{breakpointError}}</p>
+      <div class="breakpoint-manager" w-ref="{breakpointManager}" ?data-detail="{{detailsOpen}}">
+        <section class="paused-queue" aria-labelledby="paused-queue-heading" w-ref="{pausedQueue}" tabindex="-1" @focusin="{followPaneFocus(false)}">
+          <header class="paused-queue-header">
+            <h2 id="paused-queue-heading">Paused traffic</h2>
+            <p>{{breakpointText}}</p>
+          </header>
+          <div class="paused-queue-scroll">
+            <table class="paused-table" role="grid" aria-label="Paused traffic" aria-multiselectable="true">
+              <thead><tr><th>Exchange</th><th>Time left</th></tr></thead>
+              <tbody>
+                <for each="item in pausedExchanges">
+                  <tr key="{{item.key}}" data-decision-id="{{item.decisionId}}" ?data-selected="{{item.selected}}" ?data-inspected="{{item.inspected}}" aria-selected="{{item.selected}}" tabindex="{{item.tabIndex}}" @click="{choosePaused(item.key,e)}" @keydown="{queueKeyboard(item.key,e)}">
+                    <td><strong title="{{item.name}}">{{item.name}}</strong><span title="{{item.subtitle}}">{{item.subtitle}}<if condition="item.dirty"> · Draft</if></span></td>
+                    <td class="paused-time">{{item.deadline}}</td>
+                  </tr>
+                </for>
+              </tbody>
+            </table>
+            <details class="breakpoint-skip-list" ?hidden="{{!breakpointSkips.length}}">
+              <summary>Recent skipped pauses</summary>
+              <ul><for each="item in breakpointSkips"><li key="{{item.key}}">{{item.label}}</li></for></ul>
+            </details>
+          </div>
+          <footer class="paused-queue-footer" ?hidden="{{!batchSelection && !batchFeedback}}">
+            <p ?hidden="{{!batchSelection}}">{{batchSelection}}</p>
+            <div class="paused-queue-actions" ?hidden="{{!batchSelection}}">
+              <button type="button" class="secondary" w-ref="{batchCleanButton}" ?hidden="{{!batchClean}}" ?disabled="{{decisionBusy}}" @click="{continueClean(e)}">{{batchClean}}</button>
+              <button type="button" class="secondary batch-discard" w-ref="{batchDiscardButton}" ?hidden="{{!batchDiscard}}" ?disabled="{{decisionBusy}}" @click="{confirmDiscard(e)}">{{batchDiscard}}</button>
+            </div>
+            <p class="batch-feedback" role="status" ?hidden="{{!batchFeedback}}">{{batchFeedback}}</p>
+          </footer>
+        </section>
+        <section class="paused-detail" aria-label="Paused exchange" w-ref="{pausedDetail}" @focusin="{followPaneFocus(true)}">
+          <header class="paused-detail-header">
+            <button type="button" class="secondary compact-button queue-back" w-ref="{queueBack}" @click="{backToQueue()}"><span aria-hidden="true">←</span> Back to paused traffic</button>
+            <button type="button" class="secondary compact-button" ?hidden="{{!selectedPause}}" @click="{showSource()}">Show in Traffic</button>
+            <if condition="selectedReasons.length == 1">
+              <for each="reason in selectedReasons"><button key="{{reason.id}}" type="button" class="secondary compact-button paused-rule-shortcut" aria-label="Edit breakpoint rule {{reason.name}}" @click="{editRule(reason.id)}">Edit breakpoint rule · {{reason.name}}</button></for>
+            </if>
+            <details class="paused-reasons" ?hidden="{{selectedReasons.length < 2}}">
+              <summary>Matching rules ({{selectedReasons.length}})</summary>
+              <ul>
+                <for each="reason in selectedReasons"><li key="{{reason.id}}"><button type="button" class="secondary compact-button" aria-label="Edit breakpoint rule {{reason.name}}" @click="{editRule(reason.id)}">{{reason.name}}</button></li></for>
+              </ul>
+            </details>
+            <button type="button" class="secondary compact-button" ?hidden="{{!selectedPause.callerInstance || selectedExpired}}" @click="{breakOnProcess()}">Break on this process instance…</button>
+            <span class="paused-source-status" role="status" ?hidden="{{!selectedSourceStatus}}">{{selectedSourceStatus}}</span>
+          </header>
+          <if condition="selectedMessage">
+            <paused-exchange w-ref="{pausedEditor}" :message="{{selectedMessage}}" :busy="{{decisionBusy}}" :expired="{{selectedExpired}}" :pauseDeadline="{{selectedDeadline}}" :pauseOutcome="{{selectedOutcome}}" :pauseDecisionError="{{selectedDecisionError}}" :pauseBodyLimit="{{breakpointBodyLimit}}" theme="{{theme}}" @breakpoint-draft-change="{onDraftChange(e)}" @breakpoint-decision="{onDecision(e)}"></paused-exchange>
+          </if>
+          <if condition="!selectedMessage">
+            <div class="paused-placeholder">
+              <if condition="!selectedPause"><p>Select a paused exchange to inspect or modify it.</p></if>
+              <if condition="selectedPause && !selectedExpired"><p class="pause-placeholder-deadline">{{selectedDeadline}}</p></if>
+              <p role="status" ?hidden="{{!selectedDetailLoading || selectedExpired}}">Loading paused message…</p>
+              <p role="status" tabindex="-1" w-ref="{pausedPlaceholderOutcome}" ?hidden="{{!selectedOutcome}}">{{selectedOutcome}}</p>
+              <p class="field-error" role="status" ?hidden="{{!selectedDetailError || selectedExpired}}">{{selectedDetailError}}</p>
+              <p class="field-error" role="status" ?hidden="{{!selectedDecisionError}}">{{selectedDecisionError}}</p>
+              <button type="button" class="secondary" ?hidden="{{!selectedDetailError || selectedExpired}}" @click="{requestSelected()}">Retry</button>
+              <div class="paused-placeholder-actions" ?hidden="{{!selectedPause || selectedExpired}}">
+                <button type="button" w-ref="{pausedPlaceholderContinue}" ?disabled="{{decisionBusy}}" @click="{decideBeforeLoading('continue',e)}">Continue original</button>
+                <button type="button" class="secondary batch-discard" w-ref="{pausedPlaceholderAbort}" ?disabled="{{decisionBusy}}" @click="{decideBeforeLoading('abort',e)}">Abort exchange</button>
+              </div>
+            </div>
+          </if>
+        </section>
+      </div>
+      <dialog class="workspace-dialog batch-dialog" w-ref="{batchDialog}" aria-labelledby="breakpoint-batch-title" aria-describedby="breakpoint-batch-detail" @cancel="{cancelBatch(e)}">
+        <h2 id="breakpoint-batch-title">{{batchConfirmText}}</h2>
+        <p id="breakpoint-batch-detail" role="status">{{batchConfirmDetail}}</p>
+        <div class="actions">
+          <button type="button" class="secondary" w-ref="{batchDismissButton}" autofocus @click="{dismissBatch()}"><if condition="batchConfirmAction">Cancel</if><if condition="!batchConfirmAction">Close</if></button>
+          <button type="button" w-ref="{batchSubmitButton}" ?hidden="{{!batchConfirmAction}}" ?disabled="{{!batchConfirmAction || decisionBusy}}" @click="{discardAndContinue()}">{{batchConfirmAction}}</button>
+        </div>
+      </dialog>
+    </div>
+  </section>
 </template>

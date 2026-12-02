@@ -1,0 +1,28 @@
+<template>
+  <if condition="editorLoaded"><link w-ref="{breakpointBodyStyles}" rel="stylesheet" href="/monaco.css"></if>
+  <editor-surface w-ref="{bodySurface}" label="{{label}}" @editor-expanded="{setExpanded(true)}" @editor-restored="{setExpanded(false)}">
+    <span slot="header-actions" class="paused-expanded-deadline" ?hidden="{{!breakpointExpanded || breakpointExpandedOutcome}}">{{breakpointExpandedDeadline}}</span>
+    <div slot="actions" class="paused-body-actions">
+      <button class="secondary compact-button" type="button" aria-pressed="{{breakpointBodyMode == 'text'}}" ?disabled="{{disabled}}" @click="{changeMode('text')}">Text</button>
+      <button class="secondary compact-button" type="button" aria-pressed="{{breakpointBodyMode == 'hex'}}" ?disabled="{{disabled}}" @click="{changeMode('hex')}">Hex</button>
+      <button class="secondary compact-button" type="button" ?hidden="{{!breakpointBodyJson || breakpointBodyMode == 'hex'}}" ?disabled="{{disabled}}" @click="{formatJson()}">Format JSON</button>
+    </div>
+    <label class="paused-body-input" ?hidden="{{editorReady}}"><span>{{breakpointBodyLabel}}</span><textarea w-ref="{breakpointBodyFallback}" value="{{breakpointBodyText}}" ?readonly="{{disabled}}" spellcheck="false" @input="{fallbackChanged(e)}"></textarea></label>
+    <div class="paused-body-host monaco-editor-host" w-ref="{breakpointBodyHost}" ?data-editor-ready="{{editorReady}}"></div>
+    <if condition="breakpointBodyForm && breakpointBodyMode == 'text'"><query-editor form-body label="Form fields" row-label="Form field" :value="{{breakpointBodyText}}" :disabled="{{disabled}}" @query-change="{formChanged(e)}"></query-editor></if>
+    <p class="field-error" role="status" ?hidden="{{!bodyEditorError}}">{{bodyEditorError}}</p>
+    <div slot="feedback" class="paused-expanded-feedback" ?hidden="{{!breakpointExpanded}}">
+      <p w-ref="{breakpointBodyOutcome}" tabindex="-1" role="status" ?hidden="{{!breakpointExpandedOutcome}}">{{breakpointExpandedOutcome}}</p>
+      <p class="field-error" role="status" ?hidden="{{!breakpointExpandedValidation}}">{{breakpointExpandedValidation}}</p>
+      <p class="field-error" role="status" ?hidden="{{!breakpointExpandedError}}">{{breakpointExpandedError}}</p>
+      <div class="paused-body-actions">
+        <if condition="breakpointExpandedLocal"><button type="button" aria-keyshortcuts="Control+Enter" ?disabled="{{disabled}}" @click="{chooseDecision('local')}">Send local response <kbd aria-hidden="true">Ctrl+Enter</kbd></button></if>
+        <if condition="!breakpointExpandedLocal">
+          <button type="button" aria-keyshortcuts="Control+Enter" ?hidden="{{!breakpointExpandedPrimaryLabel}}" ?disabled="{{disabled}}" @click="{chooseDecision('edited')}">{{breakpointExpandedPrimaryLabel}} <kbd aria-hidden="true">Ctrl+Enter</kbd></button>
+          <button type="button" ?data-secondary="{{breakpointExpandedPrimaryLabel}}" ?disabled="{{disabled}}" @click="{chooseDecision('continue')}">Continue original</button>
+          <button type="button" class="secondary pause-abort" ?hidden="{{!breakpointExpandedAbort}}" ?disabled="{{disabled}}" @click="{chooseDecision('abort')}">Abort exchange</button>
+        </if>
+      </div>
+    </div>
+  </editor-surface>
+</template>

@@ -1,13 +1,14 @@
 use thiserror::Error;
 use transmog_core::{
-    BodyFrame, HeaderBlock,
+    BodyFrame, BoundedBodyBuffer, HeaderBlock,
     intercept::{BodyPipeline, BodyPipelineError, BodyRepresentation, BodyRepresentationError},
 };
 
 use crate::{
     ContentBudget, ContentCodecError, ContentCodingError, ContentCodingStack, ContentDecoder,
     ContentDecoderOptions, ContentEncoder, ContentLength, ContentLimitError, ContentLimits,
-    ContentMode, ContentOutput, ContentPlan, ContentPolicy, plan::repaired_raw_output_headers,
+    ContentMode, ContentOutput, ContentPlan, ContentPolicy,
+    plan::{repaired_raw_output_headers, restore_representation_headers},
 };
 
 /// A Hooks v2 body pipeline wrapped in bounded content decoding and encoding.
@@ -18,6 +19,9 @@ use crate::{
 /// coding stack before hooks and optionally restore it afterward.
 #[derive(Debug)]
 pub struct ContentBodyPipeline {
+    optional_input: Option<BoundedBodyBuffer>,
+    original_headers: Option<HeaderBlock>,
+    forwarding_original: bool,
     initial_output: Vec<BodyFrame>,
     initial_input: (usize, bool),
     buffered_output: Option<Vec<BodyFrame>>,
@@ -89,6 +93,9 @@ impl ContentBodyPipeline {
                         Ok(Self::direct(body, source_headers, policy.limits()))
                     }
                     Ok(_) => Err(ContentPipelineError::DecodingDisabled),
+                    Err(_) if body.decline_optional_message(false) => {
+                        Ok(Self::direct(body, source_headers, policy.limits()))
+                    }
                     Err(error) => Err(error.into()),
                 }
             }
@@ -123,6 +130,11 @@ impl ContentBodyPipeline {
             };
             body.set_head_headers(output_headers.clone());
             return Ok(Self {
+                optional_input: body.optional_message_limit().map(BoundedBodyBuffer::new),
+                original_headers: body
+                    .optional_message_limit()
+                    .map(|_| source_headers.clone()),
+                forwarding_original: false,
                 initial_output: Vec::new(),
                 initial_input: (0, false),
                 buffered_output: None,
@@ -151,6 +163,9 @@ impl ContentBodyPipeline {
                 body.decline_optional_decoded()?;
                 return Ok(Self::direct(body, source_headers, limits));
             }
+            Err(_) if body.decline_optional_message(false) => {
+                return Ok(Self::direct(body, source_headers, limits));
+            }
             Err(error) => return Err(error.into()),
         };
 
@@ -169,6 +184,11 @@ impl ContentBodyPipeline {
         body.set_head_headers(hook_headers.clone());
 
         Ok(Self {
+            optional_input: body.optional_message_limit().map(BoundedBodyBuffer::new),
+            original_headers: body
+                .optional_message_limit()
+                .map(|_| source_headers.clone()),
+            forwarding_original: false,
             initial_output: Vec::new(),
             initial_input: (0, false),
             buffered_output: None,
@@ -186,6 +206,9 @@ impl ContentBodyPipeline {
 
     fn direct(body: BodyPipeline, source_headers: &HeaderBlock, limits: ContentLimits) -> Self {
         Self {
+            optional_input: None,
+            original_headers: None,
+            forwarding_original: false,
             initial_output: Vec::new(),
             initial_input: (0, false),
             buffered_output: None,
@@ -216,9 +239,38 @@ impl ContentBodyPipeline {
         self.body.buffers_head()
     }
 
+    /// Resolves any pending header-only decisions before the head can be committed.
+    ///
+    /// # Errors
+    /// Returns a hook execution failure or rejected decision.
+    pub async fn resolve_head_fallbacks(&mut self) -> Result<(), ContentPipelineError> {
+        if self.body.resolve_head_fallbacks().await?
+            && let Some(head) = self.body.head()
+        {
+            self.output_headers = self
+                .plan
+                .as_ref()
+                .filter(|_| !self.forwarding_original)
+                .map_or_else(
+                    || head.headers().clone(),
+                    |plan| plan.headers_for_output(head.headers(), ContentLength::Streaming),
+                );
+        }
+        Ok(())
+    }
+
     /// Whether initial or complete body inspection still holds message headers.
     pub fn head_pending(&self) -> bool {
         self.body.head_pending()
+    }
+
+    /// Applies a transport's complete-message bound before reading the first frame.
+    pub fn limit_optional_input(&mut self, transport_limit: usize) -> bool {
+        if let Some(input) = &mut self.optional_input {
+            debug_assert!(input.is_empty());
+            *input = BoundedBodyBuffer::new(input.limit().min(transport_limit));
+        }
+        self.body.only_optional_head_buffers()
     }
 
     /// Whether the source and all hooks completed before the transport pump began.
@@ -277,11 +329,12 @@ impl ContentBodyPipeline {
 
     /// Whether body bytes or representation metadata can change.
     pub fn modifies_body(&self) -> bool {
-        self.body.modifies_body()
-            || self
-                .plan
-                .as_ref()
-                .is_some_and(ContentPlan::transforms_representation)
+        !self.forwarding_original
+            && (self.body.modifies_body()
+                || self
+                    .plan
+                    .as_ref()
+                    .is_some_and(ContentPlan::transforms_representation))
     }
 
     /// Processes one canonical source frame.
@@ -295,6 +348,31 @@ impl ContentBodyPipeline {
         frame: BodyFrame,
     ) -> Result<Vec<BodyFrame>, ContentPipelineError> {
         self.ensure_active()?;
+        self.resolve_head_fallbacks().await?;
+        if self.forwarding_original {
+            return Ok(vec![frame]);
+        }
+        if let Some(input) = &mut self.optional_input {
+            match input.push(frame.clone()) {
+                Ok(()) => return Ok(Vec::new()),
+                Err(transmog_core::BodyLimitError::LimitExceeded { .. }) => {
+                    let mut frames = self.take_original_frames();
+                    self.body.decline_optional_message(true);
+                    self.restore_original(false);
+                    self.resolve_head_fallbacks().await?;
+                    frames.push(frame);
+                    return Ok(frames);
+                }
+                Err(error) => return Err(BodyPipelineError::InvalidSequence(error).into()),
+            }
+        }
+        self.process_coded(frame).await
+    }
+
+    async fn process_coded(
+        &mut self,
+        frame: BodyFrame,
+    ) -> Result<Vec<BodyFrame>, ContentPipelineError> {
         if self.plan.is_some()
             && let BodyFrame::Data(bytes) = &frame
         {
@@ -324,21 +402,111 @@ impl ContentBodyPipeline {
             return Ok(frames);
         }
         self.ensure_active()?;
+        self.resolve_head_fallbacks().await?;
+        if self.forwarding_original {
+            self.terminal = true;
+            return Ok(Vec::new());
+        }
+        if self.optional_input.is_some() {
+            let original = self.take_original_frames();
+            let result = self.finish_optional(&original).await;
+            self.terminal = true;
+            match result {
+                Ok(_) if self.body.forwarded_original() => {
+                    self.restore_original(true);
+                    return Ok(original);
+                }
+                Ok(frames) => return Ok(frames),
+                Err(error)
+                    if !error
+                        .optional_input_failure()
+                        .is_some_and(|overflow| self.body.decline_optional_message(overflow)) =>
+                {
+                    return Err(error);
+                }
+                Err(_) => {}
+            }
+            self.restore_original(false);
+            self.resolve_head_fallbacks().await?;
+            return Ok(original);
+        }
+        self.finish_coded().await
+    }
+
+    fn take_original_frames(&mut self) -> Vec<BodyFrame> {
+        self.optional_input
+            .take()
+            .expect("optional input active")
+            .into_frames()
+    }
+
+    fn restore_original(&mut self, preserve_header_edits: bool) {
+        self.forwarding_original = true;
+        let source = self
+            .original_headers
+            .take()
+            .expect("optional source headers");
+        self.output_headers = if let Some(head) = self.body.head().filter(|_| preserve_header_edits)
+        {
+            if self.body.forwarded_original_with_wire_head() {
+                head.headers().clone()
+            } else {
+                restore_representation_headers(&source, head.headers(), self.plan.is_some())
+            }
+        } else {
+            source
+        };
+        self.body.set_head_headers(self.output_headers.clone());
+    }
+
+    async fn finish_optional(
+        &mut self,
+        original: &[BodyFrame],
+    ) -> Result<Vec<BodyFrame>, ContentPipelineError> {
+        let mut frames = Vec::new();
+        for frame in original {
+            if let BodyFrame::Data(bytes) = frame {
+                for offset in (0..bytes.len()).step_by(32 * 1024) {
+                    let part = bytes.slice(offset..(offset + 32 * 1024).min(bytes.len()));
+                    frames.extend(self.process_coded(BodyFrame::Data(part)).await?);
+                }
+            } else {
+                frames.extend(self.process_coded(frame.clone()).await?);
+            }
+        }
+        frames.extend(self.finish_coded().await?);
+        Ok(frames)
+    }
+
+    async fn finish_coded(&mut self) -> Result<Vec<BodyFrame>, ContentPipelineError> {
         self.terminal = true;
 
         let decoded = {
             let _timing = (!self.decoders.is_empty())
                 .then(|| self.body.measure_work("decode", "Content decoding"))
                 .flatten();
-            self.decoders.finish().await?
+            self.decoders.finish().await
         };
-        let mut output = self.process_hook_input(decoded, true).await?;
+        let mut output = self.accept_decoded_input(decoded).await?;
         let body_output = self.body.finish().await?;
+        if self.body.forwarded_original() {
+            return Ok(Vec::new());
+        }
         if let Some(head) = self.body.head() {
-            self.output_headers = self.plan.as_ref().map_or_else(
-                || head.headers().clone(),
-                |plan| plan.headers_for_output(head.headers(), ContentLength::Streaming),
-            );
+            self.output_headers = match &self.plan {
+                // Only this editor has seen the final body. Its input head
+                // already omitted the origin's representation validators.
+                Some(plan) if self.original_headers.is_some() => {
+                    let partial_response = matches!(
+                        head,
+                        transmog_core::intercept::BufferedHead::Response(response)
+                            if response.status == 206 && !multipart_byte_ranges(&response.headers)
+                    );
+                    plan.headers_after_message_edit(head.headers(), partial_response)
+                }
+                Some(plan) => plan.headers_for_output(head.headers(), ContentLength::Streaming),
+                None => head.headers().clone(),
+            };
         }
         output.extend(self.process_hook_output(body_output).await?);
         let encoded = {
@@ -361,9 +529,31 @@ impl ContentBodyPipeline {
         } else {
             let decoded = {
                 let _timing = self.body.measure_work("decode", "Content decoding");
-                self.decoders.process(frame).await?
+                self.decoders.process(frame).await
             };
-            self.process_hook_input(decoded, true).await
+            self.accept_decoded_input(decoded).await
+        }
+    }
+
+    async fn accept_decoded_input(
+        &mut self,
+        decoded: Result<Vec<BodyFrame>, ContentCodecError>,
+    ) -> Result<Vec<BodyFrame>, ContentPipelineError> {
+        let frames = decoded.map_err(ContentPipelineError::from);
+        match frames {
+            Ok(frames) => self.process_hook_input(frames, true).await,
+            Err(error)
+                if error.optional_input_failure().is_some_and(|overflow| {
+                    self.body
+                        .decline_optional_source_before_replacement(overflow)
+                }) =>
+            {
+                self.decoders = DecoderStack::default();
+                self.decoded_source_frames = false;
+                self.resolve_head_fallbacks().await?;
+                Ok(Vec::new())
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -431,6 +621,20 @@ impl ContentBodyPipeline {
             Ok(())
         }
     }
+}
+
+fn multipart_byte_ranges(headers: &HeaderBlock) -> bool {
+    let mut content_types = headers.values("content-type");
+    content_types.next().is_some_and(|value| {
+        value
+            .split(|byte| *byte == b';')
+            .next()
+            .is_some_and(|media| {
+                media
+                    .trim_ascii()
+                    .eq_ignore_ascii_case(b"multipart/byteranges")
+            })
+    }) && content_types.next().is_none()
 }
 
 #[derive(Debug, Default)]
@@ -552,6 +756,28 @@ pub enum ContentPipelineError {
     AlreadyFinished,
 }
 
+impl ContentPipelineError {
+    // Only failures to inspect the input can release an optional pause. A
+    // failed operator decision, cancellation or malformed frame order must propagate.
+    fn optional_input_failure(&self) -> Option<bool> {
+        match self {
+            Self::Limit(_)
+            | Self::Codec(ContentCodecError::Limit(_))
+            | Self::Body(BodyPipelineError::InvalidSequence(
+                transmog_core::BodyLimitError::LimitExceeded { .. },
+            )) => Some(true),
+            Self::Codec(
+                ContentCodecError::InvalidData { .. }
+                | ContentCodecError::Truncated { .. }
+                | ContentCodecError::Timeout { .. }
+                | ContentCodecError::Codec { .. }
+                | ContentCodecError::ResourceExhausted { .. },
+            ) => Some(false),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -569,9 +795,10 @@ mod tests {
         StreamId, Target,
         intercept::{
             BodyFilter, BodyHookError, BodyPipelineLimits, BodyPlan, BoxBodyFuture, BoxHookFuture,
-            BufferedBody, ExchangeInterceptor, ExchangeMetadata, HookInitError, HookLimits,
-            InterceptorChainFactory, InterceptorFactory, InterceptorRegistration,
-            InterceptorRequirement, RequestBodyAction, RequestBodyEvent, RequestHeadOutcome,
+            BufferedBody, BufferedBodyHandler, ExchangeInterceptor, ExchangeMetadata,
+            HookInitError, HookLimits, InterceptorChainFactory, InterceptorFactory,
+            InterceptorRegistration, InterceptorRequirement, RequestBodyAction, RequestBodyEvent,
+            RequestHeadOutcome,
         },
     };
 
@@ -584,6 +811,8 @@ mod tests {
         RawPrefix,
         DecodedPrefix,
         OptionalPrefix(Arc<AtomicUsize>),
+        OptionalMessage(NonZeroUsize, Arc<AtomicUsize>),
+        OptionalHeadEdit(Vec<HeaderField>),
         Replace(Bytes),
     }
 
@@ -619,11 +848,67 @@ mod tests {
                         calls: Some(Arc::clone(calls)),
                     })),
                 ),
+                TestPlan::OptionalMessage(limit, calls) => {
+                    RequestBodyAction::decoded_if_supported(BodyPlan::Buffer {
+                        limit: *limit,
+                        handler: Box::new(ContinueMessage(Arc::clone(calls))),
+                    })
+                }
+                TestPlan::OptionalHeadEdit(fields) => {
+                    RequestBodyAction::decoded_if_supported(BodyPlan::Buffer {
+                        limit: NonZeroUsize::new(1024).unwrap(),
+                        handler: Box::new(EditMessageHead(fields.clone())),
+                    })
+                }
                 TestPlan::Replace(bytes) => RequestBodyAction::decoded(BodyPlan::Replace(
                     BufferedBody::try_new(bytes.len(), bytes.clone(), None).unwrap(),
                 )),
             };
             Box::pin(async move { action })
+        }
+    }
+
+    struct ContinueMessage(Arc<AtomicUsize>);
+
+    impl BufferedBodyHandler for ContinueMessage {
+        fn edits_head(&self) -> bool {
+            true
+        }
+        fn skip_on_overflow(&self) -> bool {
+            true
+        }
+
+        fn on_body(
+            &mut self,
+            body: BufferedBody,
+        ) -> BoxBodyFuture<'_, Result<BufferedBody, BodyHookError>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(body) })
+        }
+    }
+
+    struct EditMessageHead(Vec<HeaderField>);
+
+    impl BufferedBodyHandler for EditMessageHead {
+        fn edits_head(&self) -> bool {
+            true
+        }
+
+        fn skip_on_overflow(&self) -> bool {
+            true
+        }
+
+        fn on_body(
+            &mut self,
+            body: BufferedBody,
+        ) -> BoxBodyFuture<'_, Result<BufferedBody, BodyHookError>> {
+            let mut head = body.head().unwrap().clone();
+            let mut headers = head.headers().clone();
+            for field in std::mem::take(&mut self.0) {
+                headers.push(field);
+            }
+            head.set_headers(headers);
+            Box::pin(async move { Ok(body.with_head(head)) })
         }
     }
 
@@ -689,12 +974,22 @@ mod tests {
     }
 
     async fn body_pipeline(headers: HeaderBlock, plan: TestPlan) -> BodyPipeline {
+        body_pipeline_with_plans(headers, vec![plan]).await
+    }
+
+    async fn body_pipeline_with_plans(headers: HeaderBlock, plans: Vec<TestPlan>) -> BodyPipeline {
         let factory = InterceptorChainFactory::new(
-            vec![InterceptorRegistration::new(
-                "content-test",
-                Arc::new(TestFactory(plan)),
-                InterceptorRequirement::Required,
-            )],
+            plans
+                .into_iter()
+                .enumerate()
+                .map(|(index, plan)| {
+                    InterceptorRegistration::new(
+                        format!("content-test-{index}"),
+                        Arc::new(TestFactory(plan)),
+                        InterceptorRequirement::Required,
+                    )
+                })
+                .collect(),
             HookLimits::default(),
         );
         let mut chain = factory.create_exchange(metadata()).unwrap();
@@ -886,6 +1181,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn optional_continue_preserves_encoded_bytes_and_skips_oversize_or_corrupt_input() {
+        let encoded = encode_layer(ContentCoding::Gzip, &[b'a'; 4096]).await;
+        for (wire, limit, expected_calls) in [
+            (encoded.as_slice(), 8192, 1),
+            (encoded.as_slice(), 128, 0),
+            (encoded.as_slice(), 8, 0),
+            (&b"undecodable"[..], 128, 0),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let source = headers("gzip");
+            let body = body_pipeline(
+                source.clone(),
+                TestPlan::OptionalMessage(NonZeroUsize::new(limit).unwrap(), Arc::clone(&calls)),
+            )
+            .await;
+            let mut pipeline = ContentBodyPipeline::new(
+                body,
+                &source,
+                ContentOutput::PreserveOriginal,
+                ContentLimits::default(),
+                ContentDecoderOptions::default(),
+            )
+            .unwrap();
+            let trailers =
+                HeaderBlock::from_fields(vec![HeaderField::try_new("x-end", "yes").unwrap()]);
+            let mut input: Vec<_> = wire
+                .chunks(4)
+                .map(|p| BodyFrame::Data(Bytes::copy_from_slice(p)))
+                .collect();
+            input.push(BodyFrame::Trailers(trailers.clone()));
+            let forwarded = drive(&mut pipeline, input).await.unwrap();
+            assert_eq!(forwarded.last(), Some(&BodyFrame::Trailers(trailers)));
+            assert_eq!(data(forwarded), wire);
+            assert_eq!(pipeline.output_headers(), &source);
+            assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+        }
+    }
+
+    #[tokio::test]
+    async fn optional_head_edit_preserves_coded_bytes_and_merges_representation_headers() {
+        let encoded = encode_layer(ContentCoding::Gzip, b"unchanged").await;
+        let mut source = headers("GZip");
+        source.replace_all(
+            HeaderField::try_new("Content-Length", encoded.len().to_string()).unwrap(),
+        );
+        source.push(HeaderField::try_new("Accept-Ranges", "bytes").unwrap());
+        let edit = vec![
+            HeaderField::try_new("ETag", "\"edited\"").unwrap(),
+            HeaderField::try_new("x-added", "yes").unwrap(),
+        ];
+        let body = body_pipeline(source.clone(), TestPlan::OptionalHeadEdit(edit.clone())).await;
+        let mut pipeline = ContentBodyPipeline::new(
+            body,
+            &source,
+            ContentOutput::PreserveOriginal,
+            ContentLimits::default(),
+            ContentDecoderOptions::default(),
+        )
+        .unwrap();
+        let mut input = encoded
+            .chunks(4)
+            .map(|chunk| BodyFrame::Data(Bytes::copy_from_slice(chunk)))
+            .collect::<Vec<_>>();
+        let trailers = BodyFrame::Trailers(HeaderBlock::from_fields(vec![
+            HeaderField::try_new("x-end", "yes").unwrap(),
+        ]));
+        input.push(trailers.clone());
+        let output = drive(&mut pipeline, input).await.unwrap();
+        assert_eq!(output.last(), Some(&trailers));
+        assert_eq!(data(output), encoded);
+        assert!(!pipeline.modifies_body());
+
+        source.remove_all("etag");
+        for field in edit {
+            source.push(field);
+        }
+        assert_eq!(pipeline.output_headers(), &source);
+        assert_eq!(pipeline.head().unwrap().headers(), &source);
+    }
+
+    #[tokio::test]
     async fn unsupported_coding_declines_optional_but_rejects_required_decoding() {
         let source_headers = headers("compress");
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1029,6 +1405,47 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(
+            decode_layer(ContentCoding::Gzip, &data(output)).await,
+            b"replacement"
+        );
+    }
+
+    #[tokio::test]
+    async fn optional_source_inspection_does_not_prevent_a_selected_replacement() {
+        let source_headers = headers("gzip");
+        let encoded = encode_layer(ContentCoding::Gzip, &vec![b'a'; 4096]).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let body = body_pipeline_with_plans(
+            source_headers.clone(),
+            vec![
+                TestPlan::OptionalMessage(NonZeroUsize::new(8192).unwrap(), Arc::clone(&calls)),
+                TestPlan::Replace(Bytes::from_static(b"replacement")),
+            ],
+        )
+        .await;
+        assert!(body.inspects_source_body());
+        let limits = ContentLimits::new(
+            NonZeroUsize::new(8192).unwrap(),
+            NonZeroUsize::new(4095).unwrap(),
+            NonZeroUsize::new(8192).unwrap(),
+            NonZeroUsize::new(8192).unwrap(),
+            NonZeroUsize::new(1000).unwrap(),
+            8192,
+            NonZeroUsize::new(4).unwrap(),
+        );
+        let mut pipeline = ContentBodyPipeline::new(
+            body,
+            &source_headers,
+            ContentOutput::PreserveOriginal,
+            limits,
+            ContentDecoderOptions::default(),
+        )
+        .unwrap();
+        let output = drive(&mut pipeline, vec![BodyFrame::Data(Bytes::from(encoded))])
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(
             decode_layer(ContentCoding::Gzip, &data(output)).await,
             b"replacement"

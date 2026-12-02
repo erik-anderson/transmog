@@ -1,0 +1,311 @@
+breakpoint-rules {
+  display: block;
+  min-width: 0;
+}
+.breakpoint-rule-controls {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: .35rem .85rem;
+  min-width: 0;
+  font-size: .8125rem;
+}
+.breakpoint-rule-toolbar,
+.breakpoint-rule-actions,
+.breakpoint-rule-timeout,
+.breakpoint-group-actions,
+.breakpoint-group-add {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: .3rem .5rem;
+}
+.breakpoint-rule-list {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.breakpoint-rule-list[open] {
+  flex-basis: 100%;
+  max-height: min(15rem, 30dvh);
+  overflow: auto;
+  padding: .35rem .5rem;
+  border: 1px solid var(--line);
+  border-radius: .35rem;
+}
+.breakpoint-rule-list > summary {
+  cursor: pointer;
+  min-height: 1.5rem;
+  width: fit-content;
+}
+.breakpoint-saved-rules {
+  margin: .25rem 0 .5rem;
+  padding: 0;
+  list-style: none;
+}
+.breakpoint-saved-rules > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  align-items: first baseline;
+  gap: .25rem .65rem;
+  border-bottom: 1px solid var(--line);
+  padding: .35rem 0;
+}
+.breakpoint-saved-description {
+  display: grid;
+  overflow-wrap: anywhere;
+}
+.breakpoint-saved-description span,
+.breakpoint-rule-state,
+.breakpoint-rule-new-note {
+  color: var(--muted);
+}
+.breakpoint-saved-rules .breakpoint-rule-actions {
+  grid-column: 1 / -1;
+}
+.breakpoint-rule-timeout input {
+  margin-inline-start: .35rem;
+  width: 5.25rem;
+}
+.breakpoint-rules-error {
+  flex-basis: 100%;
+}
+.breakpoint-rule-dialog {
+  box-sizing: border-box;
+  width: min(43rem, calc(100vw - 2rem));
+  max-height: min(49rem, calc(100dvh - 2rem));
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: .5rem;
+  overflow: hidden;
+  color: var(--text);
+  background: var(--panel);
+}
+.breakpoint-rule-dialog::backdrop {
+  background: rgb(0 0 0 / .4);
+}
+.breakpoint-rule-dialog[open] {
+  display: flex;
+}
+.breakpoint-rule-form {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  font-size: .875rem;
+}
+.breakpoint-rule-dialog-header,
+.breakpoint-rule-footer {
+  flex: none;
+  padding: .65rem .9rem;
+}
+.breakpoint-rule-dialog-header {
+  border-bottom: 1px solid var(--line);
+}
+.breakpoint-rule-dialog h2 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+.breakpoint-rule-dialog-header p {
+  margin: .2rem 0 0;
+  max-height: 3.1em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+.breakpoint-rule-dialog-header .rule-pause-context { font-variant-numeric:tabular-nums; }
+.breakpoint-rule-scroll {
+  overflow: auto;
+  padding: .75rem .9rem;
+  min-height: 0;
+  scrollbar-gutter: stable;
+}
+.breakpoint-rule-settings,
+.breakpoint-rule-conditions {
+  border: 0;
+  padding: 0;
+  min-inline-size: 0;
+  margin: 0 0 .75rem;
+}
+.breakpoint-rule-settings {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: .45rem .65rem;
+}
+.breakpoint-rule-name,
+.breakpoint-rule-new-note {
+  grid-column: 1 / -1;
+}
+.breakpoint-rule-new-note {
+  margin: 0;
+}
+.breakpoint-rule-settings label,
+.breakpoint-condition-inputs label {
+  display: grid;
+  gap: .15rem;
+  min-width: 0;
+}
+.breakpoint-rule-settings input,
+.breakpoint-rule-settings select,
+.breakpoint-condition-inputs input,
+.breakpoint-condition-inputs select,
+.breakpoint-field-search input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+}
+.breakpoint-rule-conditions > legend {
+  padding: 0;
+  font-weight: 650;
+}
+.breakpoint-condition-group {
+  display: grid;
+  min-width: 0;
+  gap: .4rem;
+  margin-top: .35rem;
+}
+.breakpoint-condition-group[data-nested] {
+  margin-inline-start: .35rem;
+  border-inline-start: 2px solid var(--line-strong);
+  padding-inline-start: .55rem;
+}
+.breakpoint-group-actions label:first-child {
+  display: flex;
+  align-items: baseline;
+  gap: .3rem;
+}
+.breakpoint-condition {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: .25rem .45rem;
+  padding: .35rem .45rem;
+  border: 1px solid var(--line);
+  border-radius: .3rem;
+}
+.breakpoint-condition-label {
+  flex-basis: 100%;
+  font-weight: 600;
+}
+.breakpoint-condition-inputs {
+  flex: 1 1 23rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: .25rem .45rem;
+}
+.breakpoint-condition-inputs label {
+  flex: 1 1 7.5rem;
+}
+.breakpoint-condition-inputs label > span,
+.breakpoint-group-actions,
+.breakpoint-negation {
+  font-size: .8125rem;
+}
+.breakpoint-negation {
+  display: inline-flex;
+  align-items: center;
+  gap: .25rem;
+}
+.breakpoint-condition > button {
+  margin-inline-start: auto;
+}
+.breakpoint-condition-issue,
+.breakpoint-rules-error {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+.breakpoint-condition-issue,
+.breakpoint-condition-note {
+  margin: 0;
+  flex-basis: 100%;
+}
+.breakpoint-condition-note {
+  color: var(--muted);
+}
+.breakpoint-unsupported-value {
+  flex: 1 1 12rem;
+  overflow-wrap: anywhere;
+}
+.breakpoint-field-picker {
+  border: 1px solid var(--line);
+  border-radius: .35rem;
+  padding: .45rem;
+}
+.breakpoint-field-search {
+  display: flex;
+  gap: .4rem;
+}
+.breakpoint-process-picker {
+  flex-basis: 100%;
+  min-width: 0;
+}
+.breakpoint-process-picker p {
+  margin: .3rem 0;
+}
+.breakpoint-process-results {
+  display: grid;
+  gap: .2rem;
+  max-height: 11rem;
+  overflow: auto;
+}
+.breakpoint-process-results button {
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+.breakpoint-field-results {
+  max-height: 12rem;
+  overflow: auto;
+}
+.breakpoint-field-results h3 {
+  font-size: .8125rem;
+  margin: .4rem 0 .15rem;
+}
+.breakpoint-field-results section > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .25rem;
+}
+.breakpoint-rule-preview {
+  border-top: 1px solid var(--line);
+  padding-top: .5rem;
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: .25rem .5rem;
+}
+.breakpoint-rule-preview ul {
+  flex-basis: 100%;
+  margin: 0;
+  padding-inline-start: 1.2rem;
+  overflow-wrap: anywhere;
+  font-family: var(--mono);
+}
+.breakpoint-rule-footer {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .35rem .75rem;
+  border-top: 1px solid var(--line);
+}
+.breakpoint-rule-footer p {
+  margin: 0;
+}
+.breakpoint-rule-footer .breakpoint-rule-actions {
+  margin-inline-start: auto;
+}
+@media (max-width: 28rem) {
+  .breakpoint-rule-dialog {
+    width: calc(100vw - 1rem);
+    max-height: calc(100dvh - 1rem);
+  }
+  .breakpoint-rule-settings {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (forced-colors: active) {
+  .breakpoint-rule-dialog, .breakpoint-rule-dialog-header, .breakpoint-rule-footer,
+  .breakpoint-condition, .breakpoint-condition-group[data-nested], .breakpoint-field-picker {
+    border-color: CanvasText;
+  }
+}

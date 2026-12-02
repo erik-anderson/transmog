@@ -52,8 +52,8 @@ use transmog_core::{
     },
     observe::{
         ExchangeBoundary, ExchangeObserver, ObservedBodyChunk, ObservedBodyTrailers,
-        ObservedRouteAttempt, Observer, ObserverConfig, ObserverEventKind, ObserverHub,
-        ObserverStats,
+        ObservedBreakpointLocalResponse, ObservedRouteAttempt, Observer, ObserverConfig,
+        ObserverEventKind, ObserverHub, ObserverStats,
     },
     performance::{
         ConnectionSetupTime, Milestone, PerformanceRecorder, ProtocolObservation,
@@ -67,7 +67,7 @@ use transmog_core::{
         OriginalDestinationOnly, PolicyRouteSelector, RouteError, RouteInput,
         RouteSelectionService, RouteSelector, UpstreamPlan,
     },
-    stream::{StreamProtocol, StreamState, StreamStatus},
+    stream::{StreamProtocol, StreamState, StreamStatus, is_websocket_upgrade_candidate},
     upstream::{UpstreamError, UpstreamExecutor, UpstreamService},
 };
 use transmog_h3::{
@@ -833,17 +833,7 @@ impl ProxyServer {
                     tasks.spawn(async move {
                         let _permit = permit;
                         let _client = state.activity.acquire(ActivityKind::Client);
-                        let identity = tokio::task::spawn_blocking(move || {
-                            identity_resolver.resolve(client_addr, proxy_addr)
-                        })
-                        .await
-                        .unwrap_or_else(|_| {
-                            if client_addr.ip().is_loopback() {
-                                transmog_core::ClientIdentity::LocalUnknown
-                            } else {
-                                transmog_core::ClientIdentity::Remote
-                            }
-                        });
+                        let (identity, process_instance) = resolve_accepted_caller(identity_resolver, client_addr, proxy_addr).await;
                         let inspect = process_policy.should_inspect(&identity);
                         if process_policy.mode != ProcessInspectionMode::All
                             && !matches!(&identity, transmog_core::ClientIdentity::LocalProcess { name: Some(name), .. } if !name.trim().is_empty())
@@ -866,6 +856,7 @@ impl ProxyServer {
                                 client_addr,
                                 proxy_addr,
                                 client_identity: identity,
+                                process_instance,
                                 connection_id,
                                 tunnel: None,
                             },
@@ -986,6 +977,8 @@ impl HttpsGeneration {
 
 #[derive(Clone, Debug)]
 struct RuntimeExchangeObserver(Arc<ExchangeObserver>);
+
+struct ClientRequestMethod(Method);
 
 struct RuntimeExtendedConnect;
 
@@ -1164,8 +1157,38 @@ struct ConnectionContext {
     client_addr: SocketAddr,
     proxy_addr: SocketAddr,
     client_identity: transmog_core::ClientIdentity,
+    process_instance: Option<crate::ClientProcessInstance>,
     connection_id: ConnectionId,
     tunnel: Option<TunnelContext>,
+}
+
+async fn resolve_accepted_caller(
+    resolver: Arc<dyn ClientIdentityResolver>,
+    client_addr: SocketAddr,
+    proxy_addr: SocketAddr,
+) -> (
+    transmog_core::ClientIdentity,
+    Option<crate::ClientProcessInstance>,
+) {
+    use transmog_core::ClientIdentity;
+    tokio::task::spawn_blocking(move || {
+        let identity = resolver.resolve(client_addr, proxy_addr);
+        let instance = match &identity {
+            ClientIdentity::LocalProcess { pid, .. } => crate::process_instance_id(*pid)
+                .map(|id| crate::ClientProcessInstance(Arc::from(id))),
+            _ => None,
+        };
+        (identity, instance)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let identity = if client_addr.ip().is_loopback() {
+            ClientIdentity::LocalUnknown
+        } else {
+            ClientIdentity::Remote
+        };
+        (identity, None)
+    })
 }
 
 struct ClientTlsObservation {
@@ -1632,9 +1655,17 @@ impl ProxyState {
             performance.mark_at(Milestone::ClientTlsBegin, tls.began);
             performance.mark_at(Milestone::ClientTlsDone, tls.done);
         }
+        let client_http_version = match request.version() {
+            Version::HTTP_09 => "HTTP/0.9",
+            Version::HTTP_10 => "HTTP/1.0",
+            Version::HTTP_11 => "HTTP/1.1",
+            Version::HTTP_2 => "HTTP/2.0",
+            Version::HTTP_3 => "HTTP/3.0",
+            _ => unreachable!("unsupported ingress versions were rejected"),
+        };
         performance.protocol(ProtocolObservation {
             boundary: "client-request".into(),
-            version: format!("{:?}", request.version()),
+            version: client_http_version.into(),
             reason: None,
         });
         if request.body().is_end_stream() {
@@ -1670,6 +1701,7 @@ impl ProxyState {
         );
         metadata.websocket_requested =
             extended_websocket || is_websocket_upgrade_candidate(&request_head.headers);
+        metadata.client_body_length = request.body().size_hint().exact();
         let observer = Arc::new(self.observers.start_exchange(Arc::new(metadata.clone())));
         observer
             .emit(ObserverEventKind::ExchangeStarted {
@@ -1721,6 +1753,20 @@ impl ProxyState {
             .extensions()
             .insert(RuntimeExchangeObserver(Arc::clone(&observer)));
         chain.context().extensions().insert(performance);
+        if let Some(process_instance) = &context.process_instance {
+            chain
+                .context()
+                .extensions()
+                .insert(process_instance.clone());
+        }
+        chain
+            .context()
+            .extensions()
+            .insert(crate::ClientHttpVersion(client_http_version));
+        chain
+            .context()
+            .extensions()
+            .insert(ClientRequestMethod(request.method().clone()));
         chain
             .context()
             .extensions()
@@ -2071,9 +2117,18 @@ impl ProxyState {
             frames: request_body,
             headers: request_headers,
             modified: request_body_modified,
+            request_head: edited_head,
             ..
         } = request_body_outcome;
+        if let Some(head) = edited_head {
+            request_head = head;
+        }
         request_head.headers = request_headers;
+        if let Some(response) = chain.context().take_buffered_local_response() {
+            return self
+                .finish_local_response(response, &session, &request_head, chain)
+                .await;
+        }
 
         let route = plan.pool_key.version_policy;
         let intended = match route {
@@ -2120,6 +2175,13 @@ impl ProxyState {
         session.egress_version = Some(routed.protocol);
 
         let response = routed.response;
+        if routed.ended_at_headers {
+            chain
+                .context()
+                .extensions()
+                .insert(crate::UpstreamResponseEndedAtHeaders);
+        }
+        let upstream_status = response.head.status;
         observe_route_attempts(&chain, &routed.attempts).await;
         observe_response_head(&chain, ExchangeBoundary::UpstreamResponse, &response.head).await;
         observe_complete_body(&chain, ExchangeBoundary::UpstreamResponse, &response.body).await;
@@ -2164,14 +2226,20 @@ impl ProxyState {
                 return Err(error.into());
             }
         };
-        let outcome = if body_semantics(&request_head.method, response.head.status)
-            == BodySemantics::Forbidden
+        let client_method = client_request_method(&chain);
+        let method = client_method.0.as_str();
+        let origin_bodyless = !local_response
+            && body_semantics(&request_head.method, upstream_status) == BodySemantics::Forbidden;
+        let outcome = if origin_bodyless
+            || body_semantics(method, response.head.status) == BodySemantics::Forbidden
         {
+            prepare_bodyless_response_headers(&mut response.head, method);
             ProcessedBody {
                 status: None,
+                request_head: None,
                 frames: Vec::new(),
                 headers: response.head.headers.clone(),
-                modified: true,
+                modified: false,
             }
         } else {
             match self
@@ -2203,18 +2271,18 @@ impl ProxyState {
             headers,
             modified: body_modified,
             status,
+            ..
         } = outcome;
         response.body = body;
         if let Some(status) = status {
             response.head.status = status;
         }
+        if body_semantics(method, response.head.status) == BodySemantics::Forbidden {
+            response.body.clear();
+        }
         response.head.headers = headers;
-        let prepared_response_headers = prepared_buffered_response_headers(
-            &response,
-            &request_head.method,
-            ingress_version,
-            body_modified,
-        );
+        let prepared_response_headers =
+            prepared_buffered_response_headers(&response, method, ingress_version, body_modified);
         response.head.headers = match prepared_response_headers {
             Ok(headers) => headers,
             Err(error) => {
@@ -2593,6 +2661,7 @@ impl ProxyState {
     ) -> Result<Response<DownstreamBody>, ProxyRuntimeError> {
         observe_response_head(&chain, ExchangeBoundary::UpstreamResponse, &upstream.head).await;
         let upstream_version = upstream.head.source_version;
+        let upstream_status = upstream.head.status;
         // A 2xx decline from H1 would otherwise open an H2 CONNECT tunnel.
         if session.ingress_version == HttpLegVersion::Http2
             && (200..300).contains(&upstream.head.status)
@@ -2638,7 +2707,7 @@ impl ProxyState {
                 )
                 .await;
         }
-        if body_semantics(&request_head.method, upstream.head.status) == BodySemantics::Forbidden {
+        if response_is_bodyless(&chain, &request_head, upstream_status, upstream.head.status) {
             drop(upstream.body);
             return self
                 .finish_streaming_bodyless(
@@ -2775,6 +2844,11 @@ impl ProxyState {
                 request.body_mut(),
             )
             .await?;
+        if let Some(response) = chain.context().take_buffered_local_response() {
+            return self
+                .finish_local_response(response, &session, &request_head, chain)
+                .await;
+        }
 
         let capacity = NonZeroUsize::new(self.config.limits.body_channel_capacity)
             .ok_or(ProxyRuntimeError::InvalidConfiguration)?;
@@ -2825,6 +2899,7 @@ impl ProxyState {
         session.egress_version = Some(upstream.head.source_version);
 
         observe_response_head(&chain, ExchangeBoundary::UpstreamResponse, &upstream.head).await;
+        let upstream_status = upstream.head.status;
         let response_outcome = chain
             .response_head(&request_head, upstream.head, None, false)
             .await;
@@ -2881,7 +2956,7 @@ impl ProxyState {
             protocol: session.egress_version.expect("egress was assigned"),
             outcome: "application-success".to_owned(),
         }];
-        if body_semantics(&request_head.method, response_head.status) == BodySemantics::Forbidden {
+        if response_is_bodyless(&chain, &request_head, upstream_status, response_head.status) {
             drop(upstream.body);
             return self
                 .finish_streaming_bodyless(
@@ -2947,6 +3022,7 @@ impl ProxyState {
             HyperEgressMode::Http1Only => HttpLegVersion::Http1,
             HyperEgressMode::Http2Only | HyperEgressMode::Auto => HttpLegVersion::Http2,
         };
+        let source_ended_at_headers = request.body().is_end_stream();
         let request_pipeline = self
             .prepare_streaming_request_pipeline(
                 &chain,
@@ -2955,9 +3031,19 @@ impl ProxyState {
                 request.body_mut(),
             )
             .await?;
+        if let Some(response) = chain.context().take_buffered_local_response() {
+            return self
+                .finish_local_response(response, &session, &request_head, chain)
+                .await;
+        }
         let capacity = NonZeroUsize::new(self.config.limits.body_channel_capacity)
             .ok_or(ProxyRuntimeError::InvalidConfiguration)?;
         let (request_sender, request_body) = BodyStream::channel(capacity);
+        let request_body = if source_ended_at_headers && !request_pipeline.modifies_body() {
+            request_body.with_end_at_headers()
+        } else {
+            request_body
+        };
         let request_chain = Arc::clone(&chain);
         let request_limit = self.config.limits.max_request_body_bytes;
         let body_idle_timeout = self.config.limits.body_idle_timeout;
@@ -3008,7 +3094,14 @@ impl ProxyState {
         self.learn_alt_svc_head(&upstream_generation, &origin, &upstream.head)
             .await;
 
+        if upstream.body.ended_at_headers() {
+            chain
+                .context()
+                .extensions()
+                .insert(crate::UpstreamResponseEndedAtHeaders);
+        }
         observe_response_head(&chain, ExchangeBoundary::UpstreamResponse, &upstream.head).await;
+        let upstream_status = upstream.head.status;
         let response_outcome = chain
             .response_head(&request_head, upstream.head, None, false)
             .await;
@@ -3066,7 +3159,7 @@ impl ProxyState {
             outcome: "success".to_owned(),
         }];
         let trust_generation = upstream_generation.trust_generation;
-        if body_semantics(&request_head.method, response_head.status) == BodySemantics::Forbidden {
+        if response_is_bodyless(&chain, &request_head, upstream_status, response_head.status) {
             drop(upstream.body);
             return self
                 .finish_streaming_bodyless(
@@ -3148,6 +3241,11 @@ impl ProxyState {
                 request.body_mut(),
             )
             .await?;
+        if let Some(response) = chain.context().take_buffered_local_response() {
+            return self
+                .finish_local_response(response, &session, &request_head, chain)
+                .await;
+        }
         let capacity = NonZeroUsize::new(self.config.limits.body_channel_capacity)
             .ok_or(ProxyRuntimeError::InvalidConfiguration)?;
         let (request_sender, request_body) = BodyStream::channel(capacity);
@@ -3200,12 +3298,19 @@ impl ProxyState {
         self.learn_alt_svc_head(&upstream_generation, &origin, &upstream.response.head)
             .await;
 
+        if upstream.response.body.ended_at_headers() {
+            chain
+                .context()
+                .extensions()
+                .insert(crate::UpstreamResponseEndedAtHeaders);
+        }
         observe_response_head(
             &chain,
             ExchangeBoundary::UpstreamResponse,
             &upstream.response.head,
         )
         .await;
+        let upstream_status = upstream.response.head.status;
         let response_outcome = chain
             .response_head(&request_head, upstream.response.head, None, false)
             .await;
@@ -3264,7 +3369,7 @@ impl ProxyState {
             outcome: "success".to_owned(),
         }];
         let trust_generation = upstream_generation.trust_generation;
-        if body_semantics(&request_head.method, response_head.status) == BodySemantics::Forbidden {
+        if response_is_bodyless(&chain, &request_head, upstream_status, response_head.status) {
             drop(upstream.response.body);
             return self
                 .finish_streaming_bodyless(
@@ -3324,6 +3429,22 @@ impl ProxyState {
         request: &RequestHead,
         chain: Arc<ExchangeChain>,
     ) -> Result<Response<DownstreamBody>, ProxyRuntimeError> {
+        if chain
+            .context()
+            .extensions()
+            .get::<crate::BreakpointLocalResponse>()
+            .is_some()
+            && let Some(observer) = runtime_observer(&chain)
+        {
+            observer
+                .emit(ObserverEventKind::BreakpointLocalResponse(
+                    ObservedBreakpointLocalResponse {
+                        head: response.head.clone(),
+                        body_length: Some(BodyFrame::total_data_length(&response.body)),
+                    },
+                ))
+                .await;
+        }
         let outcome = chain
             .response_head(request, response.head, Some(response.body), true)
             .await;
@@ -3413,7 +3534,9 @@ impl ProxyState {
                 local_response,
             }) => {
                 reject_unbacked_extended_connect(&chain, &mut head);
-                if body_semantics(&request.method, head.status) == BodySemantics::Forbidden {
+                if body_semantics(client_request_method(&chain).0.as_str(), head.status)
+                    == BodySemantics::Forbidden
+                {
                     drop(body);
                     return self
                         .finish_prepared_local_response(
@@ -3498,7 +3621,9 @@ impl ProxyState {
         local_response: bool,
     ) -> Result<Response<DownstreamBody>, ProxyRuntimeError> {
         reject_unbacked_extended_connect(&chain, &mut response.head);
-        if body_semantics(&request.method, response.head.status) == BodySemantics::Forbidden {
+        let client_method = client_request_method(&chain);
+        let method = client_method.0.as_str();
+        if body_semantics(method, response.head.status) == BodySemantics::Forbidden {
             response.body.clear();
         } else {
             let processed = self
@@ -3515,6 +3640,7 @@ impl ProxyState {
                 headers,
                 status,
                 modified: body_modified,
+                ..
             } = match processed {
                 Ok(body) => body,
                 Err(error) => {
@@ -3534,12 +3660,12 @@ impl ProxyState {
             if let Some(status) = status {
                 response.head.status = status;
             }
-            if body_semantics(&request.method, response.head.status) == BodySemantics::Forbidden {
+            if body_semantics(method, response.head.status) == BodySemantics::Forbidden {
                 response.body.clear();
             }
             let prepared_headers = prepared_buffered_response_headers(
                 &response,
-                &request.method,
+                method,
                 session.ingress_version,
                 body_modified,
             );
@@ -3600,9 +3726,35 @@ impl ProxyState {
         trust_generation: u64,
         chain: Arc<ExchangeChain>,
     ) -> Result<Response<DownstreamBody>, ProxyRuntimeError> {
-        observe_response_head(&chain, ExchangeBoundary::ClientResponse, &response_head).await;
+        let client_method = client_request_method(&chain);
+        let method = client_method.0.as_str();
+        let mut response = CanonicalResponse {
+            head: response_head,
+            body: Vec::new(),
+        };
+        prepare_bodyless_response_headers(&mut response.head, method);
+        response.head.headers = match prepared_buffered_response_headers(
+            &response,
+            method,
+            session.ingress_version,
+            false,
+        ) {
+            Ok(headers) => headers,
+            Err(error) => {
+                self.fail_exchange(
+                    &chain,
+                    ExchangeStage::ResponseHead,
+                    error.to_string(),
+                    true,
+                    false,
+                )
+                .await;
+                return Err(error.into());
+            }
+        };
+        observe_response_head(&chain, ExchangeBoundary::ClientResponse, &response.head).await;
         observe_route_attempts(&chain, &route_attempts).await;
-        self.complete_chain(&chain, request_head, &response_head)
+        self.complete_chain(&chain, request_head, &response.head)
             .await;
         let _ = self.evidence.send(ExchangeEvidence {
             session_id: session.session_id,
@@ -3619,10 +3771,7 @@ impl ProxyState {
             h3,
             trust_generation,
         });
-        response_to_hyper(CanonicalResponse {
-            head: response_head,
-            body: Vec::new(),
-        })
+        response_to_hyper(response)
     }
 
     async fn complete_chain(
@@ -3742,7 +3891,12 @@ impl ProxyState {
             .extensions()
             .get::<ManualCancellation>()
             .map_or_else(ExchangeCancellation::new, |signal| signal.0.clone());
-        let mut input = StreamingBodyTracker::new(limit);
+        let optional = pipeline.limit_optional_input(limit);
+        let mut input = StreamingBodyTracker::new(if optional {
+            self.config.limits.max_request_body_bytes
+        } else {
+            limit
+        });
         let mut output = BoundedBodyBuffer::new(limit);
         loop {
             let next = tokio::select! {
@@ -3761,7 +3915,13 @@ impl ProxyState {
                 std::slice::from_ref(&frame),
             )
             .await;
-            for frame in pipeline.process(frame).await? {
+            let frames = pipeline.process(frame).await?;
+            if optional && !pipeline.head_pending() {
+                pipeline.retain_initial_output(frames, input.bytes, input.trailers_seen);
+                observe_hook_effects(chain).await;
+                return Ok(());
+            }
+            for frame in frames {
                 output.push(frame)?;
             }
         }
@@ -3797,7 +3957,12 @@ impl ProxyState {
             .extensions()
             .get::<ManualCancellation>()
             .map_or_else(ExchangeCancellation::new, |signal| signal.0.clone());
-        let mut input = StreamingBodyTracker::new(limit);
+        let optional = pipeline.limit_optional_input(limit);
+        let mut input = StreamingBodyTracker::new(if optional {
+            self.config.limits.max_response_body_bytes
+        } else {
+            limit
+        });
         let mut output = BoundedBodyBuffer::new(limit);
         let complete = pipeline.buffers_head();
         let mut ended = false;
@@ -3830,7 +3995,13 @@ impl ProxyState {
                 )
                 .await;
             }
-            for frame in pipeline.process(frame).await? {
+            let frames = pipeline.process(frame).await?;
+            if optional && !pipeline.head_pending() {
+                pipeline.retain_initial_output(frames, input.bytes, input.trailers_seen);
+                observe_hook_effects(chain).await;
+                return Ok(());
+            }
+            for frame in frames {
                 output.push(frame)?;
             }
             if !complete && !pipeline.head_pending() {
@@ -3905,12 +4076,11 @@ impl ProxyState {
         let pipeline = chain
             .request_body_pipeline(request_head, self.body_pipeline_limits())
             .await?;
+        let mut pipeline =
+            ContentBodyPipeline::from_policy(pipeline, &request_head.headers, self.content)?;
+        pipeline.resolve_head_fallbacks().await?;
         observe_hook_effects(chain).await;
-        Ok(ContentBodyPipeline::from_policy(
-            pipeline,
-            &request_head.headers,
-            self.content,
-        )?)
+        Ok(pipeline)
     }
 
     async fn prepare_streaming_request_pipeline(
@@ -3928,18 +4098,21 @@ impl ProxyState {
                 return Err(error);
             }
         };
-        if pipeline.buffers_head() {
-            if let Err(error) = self
+        if pipeline.buffers_head()
+            && !chain.context().has_buffered_local_response()
+            && let Err(error) = self
                 .buffer_request_pipeline(chain, source, &mut pipeline)
                 .await
-            {
-                self.fail_runtime_exchange(chain, ExchangeStage::RequestBody, &error, false, false)
-                    .await;
-                return Err(error);
-            }
-            if let Some(transmog_core::intercept::BufferedHead::Request(head)) = pipeline.head() {
-                *request_head = head.clone();
-            }
+        {
+            self.fail_runtime_exchange(chain, ExchangeStage::RequestBody, &error, false, false)
+                .await;
+            return Err(error);
+        }
+        if let Some(transmog_core::intercept::BufferedHead::Request(head)) = pipeline.head() {
+            *request_head = head.clone();
+        }
+        if chain.context().has_buffered_local_response() {
+            return Ok(pipeline);
         }
         request_head.headers = pipeline.output_headers().clone();
         request_head.headers = match prepare_headers(
@@ -3964,6 +4137,11 @@ impl ProxyState {
                 return Err(error.into());
             }
         };
+        if pipeline.modifies_body()
+            && let Some(frames) = pipeline.completed_output()
+        {
+            finalize_request_length(request_head, frames);
+        }
         observe_request_head(chain, ExchangeBoundary::UpstreamRequest, request_head).await;
         Ok(pipeline)
     }
@@ -3983,8 +4161,7 @@ impl ProxyState {
                 self.body_pipeline_limits(),
             )
             .await?;
-        observe_hook_effects(chain).await;
-        Ok(ContentBodyPipeline::from_policy(
+        let mut pipeline = ContentBodyPipeline::from_policy(
             pipeline,
             &response_head.headers,
             if transmog_core::stream::is_event_stream(&response_head.headers) {
@@ -3992,7 +4169,10 @@ impl ProxyState {
             } else {
                 self.content
             },
-        )?)
+        )?;
+        pipeline.resolve_head_fallbacks().await?;
+        observe_hook_effects(chain).await;
+        Ok(pipeline)
     }
 
     async fn prepare_streaming_response_pipeline(
@@ -4015,20 +4195,21 @@ impl ProxyState {
                 return Err(error);
             }
         };
-        if pipeline.head_pending() {
-            if let Err(error) = self
+        if pipeline.head_pending()
+            && let Err(error) = self
                 .buffer_response_pipeline(chain, source, &mut pipeline, local_response)
                 .await
-            {
-                self.fail_runtime_exchange(chain, ExchangeStage::ResponseBody, &error, true, false)
-                    .await;
-                return Err(error);
-            }
-            if let Some(transmog_core::intercept::BufferedHead::Response(head)) = pipeline.head() {
-                *response_head = head.clone();
-            }
+        {
+            self.fail_runtime_exchange(chain, ExchangeStage::ResponseBody, &error, true, false)
+                .await;
+            return Err(error);
         }
-        if body_semantics(&request_head.method, response_head.status) == BodySemantics::Forbidden {
+        if let Some(transmog_core::intercept::BufferedHead::Response(head)) = pipeline.head() {
+            *response_head = head.clone();
+        }
+        let client_method = client_request_method(chain);
+        let method = client_method.0.as_str();
+        if body_semantics(method, response_head.status) == BodySemantics::Forbidden {
             pipeline.discard_completed_output();
             let (_, empty) = BodyStream::channel(NonZeroUsize::MIN);
             *source = empty;
@@ -4056,8 +4237,17 @@ impl ProxyState {
                 return Err(error.into());
             }
         };
-        if let Some(frames) = pipeline.completed_output() {
-            finalize_response_length(response_head, frames, &request_head.method, destination);
+        if let Some(frames) = pipeline.completed_output()
+            && (!source.ended_at_headers()
+                || pipeline.modifies_body()
+                || response_head
+                    .headers
+                    .values("content-length")
+                    .next()
+                    .is_some()
+                || body_semantics(method, response_head.status) == BodySemantics::Forbidden)
+        {
+            finalize_response_length(response_head, frames, method, destination);
         }
         observe_response_head(chain, ExchangeBoundary::ClientResponse, response_head).await;
         Ok(pipeline)
@@ -4105,7 +4295,7 @@ impl ProxyState {
     ) -> Result<ProcessedBody, ProxyRuntimeError> {
         let mut pipeline =
             ContentBodyPipeline::from_policy(pipeline, source_headers, self.content)?;
-        let modified = pipeline.modifies_body();
+        pipeline.resolve_head_fallbacks().await?;
         let mut output = Vec::new();
         for frame in frames {
             output.extend(pipeline.process(frame).await?);
@@ -4118,17 +4308,24 @@ impl ProxyState {
             output.clear();
         }
         validate_frames(&output, limit)?;
-        observe_complete_body(chain, output_boundary, &output).await;
+        if !chain.context().has_buffered_local_response() {
+            observe_complete_body(chain, output_boundary, &output).await;
+        }
         let headers = pipeline.output_headers().clone();
         let status = match pipeline.head() {
             Some(transmog_core::intercept::BufferedHead::Response(head)) => Some(head.status),
             _ => None,
         };
+        let request_head = match pipeline.head() {
+            Some(transmog_core::intercept::BufferedHead::Request(head)) => Some(head.clone()),
+            _ => None,
+        };
         Ok(ProcessedBody {
             status,
+            request_head,
             frames: output,
             headers,
-            modified,
+            modified: pipeline.modifies_body(),
         })
     }
 
@@ -4175,9 +4372,9 @@ impl ProxyState {
             host: request.head.target.host.clone(),
             port: request.head.target.port,
         };
-        let response = upstream
+        let (response, ended_at_headers) = upstream
             .hyper
-            .execute(
+            .execute_with_response_end(
                 request,
                 mode,
                 self.config.limits.max_response_body_bytes,
@@ -4188,6 +4385,7 @@ impl ProxyState {
         self.learn_alt_svc(upstream, &origin, &response).await;
         Ok(RoutedResponse {
             response,
+            ended_at_headers,
             protocol,
             attempts: vec![RouteAttemptEvidence {
                 protocol,
@@ -4211,9 +4409,9 @@ impl ProxyState {
             host: request.head.target.host.clone(),
             port: request.head.target.port,
         };
-        let response = upstream
+        let (response, ended_at_headers) = upstream
             .h3
-            .execute(
+            .execute_with_response_end(
                 request,
                 peer_port,
                 self.config.limits.max_response_body_bytes,
@@ -4223,6 +4421,7 @@ impl ProxyState {
             .await;
         Ok(RoutedResponse {
             response: response.response,
+            ended_at_headers,
             protocol: HttpLegVersion::Http3,
             attempts: vec![RouteAttemptEvidence {
                 protocol: HttpLegVersion::Http3,
@@ -4337,6 +4536,7 @@ impl ProxyState {
 
 struct RoutedResponse {
     response: CanonicalResponse,
+    ended_at_headers: bool,
     protocol: HttpLegVersion,
     attempts: Vec<RouteAttemptEvidence>,
     h3: Option<H3Telemetry>,
@@ -4344,9 +4544,30 @@ struct RoutedResponse {
 
 struct ProcessedBody {
     status: Option<u16>,
+    request_head: Option<RequestHead>,
     frames: Vec<BodyFrame>,
     headers: HeaderBlock,
     modified: bool,
+}
+
+fn client_request_method(chain: &ExchangeChain) -> Arc<ClientRequestMethod> {
+    chain
+        .context()
+        .extensions()
+        .get::<ClientRequestMethod>()
+        .expect("the runtime records the received request method before running hooks")
+}
+
+fn response_is_bodyless(
+    chain: &ExchangeChain,
+    upstream_request: &RequestHead,
+    upstream_status: u16,
+    downstream_status: u16,
+) -> bool {
+    // An edit can change either the request method or the response status across legs.
+    body_semantics(&upstream_request.method, upstream_status) == BodySemantics::Forbidden
+        || body_semantics(client_request_method(chain).0.as_str(), downstream_status)
+            == BodySemantics::Forbidden
 }
 
 fn runtime_observer(chain: &ExchangeChain) -> Option<Arc<ExchangeObserver>> {
@@ -4668,6 +4889,12 @@ async fn observe_response_head(
             .emit(ObserverEventKind::ResponseHeadObserved {
                 boundary,
                 head: head.clone(),
+                ended_at_headers: boundary == ExchangeBoundary::UpstreamResponse
+                    && chain
+                        .context()
+                        .extensions()
+                        .get::<crate::UpstreamResponseEndedAtHeaders>()
+                        .is_some(),
             })
             .await;
         if boundary == ExchangeBoundary::ClientResponse {
@@ -4944,6 +5171,31 @@ async fn stream_incoming_through_hooks(
         let mut input = StreamingBodyTracker::new(limit);
         let mut output = StreamingBodyTracker::new(limit);
         let mut client_body_completed = pipeline.has_buffered_output();
+        let (frames, bytes, trailers) = pipeline.take_initial_output();
+        input.bytes = bytes;
+        input.trailers_seen = trailers;
+        if !frames.is_empty() {
+            observe_body_frames(&chain, ExchangeBoundary::UpstreamRequest, &frames).await;
+            if send_streaming_frames(
+                &sender,
+                &mut output,
+                frames,
+                &chain,
+                "Upstream request queue",
+            )
+            .await
+            .is_err()
+            {
+                emit_hook_failure(
+                    &chain,
+                    ExchangeStage::RequestBody,
+                    ExchangeFailureKind::Body,
+                    "upstream request-body consumer closed".to_owned(),
+                )
+                .await;
+                return;
+            }
+        }
         loop {
             let frame = match chain
                 .wait_debug_budget(body_idle_timeout, body.frame())
@@ -5607,12 +5859,6 @@ fn canonical_head(
     })
 }
 
-fn is_websocket_upgrade_candidate(headers: &HeaderBlock) -> bool {
-    headers
-        .values("upgrade")
-        .any(|value| header_bytes_have_token(value, b"websocket"))
-}
-
 fn websocket_success(status: u16, extended: bool) -> bool {
     if extended {
         (200..300).contains(&status)
@@ -5736,22 +5982,6 @@ fn websocket_response_for_client(
     }
     head.source_version = destination;
     Ok(head)
-}
-
-fn header_bytes_have_token(value: &[u8], expected: &[u8]) -> bool {
-    value
-        .split(|byte| *byte == b',')
-        .any(|token| trim_ascii(token).eq_ignore_ascii_case(expected))
-}
-
-fn trim_ascii(mut value: &[u8]) -> &[u8] {
-    while value.first().is_some_and(u8::is_ascii_whitespace) {
-        value = &value[1..];
-    }
-    while value.last().is_some_and(u8::is_ascii_whitespace) {
-        value = &value[..value.len() - 1];
-    }
-    value
 }
 
 fn combined_header(headers: &HeaderBlock, name: &str) -> Result<Option<String>, ProxyRuntimeError> {
@@ -5955,6 +6185,27 @@ fn prepared_buffered_response_headers(
     Ok(head.headers)
 }
 
+fn prepare_bodyless_response_headers(head: &mut ResponseHead, method: &str) {
+    // A length or encoding for a hypothetical response cannot describe an empty payload.
+    if body_semantics(method, head.status) == BodySemantics::Allowed {
+        head.headers.remove_all("content-encoding");
+        head.headers.remove_all("transfer-encoding");
+        head.headers.remove_all("trailer");
+    }
+}
+
+fn finalize_request_length(head: &mut RequestHead, frames: &[BodyFrame]) {
+    // The HTTP/1 sender needs explicit framing for these streaming methods.
+    // Leave trailers and other requests with their existing transport framing.
+    if matches!(head.method.as_str(), "GET" | "HEAD")
+        && !frames
+            .iter()
+            .any(|frame| matches!(frame, BodyFrame::Trailers(_)))
+    {
+        set_body_length(&mut head.headers, frames);
+    }
+}
+
 fn finalize_response_length(
     head: &mut ResponseHead,
     frames: &[BodyFrame],
@@ -5985,14 +6236,12 @@ fn finalize_response_length(
         head.headers.remove_all("content-length");
         return;
     }
-    let length: u64 = frames
-        .iter()
-        .map(|frame| match frame {
-            BodyFrame::Data(bytes) => u64::try_from(bytes.len()).expect("bounded body length"),
-            BodyFrame::Trailers(_) => 0,
-        })
-        .sum();
-    head.headers.replace_all(
+    set_body_length(&mut head.headers, frames);
+}
+
+fn set_body_length(headers: &mut HeaderBlock, frames: &[BodyFrame]) {
+    let length = BodyFrame::total_data_length(frames);
+    headers.replace_all(
         HeaderField::try_new("content-length", length.to_string()).expect("decimal length"),
     );
 }
@@ -6981,6 +7230,7 @@ mod tests {
                 ObserverEventKind::BodyChunk(_) => "body",
                 ObserverEventKind::BodyTrailers(_) => "trailers",
                 ObserverEventKind::BodyCompleted { .. }
+                | ObserverEventKind::BreakpointLocalResponse(_)
                 | ObserverEventKind::StreamState(_)
                 | ObserverEventKind::StreamMessage(_) => {
                     return Box::pin(async { Ok(()) });
@@ -9044,6 +9294,130 @@ mod tests {
         client.read_to_end(&mut response).await.unwrap();
         assert!(response.starts_with(b"HTTP/1.1 200"));
         assert!(response.windows(6).any(|window| window == b"edited"));
+
+        shutdown_tx.send(()).unwrap();
+        proxy_task.await.unwrap().unwrap();
+        origin_task.await.unwrap();
+    }
+
+    struct EditBodylessExchange;
+
+    impl InterceptorFactory for EditBodylessExchange {
+        fn create(
+            &self,
+            _metadata: &ExchangeMetadata,
+        ) -> Result<Arc<dyn ExchangeInterceptor>, HookInitError> {
+            Ok(Arc::new(Self))
+        }
+    }
+
+    impl ExchangeInterceptor for EditBodylessExchange {
+        fn on_request_head(&self, event: RequestHeadEvent) -> BoxHookFuture<'_, RequestHeadAction> {
+            Box::pin(async move {
+                let mut head = event.head;
+                if head.target.path == "/not-modified" {
+                    return RequestHeadAction::Continue;
+                }
+                head.method = if head.method == "GET" { "HEAD" } else { "GET" }.into();
+                RequestHeadAction::Replace(head)
+            })
+        }
+
+        fn on_response_head(
+            &self,
+            event: ResponseHeadEvent,
+        ) -> BoxHookFuture<'_, ResponseHeadAction> {
+            Box::pin(async move {
+                let mut head = event.head;
+                if head.status != 304 {
+                    return ResponseHeadAction::Continue;
+                }
+                head.status = 200;
+                ResponseHeadAction::Replace(head)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn edits_to_bodyless_responses_use_the_clients_framing() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let origin_task = tokio::spawn(async move {
+            for (expected, status) in [
+                (Method::HEAD, StatusCode::OK),
+                (Method::GET, StatusCode::OK),
+                (Method::GET, StatusCode::NOT_MODIFIED),
+            ] {
+                let (stream, _) = origin.accept().await.unwrap();
+                let service = service_fn(move |request: Request<Incoming>| {
+                    assert_eq!(*request.method(), expected);
+                    let response = Response::builder()
+                        .status(status)
+                        .header("connection", "close")
+                        .header("content-length", "4")
+                        .header("content-encoding", "gzip")
+                        .body(http_body_util::Full::new(Bytes::from_static(b"body")))
+                        .unwrap();
+                    async { Ok::<_, Infallible>(response) }
+                });
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await
+                    .unwrap();
+            }
+        });
+        let proxy = ProxyServer::bind(
+            ProxyConfig {
+                route_policy: RoutePolicy::Http1Only,
+                ..ProxyConfig::default()
+            },
+            ProxyCa::generate("Transmog method edit test", 2).unwrap(),
+            Arc::new(TrustSnapshot::load(&SystemTrustSource, 13).unwrap()),
+            Arc::new(EditBodylessExchange),
+        )
+        .await
+        .unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let proxy_task = tokio::spawn(proxy.serve(async move {
+            let _ = shutdown_rx.await;
+        }));
+
+        for (method, path, length) in [
+            ("GET", "/", "0"),
+            ("HEAD", "/", "4"),
+            ("GET", "/not-modified", "0"),
+        ] {
+            let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+            client
+                .write_all(
+                    format!(
+                        "{method} http://{origin_addr}{path} HTTP/1.1\r\nHost: {origin_addr}\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut response = String::new();
+            timeout(Duration::from_secs(3), client.read_to_string(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            let (head, body) = response.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+            assert!(
+                head.lines()
+                    .any(|line| line.eq_ignore_ascii_case(&format!("content-length: {length}"))),
+                "{head}"
+            );
+            assert_eq!(
+                head.lines()
+                    .any(|line| line.eq_ignore_ascii_case("content-encoding: gzip")),
+                method == "HEAD",
+                "{head}"
+            );
+            assert!(body.is_empty(), "{body}");
+        }
 
         shutdown_tx.send(()).unwrap();
         proxy_task.await.unwrap().unwrap();

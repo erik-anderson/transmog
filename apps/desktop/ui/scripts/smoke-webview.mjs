@@ -531,39 +531,71 @@ try {
   result.stoppedProxyBreakpoints = await evaluate(`(async () => {
     const shell = document.querySelector('app-shell');
     const root = shell.shadowRoot;
-    const before = await window.__TAURI_INTERNALS__.invoke('app_status');
+    const invoke = (command, payload) => window.__TAURI_INTERNALS__.invoke(command, payload);
+    const before = await invoke('app_status');
     if (before.lifecycle !== 'stopped') throw new Error('breakpoint regression requires a stopped proxy');
+    const saved = await invoke('breakpoint_rules');
+    const previouslyAccepting = (await invoke('breakpoint_status')).accepting;
     root.querySelector('a[data-view="breakpoints"]').click();
     await customElements.whenDefined('breakpoint-workspace');
-    const readyDeadline = performance.now() + 10_000;
-  while (!root.querySelector('#breakpoints') || root.querySelector('#breakpoints').hidden || root.querySelector('breakpoint-workspace').refreshPending) {
-      if (performance.now() >= readyDeadline) throw new Error('breakpoint workspace did not become ready');
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    const workspace = root.querySelector('breakpoint-workspace');
-    const waitForState = async (enabled) => {
+    const waitFor = async (callback, message) => {
       const deadline = performance.now() + 10_000;
-      while (workspace.controllerEnabled !== enabled || workspace.decisionBusy) {
-        if (workspace.breakpointError) throw new Error(workspace.breakpointError);
-        if (performance.now() >= deadline) throw new Error('stopped-proxy breakpoint toggle timed out');
+      for (;;) {
+        const value = await callback();
+        if (value) return value;
+        if (performance.now() >= deadline) throw new Error(message);
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
-      await workspace.$whenRendered();
     };
-    for (let cycle = 0; cycle < 2; cycle += 1) {
-      workspace.querySelector('.workspace-header .actions button').click();
-      await waitForState(true);
-      const enabled = await window.__TAURI_INTERNALS__.invoke('breakpoint_status');
-      if (!enabled.enabled || enabled.paused.length) throw new Error('idle breakpoint controller did not attach');
-      workspace.querySelector('.workspace-header .actions button').click();
-      await waitForState(false);
-      const disabled = await window.__TAURI_INTERNALS__.invoke('breakpoint_status');
-      if (disabled.enabled || disabled.paused.length) throw new Error('idle breakpoint controller did not detach');
+    const rules = await waitFor(() => {
+      const surface = root.querySelector('breakpoint-rules');
+      return surface?.configuration && surface;
+    }, 'breakpoint rules did not load');
+    const button = (label) => [...rules.querySelectorAll('button')].find((candidate) =>
+      candidate.textContent.trim() === label && candidate.getClientRects().length && !candidate.disabled
+    );
+    const toggle = async (label, accepting) => {
+      (await waitFor(() => button(label), 'Missing breakpoint action ' + label)).click();
+      await waitFor(async () => {
+        if (rules.rulesError) throw new Error(rules.rulesError);
+        const status = await invoke('breakpoint_status');
+        return status.accepting === accepting && !status.paused.length;
+      }, 'Breakpoint acceptance did not change');
+    };
+    try {
+      if (!saved.rules.some((rule) => rule.enabled)) {
+        (await waitFor(() => button('New breakpoint rule…'), 'Missing new breakpoint rule action')).click();
+        const dialog = await waitFor(() => rules.querySelector('dialog[open]'), 'Breakpoint authoring did not open');
+        const name = dialog.querySelector('#breakpoint-rule-name');
+        name.value = 'Stopped proxy smoke';
+        name.dispatchEvent(new Event('input', { bubbles: true }));
+        const scope = [...dialog.querySelectorAll('select')].find(
+          (input) => [...input.options].some((option) => option.value === 'all')
+        );
+        scope.value = 'all';
+        scope.dispatchEvent(new Event('change', { bubbles: true }));
+        (await waitFor(() => button('Save rule'), 'All-traffic rule draft could not be saved')).click();
+        await waitFor(() => !dialog.open, 'Saving the breakpoint rule did not finish');
+      } else if (!previouslyAccepting) {
+        await toggle('Resume pausing new traffic', true);
+      }
+      for (let cycle = 0; cycle < 2; cycle += 1) {
+        await toggle('Stop pausing new traffic', false);
+        await toggle('Resume pausing new traffic', true);
+      }
+      const after = await invoke('app_status');
+      if (after.lifecycle !== 'stopped' || after.listener !== null) throw new Error('Editing breakpoint rules started the proxy');
+      return { cycles: 2, lifecycle: after.lifecycle, listener: after.listener };
+    } finally {
+      const current = await invoke('breakpoint_rules');
+      if (current.revision !== saved.revision) {
+        await invoke('save_breakpoint_rules', { expectedRevision: current.revision, rules: saved.rules, timeoutMs: saved.timeoutMs });
+      }
+      if (!previouslyAccepting && (await invoke('breakpoint_status')).accepting) {
+        await invoke('stop_pausing_breakpoints');
+      }
+      root.querySelector('a[data-view="traffic"]').click();
     }
-    const after = await window.__TAURI_INTERNALS__.invoke('app_status');
-    if (after.lifecycle !== 'stopped' || after.listener !== null) throw new Error('breakpoint toggle started the proxy');
-    root.querySelector('a[data-view="traffic"]').click();
-    return { cycles: 2, lifecycle: after.lifecycle, listener: after.listener };
   })()`);
 
   result.recordingDefaults = await evaluate(`(async()=>{

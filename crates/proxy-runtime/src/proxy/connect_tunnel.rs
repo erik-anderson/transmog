@@ -171,6 +171,7 @@ impl ProxyState {
             .emit(ObserverEventKind::ResponseHeadObserved {
                 boundary: ExchangeBoundary::ClientResponse,
                 head: response_head.clone(),
+                ended_at_headers: false,
             })
             .await;
         observer

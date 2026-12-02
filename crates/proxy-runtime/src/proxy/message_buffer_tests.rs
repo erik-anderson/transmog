@@ -1,7 +1,17 @@
-use super::*;
-use transmog_core::intercept::ExchangeInterceptor;
-use transmog_core::intercept::{BodyHookError, BoxBodyFuture, BufferedBodyHandler, BufferedHead};
+use std::sync::Mutex as StdMutex;
+
+use tokio::{io::AsyncWriteExt, sync::oneshot};
+use transmog_core::{
+    intercept::{
+        BodyHookError, BodyPlan, BoxBodyFuture, BoxHookFuture, BufferedBody, BufferedBodyHandler,
+        BufferedHead, ExchangeInterceptor, HookInitError, RequestBodyAction, RequestBodyEvent,
+        RequestHeadAction, RequestHeadEvent,
+    },
+    route::BoxRouteFuture,
+};
 use transmog_tls::SystemTrustSource;
+
+use super::*;
 
 #[derive(Clone, Copy)]
 struct MessageHook {
@@ -95,6 +105,10 @@ async fn complete_message_hooks_finish_before_headers_are_committed() {
                 request.target.clone(),
             ))
             .unwrap();
+        chain
+            .context()
+            .extensions()
+            .insert(ClientRequestMethod(Method::GET));
         chain.request_head(request.clone()).await.unwrap();
         let mut head = ResponseHead {
             status: 200,
@@ -159,6 +173,186 @@ async fn complete_message_hooks_finish_before_headers_are_committed() {
             }
         }
     }
+}
+
+#[derive(Clone)]
+struct AuthorRequestBody {
+    phases: Arc<StdMutex<Vec<&'static str>>>,
+}
+
+impl InterceptorFactory for AuthorRequestBody {
+    fn create(&self, _: &ExchangeMetadata) -> Result<Arc<dyn ExchangeInterceptor>, HookInitError> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+impl ExchangeInterceptor for AuthorRequestBody {
+    fn on_request_head(&self, event: RequestHeadEvent) -> BoxHookFuture<'_, RequestHeadAction> {
+        Box::pin(async move {
+            self.phases.lock().unwrap().push("request-head");
+            let mut head = event.head;
+            head.target.path = "/head-edited".into();
+            RequestHeadAction::Replace(head)
+        })
+    }
+
+    fn on_request_body(&self, _: RequestBodyEvent) -> BoxHookFuture<'_, RequestBodyAction> {
+        Box::pin(async move {
+            self.phases.lock().unwrap().push("body-plan");
+            RequestBodyAction::decoded_if_supported(BodyPlan::Buffer {
+                limit: NonZeroUsize::new(64).unwrap(),
+                handler: Box::new(self.clone()),
+            })
+        })
+    }
+}
+
+impl BufferedBodyHandler for AuthorRequestBody {
+    fn edits_head(&self) -> bool {
+        true
+    }
+
+    fn edits_request_line(&self) -> bool {
+        true
+    }
+
+    fn skip_on_overflow(&self) -> bool {
+        true
+    }
+
+    fn on_body(
+        &mut self,
+        body: BufferedBody,
+    ) -> BoxBodyFuture<'_, Result<BufferedBody, BodyHookError>> {
+        Box::pin(async move {
+            self.phases.lock().unwrap().push("body-edit");
+            assert!(body.data().is_empty());
+            let Some(BufferedHead::Request(mut head)) = body.head().cloned() else {
+                panic!("missing buffered request head");
+            };
+            head.target.path = "/message-edited".into();
+            let edited = BufferedBody::try_new(64, Bytes::from_static(b"edited"), None)?;
+            Ok(edited.with_head(BufferedHead::Request(head)))
+        })
+    }
+}
+
+struct MessageRouteSelector {
+    inner: PolicyRouteSelector,
+    phases: Arc<StdMutex<Vec<&'static str>>>,
+}
+
+impl RouteSelector for MessageRouteSelector {
+    fn select(&self, input: RouteInput) -> BoxRouteFuture<'_> {
+        assert_eq!(input.original_target.as_target().path, "/edit");
+        assert_eq!(input.effective_request.target.path, "/head-edited");
+        self.phases.lock().unwrap().push("route");
+        self.inner.select(input)
+    }
+}
+
+#[tokio::test]
+async fn http1_get_and_head_forward_complete_message_edits_after_route_selection() {
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin.local_addr().unwrap();
+    let origin_task = tokio::spawn(async move {
+        for expected in [Method::GET, Method::HEAD] {
+            let (stream, _) = origin.accept().await.unwrap();
+            let service = service_fn(move |request: Request<Incoming>| {
+                let expected = expected.clone();
+                async move {
+                    assert_eq!(*request.method(), expected);
+                    assert_eq!(request.uri().path(), "/message-edited");
+                    assert_eq!(request.headers()[http::header::CONTENT_LENGTH], "6");
+                    let body = request.into_body().collect().await.unwrap().to_bytes();
+                    assert_eq!(&body[..], b"edited");
+                    let response = Response::builder()
+                        .status(StatusCode::NO_CONTENT)
+                        .header(http::header::CONNECTION, "close")
+                        .body(http_body_util::Empty::<Bytes>::new())
+                        .unwrap();
+                    Ok::<_, Infallible>(response)
+                }
+            });
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+                .unwrap();
+        }
+    });
+    let config = ProxyConfig {
+        route_policy: RoutePolicy::Http1Only,
+        ..ProxyConfig::default()
+    };
+    let phases = Arc::new(StdMutex::new(Vec::new()));
+    let hooks = InterceptorChainFactory::new(
+        vec![InterceptorRegistration::new(
+            "request-message-edit",
+            Arc::new(AuthorRequestBody {
+                phases: phases.clone(),
+            }),
+            InterceptorRequirement::Required,
+        )],
+        config.limits.hooks,
+    );
+    let certificates = Arc::new(
+        CachedMitmCertificateResolver::new(
+            ProxyCa::generate("Request body test", 1).unwrap(),
+            config.limits.leaf_cache_capacity,
+            config.limits.leaf_validity_days,
+        )
+        .unwrap(),
+    );
+    let selector = MessageRouteSelector {
+        inner: PolicyRouteSelector::new(
+            Arc::new(OriginalDestinationOnly),
+            RoutePolicy::Http1Only,
+            1,
+            "system-trust-v1",
+            "direct",
+            "message-route-test",
+        ),
+        phases: phases.clone(),
+    };
+    let proxy = ProxyServer::bind_with_components(
+        config,
+        Arc::new(TrustSnapshot::load(&SystemTrustSource, 1).unwrap()),
+        ProxyComponents::new(hooks, certificates).with_route_selector(Arc::new(selector)),
+    )
+    .await
+    .unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let proxy_task = tokio::spawn(proxy.serve(async move {
+        let _ = shutdown_rx.await;
+    }));
+
+    for method in ["GET", "HEAD"] {
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "{method} http://{origin_addr}/edit HTTP/1.1\r\nHost: {origin_addr}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(3), client.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 204"));
+    }
+
+    shutdown_tx.send(()).unwrap();
+    proxy_task.await.unwrap().unwrap();
+    origin_task.await.unwrap();
+    assert_eq!(
+        phases.lock().unwrap().as_slice(),
+        ["request-head", "route", "body-plan", "body-edit"].repeat(2)
+    );
 }
 
 #[test]
@@ -332,6 +526,10 @@ async fn prefix_fixture(
             request.target.clone(),
         ))
         .unwrap();
+    chain
+        .context()
+        .extensions()
+        .insert(ClientRequestMethod(Method::GET));
     chain.request_head(request.clone()).await.unwrap();
     let mut head = ResponseHead {
         status: 200,

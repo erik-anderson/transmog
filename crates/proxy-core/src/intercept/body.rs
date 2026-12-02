@@ -83,7 +83,12 @@ pub struct BufferedBody {
     /// Optional terminal trailers.
     trailers: Option<HeaderBlock>,
     head: Option<Box<BufferedHead>>,
+    edited_wire_head: bool,
+    local_response: Option<Box<crate::CanonicalResponse>>,
+    sole_optional_editor: bool,
 }
+
+pub(super) struct BufferedLocalResponse(pub(crate) crate::CanonicalResponse);
 
 /// An uncommitted message head carried through complete-message body hooks.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -133,6 +138,9 @@ impl BufferedBody {
             data,
             trailers,
             head: None,
+            edited_wire_head: false,
+            local_response: None,
+            sole_optional_editor: false,
         })
     }
 
@@ -154,6 +162,9 @@ impl BufferedBody {
             data,
             trailers,
             head: None,
+            edited_wire_head: false,
+            local_response: None,
+            sole_optional_editor: false,
         })
     }
 
@@ -167,10 +178,31 @@ impl BufferedBody {
         self.head.as_deref()
     }
 
+    /// Whether this editor is the only stage that can modify the message body.
+    pub const fn is_sole_optional_editor(&self) -> bool {
+        self.sole_optional_editor
+    }
+
     /// Associates a validated head edit with this body.
     #[must_use]
     pub fn with_head(mut self, head: BufferedHead) -> Self {
         self.head = Some(Box::new(head));
+        self.edited_wire_head = false;
+        self
+    }
+
+    /// Applies a head-only edit made against the original wire representation.
+    #[must_use]
+    pub fn with_wire_head(mut self, head: BufferedHead) -> Self {
+        self.head = Some(Box::new(head));
+        self.edited_wire_head = true;
+        self
+    }
+
+    /// Supplies a bounded local response before this request is sent upstream.
+    #[must_use]
+    pub fn with_local_response(mut self, response: crate::CanonicalResponse) -> Self {
+        self.local_response = Some(Box::new(response));
         self
     }
 
@@ -233,6 +265,36 @@ pub trait BodyFilter: Send {
 
 /// Completion callback for an explicitly bounded body buffer.
 pub trait BufferedBodyHandler: Send {
+    /// Allows a native complete-request editor to alter the method and path.
+    /// The origin and HTTP version remain fixed by the exchange.
+    fn edits_request_line(&self) -> bool {
+        false
+    }
+
+    /// Finite native operator deadline for a complete-message decision.
+    fn interactive_decision_timeout(&self) -> Option<std::time::Duration> {
+        None
+    }
+    /// An optional inspection may forward the input when it exceeds the bound.
+    fn skip_on_overflow(&self) -> bool {
+        false
+    }
+    /// Records that the input exceeded this handler's bound.
+    fn skipped_on_overflow(&mut self) {}
+    /// Records that the input's content encoding could not be inspected.
+    fn skipped_unsupported_encoding(&mut self) {}
+    /// Whether declining body inspection still requires an uncommitted head decision.
+    fn has_head_fallback(&self) -> bool {
+        false
+    }
+    /// Resolves the head decision after body inspection was declined.
+    /// The body is unavailable. Only head edits and local responses are applied.
+    fn on_skipped_body(
+        &mut self,
+        head: BufferedBody,
+    ) -> BoxBodyFuture<'_, Result<BufferedBody, BodyHookError>> {
+        Box::pin(async move { Ok(head) })
+    }
     /// Exact native debugger pause clock for this buffered callback, if authorized.
     fn debug_pause_clock(
         &self,
@@ -519,6 +581,25 @@ struct BodyStage {
     output_sequence: FrameSequence,
 }
 
+impl BodyStage {
+    fn decline_optional_body(&mut self, overflow: bool) -> bool {
+        let BodyStageKind::Buffer {
+            buffer,
+            handler: Some(handler),
+        } = &mut self.kind
+        else {
+            return false;
+        };
+        *buffer = None;
+        if overflow {
+            handler.skipped_on_overflow();
+        } else {
+            handler.skipped_unsupported_encoding();
+        }
+        handler.has_head_fallback()
+    }
+}
+
 /// Protocol-neutral body-plan composition engine.
 ///
 /// Pipelines are created by [`super::ExchangeChain`] so body callbacks share
@@ -530,6 +611,7 @@ pub struct BodyPipeline {
     head: Option<BufferedHead>,
     buffers_head: bool,
     stages: Vec<BodyStage>,
+    head_fallbacks: Vec<BodyStage>,
     input_sequence: FrameSequence,
     context: HookContext,
     measurement_scope: &'static str,
@@ -538,6 +620,8 @@ pub struct BodyPipeline {
     representation: BodyRepresentation,
     inspects_source_body: bool,
     modifies_body: bool,
+    unchanged_buffer_result: bool,
+    edited_wire_head: bool,
     finished: bool,
 }
 
@@ -594,6 +678,7 @@ impl BodyPipeline {
             head: None,
             buffers_head,
             stages,
+            head_fallbacks: Vec::new(),
             input_sequence: FrameSequence::default(),
             context,
             measurement_scope: "Body",
@@ -602,6 +687,8 @@ impl BodyPipeline {
             representation,
             inspects_source_body,
             modifies_body,
+            unchanged_buffer_result: false,
+            edited_wire_head: false,
             finished: false,
         })
     }
@@ -618,9 +705,96 @@ impl BodyPipeline {
         self.buffers_head
     }
 
+    /// Whether every buffer holding response or request headers can decline inspection.
+    pub fn only_optional_head_buffers(&self) -> bool {
+        self.buffers_head
+            && self.stages.iter().all(|stage| match &stage.kind {
+                BodyStageKind::Buffer {
+                    handler: Some(handler),
+                    ..
+                } => !handler.edits_head() || handler.skip_on_overflow(),
+                _ => true,
+            })
+    }
+
+    /// Wire-byte backup is possible when one optional buffer owns the entire edit.
+    pub fn optional_message_limit(&self) -> Option<usize> {
+        let [stage] = self.stages.as_slice() else {
+            return None;
+        };
+        match &stage.kind {
+            BodyStageKind::Buffer {
+                buffer: Some(buffer),
+                handler: Some(handler),
+            } if handler.skip_on_overflow() && handler.edits_head() => Some(buffer.limit()),
+            _ => None,
+        }
+    }
+
+    /// Whether a sole optional buffer kept the source body bytes and trailers.
+    pub const fn forwarded_original(&self) -> bool {
+        self.unchanged_buffer_result
+    }
+
+    /// Whether the unchanged source body has an edited head in its wire representation.
+    pub const fn forwarded_original_with_wire_head(&self) -> bool {
+        self.unchanged_buffer_result && self.edited_wire_head
+    }
+
+    /// Declines an uncommitted sole optional message inspector. The caller owns the
+    /// complete prefix in its original representation and can forward it directly.
+    pub fn decline_optional_message(&mut self, overflow: bool) -> bool {
+        if self.optional_message_limit().is_none() {
+            return false;
+        }
+        let Some(mut stage) = self.stages.pop() else {
+            return false;
+        };
+        if stage.decline_optional_body(overflow) {
+            self.head_fallbacks.push(stage);
+        }
+        self.buffers_head = false;
+        self.modifies_body = false;
+        self.inspects_source_body = false;
+        self.representation = BodyRepresentation::Neutral;
+        true
+    }
+
+    /// Declines optional inspection of the source when a later stage replaces or discards it.
+    /// Any stage operating on the replacement remains in the pipeline.
+    pub fn decline_optional_source_before_replacement(&mut self, overflow: bool) -> bool {
+        let Some(replacement) = self.stages.iter().position(|stage| {
+            matches!(
+                stage.kind,
+                BodyStageKind::Replace(_) | BodyStageKind::Discard
+            )
+        }) else {
+            return false;
+        };
+        if replacement == 0
+            || !self.stages[..replacement].iter().all(|stage| {
+                stage.representation == BodyRepresentation::DecodedIfSupported
+                    && matches!(&stage.kind, BodyStageKind::Buffer { handler, .. }
+                        if handler.as_ref().is_none_or(|handler| handler.skip_on_overflow()))
+            })
+        {
+            return false;
+        }
+        for mut stage in self.stages.drain(..replacement) {
+            if stage.decline_optional_body(overflow) {
+                self.head_fallbacks.push(stage);
+            }
+        }
+        self.inspects_source_body = false;
+        self.buffers_head = self.stages.iter().any(|stage| {
+            matches!(&stage.kind, BodyStageKind::Buffer { handler: Some(handler), .. } if handler.edits_head())
+        });
+        true
+    }
+
     /// Whether unfinished complete-body or initial-byte inspection holds headers.
     pub fn head_pending(&self) -> bool {
-        !self.finished && (self.buffers_head || self.stages.iter().any(|stage| {
+        !self.head_fallbacks.is_empty() || !self.finished && (self.buffers_head || self.stages.iter().any(|stage| {
             matches!(&stage.kind, BodyStageKind::Transform(Some(filter)) if filter.head_pending())
         }))
     }
@@ -673,12 +847,41 @@ impl BodyPipeline {
         if self.representation != BodyRepresentation::DecodedIfSupported {
             return Err(BodyRepresentationError::OptionalDecodedNotDeclinable);
         }
-        self.stages
-            .retain(|stage| stage.representation != BodyRepresentation::DecodedIfSupported);
+        for mut stage in std::mem::take(&mut self.stages) {
+            if stage.representation == BodyRepresentation::DecodedIfSupported {
+                if stage.decline_optional_body(false) {
+                    self.head_fallbacks.push(stage);
+                }
+            } else {
+                self.stages.push(stage);
+            }
+        }
+        self.buffers_head = self.stages.iter().any(|stage| matches!(&stage.kind, BodyStageKind::Buffer { handler: Some(handler), .. } if handler.edits_head()));
         self.representation = BodyRepresentation::Neutral;
         self.inspects_source_body = false;
         self.modifies_body = !self.stages.is_empty();
         Ok(())
+    }
+
+    /// Resolves any head decisions retained while declining optional body inspection.
+    ///
+    /// # Errors
+    /// Returns a typed hook execution failure or rejected decision.
+    pub async fn resolve_head_fallbacks(&mut self) -> Result<bool, BodyPipelineError> {
+        let fallbacks = std::mem::take(&mut self.head_fallbacks);
+        let had_fallbacks = !fallbacks.is_empty();
+        for stage in fallbacks {
+            let BodyStageKind::Buffer {
+                handler: Some(handler),
+                ..
+            } = stage.kind
+            else {
+                unreachable!("head fallback requires a buffering handler");
+            };
+            self.run_head_fallback(handler, stage.identity.as_ref())
+                .await?;
+        }
+        Ok(had_fallbacks)
     }
 
     /// Whether any selected plan can change body frames.
@@ -805,6 +1008,7 @@ impl BodyPipeline {
         let mut head_edit = None;
         let mut may_edit_head = false;
         let head = self.head.clone();
+        let single_stage = self.stages.len() == 1;
         let output = match &mut self.stages[index].kind {
             BodyStageKind::Transform(filter) => {
                 let mut owned = filter
@@ -837,10 +1041,28 @@ impl BodyPipeline {
                 result?
             }
             BodyStageKind::Buffer { buffer, handler } => {
-                let result = buffer
-                    .as_mut()
-                    .expect("unfinished buffer retains storage")
-                    .push(frame);
+                let Some(storage) = buffer.as_mut() else {
+                    return Ok(vec![frame]);
+                };
+                let forward =
+                    !single_stage && handler.as_ref().is_some_and(|h| h.skip_on_overflow());
+                let crossing = forward.then(|| frame.clone());
+                let result = storage.push(frame);
+                if matches!(result, Err(BodyLimitError::LimitExceeded { .. }))
+                    && let Some(crossing) = crossing
+                {
+                    let mut declined = handler.take().expect("active optional handler");
+                    declined.skipped_on_overflow();
+                    let mut frames = buffer.take().expect("active optional buffer").into_frames();
+                    frames.push(crossing);
+                    self.buffers_head = self.stages.iter().any(|stage| {
+                        matches!(&stage.kind, BodyStageKind::Buffer { handler: Some(handler), .. } if handler.edits_head())
+                    });
+                    if declined.has_head_fallback() {
+                        self.run_head_fallback(declined, identity.as_ref()).await?;
+                    }
+                    return Ok(frames);
+                }
                 if result.is_err()
                     && let Some(mut report) = handler.as_ref().and_then(|h| h.report())
                 {
@@ -870,6 +1092,7 @@ impl BodyPipeline {
 
     #[allow(clippy::too_many_lines)] // Keep callback ownership, validation and audit in one finish transaction.
     async fn finish_stage(&mut self, index: usize) -> Result<Vec<BodyFrame>, BodyPipelineError> {
+        let compare_original = self.optional_message_limit().is_some();
         let _timing = self.context.measure_work(
             "transform",
             self.stages[index]
@@ -926,19 +1149,30 @@ impl BodyPipeline {
                     data,
                     trailers,
                     head: self.head.clone().map(Box::new),
+                    edited_wire_head: false,
+                    local_response: None,
+                    sole_optional_editor: compare_original,
                 };
+                let original = compare_original.then(|| body.clone());
                 let mut owned = handler
                     .take()
                     .expect("unfinished buffer retains its handler");
                 let permit = self.gate.permit(&self.context).await?;
                 let clock = owned.debug_pause_clock();
+                let decision_timeout = owned.interactive_decision_timeout();
                 let task = tokio::spawn(async move {
                     let result = owned.on_body(body).await;
                     (owned, result)
                 });
                 let (owned, result) = self
                     .gate
-                    .await_task_debug(&self.context, task, permit, clock.as_ref())
+                    .await_task_with_budget(
+                        &self.context,
+                        task,
+                        permit,
+                        clock.as_ref(),
+                        decision_timeout,
+                    )
                     .await?;
                 if let Some(report) = owned.script_report()
                     && let Some(identity) = &identity
@@ -953,8 +1187,9 @@ impl BodyPipeline {
                 if let Some(report) = owned.report()
                     && let Some(identity) = &identity
                 {
-                    let changed =
-                        report.before_sha256 != report.after_sha256 && report.outcome == "applied";
+                    let changed = report.outcome == "applied"
+                        && (report.before_sha256 != report.after_sha256
+                            || report.before_sha256.is_none() && report.replacements != 0);
                     self.context.audit().record(
                         identity.clone(),
                         phase,
@@ -963,49 +1198,20 @@ impl BodyPipeline {
                     );
                 }
                 let edits_head = owned.edits_head();
+                let edits_request_line = owned.edits_request_line();
                 *handler = Some(owned);
                 let body = result?;
-                if let Some(head) = body.head.as_deref() {
-                    if self.head.as_ref() != Some(head) {
-                        if !edits_head {
-                            return Err(BodyHookError::Failed(
-                                "Body handler did not declare head editing".into(),
-                            )
-                            .into());
-                        }
-                        let action = match (&self.head, head) {
-                            (Some(BufferedHead::Request(before)), BufferedHead::Request(after))
-                                if before.method == after.method
-                                    && before.target == after.target
-                                    && before.source_version == after.source_version =>
-                            {
-                                super::HookEffectAction::ReplaceRequestHead(
-                                    super::audit::request_changes(before, after),
-                                )
-                            }
-                            (
-                                Some(BufferedHead::Response(before)),
-                                BufferedHead::Response(after),
-                            ) if before.source_version == after.source_version => {
-                                super::HookEffectAction::ReplaceResponseHead(
-                                    super::audit::response_changes(before, after),
-                                )
-                            }
-                            _ => {
-                                return Err(BodyHookError::Failed(
-                                    "Invalid buffered message head edit".into(),
-                                )
-                                .into());
-                            }
-                        };
-                        if let Some(identity) = &identity {
-                            self.context
-                                .audit()
-                                .record(identity.clone(), phase, action, true);
-                        }
-                    }
-                    self.head = Some(head.clone());
-                }
+                self.unchanged_buffer_result = original.as_ref().is_some_and(|input| {
+                    input.data() == body.data() && input.trailers() == body.trailers()
+                });
+                self.edited_wire_head = body.edited_wire_head;
+                let body = self.apply_buffered_head(
+                    body,
+                    edits_head,
+                    edits_request_line,
+                    identity.as_ref(),
+                    phase,
+                )?;
                 body.into_frames()
             }
             BodyStageKind::Replace(body) => {
@@ -1020,6 +1226,112 @@ impl BodyPipeline {
             self.limits,
         )?;
         Ok(output)
+    }
+
+    async fn run_head_fallback(
+        &mut self,
+        mut handler: Box<dyn BufferedBodyHandler>,
+        identity: Option<&super::InterceptorIdentity>,
+    ) -> Result<(), BodyPipelineError> {
+        let head = BufferedBody {
+            data: Bytes::new(),
+            trailers: None,
+            head: self.head.clone().map(Box::new),
+            edited_wire_head: false,
+            local_response: None,
+            sole_optional_editor: false,
+        };
+        let phase = if self.measurement_scope == "Request body" {
+            super::HookPhase::RequestHead
+        } else {
+            super::HookPhase::ResponseHead
+        };
+        let permit = self.gate.permit(&self.context).await?;
+        let clock = handler.debug_pause_clock();
+        let deadline = handler.interactive_decision_timeout();
+        let edits_head = handler.edits_head();
+        let edits_request_line = handler.edits_request_line();
+        let task = tokio::spawn(async move { handler.on_skipped_body(head).await });
+        let head = self
+            .gate
+            .await_task_with_budget(&self.context, task, permit, clock.as_ref(), deadline)
+            .await??;
+        self.apply_buffered_head(head, edits_head, edits_request_line, identity, phase)?;
+        Ok(())
+    }
+
+    fn apply_buffered_head(
+        &mut self,
+        mut body: BufferedBody,
+        edits_head: bool,
+        edits_request_line: bool,
+        identity: Option<&super::InterceptorIdentity>,
+        phase: super::HookPhase,
+    ) -> Result<BufferedBody, BodyPipelineError> {
+        if let Some(response) = body.local_response.take() {
+            if !edits_request_line || !matches!(self.head, Some(BufferedHead::Request(_))) {
+                return Err(BodyHookError::Failed(
+                    "Unexpected local response from a body handler".into(),
+                )
+                .into());
+            }
+            if let Some(identity) = identity {
+                self.context.audit().record(
+                    identity.clone(),
+                    phase,
+                    super::audit::response_summary(&response),
+                    true,
+                );
+            }
+            self.context
+                .extensions()
+                .insert(BufferedLocalResponse(*response));
+        }
+        let Some(head) = body.head.as_deref() else {
+            return Ok(body);
+        };
+        if self.head.as_ref() == Some(head) {
+            return Ok(body);
+        }
+        if !edits_head {
+            return Err(
+                BodyHookError::Failed("Body handler did not declare head editing".into()).into(),
+            );
+        }
+        let action = match (&self.head, head) {
+            (Some(BufferedHead::Request(before)), BufferedHead::Request(after))
+                if before.source_version == after.source_version
+                    && ((before.method == after.method && before.target == after.target)
+                        || (edits_request_line
+                            && before.target.scheme == after.target.scheme
+                            && before.target.authority == after.target.authority
+                            && before.target.host == after.target.host
+                            && before.target.port == after.target.port)) =>
+            {
+                super::HookEffectAction::ReplaceRequestHead(super::audit::request_changes(
+                    before, after,
+                ))
+            }
+            (Some(BufferedHead::Response(before)), BufferedHead::Response(after))
+                if before.source_version == after.source_version =>
+            {
+                super::HookEffectAction::ReplaceResponseHead(super::audit::response_changes(
+                    before, after,
+                ))
+            }
+            _ => {
+                return Err(
+                    BodyHookError::Failed("Invalid buffered message head edit".into()).into(),
+                );
+            }
+        };
+        if let Some(identity) = identity {
+            self.context
+                .audit()
+                .record(identity.clone(), phase, action, true);
+        }
+        self.head = Some(head.clone());
+        Ok(body)
     }
 
     fn accept_filter_head(
@@ -1137,6 +1449,23 @@ mod tests {
     }
 
     struct IdentityBuffer;
+
+    struct OptionalMessage;
+
+    impl BufferedBodyHandler for OptionalMessage {
+        fn edits_head(&self) -> bool {
+            true
+        }
+        fn skip_on_overflow(&self) -> bool {
+            true
+        }
+        fn on_body(
+            &mut self,
+            _body: BufferedBody,
+        ) -> BoxBodyFuture<'_, Result<BufferedBody, BodyHookError>> {
+            panic!("oversize input should release this message before completion")
+        }
+    }
 
     impl BufferedBodyHandler for IdentityBuffer {
         fn on_body(
@@ -1297,6 +1626,30 @@ mod tests {
             pipeline.representation(),
             BodyRepresentation::DecodedRequired
         );
+    }
+
+    #[tokio::test]
+    async fn oversized_optional_message_releases_headers_and_preserves_other_stages() {
+        let mut chain = pipeline(vec![
+            BodyPlan::Transform(Box::new(Prefix(b"!"))),
+            BodyPlan::Buffer {
+                limit: NonZeroUsize::new(4).unwrap(),
+                handler: Box::new(OptionalMessage),
+            },
+        ]);
+        let data = |bytes: &'static [u8]| BodyFrame::Data(Bytes::from_static(bytes));
+        assert!(chain.only_optional_head_buffers());
+        assert_eq!(chain.process(data(b"one")).await.unwrap(), []);
+        assert_eq!(
+            chain.process(data(b"two")).await.unwrap(),
+            vec![data(b"!one"), data(b"!two")]
+        );
+        assert!(!chain.head_pending());
+        assert_eq!(
+            chain.process(data(b"end")).await.unwrap(),
+            vec![data(b"!end")]
+        );
+        assert_eq!(chain.finish().await.unwrap(), []);
     }
 
     #[test]

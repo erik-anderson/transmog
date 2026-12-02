@@ -2,10 +2,20 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   editQueryParameter,
+  formatParameterRows,
   formatQueryUrl,
   newQueryParameter,
   parseQueryUrl,
+  parseParameterRows,
 } from "../src/query-editor/query-parameters.ts";
+
+test("form rows preserve independent occurrences and only encode their edited bytes", () => {
+  const value = "a=%2f&a=two+words&flag&literal=#?&empty=";
+  const rows = parseParameterRows(value);
+  assert.equal(formatParameterRows(rows), value);
+  rows[1] = editQueryParameter(rows[1], "value", "next # value", true);
+  assert.equal(formatParameterRows(rows), "a=%2f&a=next+%23+value&flag&literal=#?&empty=");
+});
 
 test("opening query rows round-trips every authored URL byte", () => {
   for (const value of [

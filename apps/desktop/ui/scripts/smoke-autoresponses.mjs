@@ -68,23 +68,20 @@ export async function smokeAutoResponseFiles(call, evaluate, screenshotPath) {
       if(!w.bodyEditor.editor||w.bodyEditor.bodyLanguage!=='json'||!w.bodyEditor.bodyCanSave)throw new Error('Native syntax dialog did not hydrate with body-only saving');
       await w.bodyEditor.format();if(!w.bodyEditor.model.getValue().includes('\\n'))throw new Error('Native JSON formatting did not run');
       w.bodyEditor.editor.focus();
+      const focusDeadline=Date.now()+3000;
+      while(!w.bodyEditor.editor.hasTextFocus()&&Date.now()<focusDeadline)await new Promise(resolve=>setTimeout(resolve,25));
+      if(!w.bodyEditor.editor.hasTextFocus())throw new Error('Native body editor did not receive focus for Undo');
     })()`);
-    await call("Input.dispatchKeyEvent", {
-      type: "keyDown",
-      modifiers: 2,
-      key: "z",
-      code: "KeyZ",
-      windowsVirtualKeyCode: 90,
-    });
-    await call("Input.dispatchKeyEvent", {
-      type: "keyUp",
-      modifiers: 2,
-      key: "z",
-      code: "KeyZ",
-      windowsVirtualKeyCode: 90,
-    });
+    for (const type of ["rawKeyDown", "keyUp"])
+      await call("Input.dispatchKeyEvent", {
+        type,
+        modifiers: 2,
+        key: "z",
+        code: "KeyZ",
+        windowsVirtualKeyCode: 90,
+      });
     await evaluate(
-      `(async()=>{const w=document.querySelector('app-shell').shadowRoot.querySelector('automation-workspace');await new Promise(resolve=>setTimeout(resolve,50));if(w.bodyEditor.model.getValue()!=='{"native":[1,2],"ready":true}')throw new Error('Native formatting undo failed');await w.bodyEditor.format();})()`,
+      `(async()=>{const w=document.querySelector('app-shell').shadowRoot.querySelector('automation-workspace'),body='{"native":[1,2],"ready":true}',deadline=Date.now()+3000;while(w.bodyEditor.model?.getValue()!==body&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,25));if(w.bodyEditor.model?.getValue()!==body)throw new Error('Native formatting undo failed: '+JSON.stringify({documentFocused:document.hasFocus(),editorFocused:w.bodyEditor.editor?.hasTextFocus(),canUndo:w.bodyEditor.model?.canUndo(),body:w.bodyEditor.model?.getValue()}));await w.bodyEditor.format();})()`,
     );
     if (screenshotPath)
       await writeFile(

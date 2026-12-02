@@ -319,6 +319,72 @@ impl ResponseAssetStore {
         Ok(file)
     }
 
+    pub(crate) async fn breakpoint_draft(
+        &self,
+        reference: &str,
+        limit: usize,
+    ) -> Result<crate::breakpoint_rules::SavedResponseDraft, AppError> {
+        let asset = self.get(reference)?;
+        let store = self.clone();
+        let (asset, codings, bytes) = tokio::task::spawn_blocking(move || {
+            let (file, codings) = match &asset.linked_body {
+                Some(linked) => (snapshot::open(&linked.path)?, Vec::new()),
+                None => (store.open_body(&asset)?, asset_codings(&asset.headers)),
+            };
+            let metadata = file
+                .metadata()
+                .map_err(|_| unavailable("The saved response could not be read."))?;
+            if !metadata.is_file() || metadata.len() > limit as u64 {
+                return Err(invalid(
+                    "Choose a saved response within the breakpoint body limit.",
+                ));
+            }
+            let mut bytes = Vec::new();
+            file.take(limit as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| unavailable("The saved response could not be read."))?;
+            if bytes.len() as u64 != metadata.len() {
+                return Err(unavailable(
+                    "The saved response changed while it was being read. Try again.",
+                ));
+            }
+            Ok((asset, codings, bytes))
+        })
+        .await
+        .map_err(|_| unavailable("The saved response could not be loaded."))??;
+        let bytes = crate::inspector::decode_content_with_limit(&codings, bytes, limit).await?;
+        let headers = asset
+            .headers
+            .iter()
+            .filter_map(|field| {
+                let name = String::from_utf8_lossy(field.name()).to_ascii_lowercase();
+                if matches!(
+                    name.as_str(),
+                    "content-length"
+                        | "transfer-encoding"
+                        | "content-encoding"
+                        | "etag"
+                        | "content-md5"
+                        | "digest"
+                        | "content-digest"
+                        | "repr-digest"
+                ) {
+                    return None;
+                }
+                Some(transmog_control_model::HeaderField {
+                    name,
+                    value: field.value().to_vec(),
+                })
+            })
+            .collect();
+        Ok(crate::breakpoint_rules::SavedResponseDraft {
+            status: asset.status,
+            headers,
+            body_base64: STANDARD.encode(bytes),
+            content_type: asset.media_type,
+        })
+    }
+
     pub(crate) async fn inspect(
         &self,
         reference: &str,
@@ -2622,6 +2688,7 @@ mod tests {
                 sequence: 2,
                 kind: ObserverEventKind::ResponseHeadObserved {
                     boundary: ExchangeBoundary::ClientResponse,
+                    ended_at_headers: false,
                     head: response.clone(),
                 },
             },

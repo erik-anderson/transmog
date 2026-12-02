@@ -515,6 +515,17 @@ impl ExchangeChain {
         self.entered
     }
 
+    fn retain_original_request(&self, head: &RequestHead) {
+        if self.entered == 0
+            && self
+                .interceptors
+                .iter()
+                .any(|entry| entry.interceptor.retains_original_request_head())
+        {
+            self.context.retain_original_request_head(head);
+        }
+    }
+
     /// Applies request-head callbacks in registration order.
     ///
     /// # Errors
@@ -524,6 +535,7 @@ impl ExchangeChain {
         &mut self,
         mut head: RequestHead,
     ) -> Result<RequestHeadOutcome, ChainExecutionError> {
+        self.retain_original_request(&head);
         let mut reroute = None;
         while self.entered < self.interceptors.len() {
             let entry = self.interceptors[self.entered].clone();
@@ -686,7 +698,7 @@ impl ExchangeChain {
         )
     }
 
-    /// Applies response-head callbacks in reverse entered order.
+    /// Applies response-head callbacks in reverse entered order, then runs opted-in finalizers.
     ///
     /// `replacement_body` carries a bounded local-response body through earlier
     /// response hooks without forcing network responses to buffer.
@@ -701,12 +713,27 @@ impl ExchangeChain {
         mut replacement_body: Option<Vec<BodyFrame>>,
         mut local_response: bool,
     ) -> Result<ResponseHeadOutcome, ChainExecutionError> {
-        for entry in self.interceptors[..self.entered].iter().rev() {
+        let entered = self.interceptors[..self.entered].iter().rev();
+        let mut local_body_length = if local_response {
+            replacement_body
+                .as_deref()
+                .map(BodyFrame::total_data_length)
+        } else {
+            None
+        };
+        let finalizers = entered
+            .clone()
+            .filter(|entry| entry.interceptor.needs_response_head_finalization());
+        for (entry, finalizing) in entered
+            .map(|entry| (entry, false))
+            .chain(finalizers.map(|entry| (entry, true)))
+        {
             let event = ResponseHeadEvent {
                 context: self.context.clone(),
                 request_head: request_head.clone(),
                 head: head.clone(),
                 local_response,
+                local_body_length,
             };
             let _timing = self.context.measure_work(
                 "hook",
@@ -714,7 +741,12 @@ impl ExchangeChain {
             );
             let action = self
                 .runner
-                .response_head(Arc::clone(&entry.interceptor), event, &self.context)
+                .response_head(
+                    Arc::clone(&entry.interceptor),
+                    event,
+                    &self.context,
+                    finalizing,
+                )
                 .await
                 .map_err(|source| ChainExecutionError {
                     name: Arc::clone(&entry.identity.name),
@@ -742,6 +774,7 @@ impl ExchangeChain {
                         true,
                     );
                     head = response.head;
+                    local_body_length = Some(BodyFrame::total_data_length(&response.body));
                     replacement_body = Some(response.body);
                     local_response = true;
                 }
@@ -989,9 +1022,30 @@ impl CallbackGate {
         permit: OwnedSemaphorePermit,
         clock: Option<&Arc<transmog_script_diagnostics::supervision::PauseClock>>,
     ) -> Result<T, HookExecutionError> {
+        self.await_task_with_budget(context, task, permit, clock, None)
+            .await
+    }
+
+    pub(super) async fn await_task_with_budget<T: Send + 'static>(
+        &self,
+        context: &HookContext,
+        task: JoinHandle<T>,
+        permit: OwnedSemaphorePermit,
+        clock: Option<&Arc<transmog_script_diagnostics::supervision::PauseClock>>,
+        decision_timeout: Option<Duration>,
+    ) -> Result<T, HookExecutionError> {
+        // The interactive transport owns the user-visible deadline. Leave a
+        // bounded interval for enqueuing and reporting its typed result.
+        let budget = decision_timeout.map_or(self.callback_timeout, |deadline| {
+            self.callback_timeout
+                .max(deadline.saturating_add(Duration::from_secs(1)))
+        });
+        // The interactive transport has its own finite queue. Keep regular
+        // callback permits available while an operator reads or edits.
+        let permit = decision_timeout.is_none().then_some(permit);
         let mut task = AbortOnDrop::new(task);
         let result = tokio::select! {
-            joined = transmog_script_diagnostics::supervision::wait_budget(self.callback_timeout,clock, task.handle()) => match joined {
+            joined = transmog_script_diagnostics::supervision::wait_budget(budget,clock, task.handle()) => match joined {
                 Ok(Ok(value)) => Ok(value),
                 Ok(Err(error)) if error.is_panic() => Err(HookExecutionError::Panicked),
                 Ok(Err(_)) => Err(HookExecutionError::Cancelled),
@@ -1054,8 +1108,9 @@ impl CallbackGate {
         }))
         .map_err(|_| HookExecutionError::Panicked)?;
         let clock = interceptor.debug_pause_clock();
+        let decision_timeout = interceptor.interactive_decision_timeout();
         let task = tokio::spawn(async move { interceptor.on_request_head(event).await });
-        self.await_task_debug(context, task, permit, clock.as_ref())
+        self.await_task_with_budget(context, task, permit, clock.as_ref(), decision_timeout)
             .await
     }
 
@@ -1077,11 +1132,19 @@ impl CallbackGate {
         interceptor: Arc<dyn ExchangeInterceptor>,
         event: ResponseHeadEvent,
         context: &HookContext,
+        finalizing: bool,
     ) -> Result<ResponseHeadAction, HookExecutionError> {
         let permit = self.permit(context).await?;
         let clock = interceptor.debug_pause_clock();
-        let task = tokio::spawn(async move { interceptor.on_response_head(event).await });
-        self.await_task_debug(context, task, permit, clock.as_ref())
+        let decision_timeout = interceptor.interactive_decision_timeout();
+        let task = tokio::spawn(async move {
+            if finalizing {
+                interceptor.on_response_head_finalized(event).await
+            } else {
+                interceptor.on_response_head(event).await
+            }
+        });
+        self.await_task_with_budget(context, task, permit, clock.as_ref(), decision_timeout)
             .await
     }
 

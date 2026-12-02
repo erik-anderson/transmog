@@ -330,6 +330,15 @@ pub fn observed_millis() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+/// Recognizes a request that offers a `WebSocket` upgrade in its headers.
+pub fn is_websocket_upgrade_candidate(headers: &crate::HeaderBlock) -> bool {
+    headers.values("upgrade").any(|value| {
+        value
+            .split(|byte| *byte == b',')
+            .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"websocket"))
+    })
+}
+
 /// Recognizes an SSE media type without depending on transfer framing.
 pub fn is_event_stream(headers: &crate::HeaderBlock) -> bool {
     headers.values("content-type").any(|value| {

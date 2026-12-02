@@ -8,6 +8,8 @@ repository.workspace = true
 description = "Headless application and live-session service for Transmog"
 
 [dependencies]
+regex.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 bytes.workspace = true
 http.workspace = true
@@ -19,6 +21,7 @@ transmog-runtime = { version = "=0.1.31", path = "../proxy-runtime" }
 thiserror.workspace = true
 tokio.workspace = true
 tempfile.workspace = true
+url.workspace = true
 
 [lints]
 workspace = true

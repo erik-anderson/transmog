@@ -330,8 +330,20 @@ impl HyperOriginClient {
         &self,
         outgoing: &mut Request<CanonicalHttpBody>,
         headers: &HeaderBlock,
+        mode: HyperEgressMode,
     ) -> Result<(), HyperOriginError> {
-        use http::header::{CONNECTION, UPGRADE};
+        use http::header::{CONNECTION, CONTENT_LENGTH, TRANSFER_ENCODING, UPGRADE};
+        // Hyper assumes an unknown-length GET or HEAD is empty on HTTP/1.
+        // In Auto mode Hyper removes this hop header if HTTP/2 is negotiated.
+        if mode != HyperEgressMode::Http2Only
+            && matches!(*outgoing.method(), http::Method::GET | http::Method::HEAD)
+            && !outgoing.headers().contains_key(CONTENT_LENGTH)
+            && outgoing.body().may_have_frames()
+        {
+            outgoing
+                .headers_mut()
+                .insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        }
         // Forced H1 already rebuilt Host from the authorized target. Auto lets
         // the legacy connector synthesize it only after selecting H1, avoiding
         // a redundant Host field on H2 (which uses :authority).
@@ -483,6 +495,22 @@ impl HyperOriginClient {
         max_response_bytes: usize,
         body_idle_timeout: Duration,
     ) -> Result<CanonicalResponse, HyperOriginError> {
+        self.execute_with_response_end(request, mode, max_response_bytes, body_idle_timeout)
+            .await
+            .map(|(response, _)| response)
+    }
+
+    /// Buffers one response and preserves whether HTTP/2 ended it at its head.
+    ///
+    /// # Errors
+    /// Returns the same transport and body errors as [`Self::execute`].
+    pub async fn execute_with_response_end(
+        &self,
+        request: CanonicalRequest,
+        mode: HyperEgressMode,
+        max_response_bytes: usize,
+        body_idle_timeout: Duration,
+    ) -> Result<(CanonicalResponse, bool), HyperOriginError> {
         let destination = match mode {
             HyperEgressMode::Http1Only => HttpLegVersion::Http1,
             HyperEgressMode::Http2Only | HyperEgressMode::Auto => HttpLegVersion::Http2,
@@ -503,27 +531,15 @@ impl HyperOriginClient {
             )?);
         }
 
-        let uri: http::Uri = format!(
-            "{}://{}{}{}",
-            request.head.target.scheme,
-            request.head.target.authority,
-            request.head.target.path,
-            request
-                .head
-                .target
-                .query
-                .as_ref()
-                .map_or_default(|query| format!("?{query}"))
-        )
-        .parse()?;
         let mut outgoing = Request::builder()
             .method(request.head.method.as_str())
-            .uri(uri)
+            .uri(origin_request_uri(&request.head)?)
             .body(CanonicalHttpBody::new(request.body)?.observed(self.performance.clone()))?;
         append_headers(outgoing.headers_mut(), &headers)?;
-        self.set_wire_headers(&mut outgoing, &headers)?;
+        self.set_wire_headers(&mut outgoing, &headers, mode)?;
 
         let mut response = self.request(outgoing, mode).await?;
+        let ended_at_headers = h2_response_ended_at_headers(&response);
         let source_version = protocol_version(response.version())?;
         let status = response.status().as_u16();
         let headers = block_from_headers(response.headers())?;
@@ -537,14 +553,17 @@ impl HyperOriginClient {
         if let Some(performance) = &self.performance {
             performance.mark(Milestone::UpstreamResponseDone);
         }
-        Ok(CanonicalResponse {
-            head: ResponseHead {
-                status,
-                headers,
-                source_version,
+        Ok((
+            CanonicalResponse {
+                head: ResponseHead {
+                    status,
+                    headers,
+                    source_version,
+                },
+                body,
             },
-            body,
-        })
+            ended_at_headers,
+        ))
     }
 
     /// Starts one backpressured canonical exchange through a pooled Hyper
@@ -586,25 +605,12 @@ impl HyperOriginClient {
                 request.head.target.authority.as_bytes(),
             )?);
         }
-        let uri: http::Uri = format!(
-            "{}://{}{}{}",
-            request.head.target.scheme,
-            request.head.target.authority,
-            request.head.target.path,
-            request
-                .head
-                .target
-                .query
-                .as_ref()
-                .map_or_default(|query| format!("?{query}"))
-        )
-        .parse()?;
         let mut outgoing = Request::builder()
             .method(request.head.method.as_str())
-            .uri(uri)
+            .uri(origin_request_uri(&request.head)?)
             .body(CanonicalHttpBody::streaming(request.body).observed(self.performance.clone()))?;
         append_headers(outgoing.headers_mut(), &headers)?;
-        self.set_wire_headers(&mut outgoing, &headers)?;
+        self.set_wire_headers(&mut outgoing, &headers, mode)?;
 
         let response = self.request(outgoing, mode).await?;
         let source_version = protocol_version(response.version())?;
@@ -614,6 +620,11 @@ impl HyperOriginClient {
             source_version,
         };
         let (sender, body) = BodyStream::channel(body_channel_capacity);
+        let body = if h2_response_ended_at_headers(&response) {
+            body.with_end_at_headers()
+        } else {
+            body
+        };
         let observation = response.extensions().get::<ResponseObservation>().cloned();
         let event_stream = transmog_core::stream::is_event_stream(&head.headers);
         tokio::spawn(stream_incoming(
@@ -708,7 +719,7 @@ impl HyperOriginClient {
             .version(Version::HTTP_11)
             .body(CanonicalHttpBody::new(Vec::new())?.observed(self.performance.clone()))?;
         append_headers(outgoing.headers_mut(), &headers)?;
-        self.set_wire_headers(&mut outgoing, &headers)?;
+        self.set_wire_headers(&mut outgoing, &headers, mode)?;
 
         let sent_request = RequestHead {
             headers,
@@ -763,6 +774,35 @@ impl HyperOriginClient {
     }
 }
 
+fn h2_response_ended_at_headers(response: &http::Response<Incoming>) -> bool {
+    response.version() == Version::HTTP_2 && response.body().is_end_stream()
+}
+
+fn origin_request_uri(head: &RequestHead) -> Result<http::Uri, HyperOriginError> {
+    let target = &head.target;
+    if head.method == "OPTIONS" && target.path == "*" && target.query.is_none() {
+        // Hyper takes the pool authority from the URI before selecting the wire request target.
+        return http::Uri::builder()
+            .scheme(target.scheme.as_str())
+            .authority(target.authority.as_str())
+            .path_and_query("*")
+            .build()
+            .map_err(Into::into);
+    }
+    format!(
+        "{}://{}{}{}",
+        target.scheme,
+        target.authority,
+        target.path,
+        target
+            .query
+            .as_ref()
+            .map_or_default(|query| format!("?{query}"))
+    )
+    .parse()
+    .map_err(Into::into)
+}
+
 #[derive(Debug)]
 struct CanonicalHttpBody {
     performance: Option<PerformanceRecorder>,
@@ -798,6 +838,17 @@ impl CanonicalHttpBody {
         Self {
             performance: None,
             inner: CanonicalHttpBodyInner::Streaming(body),
+        }
+    }
+
+    fn may_have_frames(&self) -> bool {
+        match &self.inner {
+            CanonicalHttpBodyInner::Buffered(frames) => frames.iter().any(|frame| {
+                frame.is_trailers() || frame.data_ref().is_some_and(|data| !data.is_empty())
+            }),
+            CanonicalHttpBodyInner::Streaming(body) => {
+                !body.ended_at_headers() && !body.is_end_stream()
+            }
         }
     }
 }
@@ -1068,6 +1119,183 @@ mod tests {
     use std::time::{Instant, SystemTime};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use transmog_tls::{SystemTrustSource, TrustSnapshot, UpstreamTlsPolicy};
+
+    #[tokio::test]
+    async fn http1_get_and_head_send_chunked_bodies_with_trailers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let origin = tokio::spawn(async move {
+            for method in [http::Method::GET, http::Method::HEAD] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let service = hyper::service::service_fn(move |request: Request<Incoming>| {
+                    let method = method.clone();
+                    async move {
+                        assert_eq!(request.method(), method);
+                        assert_eq!(
+                            request.headers()[http::header::TRANSFER_ENCODING],
+                            "chunked"
+                        );
+                        let body = request.into_body().collect().await.unwrap();
+                        assert_eq!(body.trailers().unwrap()["x-result"], "end");
+                        assert_eq!(body.to_bytes(), "body");
+                        Ok::<_, std::convert::Infallible>(
+                            http::Response::builder()
+                                .status(204)
+                                .header(http::header::CONNECTION, "close")
+                                .body(http_body_util::Empty::<Bytes>::new())
+                                .unwrap(),
+                        )
+                    }
+                });
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(socket), service)
+                    .await
+                    .unwrap();
+            }
+        });
+        let trust = Arc::new(TrustSnapshot::load(&SystemTrustSource, 1).unwrap());
+        let client = HyperOriginClient::new(&UpstreamTlsContextFactory::new(
+            trust,
+            UpstreamTlsPolicy::default(),
+        ))
+        .unwrap();
+        let mut head = RequestHead {
+            method: "GET".into(),
+            target: transmog_core::Target {
+                scheme: "http".into(),
+                authority: address.to_string(),
+                host: address.ip().to_string(),
+                port: address.port(),
+                path: "/".into(),
+                query: None,
+            },
+            headers: HeaderBlock::from_fields(vec![
+                HeaderField::try_new("trailer", "x-result").unwrap(),
+            ]),
+            source_version: HttpLegVersion::Http1,
+        };
+        let frames = vec![
+            BodyFrame::Data(Bytes::from_static(b"body")),
+            BodyFrame::Trailers(HeaderBlock::from_fields(vec![
+                HeaderField::try_new("x-result", "end").unwrap(),
+            ])),
+        ];
+        let idle_timeout = Duration::from_secs(1);
+        let capacity = NonZeroUsize::new(2).unwrap();
+        timeout(Duration::from_secs(3), async {
+            let buffered = client
+                .execute(
+                    CanonicalRequest {
+                        head: head.clone(),
+                        body: frames.clone(),
+                    },
+                    HyperEgressMode::Http1Only,
+                    1024,
+                    idle_timeout,
+                )
+                .await
+                .unwrap();
+            assert_eq!(buffered.head.status, 204);
+
+            head.method = "HEAD".into();
+            let (sender, body) = BodyStream::channel(capacity);
+            for frame in frames {
+                sender.send(Ok(frame)).await.unwrap();
+            }
+            drop(sender);
+            let streamed = client
+                .execute_streaming(
+                    StreamingRequest { head, body },
+                    HyperEgressMode::Auto,
+                    1024,
+                    capacity,
+                    idle_timeout,
+                )
+                .await
+                .unwrap();
+            assert_eq!(streamed.head.status, 204);
+            origin.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn buffered_and_streaming_options_keep_asterisk_and_origin_authority() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let origin = tokio::spawn(async move {
+            let host = format!("host: {address}");
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                let head = std::str::from_utf8(&head).unwrap();
+                assert_eq!(head.lines().next(), Some("OPTIONS * HTTP/1.1"));
+                assert!(head.lines().any(|line| line.eq_ignore_ascii_case(&host)));
+                socket
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        });
+        let trust = Arc::new(TrustSnapshot::load(&SystemTrustSource, 1).unwrap());
+        let client = HyperOriginClient::new(&UpstreamTlsContextFactory::new(
+            trust,
+            UpstreamTlsPolicy::default(),
+        ))
+        .unwrap();
+        let head = RequestHead {
+            method: "OPTIONS".into(),
+            target: transmog_core::Target {
+                scheme: "http".into(),
+                authority: address.to_string(),
+                host: address.ip().to_string(),
+                port: address.port(),
+                path: "*".into(),
+                query: None,
+            },
+            headers: HeaderBlock::new(),
+            source_version: HttpLegVersion::Http1,
+        };
+        let idle_timeout = Duration::from_secs(1);
+        let capacity = NonZeroUsize::MIN;
+        timeout(Duration::from_secs(3), async {
+            let buffered = client
+                .execute(
+                    CanonicalRequest {
+                        head: head.clone(),
+                        body: Vec::new(),
+                    },
+                    HyperEgressMode::Http1Only,
+                    1024,
+                    idle_timeout,
+                )
+                .await
+                .unwrap();
+            assert_eq!(buffered.head.status, 204);
+
+            let (sender, body) = BodyStream::channel(capacity);
+            drop(sender);
+            let streaming = client
+                .execute_streaming(
+                    StreamingRequest { head, body },
+                    HyperEgressMode::Auto,
+                    1024,
+                    capacity,
+                    idle_timeout,
+                )
+                .await
+                .unwrap();
+            assert_eq!(streaming.head.status, 204);
+            origin.await.unwrap();
+        })
+        .await
+        .expect("both OPTIONS requests should reach the declared origin");
+    }
+
     #[tokio::test]
     async fn failed_https_records_verification_path_and_cipher_policy() {
         use boring::ssl::{SslAcceptor, SslMethod, SslVersion};

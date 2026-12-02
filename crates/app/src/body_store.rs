@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use transmog_core::{
-    HeaderBlock, ResponseHead,
+    HeaderBlock, ResponseHead, content_type_charset,
     intercept::ExchangeId,
     observe::{
         BodyDirection, BodyObservation, BoxObserverFuture, ExchangeBoundary, ObservationInterest,
@@ -1365,7 +1365,7 @@ fn process_event(inner: &BodyStoreInner, event: ObserverEvent) {
             };
             state.exchange_modes.insert(event.exchange_id, retention);
         }
-        ObserverEventKind::ResponseHeadObserved { boundary, head } => {
+        ObserverEventKind::ResponseHeadObserved { boundary, head, .. } => {
             observe_head(inner, &mut state, event.exchange_id, boundary, &head);
         }
         ObserverEventKind::RequestHeadObserved { boundary, head } => {
@@ -1463,14 +1463,12 @@ fn observe_headers(
         .or_insert_with(|| StoredBody::for_capture(mode, storage, loss_reason));
     let content_type = header_text(headers, "content-type");
     if let Some(content_type) = content_type {
-        let mut parts = content_type.split(';');
-        record.media_type = parts.next().map(|value| value.trim().to_ascii_lowercase());
-        record.charset = parts.find_map(|parameter| {
-            let (name, value) = parameter.split_once('=')?;
-            name.trim()
-                .eq_ignore_ascii_case("charset")
-                .then(|| value.trim().trim_matches('"').to_ascii_lowercase())
-        });
+        record.media_type = content_type
+            .split(';')
+            .next()
+            .map(|value| value.trim().to_ascii_lowercase());
+        record.charset =
+            content_type_charset(&content_type).map(|value| value.to_ascii_lowercase());
     }
     record.content_codings = crate::response_assets::asset_codings(headers);
 }
@@ -1964,6 +1962,7 @@ mod tests {
             sequence,
             ObserverEventKind::ResponseHeadObserved {
                 boundary: ExchangeBoundary::UpstreamResponse,
+                ended_at_headers: false,
                 head: transmog_core::ResponseHead {
                     status: 200,
                     source_version: HttpLegVersion::Http1,
@@ -2916,6 +2915,7 @@ mod tests {
                     2,
                     ObserverEventKind::ResponseHeadObserved {
                         boundary: ExchangeBoundary::UpstreamResponse,
+                        ended_at_headers: false,
                         head: ResponseHead {
                             status: 403,
                             source_version: HttpLegVersion::Http2,
@@ -3113,6 +3113,7 @@ mod tests {
                         2,
                         ObserverEventKind::ResponseHeadObserved {
                             boundary: ExchangeBoundary::UpstreamResponse,
+                            ended_at_headers: false,
                             head: ResponseHead {
                                 status: 200,
                                 source_version: HttpLegVersion::Http1,
@@ -3271,6 +3272,7 @@ mod tests {
                     2,
                     ObserverEventKind::ResponseHeadObserved {
                         boundary: ExchangeBoundary::ClientResponse,
+                        ended_at_headers: false,
                         head: response_head.clone(),
                     },
                 ),

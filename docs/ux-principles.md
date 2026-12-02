@@ -65,6 +65,10 @@ when changing the experience.
   save-and-activate action is appropriate when its label explains the effect and
   validation and persistence succeed before activation. Keep saving a draft
   available separately; saved, enabled, active and paused are different states.
+- Keep edits to a paused message separate from edits to the rule that paused it.
+  Show the message identity, time remaining and forwarding action together.
+  Saving a rule preserves the selected message and its draft. A new arrival or
+  an expired pause must never move keyboard input to a different message.
 - Saved response sets keep one editable current collection and explicit
   named milestones. Save the whole draft without navigation or per-item save
   prerequisites. Keep the applied live snapshot independent of current saves,

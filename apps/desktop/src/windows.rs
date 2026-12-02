@@ -2,6 +2,8 @@
 
 #[path = "auth.rs"]
 mod auth;
+#[path = "breakpoint_rules.rs"]
+mod breakpoint_rules;
 #[path = "captured_preview.rs"]
 mod captured_preview;
 #[path = "comparison.rs"]
@@ -48,10 +50,11 @@ use transmog_app::{
     AppConfig, AppError, AppLifecycle, AppStatus, Application, ArtifactKind, AuthoredResponseAsset,
     AutoResponseBatchInput, AutoResponseBatchResult, AutoResponseTestInput, AutoResponseTestResult,
     AutomationCandidate, AutomationRuleSet, AutomationStatus, BodyInspection,
-    BodyInspectionRequest, BreakpointDecision, BreakpointSettings, BreakpointStatus,
-    CaCreateRequest, CaIdentity, CaptureReadModel, CaptureStartRequest, CaptureSummaryView,
-    ComposerHistoryRequest, ComposerRequest, ComposerResult, ComposerSnapshot, ComposerSource,
-    DiagnosticLevel, DiagnosticsReport, ExportFormat, ExportRequest, ExportResult, ImportRequest,
+    BodyInspectionRequest, BreakpointAction, BreakpointCorrelation, BreakpointDecision,
+    BreakpointDetail, BreakpointQueueStatus, BreakpointSettings, BreakpointStatus, CaCreateRequest,
+    CaIdentity, CaptureReadModel, CaptureStartRequest, CaptureSummaryView, ComposerHistoryRequest,
+    ComposerRequest, ComposerResult, ComposerSnapshot, ComposerSource, DiagnosticLevel,
+    DiagnosticsReport, ExportFormat, ExportRequest, ExportResult, ImportRequest,
     ImportResponseAsset, ProductSettingsSection, ProductState, ProxyRoute, ProxyStartRequest,
     RequestCommand, RequestCommandFormat, ResponseAsset, ResponseAssetEdit,
     ResponseAssetInspection, ResponseFileResult, RuntimeDiagnostics, ScriptCandidate, ScriptDraft,
@@ -2795,8 +2798,40 @@ async fn enable_breakpoints(
 }
 
 #[tauri::command]
-fn breakpoint_status(state: WorkspaceState) -> BreakpointStatus {
-    state.application.paused_exchanges()
+fn breakpoint_status(state: WorkspaceState) -> BreakpointQueueStatus {
+    state.application.breakpoint_queue_status()
+}
+
+#[tauri::command]
+fn breakpoint_detail(
+    correlation: BreakpointCorrelation,
+    state: WorkspaceState,
+) -> Result<BreakpointDetail, AppError> {
+    state.application.breakpoint_detail(&correlation)
+}
+
+#[tauri::command]
+fn decide_desktop_breakpoint(
+    correlation: BreakpointCorrelation,
+    action: BreakpointAction,
+    state: WorkspaceState,
+) -> Result<BreakpointQueueStatus, AppError> {
+    state
+        .application
+        .decide_desktop_breakpoint(&correlation, action)
+}
+
+#[tauri::command]
+fn continue_breakpoints(
+    correlations: Vec<BreakpointCorrelation>,
+    state: WorkspaceState,
+) -> Result<BreakpointQueueStatus, AppError> {
+    state.application.continue_breakpoints(&correlations)
+}
+
+#[tauri::command]
+fn stop_pausing_breakpoints(state: WorkspaceState) -> BreakpointQueueStatus {
+    state.application.stop_pausing_breakpoints()
 }
 
 #[tauri::command]
@@ -3530,7 +3565,18 @@ pub fn run() {
                 save_traffic_trace,
                 watch_sessions,
                 enable_breakpoints,
+                breakpoint_rules::breakpoint_rules,
+                breakpoint_rules::breakpoint_saved_response,
+                breakpoint_rules::breakpoint_running_processes,
+                breakpoint_rules::save_breakpoint_rules,
+                breakpoint_rules::rearm_breakpoint_rule,
+                breakpoint_rules::preview_breakpoint_rule,
+                breakpoint_rules::resume_pausing_breakpoints,
                 breakpoint_status,
+                breakpoint_detail,
+                decide_desktop_breakpoint,
+                continue_breakpoints,
+                stop_pausing_breakpoints,
                 decide_breakpoint,
                 disable_breakpoints,
                 execute_composer,

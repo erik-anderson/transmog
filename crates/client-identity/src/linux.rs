@@ -15,13 +15,19 @@ const MAX_PROCESSES: usize = 32_768;
 const MAX_FDS_PER_PROCESS: usize = 16_384;
 
 pub(super) fn running_process_names() -> io::Result<Vec<String>> {
-    let names = fs::read_dir("/proc")?
-        .take(MAX_PROCESSES)
-        .filter_map(Result::ok)
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+    let names = running_process_ids()?
+        .into_iter()
         .filter_map(process_name)
         .collect::<BTreeSet<_>>();
     Ok(names.into_iter().collect())
+}
+
+pub(super) fn running_process_ids() -> io::Result<Vec<u32>> {
+    Ok(fs::read_dir("/proc")?
+        .take(MAX_PROCESSES)
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .collect())
 }
 
 pub(super) fn resolve(client_addr: SocketAddr, proxy_addr: SocketAddr) -> Option<ClientIdentity> {
@@ -129,6 +135,20 @@ pub(super) fn process_name(pid: u32) -> Option<String> {
         name
     };
     (!name.is_empty()).then(|| name.to_owned())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn process_birth(pid: u32) -> Option<u64> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let after_name = stat.iter().rposition(|byte| *byte == b')')? + 1;
+    let mut fields = std::str::from_utf8(&stat[after_name..])
+        .ok()?
+        .split_ascii_whitespace();
+    if matches!(fields.next()?, "Z" | "X" | "x") {
+        return None;
+    }
+    // Process state is field 3. starttime is field 22.
+    fields.nth(18)?.parse().ok()
 }
 
 #[cfg(target_os = "linux")]

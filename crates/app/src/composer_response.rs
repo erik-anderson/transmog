@@ -145,12 +145,14 @@ impl ComposerResponse {
             metadata: metadata.clone(),
             last_sequence: 0,
             sequence_loss: 0,
+            breakpoint_local_response: None,
             request_heads: vec![ObservedRequestHead {
                 boundary: ExchangeBoundary::ClientRequest,
                 head: request.clone(),
             }],
             response_heads: vec![ObservedResponseHead {
                 boundary: ExchangeBoundary::ClientResponse,
+                ended_at_headers: false,
                 head: head.clone(),
             }],
             bodies: Vec::new(),
@@ -322,6 +324,7 @@ fn replay_metadata(
             name: Some("Transmog Composer".into()),
         },
         ingress_version: request.source_version,
+        client_body_length: None,
         original_target: OriginalTarget::new(request.target.clone()),
         started_at,
         websocket_requested: false,

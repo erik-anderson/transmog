@@ -32,7 +32,7 @@ pub mod upstream;
 
 pub use body::{
     BodyChannelClosed, BodyFrame, BodyLimitError, BodyStream, BodyStreamError, BodyStreamSender,
-    BoundedBodyBuffer,
+    BoundedBodyBuffer, content_type_charset, decode_body_text,
 };
 pub use extensions::ExchangeExtensions;
 pub use header::{HeaderBlock, HeaderError, HeaderField};
@@ -48,5 +48,5 @@ pub use tls_evidence::{
 };
 pub use translation::{
     BodySemantics, MessageKind, TranslationError, TranslationOptions, body_semantics,
-    prepare_headers,
+    connection_nominations, prepare_headers,
 };

@@ -8,17 +8,18 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use thiserror::Error;
 use tokio::{
-    sync::mpsc,
+    sync::{Semaphore, mpsc},
     time::{Instant, timeout_at},
 };
 use transmog_control_model::{
-    BreakpointInput, BreakpointRequest, Capability, ControlEvent, DecisionAction, DecisionCommand,
-    DecisionId, EXPERIMENTAL_CONTROL_REVISION, Handshake, ModelError,
+    BreakpointContext, BreakpointInput, BreakpointRequest, Capability, ControlEvent,
+    DecisionAction, DecisionCommand, DecisionId, EXPERIMENTAL_CONTROL_REVISION, Handshake,
+    ModelError,
 };
 
 /// Finite transport configuration.
@@ -84,6 +85,42 @@ struct DecisionEnvelope {
     reply: Arc<Mutex<Option<tokio::sync::oneshot::Sender<DecisionAction>>>>,
     max_body_edit_bytes: usize,
     deadline: Instant,
+    expires_at_unix_ms: u64,
+    end: Arc<Mutex<Option<DecisionEnd>>>,
+    validator: Option<DecisionValidator>,
+}
+
+/// Optional producer-side validation that runs before a reply is consumed.
+pub type DecisionValidator = fn(&BreakpointRequest, &DecisionAction, usize) -> Result<(), String>;
+
+/// Observed outcome when the producer stops waiting for a controller reply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DecisionEnd {
+    /// The producer received a reply.
+    Answered,
+    /// The decision deadline elapsed.
+    TimedOut,
+    /// The exchange stopped while waiting.
+    Cancelled,
+    /// The controller dropped the reply handle.
+    Detached,
+}
+
+struct DecisionWait(Arc<Mutex<Option<DecisionEnd>>>);
+
+impl DecisionWait {
+    fn finish(&self, end: DecisionEnd) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert(end);
+    }
+}
+
+impl Drop for DecisionWait {
+    fn drop(&mut self) {
+        self.finish(DecisionEnd::Cancelled);
+    }
 }
 
 /// Immutable result of the v0 handshake.
@@ -105,6 +142,7 @@ pub struct ControlProducer {
     events: mpsc::Sender<ControlEvent>,
     decisions: mpsc::Sender<DecisionEnvelope>,
     next_decision: Arc<AtomicU64>,
+    active: Arc<Semaphore>,
     decision_timeout: Duration,
     max_body_edit_bytes: usize,
     negotiated: Arc<NegotiatedSession>,
@@ -147,7 +185,30 @@ impl ControlProducer {
         input: BreakpointInput,
         cancellation: &RequestCancellation,
     ) -> Result<DecisionAction, TransportError> {
-        if self.decision_timeout.is_zero() {
+        self.request_with_context(
+            input,
+            BreakpointContext::default(),
+            self.decision_timeout,
+            None,
+            cancellation,
+        )
+        .await
+    }
+
+    /// Requests a decision with an exchange summary and its admission-time timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same typed failures as [`Self::request`].
+    pub async fn request_with_context(
+        &self,
+        input: BreakpointInput,
+        context: BreakpointContext,
+        timeout: Duration,
+        validator: Option<DecisionValidator>,
+        cancellation: &RequestCancellation,
+    ) -> Result<DecisionAction, TransportError> {
+        if timeout.is_zero() {
             return Err(TransportError::InvalidTimeout);
         }
         if cancellation.is_cancelled() {
@@ -163,34 +224,59 @@ impl ControlProducer {
                 limit: self.max_body_edit_bytes,
             }));
         }
+        let _slot = self
+            .active
+            .try_acquire()
+            .map_err(|_| TransportError::Saturated)?;
         let decision_id = DecisionId(self.next_decision.fetch_add(1, Ordering::Relaxed));
         let request = BreakpointRequest {
             decision_id,
             exchange_id: input.exchange_id,
             phase: input.phase,
+            context,
             request_head: input.request_head,
             response_head: input.response_head,
             body: input.body,
         };
         let (reply_sender, reply_receiver) = tokio::sync::oneshot::channel();
-        let deadline = Instant::now() + self.decision_timeout;
+        let deadline = Instant::now() + timeout;
+        let expires_at_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .saturating_add(timeout)
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX);
+        let end = Arc::new(Mutex::new(None));
+        let wait = DecisionWait(Arc::clone(&end));
         self.decisions
             .try_send(DecisionEnvelope {
                 request,
                 reply: Arc::new(Mutex::new(Some(reply_sender))),
                 max_body_edit_bytes: self.max_body_edit_bytes,
                 deadline,
+                expires_at_unix_ms,
+                end,
+                validator,
             })
             .map_err(map_send_error)?;
 
-        tokio::select! {
+        let result = tokio::select! {
+            biased;
             result = timeout_at(deadline, reply_receiver) => match result {
                 Ok(Ok(action)) => Ok(action),
                 Ok(Err(_)) => Err(TransportError::Disconnected),
                 Err(_) => Err(TransportError::TimedOut),
             },
             () = cancellation.cancelled() => Err(TransportError::Cancelled),
-        }
+        };
+        wait.finish(match result {
+            Ok(_) => DecisionEnd::Answered,
+            Err(TransportError::TimedOut) => DecisionEnd::TimedOut,
+            Err(TransportError::Disconnected) => DecisionEnd::Detached,
+            Err(_) => DecisionEnd::Cancelled,
+        });
+        result
     }
 }
 
@@ -207,7 +293,7 @@ pub enum ControllerMessage {
     /// Sequenced observation event.
     Event(ControlEvent),
     /// Phase-typed request awaiting a single decision.
-    Decision(PendingDecision),
+    Decision(Box<PendingDecision>),
 }
 
 impl std::fmt::Debug for ControlController {
@@ -231,26 +317,14 @@ impl ControlController {
 
     /// Receives one pending breakpoint decision.
     pub async fn recv_decision(&mut self) -> Option<PendingDecision> {
-        self.decisions.recv().await.map(|envelope| PendingDecision {
-            request: envelope.request,
-            reply: envelope.reply,
-            max_body_edit_bytes: envelope.max_body_edit_bytes,
-            deadline: envelope.deadline,
-        })
+        self.decisions.recv().await.map(PendingDecision::from)
     }
 
     /// Receives whichever bounded controller queue becomes ready first.
     pub async fn recv(&mut self) -> Option<ControllerMessage> {
         tokio::select! {
             biased;
-            decision = self.decisions.recv() => decision.map(|envelope| {
-                ControllerMessage::Decision(PendingDecision {
-                    request: envelope.request,
-                    reply: envelope.reply,
-                    max_body_edit_bytes: envelope.max_body_edit_bytes,
-            deadline: envelope.deadline,
-                })
-            }),
+            decision = self.decisions.recv() => decision.map(|envelope| ControllerMessage::Decision(Box::new(envelope.into()))),
             event = self.events.recv() => event.map(ControllerMessage::Event),
         }
     }
@@ -262,6 +336,23 @@ pub struct PendingDecision {
     reply: Arc<Mutex<Option<tokio::sync::oneshot::Sender<DecisionAction>>>>,
     max_body_edit_bytes: usize,
     deadline: Instant,
+    expires_at_unix_ms: u64,
+    end: Arc<Mutex<Option<DecisionEnd>>>,
+    validator: Option<DecisionValidator>,
+}
+
+impl From<DecisionEnvelope> for PendingDecision {
+    fn from(envelope: DecisionEnvelope) -> Self {
+        Self {
+            request: envelope.request,
+            reply: envelope.reply,
+            max_body_edit_bytes: envelope.max_body_edit_bytes,
+            deadline: envelope.deadline,
+            expires_at_unix_ms: envelope.expires_at_unix_ms,
+            end: envelope.end,
+            validator: envelope.validator,
+        }
+    }
 }
 
 impl std::fmt::Debug for PendingDecision {
@@ -284,6 +375,24 @@ impl PendingDecision {
     /// Remaining time before the producer's actual decision deadline.
     pub fn remaining(&self) -> Duration {
         self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// Fixed wall-clock timestamp used by the controller to display the deadline.
+    pub const fn expires_at_unix_ms(&self) -> u64 {
+        self.expires_at_unix_ms
+    }
+
+    /// Exact bound negotiated for the replacement body.
+    pub const fn max_body_edit_bytes(&self) -> usize {
+        self.max_body_edit_bytes
+    }
+
+    /// Terminal reason reported by the producer, once observed.
+    pub fn end(&self) -> Option<DecisionEnd> {
+        *self
+            .end
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Whether the producer still accepts a decision before its deadline.
@@ -313,12 +422,15 @@ impl PendingDecision {
         command
             .validate(self.max_body_edit_bytes)
             .map_err(ReplyError::InvalidModel)?;
-        let sender = self
-            .reply
-            .lock()
-            .map_err(|_| ReplyError::Unavailable)?
-            .take()
-            .ok_or(ReplyError::Duplicate)?;
+        if let Some(validate) = self.validator {
+            validate(&self.request, &command.action, self.max_body_edit_bytes)
+                .map_err(ReplyError::InvalidAction)?;
+        }
+        let mut reply = self.reply.lock().map_err(|_| ReplyError::Unavailable)?;
+        if self.remaining().is_zero() {
+            return Err(ReplyError::Stale);
+        }
+        let sender = reply.take().ok_or(ReplyError::Duplicate)?;
         sender.send(command.action).map_err(|_| ReplyError::Stale)
     }
 }
@@ -374,6 +486,7 @@ pub fn connect(
             events: event_sender,
             decisions: decision_sender,
             next_decision: Arc::new(AtomicU64::new(1)),
+            active: Arc::new(Semaphore::new(config.decision_capacity.get())),
             decision_timeout: config.decision_timeout,
             max_body_edit_bytes,
             negotiated: Arc::clone(&negotiated),
@@ -465,6 +578,9 @@ pub enum ReplyError {
     /// Reply violated a negotiated model bound.
     #[error("invalid control reply: {0}")]
     InvalidModel(ModelError),
+    /// The producer rejected a protocol-invalid action before consuming it.
+    #[error("{0}")]
+    InvalidAction(String),
 }
 
 #[cfg(test)]

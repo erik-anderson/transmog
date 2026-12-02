@@ -3,6 +3,7 @@
 //! The crate owns bounded live state and application lifecycle. It deliberately
 //! contains no UI types and performs no ambient operating-system mutation.
 
+mod breakpoint_rules;
 mod capture;
 mod catalog;
 mod control;
@@ -11,6 +12,12 @@ mod observer;
 mod replay;
 mod service;
 
+pub use breakpoint_rules::{
+    BreakpointCapture, BreakpointCondition, BreakpointDirection, BreakpointEvidence,
+    BreakpointField, BreakpointFilter, BreakpointFilterMode, BreakpointMatch, BreakpointMode,
+    BreakpointOperator, BreakpointRule, BreakpointRuleError, CompiledBreakpointRule,
+    breakpoint_message_skip,
+};
 pub use capture::{
     CaptureFailure, CaptureManager, CaptureServiceError, CaptureStart, CaptureStatus, SealedCapture,
 };
@@ -22,7 +29,7 @@ pub use catalog::{
 };
 pub use control::{
     AttachedController, ControlConnectionError, ControlConnector, ControlPhase, ControlPolicy,
-    ControlStats, INTERACTIVE_CONTROL_HOOK_ID,
+    ControlStats, INTERACTIVE_CONTROL_HOOK_ID, LiveBreakpointRules, validate_breakpoint_action,
 };
 pub use host::{HostIntegration, HostIntegrationError, HostIntegrationPlan, HostRestoreToken};
 pub use observer::{SessionObserver, session_observer_config};
@@ -32,4 +39,4 @@ pub use replay::{
     execute_replay,
 };
 pub use service::{ApplicationSessionService, ServiceConfig, ServiceError, ServiceStatus};
-pub use transmog_control_transport::{ControllerMessage, PendingDecision};
+pub use transmog_control_transport::{ControllerMessage, DecisionEnd, PendingDecision};

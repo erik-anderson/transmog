@@ -1,0 +1,13 @@
+paused-body-editor { display:block; min-width:0; max-width:100%; }
+.paused-body-actions { display:flex; align-items:baseline; flex-wrap:wrap; gap:.3rem; }
+.paused-body-actions [aria-pressed="true"] { background:var(--accent-soft); border-color:var(--accent); }
+.paused-body-input { display:block; }
+.paused-body-input > span { position:absolute; clip-path:inset(50%); }
+.paused-body-input textarea,.paused-body-host { width:100%; height:var(--editor-height,16rem); min-height:12rem; margin:0; border:0; user-select:text; }
+.paused-body-input textarea { display:block; padding:.6rem; color:var(--text); background:var(--code); font:inherit; font-family:"Cascadia Mono",Consolas,monospace; }
+.paused-body-host:not([data-editor-ready]) { visibility:hidden; height:0; min-height:0; }
+paused-body-editor .editor-surface > .field-error { margin:.25rem .5rem; }
+.paused-expanded-deadline { font-size:.8125rem; color:var(--muted); font-variant-numeric:tabular-nums; }
+.paused-expanded-feedback { display:grid; gap:.3rem; padding:.5rem .7rem; border-top:1px solid var(--line); }
+.paused-expanded-feedback p { margin:0; }
+.paused-expanded-feedback .pause-abort { color:var(--danger); margin-inline-start:auto; }

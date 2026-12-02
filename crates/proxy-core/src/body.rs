@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     num::NonZeroUsize,
     task::{Context, Poll},
 };
@@ -19,6 +20,16 @@ pub enum BodyFrame {
     Trailers(HeaderBlock),
 }
 
+impl BodyFrame {
+    /// Returns the number of data bytes in a complete collection of frames.
+    pub fn total_data_length(frames: &[Self]) -> u64 {
+        frames.iter().fold(0, |length, frame| match frame {
+            Self::Data(bytes) => length.saturating_add(bytes.len() as u64),
+            Self::Trailers(_) => length,
+        })
+    }
+}
+
 /// One bounded, protocol-neutral body stream.
 ///
 /// The channel releases transport flow-control credit only as its receiver is
@@ -26,6 +37,7 @@ pub enum BodyFrame {
 /// number of frames between adapters.
 pub struct BodyStream {
     receiver: mpsc::Receiver<Result<BodyFrame, BodyStreamError>>,
+    ended_at_headers: bool,
 }
 
 impl std::fmt::Debug for BodyStream {
@@ -43,10 +55,29 @@ impl BodyStream {
     pub fn is_end_stream(&self) -> bool {
         self.receiver.is_closed() && self.receiver.is_empty()
     }
+
+    /// Whether the transport already knew the body was empty when it handed off the head.
+    pub const fn ended_at_headers(&self) -> bool {
+        self.ended_at_headers
+    }
+
+    /// Carries proof that the transport had already reached the end of the body at the head.
+    #[must_use]
+    pub const fn with_end_at_headers(mut self) -> Self {
+        self.ended_at_headers = true;
+        self
+    }
+
     /// Creates one bounded body channel with an explicit nonzero frame limit.
     pub fn channel(capacity: NonZeroUsize) -> (BodyStreamSender, Self) {
         let (sender, receiver) = mpsc::channel(capacity.get());
-        (BodyStreamSender { sender }, Self { receiver })
+        (
+            BodyStreamSender { sender },
+            Self {
+                receiver,
+                ended_at_headers: false,
+            },
+        )
     }
 
     /// Waits for the next body frame or terminal stream error.
@@ -216,6 +247,12 @@ impl BoundedBodyBuffer {
         Ok(())
     }
 
+    /// Maximum accepted data size.
+    #[must_use]
+    pub const fn limit(&self) -> usize {
+        self.limit
+    }
+
     /// Current buffered data size.
     pub fn len(&self) -> usize {
         self.data.len()
@@ -229,6 +266,20 @@ impl BoundedBodyBuffer {
     /// Consumes the buffer into data and optional trailers.
     pub fn finish(self) -> (Bytes, Option<HeaderBlock>) {
         (self.data.freeze(), self.trailers)
+    }
+
+    /// Releases buffered bytes followed by any terminal trailers.
+    #[must_use]
+    pub fn into_frames(self) -> Vec<BodyFrame> {
+        let (bytes, trailers) = self.finish();
+        let mut frames = Vec::with_capacity(2);
+        if !bytes.is_empty() {
+            frames.push(BodyFrame::Data(bytes));
+        }
+        if let Some(trailers) = trailers {
+            frames.push(BodyFrame::Trailers(trailers));
+        }
+        frames
     }
 }
 
@@ -261,6 +312,123 @@ impl From<BodyLimitError> for BodyStreamError {
             BodyLimitError::DataAfterTrailers => Self::DataAfterTrailers,
         }
     }
+}
+
+/// Reads a Content-Type charset parameter, including quoted parameter values.
+#[must_use]
+pub fn content_type_charset(content_type: &str) -> Option<Cow<'_, str>> {
+    let mut quoted = false;
+    let mut escaped = false;
+    content_type
+        .split(|character| {
+            if std::mem::take(&mut escaped) {
+                return false;
+            }
+            match character {
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                ';' if !quoted => return true,
+                _ => {}
+            }
+            false
+        })
+        .skip(1)
+        .find_map(|parameter| {
+            let (name, value) = parameter.split_once('=')?;
+            if !name.trim().eq_ignore_ascii_case("charset") {
+                return None;
+            }
+            let value = value.trim();
+            let Some(quoted_value) = value
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+            else {
+                return Some(Cow::Borrowed(value));
+            };
+            if !quoted_value.contains('\\') {
+                return Some(Cow::Borrowed(quoted_value));
+            }
+            let mut characters = quoted_value.chars();
+            Some(Cow::Owned(
+                std::iter::from_fn(|| match characters.next()? {
+                    '\\' => characters.next(),
+                    character => Some(character),
+                })
+                .collect(),
+            ))
+        })
+}
+
+/// Decodes an editable Unicode body using its BOM or declared charset.
+///
+/// Undeclared text defaults to UTF-8. Bare UTF-16 and UTF-32 default to
+/// little endian. Returns no text for invalid or unsupported encodings or
+/// bodies containing non-text control characters.
+pub fn decode_body_text(bytes: &[u8], declared: Option<&str>) -> Option<String> {
+    let normalized = declared.map(|value| value.trim().to_ascii_lowercase());
+    let text = if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        String::from_utf8(bytes[3..].to_vec()).ok()?
+    } else if bytes.starts_with(&[0xff, 0xfe, 0x00, 0x00]) {
+        decode_utf32(&bytes[4..], true)?
+    } else if bytes.starts_with(&[0x00, 0x00, 0xfe, 0xff]) {
+        decode_utf32(&bytes[4..], false)?
+    } else if bytes.starts_with(&[0xff, 0xfe]) {
+        decode_utf16(&bytes[2..], true)?
+    } else if bytes.starts_with(&[0xfe, 0xff]) {
+        decode_utf16(&bytes[2..], false)?
+    } else {
+        match normalized.as_deref() {
+            Some("utf-16" | "utf-16le") => decode_utf16(bytes, true)?,
+            Some("utf-16be") => decode_utf16(bytes, false)?,
+            Some("utf-32" | "utf-32le") => decode_utf32(bytes, true)?,
+            Some("utf-32be") => decode_utf32(bytes, false)?,
+            Some("us-ascii") if bytes.iter().all(u8::is_ascii) => {
+                String::from_utf8(bytes.to_vec()).ok()?
+            }
+            Some("utf-8") | None => String::from_utf8(bytes.to_vec()).ok()?,
+            Some(_) => return None,
+        }
+    };
+    text.chars()
+        .all(|character| {
+            !character.is_control() || matches!(character, '\r' | '\n' | '\t' | '\u{000c}')
+        })
+        .then_some(text)
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> Option<String> {
+    let (chunks, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let units = chunks.iter().map(|chunk| {
+        if little_endian {
+            u16::from_le_bytes(*chunk)
+        } else {
+            u16::from_be_bytes(*chunk)
+        }
+    });
+    char::decode_utf16(units)
+        .collect::<Result<String, _>>()
+        .ok()
+}
+
+fn decode_utf32(bytes: &[u8], little_endian: bool) -> Option<String> {
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    chunks
+        .iter()
+        .map(|chunk| {
+            let value = if little_endian {
+                u32::from_le_bytes(*chunk)
+            } else {
+                u32::from_be_bytes(*chunk)
+            };
+            char::from_u32(value)
+        })
+        .collect()
 }
 
 #[cfg(test)]

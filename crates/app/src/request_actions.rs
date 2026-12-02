@@ -1124,6 +1124,7 @@ mod tests {
             },
             ObserverEventKind::ResponseHeadObserved {
                 boundary: ExchangeBoundary::ClientResponse,
+                ended_at_headers: false,
                 head: response.clone(),
             },
             ObserverEventKind::BodyChunk(ObservedBodyChunk {

@@ -505,6 +505,7 @@ mod tests {
                 2,
                 ObserverEventKind::ResponseHeadObserved {
                     boundary: ExchangeBoundary::ClientResponse,
+                    ended_at_headers: false,
                     head: head.clone(),
                 },
             ),

@@ -104,10 +104,77 @@ pub enum BreakpointPhase {
     RequestHead,
     /// Complete bounded request body.
     RequestBody,
+    /// Complete request with a still-uncommitted head.
+    RequestMessage,
     /// Response head before downstream commitment.
     ResponseHead,
     /// Complete bounded response body.
     ResponseBody,
+    /// Complete response with a still-uncommitted head.
+    ResponseMessage,
+}
+
+/// One immutable revision that caused a pause.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BreakpointReason {
+    /// Saved rule identity.
+    pub id: String,
+    /// Rule label at request admission.
+    pub name: String,
+    /// Live rule revision at request admission.
+    pub revision: u64,
+}
+
+/// Small exchange context retained independently of the editable payload.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BreakpointContext {
+    /// Original request method.
+    pub method: String,
+    /// Request method after previous authorized edits, when known.
+    #[serde(default)]
+    pub effective_method: Option<String>,
+    /// Original destination scheme.
+    pub scheme: String,
+    /// Original destination host.
+    pub host: String,
+    /// Original target authority, including any retained explicit default port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<String>,
+    /// Original destination port.
+    pub port: u16,
+    /// Original path and optional query.
+    pub path_and_query: String,
+    /// Response status, when available.
+    pub status: Option<u16>,
+    /// Best-effort display label for the local caller.
+    pub caller: Option<String>,
+    /// Local caller's PID qualified by its observed process birth identity.
+    #[serde(default)]
+    pub caller_instance: Option<String>,
+    /// Rules that caused this pause at their original revisions.
+    pub matched_rules: Vec<BreakpointReason>,
+    /// Effective message media type, when readable.
+    pub content_type: Option<String>,
+    /// Original content codings, in header order.
+    pub body_encodings: Vec<String>,
+    /// Original wire-body byte size, when known.
+    pub wire_body_size: Option<u64>,
+}
+
+/// Why a complete-message breakpoint could not pause.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BreakpointSkipKind {
+    /// Message exceeded the complete editing buffer.
+    BodyTooLarge,
+    /// Stream is not safe to retain for complete editing.
+    StreamingBody,
+    /// Content coding or complete evidence was unsupported.
+    UnsupportedBody,
+    /// The controller already has its maximum number of paused decisions.
+    QueueFull,
 }
 
 /// One duplicate-preserving header field owned by the control model.
@@ -178,6 +245,15 @@ pub enum EventKind {
         /// Stable, redacted failure category.
         category: String,
     },
+    /// A breakpoint could not obtain its required complete editable input.
+    BreakpointSkipped {
+        /// Requested pause stage.
+        phase: BreakpointPhase,
+        /// Safe classification of the skipped pause.
+        reason: BreakpointSkipKind,
+        /// Candidate rule revisions.
+        matched_rules: Vec<BreakpointReason>,
+    },
 }
 
 /// Sequenced event delivered independently of breakpoint decisions.
@@ -217,6 +293,9 @@ pub struct BreakpointRequest {
     pub exchange_id: ControlExchangeId,
     /// Hook phase being paused.
     pub phase: BreakpointPhase,
+    /// Exchange information available before capture completion.
+    #[serde(default)]
+    pub context: BreakpointContext,
     /// Optional editable request head.
     pub request_head: Option<RequestHead>,
     /// Optional editable response head.
@@ -231,8 +310,15 @@ pub struct BreakpointRequest {
 pub enum DecisionAction {
     /// Continue without changing traffic.
     Continue,
+    /// Continue the request and stop for this exchange's response head.
+    ContinueAndPauseResponse,
     /// Replace the request head.
     ReplaceRequestHead {
+        /// Complete replacement head.
+        head: RequestHead,
+    },
+    /// Replace the request head and stop for this exchange's response head.
+    ReplaceRequestHeadAndPauseResponse {
         /// Complete replacement head.
         head: RequestHead,
     },
@@ -244,6 +330,34 @@ pub enum DecisionAction {
     /// Replace the complete body within the negotiated bound.
     ReplaceBody {
         /// Complete replacement body.
+        body: Vec<u8>,
+    },
+    /// Apply a complete-message request decision before forwarding.
+    ReplaceRequestMessage {
+        /// Replacement head, if edited.
+        head: Option<RequestHead>,
+        /// Replacement decoded body, if edited.
+        body: Option<Vec<u8>>,
+    },
+    /// Apply a complete-message request decision and stop for its response.
+    ReplaceRequestMessageAndPauseResponse {
+        /// Replacement head, if edited.
+        head: Option<RequestHead>,
+        /// Replacement decoded body, if edited.
+        body: Option<Vec<u8>>,
+    },
+    /// Apply a complete-message response decision before forwarding.
+    ReplaceResponseMessage {
+        /// Replacement head, if edited.
+        head: Option<ResponseHead>,
+        /// Replacement decoded body, if edited.
+        body: Option<Vec<u8>>,
+    },
+    /// Send a local response before contacting the upstream.
+    RespondLocally {
+        /// Bounded final response head.
+        head: ResponseHead,
+        /// Authored response body.
         body: Vec<u8>,
     },
     /// Abort the exchange with an operator-safe reason.
@@ -275,7 +389,7 @@ impl DecisionCommand {
         if self.decision_id.0 == 0 {
             return Err(ModelError::ZeroDecisionId);
         }
-        if let DecisionAction::ReplaceBody { body } = &self.action
+        if let Some(body) = self.action.body_edit()
             && body.len() > max_body_edit_bytes
         {
             return Err(ModelError::BodyEditTooLarge {
@@ -284,6 +398,19 @@ impl DecisionCommand {
             });
         }
         Ok(())
+    }
+}
+
+impl DecisionAction {
+    /// Replacement body carried by this action, when supplied.
+    pub fn body_edit(&self) -> Option<&[u8]> {
+        match self {
+            Self::ReplaceBody { body } | Self::RespondLocally { body, .. } => Some(body),
+            Self::ReplaceRequestMessage { body, .. }
+            | Self::ReplaceRequestMessageAndPauseResponse { body, .. }
+            | Self::ReplaceResponseMessage { body, .. } => body.as_deref(),
+            _ => None,
+        }
     }
 }
 

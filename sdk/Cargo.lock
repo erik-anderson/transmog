@@ -4110,6 +4110,8 @@ version = "0.1.31"
 dependencies = [
  "bytes",
  "http",
+ "regex",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",
@@ -4119,6 +4121,7 @@ dependencies = [
  "transmog-control-transport",
  "transmog-core",
  "transmog-runtime",
+ "url",
 ]
 
 [[package]]

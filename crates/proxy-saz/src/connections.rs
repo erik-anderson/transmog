@@ -900,7 +900,8 @@ pub(crate) mod tests {
                 opaque_response(&session, session.response.as_ref().unwrap()).is_none(),
                 "{leg}"
             );
-            let metadata = crate::metadata::render(&session, 1, false, false);
+            let metadata =
+                crate::metadata::render(&session, 1, false, false, false, crate::SazMode::Strict);
             assert!(!metadata.contains("<TunnelInfo"), "{leg}");
             assert!(!metadata.contains("BitFlags=\"1400\""), "{leg}");
         }
@@ -931,7 +932,8 @@ pub(crate) mod tests {
                 .all(|field| field.name == b"ServerToClientBytes"
                     || field.name == b"Transmog-Byte-Counts")
         );
-        let metadata = crate::metadata::render(&session, 1, false, false);
+        let metadata =
+            crate::metadata::render(&session, 1, false, false, false, crate::SazMode::Strict);
         assert!(metadata.contains(
             "N=\"x-transmog-connect-export-headers\" V=\"ServerToClientBytes,Transmog-Byte-Counts\""
         ));

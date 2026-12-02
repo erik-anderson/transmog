@@ -1,5 +1,8 @@
 //! Streaming snapshots of the retained Traffic workspace, with original sources.
-use crate::{AppError, Application, BodyStore, ErrorCategory, traces::TraceEntry};
+use crate::{
+    AppError, Application, BodyStore, ErrorCategory,
+    traces::{OBSERVED_CLIENT_IP_KIND, RequestHeadGaps, TraceEntry, recorded_socket_ip},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -8,7 +11,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use transmog_capture::{
-    CaptureLimits, CaptureRecord, CaptureRecordKind, CaptureWriter, CapturedHeader,
+    BREAKPOINT_PREVIEW_EVIDENCE_KIND, BreakpointPreviewEffects, CaptureLimits, CaptureRecord,
+    CaptureRecordKind, CaptureWriter, CapturedHeader, breakpoint_local_response_record_kind,
+    compatible_body_edit_report, message_admission_record_kind,
 };
 use transmog_core::{HeaderBlock, observe::ExchangeBoundary};
 use transmog_session::{SessionSnapshot, SessionTerminal};
@@ -684,6 +689,13 @@ pub(crate) fn source_entry(application: &Application, session: &SessionSnapshot)
             timings: std::collections::BTreeMap::default(),
             protocol_known: !session.performance.protocols.is_empty(),
             target_known: true,
+            request_head_gaps: RequestHeadGaps::default(),
+            request_body_utf8: false,
+            response_body_utf8: false,
+            saz_response_flattened: false,
+            request_ended_before_breakpoints: false,
+            breakpoint_effects: BreakpointPreviewEffects::default(),
+            client_ip: None,
             diagnostics: vec![],
         })
 }
@@ -724,6 +736,37 @@ pub(crate) fn write_session<W: Write>(
             .as_nanos(),
     })?;
     let entry = provenance.unwrap_or_else(|| source_entry(application, session));
+    // A recorded loopback IP without a port shares the legacy unknown endpoint.
+    if let Some(ip) = entry.client_ip
+        && recorded_socket_ip(session.metadata.client_addr).is_none()
+    {
+        emit(CaptureRecordKind::Unknown {
+            kind: OBSERVED_CLIENT_IP_KIND.into(),
+            payload: serde_json::json!({"version":1,"ip":ip}),
+        })?;
+    }
+    let extended_websocket_handshake =
+        session.imported && session.metadata.websocket_requested && session.stream.is_none();
+    if !entry.request_head_gaps.is_empty()
+        || entry.request_body_utf8
+        || entry.response_body_utf8
+        || entry.saz_response_flattened
+        || entry.request_ended_before_breakpoints
+        || extended_websocket_handshake
+    {
+        emit(CaptureRecordKind::Unknown {
+            kind: BREAKPOINT_PREVIEW_EVIDENCE_KIND.into(),
+            payload: serde_json::json!({
+                "version": 1,
+                "requestHeadGaps": entry.request_head_gaps,
+                "requestBodyUtf8": entry.request_body_utf8,
+                "responseBodyUtf8": entry.response_body_utf8,
+                "sazResponseFlattened": entry.saz_response_flattened,
+                "requestEndedBeforeBreakpoints": entry.request_ended_before_breakpoints,
+                "extendedWebsocketHandshake": extended_websocket_handshake,
+            }),
+        })?;
+    }
     emit(CaptureRecordKind::Unknown {
         kind: "entry-provenance".into(),
         payload: serde_json::json!({"source":entry,"terminalUnixMillis":session.terminal_at.map(millis)}),
@@ -732,7 +775,11 @@ pub(crate) fn write_session<W: Write>(
         kind: "request-order".into(),
         payload: serde_json::json!({"version":1,"ordinal":session.request_number.to_string()}),
     })?;
+    let mut client_body_length = None;
     for head in &session.request_heads {
+        if head.boundary == ExchangeBoundary::ClientRequest {
+            client_body_length = session.metadata.client_body_length;
+        }
         let target = &head.head.target;
         emit(CaptureRecordKind::RequestHead {
             boundary: head.boundary,
@@ -750,12 +797,43 @@ pub(crate) fn write_session<W: Write>(
             headers: headers(&head.head.headers),
         })?;
     }
+    let mut upstream_response_ended_at_headers = false;
     for head in &session.response_heads {
+        if head.boundary == ExchangeBoundary::UpstreamResponse {
+            upstream_response_ended_at_headers = head.ended_at_headers;
+        }
         emit(CaptureRecordKind::ResponseHead {
             boundary: head.boundary,
             status: head.head.status,
             headers: headers(&head.head.headers),
         })?;
+    }
+    if let Some(response) = &session.breakpoint_local_response {
+        let mut fields = response.head.headers.clone();
+        if redact {
+            fields.redact_sensitive();
+        }
+        emit(breakpoint_local_response_record_kind(
+            response.head.status,
+            &headers(&fields),
+            response.body_length,
+        ))?;
+    }
+    if let Some(admission) =
+        message_admission_record_kind(client_body_length, upstream_response_ended_at_headers)
+    {
+        emit(admission)?;
+    }
+    let mut breakpoint_effects = entry.breakpoint_effects;
+    breakpoint_effects.request_body_changed |= crate::breakpoint_rules::body_at_breakpoint_unknown(
+        session,
+        ExchangeBoundary::ClientRequest,
+    );
+    for effect in &session.hook_effects {
+        breakpoint_effects.merge(BreakpointPreviewEffects::from_effect(effect));
+    }
+    if let Some(record) = breakpoint_effects.record_kind() {
+        emit(record)?;
     }
     emit(CaptureRecordKind::Performance(session.performance.clone()))?;
     if let Some((policy_id, reason)) = &session.route_selection {
@@ -780,18 +858,22 @@ pub(crate) fn write_session<W: Write>(
             }
             _ => None,
         };
-        let body_edit = match &effect.action {
-            HookEffectAction::BodyEdit(report) => Some(Box::new(report.clone())),
-            _ => None,
-        };
+        let body_edit = compatible_body_edit_report(effect).cloned().map(Box::new);
         let response_snapshot = match &effect.action {
             HookEffectAction::Respond { snapshot, .. } => snapshot.clone(),
             _ => None,
         };
+        let terminal_request_hook = effect.phase == HookPhase::RequestHead
+            && matches!(
+                effect.action,
+                HookEffectAction::Respond { .. } | HookEffectAction::Abort(_)
+            )
+            && effect.interceptor.id.as_str() != transmog_session::INTERACTIVE_CONTROL_HOOK_ID;
         if header_edit.is_none()
             && response_snapshot.is_none()
             && body_edit.is_none()
             && script_report.is_none()
+            && !terminal_request_hook
         {
             continue;
         }
@@ -809,6 +891,7 @@ pub(crate) fn write_session<W: Write>(
             HookEffectAction::ReplaceRequestHead(_) => "replace-request-head",
             HookEffectAction::ReplaceResponseHead(_) => "replace-response-head",
             HookEffectAction::Respond { .. } => "respond",
+            HookEffectAction::Abort(_) => "abort",
             _ => continue,
         };
         emit(CaptureRecordKind::HookEffect {

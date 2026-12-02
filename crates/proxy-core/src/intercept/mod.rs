@@ -63,6 +63,15 @@ pub trait InterceptorFactory: Send + Sync {
 /// Request and response callbacks may overlap on duplex protocols. Mutable
 /// implementations must synchronize their exchange-local state.
 pub trait ExchangeInterceptor: Send + Sync {
+    /// Retains the client-facing request for an interceptor that matches Traffic evidence.
+    fn retains_original_request_head(&self) -> bool {
+        false
+    }
+    /// Finite native operator deadline for a head decision, when this interceptor
+    /// owns its own interactive transport timeout.
+    fn interactive_decision_timeout(&self) -> Option<std::time::Duration> {
+        None
+    }
     /// Native debugger admission before the outer request callback starts its clock.
     /// This never evaluates authored code and defaults to no operation.
     fn prepare_debug_request(&self, _head: &crate::RequestHead) {}
@@ -97,6 +106,19 @@ pub trait ExchangeInterceptor: Send + Sync {
 
     /// Inspects or changes an uncommitted response head.
     fn on_response_head(&self, _event: ResponseHeadEvent) -> BoxHookFuture<'_, ResponseHeadAction> {
+        Box::pin(async { ResponseHeadAction::Continue })
+    }
+
+    /// Whether the response head needs a follow-up after the usual head callbacks.
+    fn needs_response_head_finalization(&self) -> bool {
+        false
+    }
+
+    /// Resolves a deferred head decision before the effective response is committed.
+    fn on_response_head_finalized(
+        &self,
+        _event: ResponseHeadEvent,
+    ) -> BoxHookFuture<'_, ResponseHeadAction> {
         Box::pin(async { ResponseHeadAction::Continue })
     }
 

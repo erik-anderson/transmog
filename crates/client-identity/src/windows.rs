@@ -11,7 +11,7 @@ use std::{
 
 use transmog_core::ClientIdentity;
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, NO_ERROR},
+    Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, NO_ERROR},
     NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
         TCP_TABLE_OWNER_PID_CONNECTIONS,
@@ -19,7 +19,10 @@ use windows_sys::Win32::{
     Networking::WinSock::{AF_INET, AF_INET6},
     System::{
         ProcessStatus::K32EnumProcesses,
-        Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
+        Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        },
     },
 };
 
@@ -28,6 +31,15 @@ const MAX_IMAGE_PATH_UNITS: usize = 32_768;
 const MAX_PROCESSES: usize = 32_768;
 
 pub(super) fn running_process_names() -> io::Result<Vec<String>> {
+    let names = running_process_ids()?
+        .into_iter()
+        .filter_map(process_name)
+        .map(|name| name.to_lowercase())
+        .collect::<BTreeSet<_>>();
+    Ok(names.into_iter().collect())
+}
+
+pub(super) fn running_process_ids() -> io::Result<Vec<u32>> {
     let mut processes = vec![0_u32; MAX_PROCESSES];
     let capacity = u32::try_from(processes.len() * size_of::<u32>())
         .map_err(|_| io::Error::other("Process inventory buffer is too large."))?;
@@ -47,12 +59,8 @@ pub(super) fn running_process_names() -> io::Result<Vec<String>> {
     // manual process names are always accepted independently of this snapshot.
     let count = usize::try_from(returned / 4)
         .map_err(|_| io::Error::other("Process inventory size is invalid."))?;
-    let names = processes[..count]
-        .iter()
-        .filter_map(|pid| process_name(*pid))
-        .map(|name| name.to_lowercase())
-        .collect::<BTreeSet<_>>();
-    Ok(names.into_iter().collect())
+    processes.truncate(count);
+    Ok(processes)
 }
 
 pub(super) fn resolve(client_addr: SocketAddr, proxy_addr: SocketAddr) -> Option<ClientIdentity> {
@@ -184,6 +192,35 @@ fn ipv6_row_matches(
 fn decode_port(value: u32) -> u16 {
     let bytes = value.to_le_bytes();
     u16::from_be_bytes([bytes[0], bytes[1]])
+}
+
+pub(super) fn process_birth(pid: u32) -> Option<u64> {
+    // SAFETY: the query-only process handle is checked before any use.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return None;
+    }
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: each output points to a separate writable FILETIME and the
+    // process handle remains open for the call.
+    let queried = unsafe {
+        GetProcessTimes(
+            process,
+            &raw mut created,
+            &raw mut exited,
+            &raw mut kernel,
+            &raw mut user,
+        )
+    };
+    // SAFETY: this is the only close of the non-null handle returned above.
+    unsafe { CloseHandle(process) };
+    if queried == 0 || exited.dwLowDateTime != 0 || exited.dwHighDateTime != 0 {
+        return None;
+    }
+    Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
 pub(super) fn process_name(pid: u32) -> Option<String> {

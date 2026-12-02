@@ -49,6 +49,8 @@ export interface SessionSummary {
   id: string;
   caller: ClientIdentity;
   method: string;
+  clientMethod?: string | null;
+  opaqueConnect?: boolean;
   host: string;
   path: string;
   protocol: string;
@@ -300,20 +302,95 @@ export interface BodyInspection {
   previewHandle: string | null;
   previewMimeType: string | null;
 }
-export type BreakpointPhase = "request-head" | "request-body" | "response-head" | "response-body";
-export interface PausedExchange {
+export type BreakpointPhase =
+  | "request-head"
+  | "request-body"
+  | "request-message"
+  | "response-head"
+  | "response-body"
+  | "response-message";
+export interface BreakpointMatchReason {
+  id: string;
+  name: string;
+  revision: number;
+}
+export interface BreakpointPauseSummary {
   decisionId: number;
-  expiresAtUnixMs?: number;
   exchangeId: string;
   phase: BreakpointPhase;
-  requestHead: Record<string, unknown> | null;
-  responseHead: Record<string, unknown> | null;
+  method: string;
+  scheme: string;
+  host: string;
+  authority?: string;
+  port: number;
+  pathAndQuery: string;
+  status: number | null;
+  caller: string | null;
+  callerInstance?: string | null;
+  expiresAtUnixMs: number;
+  matchedRules: BreakpointMatchReason[];
+}
+export interface BreakpointHeader {
+  name: string;
+  value: number[];
+}
+export interface BreakpointRequestHead {
+  method: string;
+  scheme: string;
+  authority: string;
+  path_and_query: string;
+  headers: BreakpointHeader[];
+}
+export interface BreakpointResponseHead {
+  status: number;
+  headers: BreakpointHeader[];
+}
+export interface PausedExchange extends BreakpointPauseSummary {
+  requestHead: BreakpointRequestHead | null;
+  responseHead: BreakpointResponseHead | null;
   bodyHex: string | null;
+  contentType: string | null;
+  bodySize: number | null;
+  bodyEncodings: string[];
+  wireBodySize: number | null;
   hookId: string;
 }
+export interface BreakpointCorrelation {
+  controllerId: string;
+  decisionId: number;
+  exchangeId: string;
+  phase: BreakpointPhase;
+}
+export type BreakpointOutcomeKind =
+  | "continued"
+  | "edited"
+  | "aborted"
+  | "timed-out"
+  | "client-disconnected"
+  | "controller-detached"
+  | "responded-locally";
+export interface BreakpointOutcome {
+  controllerId?: string | null;
+  decisionId: number;
+  exchangeId: string;
+  phase: BreakpointPhase;
+  kind: BreakpointOutcomeKind;
+}
+export interface BreakpointSkip {
+  exchangeId: string;
+  phase: BreakpointPhase;
+  kind: "body-too-large" | "streaming-body" | "unsupported-body" | "queue-full";
+  matchedRules: BreakpointMatchReason[];
+}
 export interface BreakpointStatus {
+  controllerId: string | null;
   enabled: boolean;
-  paused: PausedExchange[];
+  accepting: boolean;
+  paused: BreakpointPauseSummary[];
+  outcomes: BreakpointOutcome[];
+  skips: BreakpointSkip[];
+  spentRuleIds: string[];
+  bodyLimit: number;
 }
 export interface ComposerSnapshot {
   id: number;

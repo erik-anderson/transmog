@@ -23,7 +23,8 @@ pub struct RouteInput {
     pub metadata: Arc<ExchangeMetadata>,
     /// Immutable target originally supplied by the client.
     pub original_target: OriginalTarget,
-    /// Effective logical request after request hooks.
+    /// Effective logical request after request-head hooks, before request-body hooks.
+    /// Complete-message edits run after route selection and keep its authorized destination.
     pub effective_request: RequestHead,
     /// Typed destination change requested by a reroute action.
     pub explicit_reroute: Option<Target>,
@@ -371,6 +372,7 @@ mod tests {
                 client_identity: crate::ClientIdentity::default(),
                 listener_addr: SocketAddr::from(([127, 0, 0, 1], 2000)),
                 ingress_version: HttpLegVersion::Http2,
+                client_body_length: None,
                 original_target: OriginalTarget::new(original.clone()),
                 started_at: std::time::SystemTime::now(),
                 websocket_requested: false,
