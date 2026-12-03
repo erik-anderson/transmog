@@ -414,7 +414,7 @@ impl StoredBody {
         record
     }
 
-    fn metadata(&self, key: BodyKey) -> StoredBodyMetadata {
+    fn metadata(&self, key: BodyKey, body_completed: bool) -> StoredBodyMetadata {
         StoredBodyMetadata {
             length_known: self
                 .source
@@ -430,7 +430,7 @@ impl StoredBody {
             } else {
                 self.observed_bytes
             },
-            wire_body_bytes: (self.terminal
+            wire_body_bytes: ((self.terminal || body_completed)
                 && self.availability != BodyAvailability::Lost
                 && !self.source_size_deferred)
                 .then_some(self.observed_bytes),
@@ -643,6 +643,14 @@ impl StoreState {
         self.counters
             .retained_bytes
             .saturating_add(self.memory_bytes.load(Ordering::Relaxed))
+    }
+
+    fn body_completed_without_loss(&self, key: BodyKey) -> bool {
+        !self.exchange_loss_reasons.contains_key(&key.exchange_id)
+            && self
+                .completed_bodies
+                .get(&key.exchange_id)
+                .is_some_and(|bodies| bodies.contains(&key.boundary))
     }
 }
 
@@ -914,7 +922,10 @@ impl BodyStore {
                 exchange_id,
                 boundary,
             };
-            state.records.get(&key).map(|record| record.metadata(key))
+            state
+                .records
+                .get(&key)
+                .map(|record| record.metadata(key, state.body_completed_without_loss(key)))
         })
         .collect()
     }
@@ -1090,6 +1101,7 @@ impl BodyStore {
         };
         let (path, source, memory, metadata) = {
             let mut state = self.lock_state();
+            let body_completed = state.body_completed_without_loss(key);
             let record = state
                 .records
                 .get_mut(&key)
@@ -1100,7 +1112,12 @@ impl BodyStore {
             let path = record.path.clone();
             let source = record.source.clone();
             record.leases = record.leases.saturating_add(1);
-            (path, source, record.memory.clone(), record.metadata(key))
+            (
+                path,
+                source,
+                record.memory.clone(),
+                record.metadata(key, body_completed),
+            )
         };
         let reader = if let Some(source) = source {
             source.open()
@@ -2351,11 +2368,18 @@ mod tests {
             ];
             push(
                 &store,
-                [started(1), request_head(1, 2)]
-                    .into_iter()
-                    .chain(evidence)
-                    .chain([upstream_failed(1, 5)]),
+                [started(1), request_head(1, 2)].into_iter().chain(evidence),
             );
+            let body = &store.metadata(ExchangeId(1))[0];
+            assert_eq!(body.availability, BodyAvailability::Capturing);
+            assert_eq!(body.wire_body_bytes, Some(629));
+            let preview = store
+                .open_context(ExchangeId(1), ExchangeBoundary::ClientRequest, false)
+                .unwrap();
+            assert_eq!(preview.metadata().wire_body_bytes, body.wire_body_bytes);
+            drop(preview);
+
+            push(&store, [upstream_failed(1, 5)]);
             let body = &store.metadata(ExchangeId(1))[0];
             assert_eq!(body.availability, BodyAvailability::Complete, "{body:?}");
             assert_eq!(body.observed_bytes, 629);
@@ -2378,6 +2402,29 @@ mod tests {
             if root.exists() {
                 fs::remove_dir_all(root).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn completed_truncated_body_needs_contiguous_evidence_to_report_wire_size_early() {
+        let boundary = ExchangeBoundary::UpstreamResponse;
+        for (completion_sequence, expected_size) in [(4, Some(8)), (5, None)] {
+            let root = tempfile::tempdir().unwrap();
+            let store = BodyStore::new(config(root.path().into(), 4)).unwrap();
+            push(
+                &store,
+                [
+                    started(1),
+                    head(1, 2),
+                    chunk(1, 3, b"original"),
+                    body_done(1, completion_sequence, boundary),
+                ],
+            );
+            let metadata = &store.metadata(ExchangeId(1))[0];
+            assert_eq!(metadata.availability, BodyAvailability::Truncated);
+            assert_eq!(metadata.wire_body_bytes, expected_size);
+            let preview = store.open_context(ExchangeId(1), boundary, false).unwrap();
+            assert_eq!(preview.metadata().wire_body_bytes, expected_size);
         }
     }
 

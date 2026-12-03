@@ -283,6 +283,18 @@ a **304 Not Modified** response has headers and no body. Compare the request's
 pause queue fills before the response arrives, the proxy lets the response
 through. Breakpoints shows that outcome in the editor.
 
+When an editable body is available, **Edit body** takes you directly to it.
+Following a response includes its body when it can be buffered and decoded.
+If the origin fails during the body transfer, Breakpoints reports that the
+exchange ended.
+For a rule that pauses on response headers alone, choose **Headers and body**
+to edit supported bodies on future matches. The editor displays decoded bytes
+for supported content encodings. Sending an edited body restores its encoding,
+updates framing, and removes stale representation validators and digests.
+Response-header rules and body-rule matching run before a body pause. Matching
+body rules can still change the response after you continue. To use a status
+that has no body, clear the body before continuing.
+
 The editor uses Traffic's request and response panes. When both fit you can
 read the request alongside the response you are authoring. In a compact
 window use the **Request** and **Response** switch. Switching sides preserves

@@ -11,6 +11,7 @@ use transmog_runtime::BreakpointSentRequest;
 
 use bytes::Bytes;
 use http::{Method, uri::PathAndQuery};
+use transmog_content::{ContentCodingStack, ContentLimits};
 use transmog_control_model::{
     BreakpointContext, BreakpointInput, BreakpointPhase, BreakpointReason, BreakpointRequest,
     BreakpointSkipKind, ControlExchangeId, DecisionAction, EventKind,
@@ -478,14 +479,26 @@ impl LiveExchange {
             event.local_body_length,
             true,
         );
-        if !stop.message_rules.is_empty() {
+        let follow = self.lock().pause_response;
+        if !stop.message_rules.is_empty()
+            || follow
+                && response_coding_supported(&event.head.headers)
+                && self
+                    .message_skip(
+                        &event.request_head,
+                        Some(&event.head),
+                        &event.context,
+                        event.local_body_length,
+                    )
+                    .is_none()
+        {
             self.lock().deferred_response = Some(DeferredResponseStop {
                 wire_head: event.head,
                 plan: stop,
             });
             return ResponseHeadAction::Continue;
         }
-        if !self.lock().pause_response && stop.head_rules.is_empty() {
+        if !follow && stop.head_rules.is_empty() {
             event.context.extensions().remove::<BreakpointSentRequest>();
             return ResponseHeadAction::Continue;
         }
@@ -507,23 +520,35 @@ impl LiveExchange {
         &self,
         event: ResponseHeadEvent,
     ) -> ResponseHeadAction {
-        let Some(reason) = self.message_skip(
+        let reason = self.message_skip(
             &event.request_head,
             Some(&event.head),
             &event.context,
             event.local_body_length,
-        ) else {
-            return ResponseHeadAction::Continue;
+        );
+        let supported_coding = response_coding_supported(&event.head.headers);
+        let deferred = {
+            let mut state = self.lock();
+            if reason.is_none()
+                && state
+                    .deferred_response
+                    .as_ref()
+                    .is_none_or(|stop| !stop.plan.message_rules.is_empty() || supported_coding)
+            {
+                return ResponseHeadAction::Continue;
+            }
+            state.deferred_response.take()
         };
-        let deferred = self.lock().deferred_response.take();
         let Some(deferred) = deferred else {
             return ResponseHeadAction::Continue;
         };
-        self.skip(
-            BreakpointPhase::ResponseMessage,
-            reason,
-            &deferred.plan.message_rules,
-        );
+        if let Some(reason) = reason {
+            self.skip(
+                BreakpointPhase::ResponseMessage,
+                reason,
+                &deferred.plan.message_rules,
+            );
+        }
         self.pause_response_head(
             &event.request_head,
             &event.head,
@@ -1012,6 +1037,10 @@ fn content_length(headers: &HeaderBlock) -> Option<u64> {
         .and_then(|value| value.trim().parse().ok())
 }
 
+fn response_coding_supported(headers: &HeaderBlock) -> bool {
+    ContentCodingStack::from_headers(headers, ContentLimits::default().max_coding_layers()).is_ok()
+}
+
 struct LiveBodyHandler {
     live: LiveExchange,
     context: HookContext,
@@ -1133,7 +1162,7 @@ impl BufferedBodyHandler for LiveBodyHandler {
                 Some(BufferedHead::Response(head)) => Some(head),
                 _ => self.response.as_ref(),
             };
-            let (action, captures_body) = self.pause_buffered(&body, request, response).await?;
+            let (action, uses_wire_head) = self.pause_buffered(&body, request, response).await?;
             let action = as_buffered_action(action);
             if matches!(
                 &action,
@@ -1161,27 +1190,42 @@ impl BufferedBodyHandler for LiveBodyHandler {
                         self.live.limit,
                         head.map(BufferedHead::Request),
                         replacement,
-                        captures_body,
+                        uses_wire_head,
                     )
                 }
                 DecisionAction::ReplaceResponseMessage {
                     head,
                     body: replacement,
                 } => {
-                    let current = response.ok_or_else(|| BodyHookError::Abort(invalid_action()))?;
+                    let current = match &self.wire_head {
+                        BufferedHead::Response(head) if uses_wire_head => Some(head),
+                        _ => response,
+                    }
+                    .ok_or_else(|| BodyHookError::Abort(invalid_action()))?;
+                    let changed_length = replacement
+                        .as_deref()
+                        .filter(|bytes| *bytes != body.data().as_ref())
+                        .map(<[u8]>::len);
                     let head = head
                         .map(|head| response_from_control(head, current))
                         .transpose()
                         .map_err(aborted)?;
-                    if let Some(replacement) = &replacement
-                        && replacement.as_slice() != body.data().as_ref()
-                    {
+                    let head = if changed_length.is_some() {
+                        // A body-only edit inherits the head used to validate the decision.
+                        let mut edited = head.unwrap_or_else(|| current.clone());
+                        edited.headers =
+                            without_inherited_validators(&edited.headers, &current.headers);
+                        Some(edited)
+                    } else {
+                        head
+                    };
+                    if let Some(length) = changed_length {
                         self.report = Some(BodyEditReport {
                             outcome: "applied".into(),
                             matches: None,
                             replacements: 1,
                             before_bytes: Some(body.data().len()),
-                            after_bytes: Some(replacement.len()),
+                            after_bytes: Some(length),
                             before_sha256: None,
                             after_sha256: None,
                         });
@@ -1191,7 +1235,7 @@ impl BufferedBodyHandler for LiveBodyHandler {
                         self.live.limit,
                         head.map(BufferedHead::Response),
                         replacement,
-                        captures_body,
+                        uses_wire_head,
                     )
                 }
                 DecisionAction::RespondLocally {
@@ -1239,22 +1283,26 @@ impl LiveBodyHandler {
                         .split(|byte| *byte == b',')
                         .all(|coding| coding.trim_ascii().eq_ignore_ascii_case(b"identity"))
                 });
-        let captures_body = stop
-            .rules
-            .iter()
-            .any(|rule| rule.authored.capture == BreakpointCapture::Message);
+        let captures_body = stop.forced
+            || stop
+                .rules
+                .iter()
+                .any(|rule| rule.authored.capture == BreakpointCapture::Message);
         let phase = match (response.is_some(), captures_body) {
             (false, false) => BreakpointPhase::RequestHead,
             (true, false) => BreakpointPhase::ResponseHead,
             (is_response, true) => LiveExchange::message_phase(is_response),
         };
-        let (request_input, response_input) = if captures_body {
-            (response.is_none().then_some(request), response)
-        } else {
+        // A sole followed response editor can forward the original representation and
+        // honor edits to its headers, even though the body shown here is decoded.
+        let uses_wire_head = !captures_body || stop.forced && body.is_sole_optional_editor();
+        let (request_input, response_input) = if uses_wire_head {
             match &self.wire_head {
                 BufferedHead::Request(head) => (Some(head), None),
                 BufferedHead::Response(head) => (None, Some(head)),
             }
+        } else {
+            (response.is_none().then_some(request), response)
         };
         let input = self.live.input(
             phase,
@@ -1276,7 +1324,7 @@ impl LiveBodyHandler {
                 stop,
             )
             .await
-            .map(|action| (action, captures_body))
+            .map(|action| (action, uses_wire_head))
             .map_err(aborted)
     }
 }
@@ -1306,15 +1354,30 @@ fn edit_body(
     limit: NonZeroUsize,
     head: Option<BufferedHead>,
     replacement: Option<Vec<u8>>,
-    captures_body: bool,
+    wire_head_edit: bool,
 ) -> Result<BufferedBody, BodyHookError> {
     let data = replacement.map_or_else(|| body.data().clone(), Bytes::from);
     let edited = BufferedBody::try_new(limit.get(), data, body.trailers().cloned())?;
+    let wire_head_edit = wire_head_edit && head.is_some();
     Ok(match head.or_else(|| body.head().cloned()) {
-        Some(head) if !captures_body => edited.with_wire_head(head),
+        Some(head) if wire_head_edit => edited.with_wire_head(head),
         Some(head) => edited.with_head(head),
         None => edited,
     })
+}
+
+fn without_inherited_validators(edited: &HeaderBlock, original: &HeaderBlock) -> HeaderBlock {
+    HeaderBlock::from_fields(
+        edited
+            .iter()
+            .filter(|field| {
+                !["etag", "last-modified"].iter().any(|name| {
+                    field.name_eq(name) && original.values(name).any(|value| value == field.value())
+                })
+            })
+            .cloned()
+            .collect(),
+    )
 }
 
 fn aborted(reason: String) -> BodyHookError {
@@ -2619,7 +2682,7 @@ mod tests {
                     .get::<BreakpointSentRequest>()
                     .is_none()
             );
-            assert_queue_full(&mut controller, BreakpointPhase::ResponseHead, &[]).await;
+            assert_queue_full(&mut controller, BreakpointPhase::ResponseMessage, &[]).await;
 
             pending
                 .reply(DecisionCommand {

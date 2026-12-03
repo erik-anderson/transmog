@@ -7074,6 +7074,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "transmog-capture",
+ "transmog-content",
  "transmog-control-model",
  "transmog-control-transport",
  "transmog-core",

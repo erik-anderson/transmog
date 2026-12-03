@@ -6,6 +6,7 @@ export interface BodySourcePreview {
   mediaType: string | null;
   formatted: boolean;
   truncated: boolean;
+  liveUpdate?: true;
 }
 export type SourceLanguage = "plaintext" | "json" | "html" | "xml" | "css" | "javascript";
 /** Larger loaded previews retain a scrollable plain-text surface. */

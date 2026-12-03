@@ -28,6 +28,9 @@
           <if condition="pausedLocalOpen"><span>Local reply</span></if>
           <if condition="releasedRequest"><span>Submitted</span></if>
           <if condition="!releasedRequest && !pausedLocalOpen">
+            <if condition="pausedHasBody && !pausedBodyEditorHidden && !expired">
+              <button type="button" class="secondary compact-button" @click="{editBody()}" aria-controls="paused-message-body" ?disabled="{{busy}}">Edit body</button>
+            </if>
             <button type="button" class="secondary compact-button" @click="{togglePausedInspection()}" aria-controls="paused-current-inspection" aria-expanded="{{pausedInspect}}"><if condition="pausedInspect">Edit</if><if condition="!pausedInspect">Inspect</if></button>
           </if>
         </header>
@@ -45,12 +48,15 @@
               <label class="paused-status">Status <input w-ref="{pausedStatusInput}" value="{{pausedStatus}}" inputmode="numeric" maxlength="3" ?readonly="{{busy || expired}}" @input="{input('status',e)}"></label>
             </if>
             <if condition="pausedBodylessNotice"><p class="paused-help">{{pausedBodylessNotice}}</p></if>
+            <if condition="pausedDirection == 'Response' && pausedHasHead && !pausedHasBody && !pausedBodylessNotice && !expired">
+              <p class="paused-help">The response body is unavailable for editing at this pause.</p>
+            </if>
             <if condition="pausedHasHead">
               <header-editor allow-bytes label="{{pausedDirection}} headers" :draftState="{{pausedHeaders}}" :headerConstraint="{{pausedHeaderConstraint}}" ?readonly="{{busy || expired}}" w-ref="{pausedHeadersEditor}" @header-change="{headersChanged(false)}" @header-view-change="{headersChanged(false)}"></header-editor>
               <p class="paused-help"><if condition="pausedDirection == 'Request'">The proxy sets Host from the destination. </if>The proxy manages Content-Length, Transfer-Encoding and Content-Encoding.</p>
             </if>
             <if condition="pausedHasBody">
-              <section class="paused-body" ?hidden="{{pausedBodyEditorHidden}}">
+              <section id="paused-message-body" class="paused-body" w-ref="{pausedBodySection}" ?hidden="{{pausedBodyEditorHidden}}">
                 <p class="paused-help">{{pausedBodyInfo}}</p>
                 <paused-body-editor w-ref="{pausedBodyEditor}" label="{{pausedDirection}} body" theme="{{theme}}" :draftState="{{pausedBody}}" :contentType="{{pausedBodyType}}" ?disabled="{{busy || expired}}" :breakpointExpandedPrimaryLabel="{{pausedPrimaryLabel}}" :breakpointExpandedAbort="{{pausedHasBody}}" :breakpointExpandedDeadline="{{pauseDeadline}}" :breakpointExpandedOutcome="{{pauseOutcome}}" :breakpointExpandedValidation="{{pausedValidationError}}" :breakpointExpandedError="{{pauseDecisionError}}" @breakpoint-body-change="{bodyChanged(false,e)}" @breakpoint-body-decision="{bodyDecision(e)}" @breakpoint-body-expansion="{bodyExpansionChanged(e)}"></paused-body-editor>
               </section>

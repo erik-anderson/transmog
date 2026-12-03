@@ -250,6 +250,24 @@ export class PausedExchangeElement extends WorkspaceElement {
     this.pausedInspect = !this.pausedInspect;
   }
 
+  pausedBodySection?: HTMLElement;
+
+  async editBody(): Promise<void> {
+    if (!this.canEdit() || this.pausedBodyEditorHidden || !this.pausedHasBody) {
+      return;
+    }
+    this.pausedInspect = false;
+    const current = await renderPresentation(this, () => [
+      this.message,
+      this.pausedInspect,
+      this.pausedSide,
+    ]);
+    if (current() && this.canEdit() && this.pausedBodySection?.getClientRects().length) {
+      this.pausedBodySection.scrollIntoView({ block: "start", inline: "nearest" });
+      this.pausedBodyEditor?.focusEditor();
+    }
+  }
+
   expiredChanged(): void {
     if (this.expired && this.pauseSavedResponsesBusy) {
       this.savedResponsesGeneration++;

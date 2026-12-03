@@ -432,61 +432,1192 @@ async function checkBreakpointHeaderConverter(
   await checkCredential(redactDraftHeaders || redactAtRelease);
 }
 
-async function checkSentPreviewRefresh(page, sent) {
+async function checkSentPreviewRefresh(page, sent, truncated = false) {
+  const sessionId = "1".padStart(32, "0");
+  await page.evaluate(
+    ({ sessionId, truncated }) => {
+      const state = globalThis.__workspaceFixture;
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      const display = "retained request preview\n".repeat(45_000);
+      const body = {
+        exchangeId: sessionId,
+        boundary: "upstream-request",
+        observedBytes: display.length,
+        retainedBytes: display.length,
+        wireBodyBytes: display.length,
+        availability: "complete",
+        mediaType: "text/plain",
+        charset: "utf-8",
+        contentCodings: [],
+        sha256: "a".repeat(64),
+        reason: null,
+      };
+      const captured = { ...body, availability: "capturing", sha256: null };
+      state.sentPreviewReads = 0;
+      state.sentPreviewFinalReads = 0;
+      state.sentPreviewReadFailures = 0;
+      state.sentPreviewTerminalReads = 0;
+      window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+        const captureState = state.sentPreviewState;
+        const retained = display.length + (captureState === "limited-prefix" ? 64 : 96);
+        const finalizing = captureState === "finalizing" || captureState === "truncated-finalizing";
+        const completed = captureState === "complete";
+        const ended = finalizing || completed || captureState === "truncated-complete";
+        const pending = { ...captured, wireBodyBytes: null };
+        let metadata = captured;
+        if (captureState === "capturing") {
+          metadata = { ...pending, observedBytes: 0, retainedBytes: 0 };
+        } else if (captureState === "prefix") {
+          metadata = pending;
+        } else if (captureState === "limited-prefix" || captureState === "growing-prefix") {
+          metadata = { ...pending, observedBytes: retained, retainedBytes: retained };
+        } else if (completed) {
+          metadata = {
+            ...body,
+            observedBytes: retained,
+            retainedBytes: retained,
+            wireBodyBytes: retained,
+          };
+        } else if (captureState?.startsWith("truncated")) {
+          const finalized = captureState === "truncated-complete";
+          const observedBytes = display.length + (finalized ? 1000 : 100);
+          metadata = {
+            ...pending,
+            availability: "truncated",
+            observedBytes,
+            retainedBytes: retained,
+            wireBodyBytes: finalized ? observedBytes : null,
+            reason: "per-body retention limit reached",
+          };
+        }
+        if (command === "session_detail" && args.id === sessionId) {
+          if (captureState === "retry" || captureState === "retry-exhausted") {
+            state.sentPreviewReadFailures++;
+            if (captureState === "retry") state.sentPreviewState = "captured";
+            throw {
+              category: "unavailable",
+              message: "response body metadata is temporarily unavailable",
+              retryable: true,
+            };
+          }
+          if (finalizing) state.sentPreviewFinalReads++;
+          return {
+            id: captureState ? sessionId : "unrelated",
+            terminalState: ended ? "completed" : "active",
+            requests: [],
+            responses: [],
+            storedBodies: [metadata],
+          };
+        }
+        if (command === "inspect_body" && args.request.sessionId === sessionId) {
+          state.sentPreviewReads++;
+          if (captureState === "growing-prefix") {
+            await new Promise((resolve) => (state.releaseSentPreviewGrowth = resolve));
+          }
+          if (completed) {
+            state.sentPreviewTerminalReads++;
+            if (state.sentPreviewTerminalReads === 1) {
+              await new Promise((resolve) => (state.failSentPreviewRead = resolve));
+              throw { category: "unavailable", message: "body read unavailable", retryable: false };
+            }
+            if (state.sentPreviewTerminalReads === 2) {
+              await new Promise((resolve) => (state.finishSentPreviewRead = resolve));
+            }
+            if (state.failHiddenSentPreview) {
+              state.failHiddenSentPreview = false;
+              await new Promise((resolve) => (state.releaseHiddenSentPreview = resolve));
+              throw { category: "unavailable", message: "body read unavailable", retryable: false };
+            }
+          }
+          return {
+            metadata,
+            representation: "original-text",
+            display,
+            displayBytes: display.length,
+            decoded: false,
+            truncated,
+          };
+        }
+        return invoke(command, args);
+      };
+    },
+    { sessionId, truncated },
+  );
+  await sent.getByRole("button", { name: "Body", exact: true }).click();
+  await sent.getByText(/The prepared request body is unavailable in Traffic/).waitFor();
+  assert.equal(await page.evaluate(() => globalThis.__workspaceFixture.sentPreviewReads), 0);
+  await page.evaluate(() => (globalThis.__workspaceFixture.sentPreviewState = "capturing"));
+  await sent.getByText("Body options", { exact: true }).click();
+  const previewLimit = sent.getByRole("spinbutton", { name: "Preview limit (bytes)" });
+  await previewLimit.fill(truncated ? "1125000" : "2097152");
+  await previewLimit.press("Tab");
+  await sent.getByText(/The body is still being captured/).waitFor();
+  await page.evaluate(
+    (state) => (globalThis.__workspaceFixture.sentPreviewState = state),
+    truncated ? "limited-prefix" : "prefix",
+  );
+  await sent.locator(".body-facts summary").click();
+  await sent.getByText(/observed · capturing · .* shown/).waitFor();
+  const source = sent.locator(".source-fallback");
+  await source.waitFor();
+  const selectPreviewText = () =>
+    source.evaluate((view) => {
+      view.focus();
+      const text = Array.from(view.childNodes).find((node) => node.nodeType === Node.TEXT_NODE);
+      const start = text.textContent.indexOf("retained", 1200);
+      const range = new Range();
+      range.setStart(text, start);
+      range.setEnd(text, start + "retained".length);
+      const selection = view.getRootNode().getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      view.scrollTop = 1200;
+      return { focused: true, scrollTop: view.scrollTop, selected: "retained" };
+    });
+  const readingPosition = () =>
+    source.evaluate((view) => ({
+      focused: view.getRootNode().activeElement === view,
+      scrollTop: view.scrollTop,
+      selected: view.getRootNode().getSelection().toString(),
+    }));
+  const reading = await selectPreviewText();
+  assert.ok(reading.scrollTop > 0, "The request preview must be scrolled before capture completes");
+  if (truncated) {
+    await page.evaluate(() => (globalThis.__workspaceFixture.sentPreviewState = "growing-prefix"));
+    await page.waitForFunction(() =>
+      Boolean(globalThis.__workspaceFixture.releaseSentPreviewGrowth),
+    );
+    assert.deepEqual(await readingPosition(), reading);
+    await page.evaluate(() => globalThis.__workspaceFixture.releaseSentPreviewGrowth());
+    await sent.getByText(/1,125,096 B observed · capturing.*shown/).waitFor();
+    assert.deepEqual(await readingPosition(), reading);
+
+    await page.evaluate(() => (globalThis.__workspaceFixture.sentPreviewState = "truncated"));
+    await sent.getByText(/1,125,100 B observed · truncated.*shown/).waitFor();
+    assert.deepEqual(await readingPosition(), reading);
+    assert.equal(await page.evaluate(() => globalThis.__workspaceFixture.sentPreviewReads), 2);
+    await page.evaluate(
+      () => (globalThis.__workspaceFixture.sentPreviewState = "truncated-finalizing"),
+    );
+    await page.waitForFunction(() => globalThis.__workspaceFixture.sentPreviewFinalReads >= 2);
+    await page.evaluate(
+      () => (globalThis.__workspaceFixture.sentPreviewState = "truncated-complete"),
+    );
+    await sent.getByText(/1,126,000 B observed · truncated.*shown/).waitFor();
+    assert.deepEqual(await readingPosition(), reading);
+    assert.equal(await page.evaluate(() => globalThis.__workspaceFixture.sentPreviewReads), 2);
+  } else {
+    await page.evaluate(() => (globalThis.__workspaceFixture.sentPreviewState = "retry-exhausted"));
+    await sent.getByText(/The latest capture status is unavailable/).waitFor();
+    await sent.getByText(/observed · capture status unavailable · .* shown/).waitFor();
+    assert.equal(await sent.getByText(/The body is still being captured/).count(), 0);
+    assert.equal(
+      await page.evaluate(() => globalThis.__workspaceFixture.sentPreviewReadFailures),
+      5,
+    );
+    assert.deepEqual(await readingPosition(), reading);
+    assert.equal(await page.evaluate(() => globalThis.__workspaceFixture.sentPreviewReads), 1);
+
+    await page.evaluate(() => (globalThis.__workspaceFixture.sentPreviewState = "captured"));
+    await sent.getByRole("button", { name: "Refresh preview" }).click();
+    await sent.getByText(/retained \/ .* observed.* · captured · .* shown/).waitFor();
+    const recoveredReading = await selectPreviewText();
+    const readsAfterRecovery = await page.evaluate(
+      () => globalThis.__workspaceFixture.sentPreviewReads,
+    );
+    await page.evaluate(() => (globalThis.__workspaceFixture.sentPreviewState = "retry"));
+    await page.waitForFunction(() => globalThis.__workspaceFixture.sentPreviewReadFailures === 6);
+    assert.deepEqual(await readingPosition(), recoveredReading);
+    await page.evaluate(() => (globalThis.__workspaceFixture.sentPreviewState = "finalizing"));
+    await page.waitForFunction(() => globalThis.__workspaceFixture.sentPreviewFinalReads >= 2);
+    assert.deepEqual(await readingPosition(), recoveredReading);
+    assert.equal(
+      await page.evaluate(() => globalThis.__workspaceFixture.sentPreviewReads),
+      readsAfterRecovery,
+    );
+    await page.evaluate(() => (globalThis.__workspaceFixture.sentPreviewState = "complete"));
+    await page.waitForFunction(() => Boolean(globalThis.__workspaceFixture.failSentPreviewRead));
+    assert.deepEqual(await readingPosition(), recoveredReading);
+    await page.evaluate(() => globalThis.__workspaceFixture.failSentPreviewRead());
+    await page.waitForFunction(() => Boolean(globalThis.__workspaceFixture.finishSentPreviewRead));
+    assert.deepEqual(await readingPosition(), recoveredReading);
+    await page.evaluate(() => globalThis.__workspaceFixture.finishSentPreviewRead());
+    await sent.getByText(/retained \/ .* observed.* · complete · .* shown/).waitFor();
+    assert.deepEqual(await readingPosition(), recoveredReading);
+
+    await page.evaluate(() => (globalThis.__workspaceFixture.failHiddenSentPreview = true));
+    const refresh = sent.getByRole("button", { name: "Refresh preview" });
+    await refresh.click();
+    await page.waitForFunction(() =>
+      Boolean(globalThis.__workspaceFixture.releaseHiddenSentPreview),
+    );
+    await sent.getByRole("button", { name: "Headers", exact: true }).click();
+    await page.evaluate(() => globalThis.__workspaceFixture.releaseHiddenSentPreview());
+    await page.waitForFunction(
+      (inspector) => inspector.bodyNotice.includes("The preview could not be updated"),
+      await sent.elementHandle(),
+    );
+    await sent.getByRole("button", { name: "Body", exact: true }).click();
+    const refreshFailure = sent.getByText(/The preview could not be updated/);
+    await refreshFailure.waitFor();
+    await source.waitFor();
+    await refresh.click();
+    await refreshFailure.waitFor({ state: "hidden" });
+  }
+  await checkPreviewDoesNotSend(page, sent);
+  await sent.locator(".body-facts summary").click();
+  await sent.getByRole("button", { name: "Headers", exact: true }).click();
+}
+
+async function checkSentPreviewDecoding(page, sent) {
   const sessionId = "1".padStart(32, "0");
   await page.evaluate((sessionId) => {
     const state = globalThis.__workspaceFixture;
     const invoke = window.__TAURI_INTERNALS__.invoke;
-    const display = "retained request preview";
+    const display = "decoded prepared request preview";
     const body = {
       exchangeId: sessionId,
       boundary: "upstream-request",
-      observedBytes: display.length,
-      retainedBytes: display.length,
-      availability: "complete",
+      observedBytes: 50,
+      retainedBytes: 50,
+      wireBodyBytes: 50,
       mediaType: "text/plain",
       charset: "utf-8",
-      contentCodings: [],
-      sha256: null,
+      contentCodings: ["gzip"],
       reason: null,
     };
-    state.sentPreviewReads = 0;
     window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      const complete = state.sentPreviewDecodingComplete;
+      const metadata = {
+        ...body,
+        availability: complete ? "complete" : "capturing",
+        sha256: complete ? "a".repeat(64) : null,
+      };
       if (command === "session_detail" && args.id === sessionId) {
         return {
-          id: state.sentPreviewCurrent ? sessionId : "unrelated",
+          id: sessionId,
+          terminalState: complete ? "completed" : "active",
           requests: [],
           responses: [],
-          storedBodies: [body],
+          storedBodies: [metadata],
         };
       }
       if (command === "inspect_body" && args.request.sessionId === sessionId) {
-        state.sentPreviewReads++;
+        if (!args.request.decodeContent)
+          throw new Error("Expected content decoding to be requested");
+        if (!complete) {
+          throw {
+            message:
+              "The body is captured. Content decoding becomes available after the exchange finishes.",
+          };
+        }
         return {
-          metadata: body,
+          metadata,
           representation: "original-text",
           display,
           displayBytes: display.length,
-          decoded: false,
+          decoded: true,
           truncated: false,
         };
       }
       return invoke(command, args);
     };
   }, sessionId);
-  await sent.getByRole("button", { name: "Body", exact: true }).click();
-  await sent.getByText(/The prepared request body is unavailable in Traffic/).waitFor();
-  assert.equal(await page.evaluate(() => globalThis.__workspaceFixture.sentPreviewReads), 0);
-  await page.evaluate(() => (globalThis.__workspaceFixture.sentPreviewCurrent = true));
-  await sent.getByText("Body options", { exact: true }).click();
-  await sent.getByRole("button", { name: "Refresh preview" }).click();
+  await press(page, sent.getByRole("button", { name: "Body", exact: true }));
+  await sent.getByText(/Content decoding becomes available after the exchange finishes/).waitFor();
+  await page.evaluate(() => (globalThis.__workspaceFixture.sentPreviewDecodingComplete = true));
   await sent
     .locator(".source-fallback")
-    .filter({ hasText: /^retained request preview$/ })
+    .filter({ hasText: /^decoded prepared request preview$/ })
     .waitFor({ state: "attached" });
-  assert.equal(await page.evaluate(() => globalThis.__workspaceFixture.sentPreviewReads), 1);
-  await checkPreviewDoesNotSend(page, sent);
-  await sent.getByRole("button", { name: "Headers", exact: true }).click();
+  await sent.getByText(/shown · content decoded/).waitFor();
+}
+
+async function checkSentPlainPreviewCopy(page, sent) {
+  const sessionId = "1".padStart(32, "0");
+  await page.evaluate((sessionId) => {
+    const state = globalThis.__workspaceFixture;
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      const capture = state.sentPlainCopyCapture;
+      if (!capture) return invoke(command, args);
+      const { display, complete, warning, evicted } = capture;
+      const metadata = {
+        exchangeId: sessionId,
+        boundary: "upstream-request",
+        observedBytes: display.length,
+        retainedBytes: evicted ? 0 : display.length,
+        wireBodyBytes: complete ? display.length : null,
+        availability: evicted ? "evicted" : complete ? "complete" : "capturing",
+        mediaType: "text/plain",
+        charset: "utf-8",
+        contentCodings: [],
+        sha256: complete ? "a".repeat(64) : null,
+        reason: null,
+      };
+      if (command === "session_detail" && args.id === sessionId) {
+        if (state.holdSentPlainCopyStatus) {
+          state.holdSentPlainCopyStatus = false;
+          await new Promise((resolve) => (state.releaseSentPlainCopyStatus = resolve));
+        }
+        return {
+          id: sessionId,
+          terminalState: complete ? "completed" : "active",
+          requests: [{ boundary: "upstream-request", method: "GET", headers: [] }],
+          responses: [],
+          storedBodies: [metadata],
+        };
+      }
+      if (command === "visualizer_choices" && args.selection.sessionId === sessionId) {
+        return [];
+      }
+      if (command === "inspect_body" && args.request.sessionId === sessionId) {
+        if (warning) {
+          await new Promise((resolve) => (state.releaseSentPlainCopyRead = resolve));
+        }
+        return {
+          metadata,
+          representation: "original-text",
+          display,
+          displayBytes: display.length,
+          decoded: false,
+          truncated: false,
+          warning,
+        };
+      }
+      return invoke(command, args);
+    };
+  }, sessionId);
+
+  const changeCapture = (display, complete = false, warning = null, evicted = false) =>
+    page.evaluate((capture) => (globalThis.__workspaceFixture.sentPlainCopyCapture = capture), {
+      display,
+      complete,
+      warning,
+      evicted,
+    });
+  const inspector = await sent.elementHandle();
+  const waitForCapture = (display, availability) =>
+    page.waitForFunction(
+      ([inspector, size, availability]) =>
+        inspector.bodyMetadata?.retainedBytes === size &&
+        inspector.bodyMetadata?.availability === availability,
+      [inspector, display.length, availability],
+    );
+  const openCopy = async (source, name) => {
+    const snapshot = await source.textContent();
+    await page.evaluate(() => navigator.clipboard.writeText("before prepared preview copy"));
+    await source.click({ button: "right" });
+    const copy = page.getByRole("menuitem", { name, exact: true });
+    await copy.waitFor();
+    return async () => {
+      assert.equal(await source.textContent(), snapshot);
+      await copy.click();
+      await copy.waitFor({ state: "hidden" });
+      const copied = await page.evaluate(() => navigator.clipboard.readText());
+      assert.equal(copied.replace(/\r\n?/g, "\n"), snapshot.replace(/\r\n?/g, "\n"));
+    };
+  };
+
+  await changeCapture("initial prepared body");
+  const viewer = sent.getByRole("combobox", { name: "Body viewer" });
+  await viewer.selectOption("metadata");
+  const refresh = sent.getByRole("button", { name: "Refresh preview" });
+  if (!(await refresh.isVisible())) await sent.locator(".body-options > summary").click();
+  await refresh.click();
+  const metadata = sent.locator('pre[data-copy-label="Body metadata"]');
+  await metadata.filter({ hasText: /"availability": "capturing"/ }).waitFor();
+  const copyMetadata = await openCopy(metadata, "Copy body metadata");
+  const growing = "initial prepared body has grown";
+  await changeCapture(growing);
+  await waitForCapture(growing, "capturing");
+  const final = "initial prepared body has grown and completed";
+  await changeCapture(final, true);
+  await waitForCapture(final, "complete");
+  await copyMetadata();
+  await metadata.filter({ hasText: /"availability": "complete"/ }).waitFor();
+  assert.equal(JSON.parse(await metadata.textContent()).retainedBytes, final.length);
+
+  const refreshed = final + " and was refreshed";
+  await changeCapture(refreshed, true);
+  await page.evaluate(() => (globalThis.__workspaceFixture.holdSentPlainCopyStatus = true));
+  await refresh.click();
+  await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseSentPlainCopyStatus);
+  const copyDuringRefresh = await openCopy(metadata, "Copy body metadata");
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseSentPlainCopyStatus());
+  await waitForCapture(refreshed, "complete");
+  await copyDuringRefresh();
+  await metadata.filter({ hasText: `"retainedBytes": ${refreshed.length}` }).waitFor();
+
+  await changeCapture("next prepared body");
+  await viewer.selectOption("original-text");
+  await refresh.click();
+  const explanation = sent.locator("pre.body-notice");
+  await explanation.filter({ hasText: /The body is still being captured/ }).waitFor();
+  const expanded = "next prepared body has grown";
+  await changeCapture(expanded, false, "A new preview warning.");
+  await page.waitForFunction(() => globalThis.__workspaceFixture.releaseSentPlainCopyRead);
+  const copyExplanation = await openCopy(explanation, "Copy explanation");
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseSentPlainCopyRead());
+  await changeCapture(expanded, true);
+  await waitForCapture(expanded, "complete");
+  await copyExplanation();
+  await explanation.waitFor({ state: "detached" });
+  const source = sent.locator("body-source-viewer");
+  const fallback = source.locator(".source-fallback");
+  await fallback.filter({ hasText: expanded }).waitFor({ state: "attached" });
+  await source.locator(".source-code-host > .monaco-editor").waitFor();
+
+  const latest = expanded + " and was refreshed again";
+  await page.evaluate(() => delete globalThis.__workspaceFixture.releaseSentPlainCopyRead);
+  await changeCapture(latest, true, "A delayed refresh result.");
+  await refresh.click();
+  await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseSentPlainCopyRead);
+  await page.evaluate(() => navigator.clipboard.writeText("before delayed source refresh"));
+  await source.evaluate((viewer) => {
+    globalThis.__workspaceFixture.sentPlainCopyModel = viewer.model;
+    viewer.editor.setSelection({
+      startLineNumber: 1,
+      startColumn: 1,
+      endLineNumber: 1,
+      endColumn: 5,
+    });
+    viewer.editor.focus();
+  });
+  await page.keyboard.press("Shift+F10");
+  const copySource = page.getByRole("menuitem", { name: "Copy body preview", exact: true });
+  await copySource.waitFor();
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseSentPlainCopyRead());
+  await sent.evaluate((inspector) => inspector.$whenRendered());
+  assert.equal(await fallback.textContent(), expanded);
+  await copySource.click();
+  await copySource.waitFor({ state: "hidden" });
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), expanded);
+  await fallback.filter({ hasText: latest }).waitFor({ state: "attached" });
+  assert.deepEqual(
+    await source.evaluate((viewer) => ({
+      sameModel: viewer.model === globalThis.__workspaceFixture.sentPlainCopyModel,
+      focused: viewer.editor.hasTextFocus(),
+      selected: viewer.model.getValueInRange(viewer.editor.getSelection()),
+    })),
+    { sameModel: true, focused: true, selected: "next" },
+  );
+
+  await page.evaluate(() => delete globalThis.__workspaceFixture.releaseSentPlainCopyRead);
+  await changeCapture("Waiting for the explicit body read", false, "A delayed explicit preview.");
+  await refresh.click();
+  await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseSentPlainCopyRead);
+  await page.evaluate(() => navigator.clipboard.writeText("before the capture poll"));
+  await source.evaluate((viewer) => viewer.editor.focus());
+  await page.keyboard.press("Shift+F10");
+  await copySource.waitFor();
+  const polled = "The capture completed during the explicit preview";
+  await changeCapture(polled, true);
+  await waitForCapture(polled, "complete");
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseSentPlainCopyRead());
+  await sent.evaluate((inspector) => inspector.$whenRendered());
+  assert.equal(await fallback.textContent(), latest);
+  await copySource.click();
+  await copySource.waitFor({ state: "hidden" });
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), latest);
+  await fallback.filter({ hasText: polled }).waitFor({ state: "attached" });
+
+  await page.evaluate(() => delete globalThis.__workspaceFixture.releaseSentPlainCopyRead);
+  await changeCapture("Waiting for a body read without a menu", false, "A delayed preview.");
+  await refresh.click();
+  await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseSentPlainCopyRead);
+  const terminal = "The capture completed with no copy in progress";
+  await changeCapture(terminal, true);
+  await waitForCapture(terminal, "complete");
+  assert.equal(await fallback.textContent(), polled);
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseSentPlainCopyRead());
+  await fallback.filter({ hasText: terminal }).waitFor({ state: "attached" });
+
+  const waitForRead = () =>
+    page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseSentPlainCopyRead);
+  const releaseRead = () =>
+    page.evaluate(() => {
+      const state = globalThis.__workspaceFixture;
+      const release = state.releaseSentPlainCopyRead;
+      delete state.releaseSentPlainCopyRead;
+      release();
+    });
+  await page.evaluate(() => delete globalThis.__workspaceFixture.releaseSentPlainCopyRead);
+  const firstRead = terminal + "\ninitial retained prefix";
+  const trailingRead = firstRead + "\nexplicit catch-up prefix";
+  const finalRead = trailingRead + "\nfinal retained bytes";
+  await changeCapture(firstRead, false, "First explicit read.");
+  await refresh.click();
+  await waitForRead();
+  await changeCapture(trailingRead, false, "Trailing explicit read.");
+  await waitForCapture(trailingRead, "capturing");
+  await releaseRead();
+  await waitForRead();
+  await changeCapture(finalRead, true, "Background read after explicit refresh.");
+  await waitForCapture(finalRead, "complete");
+  await releaseRead();
+  await waitForRead();
+  await fallback.filter({ hasText: /explicit catch-up prefix$/ }).waitFor({ state: "attached" });
+  await releaseRead();
+  await fallback.filter({ hasText: /final retained bytes$/ }).waitFor({ state: "attached" });
+
+  const beforeEviction = finalRead + "\nretained when refresh started";
+  await changeCapture(beforeEviction, false, "Preview read started before eviction.");
+  await refresh.click();
+  await waitForRead();
+  await page.evaluate(() => navigator.clipboard.writeText("before eviction"));
+  await source.evaluate((viewer) => viewer.editor.focus());
+  await page.keyboard.press("Shift+F10");
+  await copySource.waitFor();
+  await changeCapture(beforeEviction, true, null, true);
+  await sent.getByText(/The body was removed to make room/).waitFor();
+  await source.waitFor({ state: "detached" });
+  if (await copySource.isVisible()) await copySource.click();
+  await copySource.waitFor({ state: "hidden" });
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "before eviction");
+  await releaseRead();
+  await sent.evaluate((inspector) => inspector.$whenRendered());
+  assert.equal(await source.count(), 0);
+  await page.evaluate(() => delete globalThis.__workspaceFixture.sentPlainCopyCapture);
+}
+
+async function checkSentPreviewAppend(page, sent, mode = "text") {
+  const sessionId = "1".padStart(32, "0");
+  const json = mode.startsWith("json-");
+  const utf8 = mode.endsWith("-utf8");
+  const fieldsAtLimit = mode === "json-cap-fields";
+  const fieldsWithExtension = mode === "json-fields-extension";
+  const completeJson = fieldsAtLimit || fieldsWithExtension;
+  const atLimit = mode === "json-cap" || fieldsAtLimit;
+  const raw = mode === "auto-utf8";
+  await page.evaluate(
+    ({ sessionId, json, utf8, atLimit, completeJson, fieldsWithExtension, raw }) => {
+      const state = globalThis.__workspaceFixture;
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      const jsonLines = "[\n" + '"retained request preview",\n'.repeat(300);
+      const lastLine = completeJson ? '"split line"\r\n]\n' : '"split line"\r';
+      const padding = atLimit ? " ".repeat(262144 - jsonLines.length - lastLine.length) : "";
+      const prefix = json
+        ? jsonLines + padding + lastLine
+        : "retained request preview\n".repeat(8_000) + "split line\r";
+      const appended =
+        prefix +
+        (completeJson ? " \t" : json ? "\n]\n" : `\n${utf8 ? "🎉 " : ""}newly captured tail\n`);
+      const full = appended + "more captured bytes\n".repeat(55_000) + "final captured line";
+      const encoder = new TextEncoder();
+      const splitLength = encoder.encode(prefix + "\n").length + 2;
+      const appendedLength = encoder.encode(appended).length;
+      state.sentIdentityPreview = "prefix";
+      state.sentIdentityRawReads = 0;
+      state.sentFieldsExtensionStarted = false;
+      window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+        const progress = state.sentIdentityPreview;
+        const split = progress === "split" || progress === "full-split";
+        const invalidTerminal = progress === "invalid-terminal";
+        const fieldsTerminal = fieldsWithExtension && progress === "appended";
+        const terminal = invalidTerminal || fieldsTerminal;
+        const text = { prefix, appended, whitespace: appended + " \t" }[progress] ?? full;
+        // The split prefix ends after F0 9F, the first two bytes of the emoji.
+        const retainedBytes = split
+          ? progress === "full-split"
+            ? full.length + 2
+            : splitLength
+          : invalidTerminal
+            ? appendedLength + 2
+            : progress === "appended"
+              ? appendedLength
+              : text.length;
+        const body = {
+          exchangeId: sessionId,
+          boundary: "upstream-request",
+          observedBytes: retainedBytes,
+          retainedBytes,
+          wireBodyBytes: terminal ? retainedBytes : null,
+          availability: terminal ? "complete" : "capturing",
+          mediaType: json ? "application/json" : "text/plain",
+          charset: "utf-8",
+          contentCodings: raw ? ["custom"] : [],
+          sha256: null,
+          reason: null,
+        };
+        if (command === "session_detail" && args.id === sessionId) {
+          state.sentIdentityObservedBytes = retainedBytes;
+          return {
+            id: sessionId,
+            terminalState: terminal ? "completed" : "active",
+            requests: fieldsWithExtension
+              ? [{ boundary: "upstream-request", method: "GET", headers: [] }]
+              : [],
+            responses: [],
+            storedBodies: [body],
+          };
+        }
+        if (
+          fieldsWithExtension &&
+          command === "visualizer_choices" &&
+          args.selection.sessionId === sessionId
+        ) {
+          return fieldsTerminal && args.selection.surface === "body"
+            ? [
+                {
+                  extensionId: "fixture",
+                  visualizerId: "prepared-fields",
+                  name: "Prepared fields visualizer",
+                  automatic: true,
+                },
+              ]
+            : [];
+        }
+        if (
+          fieldsWithExtension &&
+          command === "activate_visualizer" &&
+          args.request.visualizerId === "prepared-fields"
+        ) {
+          state.sentFieldsExtensionStarted = true;
+          throw new Error("The fixture visualizer does not recognize these fields");
+        }
+        if (command === "inspect_body" && args.request.sessionId === sessionId) {
+          state.sentIdentityDecode = args.request.decodeContent;
+          if (split || invalidTerminal) {
+            const auto = args.request.representation === "auto";
+            return {
+              metadata: body,
+              representation: auto ? "bytes" : "unavailable",
+              display: "",
+              bytesBase64: auto ? "8J8=" : null,
+              displayBytes: retainedBytes,
+              warning: auto ? null : "body is not valid presentable Unicode text",
+              decoded: false,
+              truncated: false,
+            };
+          }
+          const formatted =
+            json &&
+            !atLimit &&
+            (completeJson || ["appended", "whitespace"].includes(progress)) &&
+            args.request.representation === "auto";
+          const displayedText = atLimit ? text.slice(0, args.request.maxBytes) : text;
+          return {
+            metadata: body,
+            representation: formatted ? "formatted-json" : "original-text",
+            display: formatted ? JSON.stringify(JSON.parse(text), null, 2) : displayedText,
+            originalText: formatted ? text : null,
+            displayBytes: atLimit ? displayedText.length : retainedBytes,
+            decoded: false,
+            truncated: displayedText.length < text.length,
+          };
+        }
+        if (command === "read_body_range" && args.request.sessionId === sessionId) {
+          state.sentIdentityRawReads++;
+        }
+        return invoke(command, args);
+      };
+    },
+    { sessionId, json, utf8, atLimit, completeJson, fieldsWithExtension, raw },
+  );
+  const viewerChoice = sent.getByRole("combobox", { name: "Body viewer" });
+  await viewerChoice.selectOption(
+    atLimit || ["json-text", "text-utf8"].includes(mode) ? "original-text" : "auto",
+  );
+  const options = sent.locator(".body-options");
+  if (!(await options.evaluate((element) => element.open))) {
+    await sent.getByText("Body options", { exact: true }).click();
+  }
+  const decode = sent.getByRole("checkbox", { name: "Decode", exact: true });
+  if (raw) {
+    await decode.uncheck();
+  }
+  const limit = sent.getByRole("spinbutton", { name: "Preview limit (bytes)" });
+  await limit.fill(atLimit ? "262144" : "2097152");
+  await limit.press("Tab");
+  const refresh = sent.getByRole("button", { name: "Refresh preview" });
+  await refresh.click();
+  const source = sent.locator("body-source-viewer");
+  await source
+    .locator(".source-fallback")
+    .filter({ hasText: completeJson ? /split line"\s*\]\s*$/ : /split line"?\s*$/ })
+    .waitFor({ state: "attached" });
+  await source.locator(".source-code-host > .monaco-editor").waitFor();
+  if (mode === "json-auto-copy") {
+    const preview = await source.locator(".source-fallback").textContent();
+    await source.evaluate((viewer) => {
+      viewer.editor.setPosition({ lineNumber: 1, column: 1 });
+      viewer.editor.setScrollTop(0);
+      viewer.editor.focus();
+    });
+    await page.evaluate(() => navigator.clipboard.writeText("before source snapshot copy"));
+    await page.keyboard.press("Shift+F10");
+    const copy = page.getByRole("menuitem", { name: "Copy body preview", exact: true });
+    await copy.waitFor();
+    await page.waitForFunction(
+      (viewer) => viewer.editor && !viewer.editor.hasWidgetFocus(),
+      await source.elementHandle(),
+    );
+    assert.deepEqual(
+      await source.evaluate((viewer) => ({
+        focused: viewer.editor.hasWidgetFocus(),
+        selected: !viewer.editor.getSelection().isEmpty(),
+        scrolled: viewer.editor.getScrollTop() > 0 || viewer.editor.getScrollLeft() > 0,
+      })),
+      { focused: false, selected: false, scrolled: false },
+    );
+    await page.evaluate(() => (globalThis.__workspaceFixture.sentIdentityPreview = "appended"));
+    const deferred = sent.getByText(/Use Refresh preview to show/);
+    await deferred.waitFor();
+    await copy.click();
+    await copy.waitFor({ state: "hidden" });
+    const copied = await page.evaluate(() => navigator.clipboard.readText());
+    assert.equal(copied.replace(/\r\n?/g, "\n"), preview.replace(/\r\n?/g, "\n"));
+    await viewerChoice.focus();
+    await page.evaluate(() => (globalThis.__workspaceFixture.sentIdentityPreview = "whitespace"));
+    await sent.getByText("Auto · JSON", { exact: true }).waitFor();
+    await deferred.waitFor({ state: "hidden" });
+    return;
+  }
+  if (completeJson) {
+    await sent.getByRole("button", { name: "Fields", exact: true }).click();
+    const fields = source.getByRole("tree", { name: "Visualization structure" });
+    await fields.getByRole("button", { name: "Expand JSON", exact: true }).click();
+    await fields.getByRole("treeitem", { name: /^\[0\]/ }).click();
+    const selected = fields.getByRole("treeitem", { name: /^\[0\]/, selected: true });
+    await selected.waitFor();
+    if (fieldsWithExtension) {
+      await page.evaluate(() => navigator.clipboard.writeText("before native field copy"));
+      await selected.click({ button: "right" });
+      const copy = page.getByRole("menuitem", { name: "Copy value", exact: true });
+      await copy.waitFor();
+      await page.evaluate(() => (globalThis.__workspaceFixture.sentIdentityPreview = "appended"));
+      await sent.getByText(/Use Refresh preview to show/).waitFor();
+      assert.equal(await selected.isVisible(), true);
+      assert.equal(
+        await page.evaluate(() => globalThis.__workspaceFixture.sentFieldsExtensionStarted),
+        false,
+      );
+      await copy.click();
+      await page.waitForFunction(() => globalThis.__workspaceFixture.sentFieldsExtensionStarted);
+      assert.equal(
+        await page.evaluate(() => navigator.clipboard.readText()),
+        "retained request preview",
+      );
+      return;
+    }
+    await refresh.evaluate((button) => {
+      button.addEventListener(
+        "click",
+        () => (globalThis.__workspaceFixture.sentIdentityPreview = "appended"),
+        { once: true, capture: true },
+      );
+    });
+    await refresh.click();
+    await sent.getByText(/Preview limited to the displayed portion/).waitFor();
+    await selected.waitFor();
+    assert.equal(
+      await fields.getByRole("button", { name: "Collapse JSON", exact: true }).isVisible(),
+      true,
+    );
+    await sent.getByRole("button", { name: "Source", exact: true }).click();
+    return;
+  }
+  if (raw) {
+    assert.equal(
+      await page.evaluate(() => globalThis.__workspaceFixture.sentIdentityDecode),
+      false,
+    );
+  }
+  await source.evaluate((viewer, json) => {
+    const column = json ? 2 : 1;
+    viewer.editor.setSelection({
+      startLineNumber: 32,
+      startColumn: column,
+      endLineNumber: 32,
+      endColumn: column + "retained".length,
+    });
+    viewer.editor.setScrollTop(550);
+    viewer.editor.focus();
+    globalThis.__workspaceFixture.sentIdentityModel = viewer.model;
+  }, json);
+  const readingPosition = () =>
+    source.evaluate((viewer) => ({
+      top: viewer.editor.getScrollTop(),
+      text: viewer.model.getValueInRange(viewer.editor.getSelection()),
+      focused: viewer.editor.hasTextFocus(),
+      sameModel: viewer.model === globalThis.__workspaceFixture.sentIdentityModel,
+    }));
+  if (mode === "auto-utf8") {
+    await viewerChoice.focus();
+  }
+  const before = await readingPosition();
+  assert.ok(before.top > 0);
+  assert.equal(before.text, "retained");
+  assert.equal(before.focused, mode !== "auto-utf8");
+  const summary = sent.locator(".body-facts summary");
+  const shown = await summary.innerText();
+  const refreshNotice = sent.getByText(/Use Refresh preview to show/);
+  const fullSource = source.locator(".source-fallback").filter({ hasText: /final captured line$/ });
+  if (mode === "text-first-refresh") {
+    await refresh.evaluate((button) => {
+      // The new bytes first arrive with the status read started by Refresh.
+      button.addEventListener(
+        "click",
+        () => (globalThis.__workspaceFixture.sentIdentityPreview = "full"),
+        { once: true, capture: true },
+      );
+    });
+    await refresh.click();
+    await fullSource.waitFor();
+    assert.match(await summary.innerText(), /MB shown/);
+    assert.equal(await refreshNotice.count(), 0);
+    await refresh.focus();
+    const fallbackScroll = await fullSource.evaluate((element) => {
+      element.scrollTop = 500;
+      return element.scrollTop;
+    });
+    assert.ok(fallbackScroll > 0);
+    await page.evaluate(() => (globalThis.__workspaceFixture.sentIdentityPreview = "full-split"));
+    await refreshNotice.waitFor();
+    assert.equal(await fullSource.evaluate((element) => element.scrollTop), fallbackScroll);
+    assert.equal(await page.evaluate(() => globalThis.__workspaceFixture.sentIdentityRawReads), 0);
+    return;
+  }
+  if (utf8) {
+    await page.evaluate(() => (globalThis.__workspaceFixture.sentIdentityPreview = "split"));
+    await refreshNotice.waitFor();
+    assert.deepEqual(await readingPosition(), before);
+    assert.equal(await page.evaluate(() => globalThis.__workspaceFixture.sentIdentityRawReads), 0);
+  }
+  const invalidJson = source.getByText(/this preview is not a complete JSON document/);
+  const explanationCopy = page.getByRole("menuitem", { name: "Copy explanation", exact: true });
+  let explanation;
+  if (atLimit) {
+    await invalidJson.waitFor();
+    explanation = await invalidJson.innerText();
+    await invalidJson.click({ button: "right" });
+    await explanationCopy.waitFor();
+  }
+  const copy = page.getByRole("menuitem", { name: "Copy", exact: true });
+  if (mode === "text") {
+    await page.evaluate(() => navigator.clipboard.writeText("before live source copy"));
+    await page.keyboard.press("Shift+F10");
+    await copy.waitFor();
+  }
+  await page.evaluate(() => (globalThis.__workspaceFixture.sentIdentityPreview = "appended"));
+  if (atLimit) {
+    await page.waitForFunction(
+      () => globalThis.__workspaceFixture.sentIdentityObservedBytes > 262144,
+    );
+    assert.equal(await invalidJson.innerText(), explanation);
+    await explanationCopy.click();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), explanation);
+    await source.getByText(/JSON fields are unavailable for this incomplete preview/).waitFor();
+    assert.match(await summary.innerText(), /preview limited/);
+    const { top, text, sameModel } = await readingPosition();
+    assert.deepEqual(
+      { top, text, sameModel },
+      { top: before.top, text: before.text, sameModel: true },
+    );
+    return;
+  }
+  if (mode === "json-auto") {
+    await refreshNotice.waitFor();
+    assert.equal(await summary.innerText(), shown);
+    assert.deepEqual(await readingPosition(), before);
+    await refresh.click();
+    await sent.getByText("Auto · JSON", { exact: true }).waitFor();
+    return;
+  }
+  await source
+    .locator(".source-fallback")
+    .filter({ hasText: json ? /\]\s*$/ : /newly captured tail\s*$/ })
+    .waitFor({ state: "attached" });
+  assert.equal(
+    await source.evaluate(
+      (viewer, suffix) => viewer.model.getValue().endsWith(suffix),
+      json ? '"split line"\n]\n' : `split line\n${utf8 ? "🎉 " : ""}newly captured tail\n`,
+    ),
+    true,
+  );
+  if (mode === "text") {
+    await copy.click();
+    await copy.waitFor({ state: "hidden" });
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "retained");
+  }
+  assert.deepEqual(await readingPosition(), before);
+  if (utf8) {
+    await refreshNotice.waitFor({ state: "hidden" });
+    if (mode === "text-utf8") {
+      await page.evaluate(
+        () => (globalThis.__workspaceFixture.sentIdentityPreview = "invalid-terminal"),
+      );
+      await refreshNotice.waitFor();
+      assert.deepEqual(await readingPosition(), before);
+      await refresh.click();
+      await sent.getByText("body is not valid presentable Unicode text", { exact: true }).waitFor();
+      await source.waitFor({ state: "detached" });
+    }
+    if (raw) {
+      await decode.check();
+    }
+    return;
+  }
+  if (json) {
+    await sent.getByRole("button", { name: "Fields", exact: true }).click();
+    assert.equal(await source.getByText(/JSON fields are unavailable/).count(), 0);
+    const fields = source.getByRole("tree", { name: "Visualization structure" });
+    await fields.getByRole("button", { name: "Expand JSON", exact: true }).click();
+    const firstField = fields.getByRole("treeitem", { name: /^\[0\]/ });
+    await firstField.click();
+    await fields.getByRole("treeitem", { name: /^\[0\]/, selected: true }).waitFor();
+    await page.evaluate(() => (globalThis.__workspaceFixture.sentIdentityPreview = "whitespace"));
+    await refreshNotice.waitFor();
+    assert.equal(await firstField.getAttribute("aria-selected"), "true");
+    assert.equal(
+      await fields.getByRole("button", { name: "Collapse JSON", exact: true }).isVisible(),
+      true,
+    );
+    await sent.getByRole("button", { name: "Source", exact: true }).click();
+    await refresh.click();
+    await refreshNotice.waitFor({ state: "hidden" });
+    return;
+  }
+  const appendedSummary = await summary.innerText();
+  await page.evaluate(() => (globalThis.__workspaceFixture.sentIdentityPreview = "full"));
+  await refreshNotice.waitFor();
+  assert.equal(await summary.innerText(), appendedSummary);
+  assert.deepEqual(await readingPosition(), before);
+  await refresh.click();
+  await fullSource.waitFor();
+  assert.match(await summary.innerText(), /MB shown/);
+}
+
+async function checkSentHexCopyDuringGrowth(page, sent, viewer = "hex") {
+  const auto = viewer !== "hex";
+  const extension = viewer === "extension";
+  const sessionId = "1".padStart(32, "0");
+  const selectedBytes = 160 * 1024;
+  const initialBytes = selectedBytes + Number(auto);
+  const intermediateBytes = 176 * 1024;
+  const grownBytes = 192 * 1024;
+  await page.evaluate(
+    ({ sessionId, selectedBytes, initialBytes, auto, extension }) => {
+      const state = globalThis.__workspaceFixture;
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      const emoji = [0xf0, 0x9f, 0x8e, 0x89];
+      const byteAt = (index) =>
+        (auto ? emoji[index - selectedBytes] : undefined) ?? 65 + (index % 26);
+      state.sentHexRetained = initialBytes;
+      state.sentHexComplete = false;
+      state.sentHexMiddlePageReads = 0;
+      state.sentHexTerminalChoices = 0;
+      state.sentHexExtensionStarted = false;
+      state.releaseSentHexValidation = null;
+      state.releaseSentHexCopy = null;
+      window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+        const retainedBytes = state.sentHexRetained;
+        const complete = state.sentHexComplete;
+        const metadata = {
+          exchangeId: sessionId,
+          boundary: "upstream-request",
+          lengthKnown: complete,
+          observedBytes: retainedBytes,
+          retainedBytes,
+          wireBodyBytes: complete ? retainedBytes : null,
+          availability: complete ? "complete" : "capturing",
+          mediaType: auto ? "text/plain" : "application/octet-stream",
+          charset: auto ? "utf-8" : null,
+          contentCodings: [],
+          sha256: complete ? "a".repeat(64) : null,
+          reason: null,
+        };
+        if (command === "session_detail" && args.id === sessionId) {
+          state.sentHexStatusSize = retainedBytes;
+          return {
+            id: sessionId,
+            terminalState: complete ? "completed" : "active",
+            requests: [
+              {
+                boundary: "upstream-request",
+                method: "GET",
+                target: "/wiki/Main_Page",
+                protocol: "HTTP/1.1",
+                status: null,
+                headers: [],
+              },
+            ],
+            responses: [],
+            storedBodies: [metadata],
+          };
+        }
+        if (command === "visualizer_choices" && args.selection.sessionId === sessionId) {
+          if (!complete) return [];
+          state.sentHexTerminalChoices++;
+          const body = args.selection.surface === "body";
+          if (body && !extension) return [];
+          return [
+            {
+              extensionId: "fixture",
+              visualizerId: body ? "prepared-body" : "prepared-headers",
+              name: body ? "Prepared body visualizer" : "Prepared headers visualizer",
+              automatic: body,
+            },
+          ];
+        }
+        if (command === "activate_visualizer" && args.request.visualizerId === "prepared-body") {
+          state.sentHexExtensionStarted = true;
+          throw new Error("The fixture visualizer does not recognize this body");
+        }
+        if (auto && command === "inspect_body" && args.request.sessionId === sessionId) {
+          const split = retainedBytes === initialBytes;
+          const display = split
+            ? ""
+            : new TextDecoder("utf-8", { fatal: true }).decode(
+                Uint8Array.from({ length: retainedBytes }, (_, index) => byteAt(index)),
+              );
+          state.sentHexPreviewSize = retainedBytes;
+          return {
+            metadata,
+            representation: split ? "bytes" : "original-text",
+            display,
+            bytesBase64: split ? "8A==" : null,
+            displayBytes: retainedBytes,
+            warning: null,
+            decoded: false,
+            truncated: false,
+          };
+        }
+        if (command !== "read_body_range" || args.request.sessionId !== sessionId) {
+          return invoke(command, args);
+        }
+        const { offset, maxBytes } = args.request;
+        const start = Number(offset);
+        const count = Math.min(maxBytes, retainedBytes - start);
+        if (start === 65536 && state.sentHexMiddlePageReads < 2) {
+          const gate = ++state.sentHexMiddlePageReads === 1 ? "Validation" : "Copy";
+          await new Promise((resolve) => (state[`releaseSentHex${gate}`] = resolve));
+        }
+        const header = new TextEncoder().encode(
+          JSON.stringify({ metadata, offset, totalBytes: String(retainedBytes), readLimit: 65536 }),
+        );
+        const frame = new Uint8Array(4 + header.length + count);
+        new DataView(frame.buffer).setUint32(0, header.length, true);
+        frame.set(header, 4);
+        for (let index = 0; index < count; index++) {
+          frame[4 + header.length + index] = byteAt(start + index);
+        }
+        if (start === 0 && !auto) state.sentHexPreviewSize = retainedBytes;
+        return frame.buffer;
+      };
+    },
+    { sessionId, selectedBytes, initialBytes, auto, extension },
+  );
+  await sent
+    .getByRole("combobox", { name: "Body viewer", exact: true })
+    .selectOption(auto ? "auto" : "bytes");
+  await sent.getByRole("button", { name: "Refresh preview" }).click();
+  const summary = sent.locator(".body-facts summary");
+  await summary.filter({ hasText: /160\.0 KB retained/ }).waitFor();
+  const grid = sent.getByRole("grid", { name: "Hex byte viewer" });
+  const placeholder = "Before copying the prepared request bytes";
+  await page.evaluate((value) => navigator.clipboard.writeText(value), placeholder);
+  await grid.press("Control+a");
+  const lastByte = grid.locator(`[data-byte="${initialBytes - 1}"][data-column="hex"]`);
+  await lastByte.filter({ hasText: auto ? /^F0$/ : /^4E$/ }).waitFor();
+  if (auto) {
+    // Select the complete text prefix and leave out the trailing UTF-8 lead byte.
+    await grid.press("Shift+ArrowLeft");
+  }
+  const holdMenuRender = viewer === "hex";
+  if (holdMenuRender) {
+    await sent.locator("hex-viewer").evaluate((viewer) => {
+      const openMenu = viewer.openMenu;
+      const whenRendered = viewer.$whenRendered;
+      Object.defineProperty(viewer, "openMenu", {
+        configurable: true,
+        value: (...args) => {
+          delete viewer.openMenu;
+          Object.defineProperty(viewer, "$whenRendered", {
+            configurable: true,
+            value: async () => {
+              delete viewer.$whenRendered;
+              await new Promise((resolve) => {
+                globalThis.__workspaceFixture.releaseSentHexMenuRender = resolve;
+              });
+              return whenRendered.call(viewer);
+            },
+          });
+          return openMenu.apply(viewer, args);
+        },
+      });
+    });
+  }
+  await grid.press("Control+Alt+c");
+  const publishIntermediateSize = async () => {
+    await page.evaluate(
+      (size) => (globalThis.__workspaceFixture.sentHexRetained = size),
+      intermediateBytes,
+    );
+    await page.waitForFunction(
+      (size) => globalThis.__workspaceFixture.sentHexPreviewSize === size,
+      intermediateBytes,
+    );
+  };
+  if (holdMenuRender) {
+    await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseSentHexMenuRender);
+    await publishIntermediateSize();
+    assert.match(await summary.innerText(), /160\.0 KB retained/);
+    await page.evaluate(() => globalThis.__workspaceFixture.releaseSentHexMenuRender());
+  }
+  const utf8 = sent.getByRole("menuitem", { name: "UTF-8", exact: true });
+  await utf8.waitFor();
+  await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseSentHexValidation);
+  if (!holdMenuRender) {
+    await publishIntermediateSize();
+  }
+  await page.evaluate((size) => {
+    globalThis.__workspaceFixture.sentHexRetained = size;
+    globalThis.__workspaceFixture.sentHexComplete = true;
+  }, grownBytes);
+  await page.waitForFunction(
+    (size) =>
+      globalThis.__workspaceFixture.sentHexStatusSize === size &&
+      globalThis.__workspaceFixture.sentHexTerminalChoices === 2,
+    grownBytes,
+  );
+  if (!extension) {
+    await sent
+      .locator(
+        'select[aria-label="Headers viewer"] option[value="extension:fixture:prepared-headers"]',
+      )
+      .waitFor({ state: "attached" });
+  }
+  assert.equal(
+    await page.evaluate(() => globalThis.__workspaceFixture.sentHexPreviewSize),
+    intermediateBytes,
+  );
+  assert.match(await summary.innerText(), /160\.0 KB retained/);
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseSentHexValidation());
+  await utf8.click();
+  await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseSentHexCopy);
+  assert.match(await summary.innerText(), /160\.0 KB retained/);
+  assert.equal(
+    await page.evaluate(() => globalThis.__workspaceFixture.sentHexExtensionStarted),
+    false,
+  );
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseSentHexCopy());
+  if (extension) {
+    await page.waitForFunction(() => globalThis.__workspaceFixture.sentHexExtensionStarted);
+  }
+  await summary.filter({ hasText: auto ? /192\.0 KB shown/ : /192\.0 KB retained/ }).waitFor();
+  if (auto) {
+    await grid.waitFor({ state: "detached" });
+    await sent
+      .locator("body-source-viewer .source-fallback")
+      .filter({ hasText: /🎉/ })
+      .waitFor({ state: "attached" });
+  }
+  const expected = Buffer.from(
+    Uint8Array.from({ length: selectedBytes }, (_, index) => 65 + (index % 26)),
+  ).toString("utf8");
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), expected);
 }
 
 async function expandedFollow(page, outcome) {
@@ -711,7 +1842,7 @@ async function followResponse(page, root, immediate, acknowledgment) {
     await sent.locator('.message-content[data-mode="body"]').waitFor();
     await sent
       .locator(".source-fallback")
-      .filter({ hasText: /^retained request preview$/ })
+      .filter({ hasText: /^retained request preview/ })
       .waitFor({ state: "attached" });
     assert.equal(await viewer.inputValue(), "original-text");
     await stage.and(editor.locator(":focus")).waitFor();
@@ -781,6 +1912,28 @@ async function followResponse(page, root, immediate, acknowledgment) {
     assert.equal(await value.inputValue(), "review-tag");
   }
   if (immediate) {
+    await press(page, editor.getByRole("radio", { name: "Response", exact: true }), "ArrowLeft");
+    const sent = editor.locator('message-inspector[side="request"]').filter({ visible: true });
+    if (acknowledgment) {
+      await checkSentPreviewRefresh(page, sent, true);
+    } else {
+      await checkSentPreviewDecoding(page, sent);
+      await checkSentPreviewAppend(page, sent);
+      await checkSentPreviewAppend(page, sent, "text-first-refresh");
+      await checkSentPreviewAppend(page, sent, "json-text");
+      await checkSentPreviewAppend(page, sent, "json-auto");
+      await checkSentPreviewAppend(page, sent, "json-auto-copy");
+      await checkSentPreviewAppend(page, sent, "json-cap");
+      await checkSentPreviewAppend(page, sent, "json-cap-fields");
+      await checkSentPreviewAppend(page, sent, "text-utf8");
+      await checkSentPreviewAppend(page, sent, "auto-utf8");
+      await checkSentPreviewAppend(page, sent, "json-fields-extension");
+      await checkSentHexCopyDuringGrowth(page, sent);
+      await checkSentHexCopyDuringGrowth(page, sent, "auto");
+      await checkSentHexCopyDuringGrowth(page, sent, "extension");
+      await checkSentPlainPreviewCopy(page, sent);
+    }
+    await press(page, editor.getByRole("radio", { name: "Request", exact: true }), "ArrowRight");
     await press(page, continuation);
   } else {
     await press(
@@ -975,6 +2128,141 @@ async function rearmBeforeResponseFollowReceipt(page) {
   }
 }
 
+async function switchCachedPreparedRequests(page) {
+  const workspace = await setup(page);
+  const editor = workspace.locator("paused-exchange");
+  const sent = editor.locator('message-inspector[pane="breakpoint-request-reference"]');
+  const queue = workspace.getByRole("button", { name: "Back to paused traffic", exact: true });
+  const row = (id) => workspace.locator(`[data-decision-id="${id}"]`);
+  const prepared = (id, name) =>
+    pause(id, { phase: "response-head", matched: false, path: `/prepared-${name}` });
+  const first = prepared(2, "first");
+  const second = prepared(3, "second");
+
+  await page.evaluate(
+    ([first, second]) => {
+      const state = globalThis.__workspaceFixture;
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      const captures = new Map([
+        [first.exchangeId, "First prepared request body"],
+        [second.exchangeId, "Second prepared request body"],
+      ]);
+      window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+        if (command === "breakpoint_detail") {
+          const detail = await invoke(command, args);
+          if (captures.has(detail.exchangeId)) {
+            detail.sentRequest.path_and_query = detail.pathAndQuery;
+          }
+          return detail;
+        }
+        const id = command === "inspect_body" ? args.request.sessionId : args?.id;
+        const display = captures.get(id);
+        if (!display || (command !== "session_detail" && command !== "inspect_body")) {
+          return invoke(command, args);
+        }
+        const metadata = {
+          exchangeId: id,
+          boundary: "upstream-request",
+          availability: "complete",
+          observedBytes: display.length,
+          retainedBytes: display.length,
+          wireBodyBytes: display.length,
+          lengthKnown: true,
+          mediaType: "text/plain",
+          charset: "utf-8",
+          contentCodings: [],
+        };
+        if (command === "session_detail") {
+          return {
+            id,
+            terminalState: "completed",
+            requests: [],
+            responses: [],
+            storedBodies: [metadata],
+          };
+        }
+        if (id === second.exchangeId && state.delayPreparedBody) {
+          await new Promise((resolve) => (state.releasePreparedBody = resolve));
+        }
+        return {
+          metadata,
+          representation: "original-text",
+          display,
+          displayBytes: display.length,
+          decoded: false,
+          truncated: false,
+        };
+      };
+      state.paused.push(first, second);
+    },
+    [first, second],
+  );
+
+  async function openResponse(item) {
+    await queue.click();
+    await row(item.decisionId).click();
+    await editor.getByRole("heading", { name: new RegExp(`${item.pathAndQuery}$`) }).waitFor();
+    await editor.getByRole("radio", { name: "Request", exact: true }).check();
+    await sent
+      .getByText(new RegExp(`${item.pathAndQuery}$`))
+      .filter({ visible: true })
+      .waitFor();
+  }
+
+  await openResponse(second);
+  await openResponse(first);
+  const bodyTab = sent.getByRole("button", { name: "Body", exact: true });
+  const firstBody = sent
+    .locator(".source-fallback")
+    .filter({ hasText: "First prepared request body" });
+  await bodyTab.click();
+  await firstBody.waitFor({ state: "attached" });
+  await sent.getByRole("button", { name: "Headers", exact: true }).click();
+  await sent.evaluate((inspector) => {
+    globalThis.__workspaceFixture.preparedInspector = inspector;
+    globalThis.__workspaceFixture.delayPreparedBody = true;
+  });
+
+  await openResponse(second);
+  assert.equal(
+    await sent.evaluate(
+      (inspector) => inspector === globalThis.__workspaceFixture.preparedInspector,
+    ),
+    true,
+  );
+  await page.waitForFunction(
+    (id) => globalThis.__workspaceFixture.preparedInspector.bodyMetadata?.exchangeId === id,
+    second.exchangeId,
+  );
+  await bodyTab.click();
+  await page.waitForFunction(() => globalThis.__workspaceFixture.releasePreparedBody);
+  await sent.locator(".body-view").waitFor();
+  assert.equal(await firstBody.count(), 0, "The previous request's body is gone before the read");
+  await sent.getByText("Loading preview…", { exact: true }).waitFor();
+  await page.evaluate(() => globalThis.__workspaceFixture.releasePreparedBody());
+  await sent
+    .locator(".source-fallback")
+    .filter({ hasText: "Second prepared request body" })
+    .waitFor({ state: "attached" });
+}
+
+async function headersOnlyResponse(page) {
+  const workspace = await setup(page, {
+    immediate: true,
+    responseHeadOnly: true,
+    responseStatus: 200,
+  });
+  const editor = workspace.locator("paused-exchange");
+  await press(
+    page,
+    editor.getByRole("checkbox", { name: /Pause on this request.s response/ }),
+    "Space",
+  );
+  await press(page, editor.getByRole("button", { name: /Continue and pause response/ }));
+  await editor.getByText("The response body is unavailable for editing at this pause.").waitFor();
+  assert.equal(await editor.getByRole("button", { name: "Edit body", exact: true }).count(), 0);
+}
+
 async function editedBodylessResponse(page, responseStatus) {
   const workspace = await setup(page, { immediate: true, responseHeadOnly: true, responseStatus });
   const editor = workspace.locator("paused-exchange");
@@ -987,6 +2275,7 @@ async function editedBodylessResponse(page, responseStatus) {
   const status = editor.getByRole("textbox", { name: "Status", exact: true });
   await tabTo(page, status);
   assert.equal(await status.inputValue(), String(responseStatus));
+  assert.equal(await editor.getByRole("button", { name: "Edit body", exact: true }).count(), 0);
   await editor
     .getByText(`HTTP ${responseStatus} responses have no body.`, { exact: true })
     .waitFor();
@@ -1011,7 +2300,7 @@ async function editedBodylessResponse(page, responseStatus) {
     .waitFor();
 }
 
-async function expandedBodylessDraft(page, action, responseBodyText) {
+async function expandedBodylessDraft(page, action, responseBodyText, root) {
   const workspace = await setup(page, { immediate: true, responseStatus: 200, responseBodyText });
   const editor = workspace.locator("paused-exchange");
   await press(
@@ -1023,8 +2312,20 @@ async function expandedBodylessDraft(page, action, responseBodyText) {
 
   const body = editor.locator("paused-body-editor");
   const status = editor.getByRole("textbox", { name: "Status", exact: true });
-  await body.scrollIntoViewIfNeeded();
+  const editBody = editor.getByRole("button", { name: "Edit body", exact: true });
+  if (root) {
+    await tabTo(page, editBody);
+    await page.screenshot({
+      path: resolve(root, "../../../target/ui-check/breakpoint-edit-response-body-compact.png"),
+    });
+  }
+  await press(page, editBody);
   await body.locator(".monaco-editor-host[data-editor-ready]").waitFor();
+  await page.waitForFunction(() => {
+    let focused = document.activeElement;
+    while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
+    return focused?.getAttribute("aria-label")?.startsWith("Body text");
+  });
   if (!responseBodyText) {
     await body.evaluate((element) => element.focusEditor());
     await page.keyboard.type("temporary body");
@@ -1424,9 +2725,11 @@ export async function checkBreakpointFollowing(page, root) {
     await followResponseWhileReading(page);
     await releasedRequestEditorLifecycle(page);
     await rearmBeforeResponseFollowReceipt(page);
+    await switchCachedPreparedRequests(page);
+    await headersOnlyResponse(page);
     await editedBodylessResponse(page, 304);
     await editedBodylessResponse(page, 101);
-    await expandedBodylessDraft(page, "restore", "abc");
+    await expandedBodylessDraft(page, "restore", "abc", root);
     await expandedBodylessDraft(page, "escape", "");
     await expandedBodylessDraft(page, "send", "abc");
     await expandedFollow(page, "response");

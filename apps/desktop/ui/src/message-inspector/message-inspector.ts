@@ -20,11 +20,12 @@ import {
   copyScalar,
   CopyError,
   type CopyAction,
+  type CopyRequest,
 } from "../inspection-copy.js";
 import { selectedConverterText } from "../converter-selection.js";
 import { readBodyRange } from "../body-range.js";
 import { decodeBytes } from "../hex-viewer/hex-formats.js";
-import type { HexPreview } from "../hex-viewer/hex-viewer.js";
+import type { HexPreview, HexViewer } from "../hex-viewer/hex-viewer.js";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { VisualizerChoice, VisualizerSelection } from "../extension-visualizer/models.js";
 import type { ExtensionVisualizer } from "../extension-visualizer/extension-visualizer.js";
@@ -45,6 +46,24 @@ const stages: Record<string, string> = {
   "upstream-response": "Origin response",
   "client-response": "Response sent to client",
 };
+const sentCaptureRetryLimit = 4;
+const sentCaptureRefreshDelay = 750;
+
+type SentPreviewRefresh = "background" | "explicit";
+
+type RetainedPreviewDetails = {
+  facts: string;
+  notice: string;
+  updateDeferred?: true;
+  refreshFailed?: true;
+};
+
+function canPreviewRetainedBody(body: StoredBodyMetadata | null): body is StoredBodyMetadata {
+  return (
+    !!body?.retainedBytes &&
+    !["unavailable", "disabled", "evicted", "quota-omitted"].includes(body.availability)
+  );
+}
 
 const exactHeaderBytes = (value: number | null | undefined): string =>
   value == null ? "Size unavailable" : value.toLocaleString() + (value === 1 ? " byte" : " bytes");
@@ -351,6 +370,23 @@ export class MessageInspector extends WebUIElement {
   @observable copyUrlAvailable = false;
   private sentCapture: SessionDetail | null = null;
   private sentCaptureRead: Promise<boolean> | null = null;
+  private sentCaptureTimer: number | undefined;
+  private sentCaptureRetryReads = 0;
+  private sentCaptureReadFailed = false;
+  private sentCaptureStatusUnavailable = false;
+  private sentPreviewRefresh: (() => boolean) | null = null;
+  private sentExplicitPreviewGeneration: number | undefined;
+  private sentPreviewRetryTimer: number | undefined;
+  private sentCopyInteractionGeneration: number | undefined;
+  private sentBodyCopy: {
+    current: () => boolean;
+    completion: Promise<void>;
+    release: () => void;
+    plainPreviewGeneration: number | null;
+    pendingPreview: SentPreviewRefresh | null;
+  } | null = null;
+  private retainedPreviewDetails: RetainedPreviewDetails | null = null;
+  private retainedPreviewReadPending = false;
   @observable mode = "body";
   @observable boundaries: Array<{ id: string; label: string }> = [];
   @observable boundary = "";
@@ -393,6 +429,7 @@ export class MessageInspector extends WebUIElement {
   @observable bodySourceFields = false;
   @observable bodySourceMode = "source";
   bodySourceViewer!: BodySourceViewer;
+  hexViewer?: HexViewer;
   bodySourceSourceTab!: HTMLButtonElement;
   bodySourceFieldsTab!: HTMLButtonElement;
   bodyOptions!: HTMLDetailsElement;
@@ -486,6 +523,7 @@ export class MessageInspector extends WebUIElement {
         return;
       }
       this.choiceVisible = visible;
+      this.scheduleSentCaptureRefresh();
       if (visible) {
         this.watchChoices();
         void this.refreshChoices();
@@ -627,6 +665,8 @@ export class MessageInspector extends WebUIElement {
     const generation = ++this.choiceGeneration,
       sessionId = detail.id,
       boundary = this.boundary;
+    const current = (): boolean =>
+      generation === this.choiceGeneration && this.choiceVisible && this.isConnected;
     try {
       const results = await Promise.all(
         (["headers", "body"] as const).map((surface) =>
@@ -635,7 +675,7 @@ export class MessageInspector extends WebUIElement {
           }),
         ),
       );
-      if (generation !== this.choiceGeneration || !this.choiceVisible || !this.isConnected) {
+      if (!current()) {
         return;
       }
       const map = (choices: Omit<VisualizerChoice, "key">[]): VisualizerChoice[] =>
@@ -643,14 +683,97 @@ export class MessageInspector extends WebUIElement {
           ...choice,
           key: "extension:" + choice.extensionId + ":" + choice.visualizerId,
         }));
+      const bodyChoices = map(results[1]!);
+      if (bodyChoices.some((choice) => choice.automatic)) {
+        // A newly available Auto visualizer can replace the visible body evidence.
+        while (this.preferredBodyViewer === "auto") {
+          const pending = this.sentBodyCopyCompletion();
+          if (!pending) {
+            break;
+          }
+          await pending;
+          if (!current()) {
+            return;
+          }
+        }
+      }
       this.headerChoices = map(results[0]!);
-      this.bodyChoices = map(results[1]!);
+      this.bodyChoices = bodyChoices;
       this.restoreView();
     } catch {
       if (generation === this.choiceGeneration) {
         this.choiceKey = "";
       }
     }
+  }
+  holdSentBodyCopy(event: CustomEvent<CopyRequest>): void {
+    const source = this.liveSource;
+    if (source?.kind !== "sent") {
+      return;
+    }
+    const request = event.detail;
+    const holdSource = request.holdSource;
+    const current = request.current;
+    request.holdSource = () => {
+      this.sentBodyCopy?.release();
+      const releaseSource = holdSource?.();
+      const completion = Promise.withResolvers<void>();
+      const release = () => {
+        if (this.sentBodyCopy?.release === release) {
+          const { plainPreviewGeneration, pendingPreview } = this.sentBodyCopy;
+          this.sentBodyCopy = null;
+          releaseSource?.();
+          completion.resolve();
+          if (pendingPreview) {
+            queueMicrotask(() => {
+              if (
+                plainPreviewGeneration === this.generation &&
+                this.isConnected &&
+                !this.sentExplicitPreviewPending() &&
+                !this.deferSentPlainPreview(pendingPreview)
+              ) {
+                void this.inspectBody(true, pendingPreview);
+              }
+            });
+          }
+        }
+      };
+      request.current = () => this.sentBodyCopy?.release === release && current();
+      this.sentBodyCopy = {
+        current: () =>
+          source.key === this.liveSource?.key && request.source.isConnected && request.current(),
+        completion: completion.promise,
+        release,
+        plainPreviewGeneration: request.source.matches("[data-copy-surface]")
+          ? this.generation
+          : null,
+        pendingPreview: null,
+      };
+      return release;
+    };
+  }
+  private deferSentPlainPreview(refresh: SentPreviewRefresh): boolean {
+    const copy = this.sentBodyCopy;
+    if (copy?.plainPreviewGeneration !== this.generation || !copy.current()) {
+      return false;
+    }
+    // Read the latest capture once the copy menu releases its displayed evidence.
+    if (copy.pendingPreview !== "explicit") {
+      copy.pendingPreview = refresh;
+    }
+    return true;
+  }
+  private sentBodyCopyCompletion(pagedHexKey?: string): Promise<void> | null {
+    if (this.liveSource?.kind !== "sent") {
+      return null;
+    }
+    const hex = this.hexPreview;
+    const copy = this.sentBodyCopy;
+    const hexCopy =
+      hex && (pagedHexKey === undefined || (hex.key === pagedHexKey && hex.source))
+        ? this.hexViewer?.selectionInteractionCompletion
+        : null;
+    return hexCopy || (pagedHexKey === undefined && copy?.current() ? copy.completion : null);
   }
   changeHeaderViewer(event: Event): void {
     this.headerViewer = (event.currentTarget as HTMLSelectElement).value;
@@ -683,6 +806,15 @@ export class MessageInspector extends WebUIElement {
         previous.correlation.exchangeId === source.correlation.exchangeId;
       this.sentCapture = null;
       this.sentCaptureRead = null;
+      this.sentBodyCopy?.release();
+      this.sentPreviewRefresh = null;
+      this.sentExplicitPreviewGeneration = undefined;
+      this.sentCopyInteractionGeneration = undefined;
+      window.clearTimeout(this.sentCaptureTimer);
+      window.clearTimeout(this.sentPreviewRetryTimer);
+      this.sentCaptureRetryReads = 0;
+      this.sentCaptureReadFailed = false;
+      this.sentCaptureStatusUnavailable = false;
       this.headerSelection = null;
       this.bodySelection = null;
       this.headerOffset = 0;
@@ -698,6 +830,14 @@ export class MessageInspector extends WebUIElement {
       this.preferredHeaderViewer = "raw";
       this.generation++;
       this.inspectedBodyKey = null;
+      // A hidden Body pane can stay mounted when a different prepared request is selected.
+      this.retainedPreviewReadPending = false;
+      this.clearBodyPreview();
+      this.bodyFacts = "";
+      this.bodySummary = "";
+      this.bodySourceReady = false;
+      this.bodySourceLimited = false;
+      this.bodySourceFields = false;
       this.resetViewers(this.preferredBodyViewer);
       void this.refreshSentCapture();
     }
@@ -706,6 +846,44 @@ export class MessageInspector extends WebUIElement {
   private retainedDetail(): SessionDetail | null {
     return this.liveSource ? this.sentCapture : this.detail;
   }
+  private sentExplicitPreviewPending(): boolean {
+    return !!this.sentPreviewRefresh?.() || this.sentExplicitPreviewGeneration === this.generation;
+  }
+  private sentCaptureNeedsRefresh(body = this.retainedBody()): boolean {
+    return (
+      this.sentCaptureReadFailed ||
+      !body ||
+      body.availability === "capturing" ||
+      (body.wireBodyBytes == null &&
+        (["truncated", "disabled", "quota-omitted"].includes(body.availability) ||
+          (body.availability === "lost" && this.sentCapture?.terminalState === "active")))
+    );
+  }
+  private scheduleSentCaptureRefresh(): void {
+    window.clearTimeout(this.sentCaptureTimer);
+    if (
+      this.liveSource?.kind !== "sent" ||
+      !this.liveSource.head ||
+      !this.choiceVisible ||
+      (this.mode !== "body" && this.mode !== "split")
+    ) {
+      return;
+    }
+    const active = !this.sentCaptureReadFailed && this.sentCapture?.terminalState === "active";
+    if (
+      this.sentCaptureNeedsRefresh() &&
+      (active || this.sentCaptureRetryReads < sentCaptureRetryLimit)
+    ) {
+      this.sentCaptureTimer = window.setTimeout(() => {
+        // Bound retries before admission, after terminal state, and on read failure.
+        if (!active) {
+          this.sentCaptureRetryReads++;
+        }
+        void this.refreshSentCapture();
+      }, sentCaptureRefreshDelay);
+    }
+  }
+
   private refreshSentCapture(): Promise<boolean> | null {
     const source = this.liveSource;
     if (source?.kind !== "sent" || !source.head) {
@@ -716,7 +894,16 @@ export class MessageInspector extends WebUIElement {
     }
     const { exchangeId: sessionId } = source.correlation;
     const read: Promise<boolean> = invoke<SessionDetail>("session_detail", { id: sessionId })
-      .catch(() => null)
+      .catch((error: unknown) =>
+        error !== null &&
+        typeof error === "object" &&
+        "category" in error &&
+        error.category === "unavailable" &&
+        "retryable" in error &&
+        error.retryable === false
+          ? null
+          : undefined,
+      )
       .then((result) => {
         if (this.sentCaptureRead !== read) {
           return false;
@@ -725,8 +912,33 @@ export class MessageInspector extends WebUIElement {
         if (this.liveSource?.key !== source.key || !this.isConnected) {
           return false;
         }
+        const previousBody = this.bodyMetadata;
+        const previousKey = this.bodyInspectionKey();
+        const explicitPreviewRefresh = this.sentExplicitPreviewPending();
+        this.sentCaptureReadFailed = result === undefined;
+        if (this.sentCaptureReadFailed) {
+          this.scheduleSentCaptureRefresh();
+          const body = this.retainedBody();
+          const exhausted = this.sentCaptureRetryReads >= sentCaptureRetryLimit;
+          const statusChanged = this.sentCaptureStatusUnavailable !== exhausted;
+          this.sentCaptureStatusUnavailable = exhausted;
+          if (
+            (this.mode === "body" || this.mode === "split") &&
+            (!body || statusChanged) &&
+            (!explicitPreviewRefresh || !canPreviewRetainedBody(body))
+          ) {
+            if (!this.updateSentPreviewStatus(previousKey, previousBody, body)) {
+              void this.inspectBody(false, "background");
+            }
+          }
+          return false;
+        }
         const detail = result?.id === sessionId ? result : null;
+        this.sentCaptureStatusUnavailable = false;
         this.sentCapture = detail;
+        if (detail?.terminalState === "active") {
+          this.sentCaptureRetryReads = 0;
+        }
         const capturedHead = detail?.requests.find((head) => head.boundary === "upstream-request");
         const captured =
           capturedHead &&
@@ -747,14 +959,67 @@ export class MessageInspector extends WebUIElement {
           this.resetChoices();
         }
         this.bodyMetadata = this.retainedBody();
+        const retentionLost =
+          canPreviewRetainedBody(previousBody) && !canPreviewRetainedBody(this.bodyMetadata);
+        if (retentionLost) {
+          // Once the capture confirms loss, pending work may no longer publish or copy it.
+          this.sentPreviewRefresh = null;
+          this.sentExplicitPreviewGeneration = undefined;
+          this.sentBodyCopy?.release();
+          if (this.bodyExtension) {
+            this.bodyChoices = [];
+            this.setChoices();
+          }
+          void this.inspectBody();
+        }
+        this.scheduleSentCaptureRefresh();
         void this.refreshChoices();
-        if (this.mode === "body" || this.mode === "split") {
-          void this.inspectBody(false);
+        if (
+          !retentionLost &&
+          !explicitPreviewRefresh &&
+          (this.mode === "body" || this.mode === "split") &&
+          !this.updateSentPreviewStatus(previousKey, previousBody, this.bodyMetadata)
+        ) {
+          void this.inspectBody(false, "background");
         }
         return true;
       });
     this.sentCaptureRead = read;
     return read;
+  }
+  private updateSentPreviewStatus(
+    previousKey: string,
+    previous: StoredBodyMetadata | null,
+    body: StoredBodyMetadata | null,
+  ): boolean {
+    if (
+      !previous ||
+      !canPreviewRetainedBody(body) ||
+      this.inspectedBodyKey !== previousKey ||
+      this.retainedPreviewReadPending ||
+      !this.retainedPreviewDetails ||
+      (!this.bodySource && !this.hexPreview && !this.imageUrl) ||
+      (this.decodeContent &&
+        this.viewer !== "bytes" &&
+        body.contentCodings.length > 0 &&
+        (previous.availability === "complete") !== (body.availability === "complete")) ||
+      previous.exchangeId !== body.exchangeId ||
+      previous.boundary !== body.boundary ||
+      previous.retainedBytes !== body.retainedBytes ||
+      (previous.sha256 && previous.sha256 !== body.sha256) ||
+      previous.mediaType !== body.mediaType ||
+      previous.charset !== body.charset ||
+      previous.contentCodings.join(",") !== body.contentCodings.join(",")
+    ) {
+      return false;
+    }
+    if (this.deferSentPlainPreview("background")) {
+      return true;
+    }
+    // Keep an already readable preview mounted when only its capture status changes.
+    this.inspectedBodyKey = this.bodyInspectionKey();
+    this.setRetainedPreviewDetails(body, this.retainedPreviewDetails);
+    return true;
   }
   private retainedBody(): StoredBodyMetadata | null {
     return (
@@ -888,11 +1153,12 @@ export class MessageInspector extends WebUIElement {
     this.mode = mode;
     this.rememberView();
     if (mode === "body" || mode === "split") {
-      if (!this.retainedBody()) {
+      if (this.sentCaptureNeedsRefresh()) {
         void this.refreshSentCapture();
       }
       void this.inspectBody(false);
     }
+    this.scheduleSentCaptureRefresh();
   }
   private resetViewers(viewer = "auto"): void {
     this.resetChoices(viewer);
@@ -1109,6 +1375,7 @@ export class MessageInspector extends WebUIElement {
       this.retainedDetail()?.id,
       live?.kind === "draft" ? live.bodyKey : live?.key,
       !!this.sentCaptureRead && !body,
+      this.sentCaptureStatusUnavailable,
       this.side,
       this.boundary,
       this.viewer,
@@ -1125,6 +1392,7 @@ export class MessageInspector extends WebUIElement {
             body.wireBodyBytes,
             body.retainedBytes,
             body.availability,
+            body.availability === "capturing" ? this.retainedDetail()?.terminalState : null,
             body.mediaType,
             body.charset,
             body.contentCodings,
@@ -1135,8 +1403,32 @@ export class MessageInspector extends WebUIElement {
         : null,
     ]);
   }
-  async inspectBody(force = true): Promise<void> {
+  private clearBodyPreview(keepHexKey?: string): void {
+    this.retainedPreviewDetails = null;
+    if (keepHexKey === undefined || this.hexPreview?.key !== keepHexKey) {
+      this.hexPreview = null;
+    }
+    this.pagedHex = false;
+    this.imageUrl = "";
+    this.loading = false;
+    this.bodyText = "";
+    this.bodySource = null;
+    this.bodyNotice = "";
+    this.bodyCopyLabel = "Body preview";
+  }
+  async inspectBody(
+    force = true,
+    refresh: SentPreviewRefresh | undefined = !force && this.liveSource?.kind === "sent"
+      ? "background"
+      : undefined,
+    retries = sentCaptureRetryLimit,
+    catchUp = true,
+  ): Promise<void> {
+    if (refresh === "background" && this.sentExplicitPreviewPending()) {
+      return;
+    }
     if (this.bodyExtension) {
+      window.clearTimeout(this.sentPreviewRetryTimer);
       this.generation++;
       this.loading = false;
       this.hexPreview = null;
@@ -1147,10 +1439,21 @@ export class MessageInspector extends WebUIElement {
       return;
     }
     const inspectionKey = this.bodyInspectionKey();
-    if (!force && inspectionKey === this.inspectedBodyKey) {
+    if (
+      !force &&
+      (inspectionKey === this.inspectedBodyKey ||
+        (refresh === "background" &&
+          this.sentCopyInteractionGeneration === this.generation &&
+          canPreviewRetainedBody(this.retainedBody())))
+    ) {
       return;
     }
+    if (refresh && this.deferSentPlainPreview(refresh)) {
+      return;
+    }
+    window.clearTimeout(this.sentPreviewRetryTimer);
     this.inspectedBodyKey = inspectionKey;
+    this.retainedPreviewReadPending = false;
     const generation = ++this.generation;
     const live = this.liveSource;
     const detail = this.retainedDetail();
@@ -1161,16 +1464,16 @@ export class MessageInspector extends WebUIElement {
       this.viewer,
       this.decodeContent,
     ].join(":");
-    if (this.hexPreview?.key !== previewKey) {
-      this.hexPreview = null;
+    // A growing capture can still show the same bounded prefix.
+    const preservePreview =
+      !!refresh &&
+      live?.kind === "sent" &&
+      canPreviewRetainedBody(body) &&
+      this.retainedPreviewDetails &&
+      (this.bodySource || this.hexPreview || this.imageUrl);
+    if (!preservePreview) {
+      this.clearBodyPreview(previewKey);
     }
-    this.pagedHex = false;
-    this.imageUrl = "";
-    this.loading = false;
-    this.bodyText = "";
-    this.bodySource = null;
-    this.bodyNotice = "";
-    this.bodyCopyLabel = "Body preview";
     if (live?.kind === "draft") {
       this.inspectDraft(live, inspectionKey, previewKey);
       return;
@@ -1193,9 +1496,13 @@ export class MessageInspector extends WebUIElement {
       return;
     }
     const head = this.heads().find((head) => head.boundary === this.boundary);
-    this.bodyFacts = body ? this.retentionFacts(body) : "";
-    this.bodySummary = body ? formatBytes(body.retainedBytes) + " · " + body.availability : "";
-    this.viewerLabel = this.viewer === "auto" ? "Auto" : this.viewer;
+    if (!preservePreview) {
+      this.bodyFacts = body ? this.retentionFacts(body) : "";
+      this.bodySummary = body
+        ? formatBytes(body.retainedBytes) + " · " + this.retentionStatus(body)
+        : "";
+      this.viewerLabel = this.viewer === "auto" ? "Auto" : this.viewer;
+    }
     const tunnel = !live && opaqueConnectTransport(detail);
     if (tunnel) {
       this.hexPreview = null;
@@ -1213,7 +1520,11 @@ export class MessageInspector extends WebUIElement {
     }
     if (this.viewer === "metadata") {
       this.bodyText = body ? JSON.stringify(body, null, 2) : "";
-      this.bodyNotice = body ? "" : "No body metadata was captured for this message stage.";
+      this.bodyNotice = body
+        ? this.sentCaptureStatusUnavailable
+          ? this.retentionReason(body)
+          : ""
+        : "No body metadata was captured for this message stage.";
       this.bodyCopyLabel = "Body metadata";
       this.viewerLabel = "Metadata";
       return;
@@ -1232,7 +1543,7 @@ export class MessageInspector extends WebUIElement {
           : "No response body metadata was captured. The Details tab shows exchange failures and capture loss.";
       return;
     }
-    if (["disabled", "evicted", "quota-omitted"].includes(body.availability)) {
+    if (["unavailable", "disabled", "evicted", "quota-omitted"].includes(body.availability)) {
       this.hexPreview = null;
       this.bodyNotice = this.retentionReason(body);
       return;
@@ -1245,11 +1556,25 @@ export class MessageInspector extends WebUIElement {
           : this.retentionReason(body);
       return;
     }
-    this.loading = true;
-    this.bodyNotice = "Loading preview…";
+    if (!preservePreview) {
+      this.loading = true;
+      this.bodyNotice = "Loading preview…";
+    }
+    this.retainedPreviewReadPending = true;
+    const explicitSentRead = live?.kind === "sent" && refresh === "explicit";
+    const maxBytes = Number(this.bodyLimit?.value ?? 262144);
+    const acceptTrailingSnapshot =
+      explicitSentRead && !catchUp
+        ? (snapshot: StoredBodyMetadata) =>
+            Number(this.bodyLimit?.value ?? 262144) === maxBytes &&
+            this.retainsPreviewSnapshot(snapshot)
+        : undefined;
+    if (explicitSentRead) {
+      this.sentExplicitPreviewGeneration = generation;
+    }
     try {
       if (this.viewer === "bytes") {
-        await this.inspectRawHex(previewKey, generation);
+        await this.inspectRawHex(previewKey, generation, refresh, "", acceptTrailingSnapshot);
         return;
       }
       const inspection = await invoke<BodyInspection>("inspect_body", {
@@ -1259,10 +1584,88 @@ export class MessageInspector extends WebUIElement {
           representation: this.viewer,
           decodeContent: this.viewer !== "bytes" && this.decodeContent,
           offset: 0,
-          maxBytes: Number(this.bodyLimit?.value ?? 262144),
+          maxBytes,
         },
       });
-      if (generation !== this.generation || !this.isConnected) {
+      if (
+        generation !== this.generation ||
+        !this.isConnected ||
+        (refresh && this.deferSentPlainPreview(refresh))
+      ) {
+        return;
+      }
+      const liveRaw =
+        live?.kind === "sent" &&
+        !inspection.decoded &&
+        (!this.decodeContent || !inspection.metadata.contentCodings.length);
+      let source: BodySourcePreview | null = null;
+      if (["original-text", "formatted-json"].includes(inspection.representation)) {
+        source = {
+          key: liveRaw ? previewKey : inspectionKey,
+          text: inspection.display,
+          originalText:
+            inspection.originalText ??
+            (inspection.representation === "original-text" ? inspection.display : null),
+          mediaType: inspection.metadata.mediaType,
+          formatted: inspection.representation === "formatted-json",
+          truncated: inspection.truncated,
+        };
+      }
+      // A growing text body can temporarily end inside a Unicode character.
+      const unreadableSource =
+        (inspection.representation === "bytes" || inspection.representation === "unavailable") &&
+        canPreviewRetainedBody(inspection.metadata);
+      if (
+        refresh &&
+        preservePreview &&
+        liveRaw &&
+        this.retainedPreviewDetails &&
+        (source || unreadableSource)
+      ) {
+        if (refresh === "background" && this.bodySourceViewer?.shouldDeferLiveUpdate(source)) {
+          this.bodyMetadata = inspection.metadata;
+          this.setRetainedPreviewDetails(inspection.metadata, {
+            facts: this.retainedPreviewDetails.facts,
+            notice: this.retainedPreviewDetails.notice,
+            updateDeferred: true,
+          });
+          return;
+        }
+        if (source) {
+          source.liveUpdate = true;
+        }
+      }
+      if (
+        inspection.representation === "bytes" &&
+        inspection.bytesBase64 !== null &&
+        !inspection.decoded
+      ) {
+        await this.inspectRawHex(
+          previewKey,
+          generation,
+          refresh,
+          inspection.warning ?? "",
+          acceptTrailingSnapshot,
+        );
+        return;
+      }
+      if (
+        live?.kind === "sent" &&
+        refresh &&
+        (!(await this.waitForSentBodyCopy(
+          previewKey,
+          generation,
+          refresh,
+          () =>
+            inspection.representation !== "unavailable" &&
+            !!acceptTrailingSnapshot?.(inspection.metadata),
+        )) ||
+          generation !== this.generation ||
+          !this.isConnected)
+      ) {
+        return;
+      }
+      if (refresh && this.deferSentPlainPreview(refresh)) {
         return;
       }
       this.bodyMetadata = inspection.metadata;
@@ -1277,8 +1680,7 @@ export class MessageInspector extends WebUIElement {
       this.viewerLabel =
         (this.viewer === "auto" ? "Auto · " : "") +
         (labels[inspection.representation] ?? inspection.representation);
-      this.bodyFacts =
-        this.retentionFacts(inspection.metadata) +
+      const facts =
         " · " +
         formatBytes(inspection.displayBytes) +
         " shown" +
@@ -1289,82 +1691,155 @@ export class MessageInspector extends WebUIElement {
         " shown · " +
         (inspection.decoded ? "content decoded" : "no content decoding") +
         (inspection.truncated ? " · preview limited" : "");
-      this.bodyNotice = [
+      let notice = [
         inspection.warning,
         inspection.truncated ? "Preview limited to the displayed portion." : "",
       ]
         .filter(Boolean)
         .join("\n");
+      this.pagedHex = false;
+      this.bodyCopyLabel = "Body preview";
+      this.bodyText = "";
       if (inspection.representation === "bytes" && inspection.bytesBase64 !== null) {
-        if (!inspection.decoded) {
-          await this.inspectRawHex(previewKey, generation, inspection.warning ?? "");
-          return;
-        } else {
-          this.hexPreview = {
-            key: previewKey,
-            bytes: decodeBytes(inspection.bytesBase64),
-            offset: inspection.byteOffset,
-            truncated: inspection.truncated,
-          };
-        }
+        this.hexPreview = {
+          key: previewKey,
+          bytes: decodeBytes(inspection.bytesBase64),
+          offset: inspection.byteOffset,
+          truncated: inspection.truncated,
+        };
       } else {
         this.hexPreview = null;
         this.bodyText = inspection.display;
-        if (["original-text", "formatted-json"].includes(inspection.representation)) {
-          this.bodySource = {
-            key: inspectionKey,
-            text: inspection.display,
-            originalText:
-              inspection.originalText ??
-              (inspection.representation === "original-text" ? inspection.display : null),
-            mediaType: inspection.metadata.mediaType,
-            formatted: inspection.representation === "formatted-json",
-            truncated: inspection.truncated,
-          };
-        }
-        if (!inspection.display && !this.bodyNotice && inspection.representation !== "image") {
-          this.bodyNotice = "No body content.";
+        if (!inspection.display && !notice && inspection.representation !== "image") {
+          notice = "No body content.";
         }
         if (inspection.representation === "metadata") {
           this.bodyCopyLabel = "Body metadata";
         }
         if (inspection.representation === "unavailable") {
-          this.bodyNotice =
-            inspection.warning || inspection.display || "Body preview is unavailable.";
+          notice = inspection.warning || inspection.display || "Body preview is unavailable.";
           this.bodyText = "";
         }
       }
-      if (inspection.metadata.availability !== "complete") {
-        this.bodyNotice = this.retentionReason(inspection.metadata) + "\n" + this.bodyNotice;
+      const preview = this.bodySource;
+      if (
+        !source ||
+        !preview ||
+        source.text !== preview.text ||
+        source.originalText !== preview.originalText ||
+        source.mediaType !== preview.mediaType ||
+        source.formatted !== preview.formatted ||
+        source.truncated !== preview.truncated
+      ) {
+        this.bodySource = source;
       }
-      if (inspection.previewHandle) {
-        this.imageUrl = convertFileSrc("preview/" + inspection.previewHandle, "transmog-preview");
-      }
+      this.setRetainedPreviewDetails(inspection.metadata, { facts, notice });
+      this.imageUrl = inspection.previewHandle
+        ? convertFileSrc("preview/" + inspection.previewHandle, "transmog-preview")
+        : "";
     } catch (error: unknown) {
-      if (generation === this.generation) {
-        this.hexPreview = null;
-        this.bodyText = "";
-        this.bodyNotice =
-          "Preview unavailable: " +
-          describeError(error) +
-          ".\n\n" +
-          this.retentionReason(body) +
-          " Raw Hex shows the " +
-          formatBytes(body.retainedBytes) +
-          " retained bytes with decoding disabled. Metadata shows the capture status and reason.";
+      if (
+        generation !== this.generation ||
+        !this.isConnected ||
+        (explicitSentRead && this.inspectedBodyKey !== this.bodyInspectionKey()) ||
+        (refresh && this.deferSentPlainPreview(refresh))
+      ) {
+        return;
       }
+      if (preservePreview && this.retainedPreviewDetails) {
+        const showRefreshFailure = () => {
+          if (this.retainedPreviewDetails && (!refresh || !this.deferSentPlainPreview(refresh))) {
+            this.setRetainedPreviewDetails(this.retainedBody() ?? body, {
+              ...this.retainedPreviewDetails,
+              refreshFailed: true,
+            });
+          }
+        };
+        if (retries > 0) {
+          // Capture can finalize during a read without another metadata change.
+          this.sentPreviewRetryTimer = window.setTimeout(() => {
+            if (
+              generation !== this.generation ||
+              !this.isConnected ||
+              this.sentExplicitPreviewPending()
+            ) {
+              return;
+            }
+            if (this.choiceVisible && (this.mode === "body" || this.mode === "split")) {
+              void this.inspectBody(true, refresh, retries - 1, catchUp);
+            } else {
+              showRefreshFailure();
+            }
+          }, sentCaptureRefreshDelay);
+        } else {
+          showRefreshFailure();
+        }
+        return;
+      }
+      this.retainedPreviewDetails = null;
+      this.pagedHex = false;
+      this.hexPreview = null;
+      this.imageUrl = "";
+      this.bodyText = "";
+      this.bodySource = null;
+      this.bodyFacts = this.retentionFacts(body);
+      this.bodySummary = formatBytes(body.retainedBytes) + " · " + this.retentionStatus(body);
+      this.bodyNotice =
+        "Preview unavailable: " +
+        describeError(error) +
+        ".\n\n" +
+        this.retentionReason(body) +
+        " Raw Hex shows the " +
+        formatBytes(body.retainedBytes) +
+        " retained bytes with decoding disabled. Metadata shows the capture status and reason.";
     } finally {
+      if (explicitSentRead && this.sentExplicitPreviewGeneration === generation) {
+        this.sentExplicitPreviewGeneration = undefined;
+      }
       if (generation === this.generation) {
+        this.retainedPreviewReadPending = false;
         this.loading = false;
+        if (
+          explicitSentRead &&
+          this.inspectedBodyKey !== this.bodyInspectionKey() &&
+          (this.mode === "body" || this.mode === "split") &&
+          !this.sentExplicitPreviewPending()
+        ) {
+          // A capture poll can advance during the IPC. Apply the user's refresh to
+          // that newer capture once, then leave further growth to ordinary updates.
+          if (catchUp) {
+            void this.inspectBody(true, "explicit", retries, false);
+          } else {
+            void this.inspectBody(false, "background");
+          }
+        }
       }
     }
   }
   async refreshPreview(): Promise<void> {
-    const current = this.renderScope();
+    const scope = this.renderScope();
     const generation = this.generation;
+    const current = () => generation === this.generation && scope();
+    window.clearTimeout(this.sentPreviewRetryTimer);
+    this.sentPreviewRefresh = current;
     const read = this.refreshSentCapture();
-    if ((!read || (await read)) && current() && generation === this.generation) {
-      await this.inspectBody();
+    const ready = !read || (await read) || canPreviewRetainedBody(this.retainedBody());
+    while (ready && this.sentPreviewRefresh === current && current()) {
+      const pending = this.sentBodyCopyCompletion();
+      if (!pending) {
+        break;
+      }
+      await pending;
+    }
+    if (this.sentPreviewRefresh === current) {
+      this.sentPreviewRefresh = null;
+      if (current()) {
+        if (ready) {
+          await this.inspectBody(true, "explicit");
+        } else if (this.liveSource?.kind === "sent") {
+          await this.inspectBody(false, "background");
+        }
+      }
     }
   }
   private inspectDraft(
@@ -1409,7 +1884,68 @@ export class MessageInspector extends WebUIElement {
       ? { key: previewKey, bytes: result.bytes, offset: 0, truncated: Boolean(result.truncated) }
       : null;
   }
-  private async inspectRawHex(key: string, generation: number, warning = ""): Promise<void> {
+  private retainsPreviewSnapshot(snapshot: StoredBodyMetadata): boolean {
+    const current = this.retainedBody();
+    return (
+      canPreviewRetainedBody(current) &&
+      canPreviewRetainedBody(snapshot) &&
+      current.exchangeId === snapshot.exchangeId &&
+      current.boundary === snapshot.boundary &&
+      current.retainedBytes >= snapshot.retainedBytes &&
+      (!snapshot.sha256 || !current.sha256 || snapshot.sha256 === current.sha256) &&
+      current.mediaType === snapshot.mediaType &&
+      current.charset === snapshot.charset &&
+      current.contentCodings.join(",") === snapshot.contentCodings.join(",")
+    );
+  }
+  private async waitForSentBodyCopy(
+    key: string,
+    generation: number,
+    refresh: SentPreviewRefresh,
+    acceptTrailingSnapshot?: () => boolean,
+  ): Promise<boolean> {
+    // Background Source updates already preserve their own copy snapshots. Explicit
+    // refresh may replace them, so wait for any Copy opened after that refresh began.
+    const pagedHexKey = refresh === "background" ? key : undefined;
+    let pending = this.sentBodyCopyCompletion(pagedHexKey);
+    if (!pending) {
+      return (
+        refresh === "background" ||
+        this.bodyInspectionKey() === this.inspectedBodyKey ||
+        !!acceptTrailingSnapshot?.()
+      );
+    }
+    this.sentCopyInteractionGeneration = generation;
+    try {
+      while (pending) {
+        await pending;
+        if (generation !== this.generation || !this.isConnected) {
+          return false;
+        }
+        pending = this.sentBodyCopyCompletion(pagedHexKey);
+      }
+    } finally {
+      if (this.sentCopyInteractionGeneration === generation) {
+        this.sentCopyInteractionGeneration = undefined;
+      }
+    }
+    if (this.bodyInspectionKey() !== this.inspectedBodyKey) {
+      if (refresh === "background") {
+        void this.inspectBody(false, refresh);
+      }
+      // Explicit reads reconcile newer metadata when they complete. The bounded
+      // trailing read can still display a prefix when the capture has grown again.
+      return !!acceptTrailingSnapshot?.();
+    }
+    return true;
+  }
+  private async inspectRawHex(
+    key: string,
+    generation: number,
+    refresh?: SentPreviewRefresh,
+    warning = "",
+    acceptTrailingSnapshot?: (snapshot: StoredBodyMetadata) => boolean,
+  ): Promise<void> {
     const detail = this.retainedDetail();
     if (!detail) {
       return;
@@ -1420,14 +1956,31 @@ export class MessageInspector extends WebUIElement {
     if (generation !== this.generation || !this.isConnected) {
       return;
     }
+    if (
+      this.liveSource?.kind === "sent" &&
+      refresh &&
+      (!(await this.waitForSentBodyCopy(
+        key,
+        generation,
+        refresh,
+        () => !!page.bytes.length && !!acceptTrailingSnapshot?.(page.metadata),
+      )) ||
+        generation !== this.generation ||
+        !this.isConnected)
+    ) {
+      return;
+    }
+    if (refresh && this.deferSentPlainPreview(refresh)) {
+      return;
+    }
     this.bodyMetadata = page.metadata;
     this.pagedHex = true;
+    this.bodySource = null;
+    this.imageUrl = "";
+    this.bodyCopyLabel = "Body preview";
     this.viewerLabel = (this.viewer === "auto" ? "Auto · " : "") + "Hex";
     this.bodySummary =
       formatBytes(page.metadata.retainedBytes) + " retained · original bytes · paged";
-    this.bodyFacts =
-      this.retentionFacts(page.metadata) +
-      " · All retained bytes available, loaded in pages · raw bytes";
     this.hexPreview = {
       key,
       bytes: page.bytes,
@@ -1436,10 +1989,30 @@ export class MessageInspector extends WebUIElement {
       source: { sessionId, boundary, totalBytes: page.totalBytes, readLimit: page.readLimit },
     };
     this.bodyText = "";
-    this.bodyNotice = warning;
-    if (page.metadata.availability !== "complete") {
-      this.bodyNotice = this.retentionReason(page.metadata) + "\n" + this.bodyNotice;
-    }
+    this.setRetainedPreviewDetails(page.metadata, {
+      facts: " · All retained bytes available, loaded in pages · raw bytes",
+      notice: warning,
+    });
+  }
+  private setRetainedPreviewDetails(
+    body: StoredBodyMetadata,
+    details: RetainedPreviewDetails,
+  ): void {
+    this.retainedPreviewDetails = details;
+    this.bodyFacts = this.retentionFacts(body) + details.facts;
+    this.bodyNotice = [
+      body.availability === "complete" && !this.sentCaptureStatusUnavailable
+        ? ""
+        : this.retentionReason(body),
+      details.notice,
+      details.refreshFailed
+        ? "The preview could not be updated. Use Refresh preview to try again."
+        : details.updateDeferred
+          ? "An updated body preview is available. Use Refresh preview to show it."
+          : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
   }
   private retentionFacts(body: StoredBodyMetadata): string {
     const bytes = (value: number) =>
@@ -1459,11 +2032,42 @@ export class MessageInspector extends WebUIElement {
           ", excludes framing/TLS)"
         : "") +
       " · " +
-      body.availability +
+      this.retentionStatus(body) +
       (body.reason ? " · " + body.reason : "")
     );
   }
+  private captureEndedWithoutFinalSize(body: StoredBodyMetadata): boolean {
+    const state = this.retainedDetail()?.terminalState;
+    return (
+      body.availability === "capturing" &&
+      body.wireBodyBytes == null &&
+      !!state &&
+      state !== "active"
+    );
+  }
+
+  private retentionStatus(body: StoredBodyMetadata): string {
+    if (this.sentCaptureStatusUnavailable) {
+      return "capture status unavailable";
+    }
+    if (body.availability === "capturing" && body.wireBodyBytes != null) {
+      return "captured";
+    }
+    return this.captureEndedWithoutFinalSize(body) ? "final size unavailable" : body.availability;
+  }
+
   private retentionReason(body: StoredBodyMetadata): string {
+    if (this.sentCaptureStatusUnavailable) {
+      return "The latest capture status is unavailable. Use Refresh preview to check again.";
+    }
+    if (body.availability === "capturing" && body.wireBodyBytes != null) {
+      return body.wireBodyBytes === 0
+        ? "This " + this.side + " has no body."
+        : "Body capture finished.";
+    }
+    if (this.captureEndedWithoutFinalSize(body)) {
+      return "The final body size is unavailable.";
+    }
     const reasons: Record<string, string> = {
       complete: "The complete body was retained.",
       capturing: "The body is still being captured; its final size is not yet known.",
@@ -1572,6 +2176,9 @@ export class MessageInspector extends WebUIElement {
     this.headerGeneration++;
     this.generation++;
     this.sentCaptureRead = null;
+    this.sentBodyCopy?.release();
+    window.clearTimeout(this.sentCaptureTimer);
+    window.clearTimeout(this.sentPreviewRetryTimer);
     this.inspectedBodyKey = null;
     super.disconnectedCallback();
   }

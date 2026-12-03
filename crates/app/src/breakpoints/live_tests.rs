@@ -16,6 +16,9 @@ use transmog_session::{BreakpointMode, BreakpointRule};
 use super::{BreakpointCorrelation, BreakpointOutcomeKind, BreakpointPhaseInput, PausedSummary};
 use crate::{AppConfig, Application, ProxyRoute, ProxyStartRequest};
 
+const ORIGINAL_LAST_MODIFIED: &str = "Mon, 01 Jan 2024 09:00:00 GMT";
+const EDITED_LAST_MODIFIED: &str = "Tue, 02 Jan 2024 09:00:00 GMT";
+
 #[tokio::test]
 async fn a_closed_client_leaves_the_real_queue_early_and_elapsed_pause_stays_fail_closed() {
     let (app, listener) = start_breakpoint_proxy().await;
@@ -78,16 +81,24 @@ async fn a_closed_client_leaves_the_real_queue_early_and_elapsed_pause_stays_fai
 async fn overlapping_stops_keep_headers_when_body_is_unreadable_and_include_available_bodies() {
     let (app, listener) = start_breakpoint_proxy().await;
     let request = rule("request", "request", "head");
-    let message = rule("message", "response", "message");
+    let mut message = rule("message", "response", "message");
     let mut headers = rule("headers", "response", "head");
 
-    for (path, encoding, follow, match_head) in [
-        ("/unsupported", Some("compress"), false, true),
-        ("/invalid", Some("gzip"), false, true),
-        ("/complete", None, true, true),
-        ("/forced-fallback", Some("gzip"), true, false),
+    for (path, encoding, follow, match_head, match_body) in [
+        ("/unsupported", Some("compress"), false, true, true),
+        ("/invalid", Some("gzip"), false, true, true),
+        ("/complete", None, true, true, true),
+        ("/forced-fallback", Some("gzip"), true, false, true),
+        (
+            "/follow-only-fallback",
+            Some("compress"),
+            true,
+            false,
+            false,
+        ),
     ] {
         headers.enabled = match_head;
+        message.enabled = match_body;
         app.set_breakpoint_rules_after(
             &[request.clone(), headers.clone(), message.clone()],
             30_000,
@@ -144,7 +155,9 @@ async fn overlapping_stops_keep_headers_when_body_is_unreadable_and_include_avai
         if let Some(encoding) = encoding {
             assert!(response.contains(&format!("content-encoding: {encoding}\r\n")));
             assert!(response.contains("x-response-note: edited\r\n"));
-            wait_encoding_skip(&app, &target, BreakpointPhaseInput::ResponseMessage).await;
+            if match_body {
+                wait_encoding_skip(&app, &target, BreakpointPhaseInput::ResponseMessage).await;
+            }
         }
     }
     app.shutdown().await.unwrap();
@@ -201,7 +214,7 @@ async fn response_pause_preserves_the_edited_upstream_request() {
     .unwrap();
 
     let stop = wait_pause(&app, "/before").await;
-    assert_eq!(stop.phase, BreakpointPhaseInput::ResponseHead);
+    assert_eq!(stop.phase, BreakpointPhaseInput::ResponseMessage);
     let target = correlation(&app, &stop);
     let detail = app.breakpoint_detail(&target).unwrap();
     assert!(detail.request_head.is_none());
@@ -226,7 +239,7 @@ async fn response_pause_preserves_the_edited_upstream_request() {
                     max_bytes: Some(64),
                 })
                 .await
-                && !page.bytes.is_empty()
+                && page.metadata.wire_body_bytes == Some(6)
             {
                 break page.bytes;
             }
@@ -557,22 +570,12 @@ async fn complete_response_rules_match_wire_headers_and_decoded_body() {
         };
         app.decide_desktop_breakpoint(&target, action).unwrap();
 
-        let mut response = Vec::new();
-        timeout(Duration::from_secs(3), client.read_to_end(&mut response))
-            .await
-            .unwrap()
-            .unwrap();
-        let head_end = response
-            .windows(4)
-            .position(|bytes| bytes == b"\r\n\r\n")
-            .unwrap()
-            + 4;
-        let (headers, body) = response.split_at(head_end);
-        let headers = std::str::from_utf8(headers).unwrap();
+        let (headers, body) = read_binary_response(&mut client).await;
         assert!(headers.contains("content-encoding: gzip\r\n"));
+        assert!(headers.contains(&format!("content-length: {}\r\n", body.len())));
         if edit {
             let mut decoded = Vec::new();
-            flate2::read::GzDecoder::new(body)
+            flate2::read::GzDecoder::new(body.as_slice())
                 .read_to_end(&mut decoded)
                 .unwrap();
             assert_eq!(decoded, b"updated payload");
@@ -585,6 +588,336 @@ async fn complete_response_rules_match_wire_headers_and_decoded_body() {
             assert!(headers.contains("content-digest: sha-256=:b2xk:\r\n"));
         }
     }
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn followed_response_keeps_header_editing_alongside_the_decoded_body() {
+    enum Edit {
+        Continue,
+        RemoveTag,
+        ReplaceBody,
+        ReplaceBodyAndTag,
+    }
+
+    let (app, listener) = start_breakpoint_proxy().await;
+    app.apply_breakpoint_rules_after(&[rule("request", "request", "head")], 30_000, || Ok(()))
+        .unwrap();
+    let payload = b"payload";
+    let replacement = b"updated payload";
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(payload).unwrap();
+    let gzip_body = encoder.finish().unwrap();
+
+    for (path, encoding, edit, expected_tag) in [
+        (
+            "/gzip-unchanged",
+            Some("gzip"),
+            Edit::Continue,
+            Some("\"original\""),
+        ),
+        ("/gzip-remove-tag", Some("gzip"), Edit::RemoveTag, None),
+        ("/gzip-edit-body", Some("gzip"), Edit::ReplaceBody, None),
+        (
+            "/gzip-edit-both",
+            Some("gzip"),
+            Edit::ReplaceBodyAndTag,
+            Some("\"edited\""),
+        ),
+        ("/identity-remove-tag", None, Edit::RemoveTag, None),
+    ] {
+        let original_body = encoding.map_or(payload.as_slice(), |_| gzip_body.as_slice());
+        let (mut client, stop) =
+            follow_response_with_validators(&app, listener, path, encoding, original_body).await;
+        let target = correlation(&app, &stop);
+        let detail = app.breakpoint_detail(&target).unwrap();
+        assert_eq!(detail.body_hex.as_deref(), Some("70 61 79 6c 6f 61 64"));
+        let mut head = detail.response_head.unwrap();
+        assert!(head.headers.iter().any(|field| field.name == "etag"));
+
+        let body_edited = matches!(edit, Edit::ReplaceBody | Edit::ReplaceBodyAndTag);
+        let action = if matches!(edit, Edit::Continue) {
+            DecisionAction::Continue
+        } else {
+            if matches!(edit, Edit::RemoveTag) {
+                head.headers.retain(|field| field.name != "etag");
+            }
+            if matches!(edit, Edit::ReplaceBodyAndTag) {
+                for field in &mut head.headers {
+                    match field.name.as_str() {
+                        "etag" => field.value = b"\"edited\"".to_vec(),
+                        "last-modified" => field.value = EDITED_LAST_MODIFIED.as_bytes().to_vec(),
+                        _ => {}
+                    }
+                }
+            }
+            head.headers.push(HeaderField {
+                name: "x-reviewed".into(),
+                value: b"yes".to_vec(),
+            });
+            DecisionAction::ReplaceResponseMessage {
+                head: Some(head),
+                body: body_edited.then(|| replacement.to_vec()),
+            }
+        };
+        app.decide_desktop_breakpoint(&target, action).unwrap();
+
+        let (headers, body) = read_binary_response(&mut client).await;
+        let field = |prefix: &str| headers.lines().find_map(|line| line.strip_prefix(prefix));
+        assert_eq!(
+            field("x-reviewed: "),
+            (!matches!(edit, Edit::Continue)).then_some("yes")
+        );
+        assert_eq!(field("content-encoding: "), encoding);
+        assert_eq!(field("content-length: ").unwrap().parse(), Ok(body.len()));
+        assert_eq!(field("etag: "), expected_tag);
+        assert_eq!(field("content-digest: ").is_some(), !body_edited);
+        assert_eq!(
+            field("last-modified: "),
+            match edit {
+                Edit::ReplaceBodyAndTag => Some(EDITED_LAST_MODIFIED),
+                Edit::ReplaceBody => None,
+                _ => Some(ORIGINAL_LAST_MODIFIED),
+            }
+        );
+        if body_edited {
+            let mut decoded = Vec::new();
+            flate2::read::GzDecoder::new(body.as_slice())
+                .read_to_end(&mut decoded)
+                .unwrap();
+            assert_eq!(decoded, replacement);
+        } else {
+            assert_eq!(body, original_body);
+        }
+        if matches!(edit, Edit::RemoveTag) {
+            assert_followed_etag_removal(&app, &stop.exchange_id).await;
+        }
+    }
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn followed_response_invalidates_inherited_validators_before_literal_automation() {
+    use transmog_automation::{
+        LiteralTransform, Occurrences, RequestActions, ResponseActions, Rule, RuleMatcher,
+    };
+
+    let (app, listener) = start_breakpoint_proxy().await;
+    let candidate = app
+        .validate_automation(crate::AutomationRuleSet {
+            rules: vec![Rule {
+                id: "edit-response-text".into(),
+                display_name: None,
+                enabled: true,
+                revision: 1,
+                priority: 0,
+                matcher: RuleMatcher {
+                    path_prefix: Some("/followed-literal/".into()),
+                    ..RuleMatcher::default()
+                },
+                request: RequestActions::default(),
+                response: ResponseActions {
+                    text_transform: Some(LiteralTransform {
+                        find: "edited".into(),
+                        replacement: "final".into(),
+                        occurrences: Occurrences::First,
+                        expected_matches: Some(1),
+                        media_type: "text/plain".into(),
+                        encoding: "utf-8".into(),
+                        max_bytes: 128,
+                    }),
+                    ..ResponseActions::default()
+                },
+            }],
+            ..crate::AutomationRuleSet::default()
+        })
+        .unwrap();
+    app.activate_automation(&candidate.candidate_id).unwrap();
+    app.apply_breakpoint_rules_after(&[rule("request", "request", "head")], 30_000, || Ok(()))
+        .unwrap();
+
+    for (path, authored_timestamp) in [
+        ("/followed-literal/inherited", None),
+        ("/followed-literal/authored", Some(EDITED_LAST_MODIFIED)),
+    ] {
+        let mut client = get_test_exchange_with_head(
+            listener,
+            path,
+            "200 OK",
+            format!("Content-Type: text/plain\r\nLast-Modified: {ORIGINAL_LAST_MODIFIED}\r\n"),
+            b"original payload",
+        )
+        .await;
+        let pause = follow_test_response(&app, path).await;
+        assert_eq!(pause.phase, BreakpointPhaseInput::ResponseMessage);
+        let target = correlation(&app, &pause);
+        let mut response = app
+            .breakpoint_detail(&target)
+            .unwrap()
+            .response_head
+            .unwrap();
+        let timestamp = response
+            .headers
+            .iter_mut()
+            .find(|field| field.name == "last-modified")
+            .unwrap();
+        assert_eq!(timestamp.value, ORIGINAL_LAST_MODIFIED.as_bytes());
+        let head = if let Some(value) = authored_timestamp {
+            timestamp.value = value.as_bytes().to_vec();
+            Some(response)
+        } else {
+            None
+        };
+        app.decide_desktop_breakpoint(
+            &target,
+            DecisionAction::ReplaceResponseMessage {
+                head,
+                body: Some(b"edited payload".to_vec()),
+            },
+        )
+        .unwrap();
+
+        let (headers, body) = read_binary_response(&mut client).await;
+        assert_eq!(body, b"final payload");
+        assert!(!headers.contains("etag:"));
+        assert_eq!(
+            headers
+                .lines()
+                .find_map(|line| line.strip_prefix("last-modified: ")),
+            authored_timestamp
+        );
+    }
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn followed_identity_partial_response_keeps_its_range_on_a_body_only_edit() {
+    let (app, listener) = start_breakpoint_proxy().await;
+    app.apply_breakpoint_rules_after(&[rule("request", "request", "head")], 30_000, || Ok(()))
+        .unwrap();
+    let path = "/followed-range";
+    let mut client = get_test_exchange_with_head(
+        listener,
+        path,
+        "206 Partial Content",
+        format!("Content-Range: bytes 0-2/10\r\nLast-Modified: {ORIGINAL_LAST_MODIFIED}\r\n"),
+        b"old",
+    )
+    .await;
+    let response = follow_test_response(&app, path).await;
+    assert_eq!(response.phase, BreakpointPhaseInput::ResponseMessage);
+    app.decide_desktop_breakpoint(
+        &correlation(&app, &response),
+        DecisionAction::ReplaceResponseMessage {
+            head: None,
+            body: Some(b"new".to_vec()),
+        },
+    )
+    .unwrap();
+
+    let (headers, body) = read_binary_response(&mut client).await;
+    assert!(headers.starts_with("HTTP/1.1 206"));
+    assert!(headers.contains("content-range: bytes 0-2/10\r\n"));
+    assert!(headers.contains("content-length: 3\r\n"));
+    assert!(!headers.contains("etag:"));
+    assert!(!headers.contains("last-modified:"));
+    assert_eq!(body, b"new");
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn followed_response_falls_back_when_stacked_decoding_exceeds_the_budget() {
+    use transmog_automation::{RequestActions, ResponseActions, Rule, RuleMatcher};
+
+    let (app, listener) = start_breakpoint_proxy().await;
+    let path = "/stacked-automation";
+    let replacement = b"automated response";
+    let candidate = app
+        .validate_automation(crate::AutomationRuleSet {
+            rules: vec![Rule {
+                id: "replace-response".into(),
+                display_name: None,
+                enabled: true,
+                revision: 1,
+                priority: 0,
+                matcher: RuleMatcher {
+                    path_prefix: Some(path.into()),
+                    ..RuleMatcher::default()
+                },
+                request: RequestActions::default(),
+                response: ResponseActions {
+                    replace_body: Some(replacement.to_vec()),
+                    ..ResponseActions::default()
+                },
+            }],
+            ..crate::AutomationRuleSet::default()
+        })
+        .unwrap();
+    app.activate_automation(&candidate.candidate_id).unwrap();
+    app.apply_breakpoint_rules_after(&[rule("request", "request", "head")], 30_000, || Ok(()))
+        .unwrap();
+
+    // Each layer stays below its own expansion limit. Together they expand
+    // past the overall limit, even though the encoded response is small.
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&[b'a'; 1024]).unwrap();
+    let member = encoder.finish().unwrap();
+    let mut outer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    outer.write_all(&member.repeat(128)).unwrap();
+    let wire_payload = outer.finish().unwrap();
+
+    let origin = start_test_response_origin(
+        "200 OK",
+        "Content-Encoding: gzip, gzip\r\n".into(),
+        &wire_payload,
+    )
+    .await;
+    let socket = TcpStream::connect(listener).await.unwrap();
+    let (mut client, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let outbound = http::Request::get(format!("http://{origin}{path}"))
+        .header(http::header::HOST, origin.to_string())
+        .header(http::header::CONNECTION, "close")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let response = tokio::spawn(async move { client.send_request(outbound).await.unwrap() });
+    let pause = follow_test_response(&app, path).await;
+    assert_eq!(pause.phase, BreakpointPhaseInput::ResponseHead);
+    let target = correlation(&app, &pause);
+    let mut head = app
+        .breakpoint_detail(&target)
+        .unwrap()
+        .response_head
+        .unwrap();
+    head.headers.push(HeaderField {
+        name: "x-reviewed".into(),
+        value: b"yes".to_vec(),
+    });
+    app.decide_desktop_breakpoint(&target, DecisionAction::ReplaceResponseHead { head })
+        .unwrap();
+
+    let response = timeout(Duration::from_secs(3), response)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(
+        response.headers()[http::header::CONTENT_ENCODING],
+        "gzip, gzip"
+    );
+    assert_eq!(response.headers()["x-reviewed"], "yes");
+    let body = timeout(Duration::from_secs(3), response.into_body().collect())
+        .await
+        .unwrap()
+        .unwrap()
+        .to_bytes();
+    let mut decoded = Vec::new();
+    flate2::read::GzDecoder::new(flate2::read::GzDecoder::new(body.as_ref()))
+        .read_to_end(&mut decoded)
+        .unwrap();
+    assert_eq!(decoded, replacement);
     app.shutdown().await.unwrap();
 }
 
@@ -987,6 +1320,25 @@ async fn get_test_exchange_with_head(
     extra_headers: String,
     payload: &[u8],
 ) -> TcpStream {
+    let addr = start_test_response_origin(status, extra_headers, payload).await;
+    let mut client = TcpStream::connect(listener).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "GET http://{addr}{path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    client
+}
+
+async fn start_test_response_origin(
+    status: &'static str,
+    extra_headers: String,
+    payload: &[u8],
+) -> SocketAddr {
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = origin.local_addr().unwrap();
     let payload = payload.to_vec();
@@ -1014,17 +1366,7 @@ async fn get_test_exchange_with_head(
             .unwrap();
         socket.write_all(&payload).await.unwrap();
     });
-    let mut client = TcpStream::connect(listener).await.unwrap();
-    client
-        .write_all(
-            format!(
-                "GET http://{addr}{path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
-    client
+    addr
 }
 
 async fn read_response(client: &mut TcpStream) -> String {
@@ -1034,6 +1376,71 @@ async fn read_response(client: &mut TcpStream) -> String {
         .unwrap()
         .unwrap();
     response
+}
+
+async fn read_binary_response(client: &mut TcpStream) -> (String, Vec<u8>) {
+    let mut headers = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut headers))
+        .await
+        .unwrap()
+        .unwrap();
+    let head_end = headers
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .unwrap()
+        + 4;
+    let body = headers.split_off(head_end);
+    (String::from_utf8(headers).unwrap(), body)
+}
+
+async fn follow_test_response(app: &Application, path: &str) -> PausedSummary {
+    let request = wait_pause(app, path).await;
+    assert_eq!(request.phase, BreakpointPhaseInput::RequestHead);
+    app.decide_desktop_breakpoint(
+        &correlation(app, &request),
+        DecisionAction::ContinueAndPauseResponse,
+    )
+    .unwrap();
+    wait_pause(app, path).await
+}
+
+async fn follow_response_with_validators(
+    app: &Application,
+    listener: SocketAddr,
+    path: &str,
+    encoding: Option<&str>,
+    body: &[u8],
+) -> (TcpStream, PausedSummary) {
+    let coding = encoding.map_or_else(String::new, |coding| {
+        format!("Content-Encoding: {coding}\r\n")
+    });
+    let headers = format!("Last-Modified: {ORIGINAL_LAST_MODIFIED}\r\n{coding}");
+    let client = get_test_exchange_with_head(listener, path, "200 OK", headers, body).await;
+    let response = follow_test_response(app, path).await;
+    assert_eq!(response.phase, BreakpointPhaseInput::ResponseMessage);
+    assert_eq!(response.matched_rules, []);
+    (client, response)
+}
+
+async fn assert_followed_etag_removal(app: &Application, exchange_id: &str) {
+    let effects = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(detail) = app.session_detail(exchange_id)
+                && detail.terminal == "completed"
+            {
+                break detail.header_effects;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let [effect] = effects.as_slice() else {
+        panic!("expected one header edit, got {effects:?}");
+    };
+    assert_eq!(effect.headers.removed, ["etag"]);
+    assert_eq!(effect.headers.added, ["x-reviewed"]);
+    assert_eq!(effect.headers.changed, Vec::<String>::new());
 }
 
 async fn read_request_headers(socket: &mut BufReader<TcpStream>) -> String {

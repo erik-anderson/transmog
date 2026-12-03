@@ -4117,6 +4117,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "transmog-capture",
+ "transmog-content",
  "transmog-control-model",
  "transmog-control-transport",
  "transmog-core",

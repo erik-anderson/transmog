@@ -1238,6 +1238,11 @@ pub(crate) async fn image_source(
 }
 
 fn incomplete_body_message(metadata: &StoredBodyMetadata, operation: &str) -> String {
+    if metadata.availability == BodyAvailability::Capturing && metadata.wire_body_bytes.is_some() {
+        return format!(
+            "The body is captured. {operation} becomes available after the exchange finishes."
+        );
+    }
     format!(
         "{operation} needs a complete body; capture status {:?}, {} of {} observed bytes retained. {}",
         metadata.availability,

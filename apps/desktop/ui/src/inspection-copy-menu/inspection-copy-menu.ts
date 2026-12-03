@@ -26,6 +26,8 @@ export class InspectionCopyMenu extends WebUIElement {
   feedback!: HTMLElement;
   private feedbackTimer: ReturnType<typeof setTimeout> | undefined;
   private request: CopyRequest | null = null;
+  private releaseSource: (() => void) | undefined;
+  private requestShown = false;
   private revision = 0;
   private feedbackRevision = 0;
   private readonly placement = new MeasuredMenu(
@@ -42,6 +44,7 @@ export class InspectionCopyMenu extends WebUIElement {
     }
     this.close(false);
     this.request = request;
+    this.releaseSource = request.holdSource?.();
     this.copyMenuLabel = request.label ?? "Copy inspection value";
     this.hideFeedback();
     this.copyColorScheme = getComputedStyle(request.source).colorScheme;
@@ -53,22 +56,29 @@ export class InspectionCopyMenu extends WebUIElement {
     this.copyMenuNote = request.note ?? "";
     this.copyMenuStatus = "";
     const revision = this.revision;
-    const current = await renderPresentation(this, () => [this.revision, this.request]);
-    if (
-      !current() ||
-      revision !== this.revision ||
-      this.request !== request ||
-      !this.isConnected ||
-      document.hidden ||
-      !request.source.isConnected ||
-      !request.current()
-    ) {
-      return;
+    try {
+      const current = await renderPresentation(this, () => [this.revision, this.request]);
+      if (
+        !current() ||
+        revision !== this.revision ||
+        this.request !== request ||
+        !this.isConnected ||
+        document.hidden ||
+        !request.source.isConnected ||
+        !request.current()
+      ) {
+        return;
+      }
+      const anchor = request.anchor ?? menuAnchor(request.event, request.source);
+      this.menu.showPopover({ source: request.source });
+      this.requestShown = true;
+      this.placement.open(anchor);
+      this.buttons()[0]?.focus();
+    } finally {
+      if (revision === this.revision && !this.requestShown) {
+        this.close(false);
+      }
     }
-    const anchor = request.anchor ?? menuAnchor(request.event, request.source);
-    this.menu.showPopover({ source: request.source });
-    this.placement.open(anchor);
-    this.buttons()[0]?.focus();
   };
   private hideFeedback(): void {
     this.feedbackRevision++;
@@ -219,15 +229,19 @@ export class InspectionCopyMenu extends WebUIElement {
   close(focus = true): void {
     this.placement.close();
     const source = this.request?.source,
-      restoreFocus = this.request?.restoreFocus;
+      restoreFocus = this.request?.restoreFocus,
+      releaseSource = this.releaseSource;
     this.revision++;
     this.request = null;
+    this.releaseSource = undefined;
+    this.requestShown = false;
     this.copyMenuBusy = false;
     if (this.menu?.matches(":popover-open")) {
       this.menu.hidePopover();
     }
     this.copyActions = [];
     this.copyMenuNote = "";
+    releaseSource?.();
     if (focus && source?.isConnected) {
       if (restoreFocus) {
         restoreFocus();
@@ -238,7 +252,7 @@ export class InspectionCopyMenu extends WebUIElement {
     }
   }
   toggled(event: ToggleEvent): void {
-    if (event.newState === "closed") {
+    if (event.newState === "closed" && this.requestShown && !this.menu.matches(":popover-open")) {
       this.close(false);
     }
   }

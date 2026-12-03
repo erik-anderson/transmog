@@ -18,6 +18,8 @@ export interface CopyRequest {
   event: MouseEvent | KeyboardEvent;
   actions: CopyAction[];
   current: () => boolean;
+  /** Keep a replaceable preview available until this menu request ends. */
+  holdSource?: () => () => void;
   note?: string | undefined;
   /** Editor adapters provide a caret anchor and restore their own input focus. */
   anchor?: { x: number; y: number };

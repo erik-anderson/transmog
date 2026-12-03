@@ -86,7 +86,9 @@ export class HexViewer extends WebUIElement {
   private wheelRows = 0;
   private copyRevision = 0;
   private menuEpoch = 0;
-  private copying = false;
+  private copying: Promise<void> | null = null;
+  private menuClosed: PromiseWithResolvers<void> | null = null;
+  private menuPresented = false;
   private validatingUtf8 = false;
   private readonly viewerId = "hex-viewer-" + nextViewer++;
   private resizeObserver: ResizeObserver | null = null;
@@ -586,16 +588,21 @@ export class HexViewer extends WebUIElement {
     event.clipboardData.setData("text/plain", formatHexSelection(bytes, "base64")!);
     event.preventDefault();
   }
+  get selectionInteractionCompletion(): Promise<void> | null {
+    return this.copying ?? this.menuClosed?.promise ?? null;
+  }
+
   async copySelection(format: HexCopyFormat): Promise<void> {
     if (!this.hasSelection || !this.source || this.copying) {
       return;
     }
-    this.copying = true;
+    const completion = Promise.withResolvers<void>();
+    this.copying = completion.promise;
     const revision = this.copyRevision,
       source = this.source,
       current = () => revision === this.copyRevision && source === this.source;
-    this.closeMenu();
     try {
+      this.closeMenu();
       const bytes = await source.read(BigInt(this.rangeStart), this.selectionLength, current);
       if (!current()) {
         return;
@@ -611,7 +618,8 @@ export class HexViewer extends WebUIElement {
         this.$emit("diagnostic", describeError(error));
       }
     } finally {
-      this.copying = false;
+      this.copying = null;
+      completion.resolve();
     }
   }
   async copyOffset(format: string): Promise<void> {
@@ -710,36 +718,47 @@ export class HexViewer extends WebUIElement {
     if (!event) {
       this.revealCaret();
     }
+    if (this.menuPresented && !this.contextMenu.matches(":popover-open")) {
+      this.resolveMenuClosed();
+    }
+    const interaction = (this.menuClosed ??= Promise.withResolvers<void>());
     const epoch = ++this.menuEpoch,
       revision = this.copyRevision,
       focused = (this.getRootNode() as Document | ShadowRoot).activeElement;
-    await this.$whenRendered();
-    if (!this.menuCurrent(epoch, revision, focused)) {
-      return;
+    try {
+      await this.$whenRendered();
+      if (!this.menuCurrent(epoch, revision, focused)) {
+        return;
+      }
+      const root = this.getRootNode() as Document | ShadowRoot;
+      const cell =
+        root.getElementById(this.activeCellId)?.getBoundingClientRect() ??
+        this.viewport.getBoundingClientRect();
+      const x = event?.clientX ?? cell.left;
+      this.menuSide = x + 460 > window.innerWidth ? "left" : "right";
+      this.hexMenuX =
+        Math.max(
+          this.menuSide === "left" ? Math.min(220, window.innerWidth - 240) : 8,
+          Math.min(x, window.innerWidth - 240),
+        ) + "px";
+      this.hexMenuY =
+        Math.max(8, Math.min(event?.clientY ?? cell.bottom, window.innerHeight - 310)) + "px";
+      this.copyMenuOpen = submenu;
+      await this.$whenRendered();
+      if (!this.menuCurrent(epoch, revision, focused)) {
+        return;
+      }
+      this.contextMenu.showPopover();
+      this.menuPresented = true;
+      void this.validateUtf8();
+      (submenu ? this.copyMenu : this.contextMenu)
+        .querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')
+        ?.focus();
+    } finally {
+      if (epoch === this.menuEpoch && this.menuClosed === interaction && !this.menuPresented) {
+        this.resolveMenuClosed();
+      }
     }
-    const root = this.getRootNode() as Document | ShadowRoot;
-    const cell =
-      root.getElementById(this.activeCellId)?.getBoundingClientRect() ??
-      this.viewport.getBoundingClientRect();
-    const x = event?.clientX ?? cell.left;
-    this.menuSide = x + 460 > window.innerWidth ? "left" : "right";
-    this.hexMenuX =
-      Math.max(
-        this.menuSide === "left" ? Math.min(220, window.innerWidth - 240) : 8,
-        Math.min(x, window.innerWidth - 240),
-      ) + "px";
-    this.hexMenuY =
-      Math.max(8, Math.min(event?.clientY ?? cell.bottom, window.innerHeight - 310)) + "px";
-    this.copyMenuOpen = submenu;
-    await this.$whenRendered();
-    if (!this.menuCurrent(epoch, revision, focused)) {
-      return;
-    }
-    this.contextMenu.showPopover();
-    void this.validateUtf8();
-    (submenu ? this.copyMenu : this.contextMenu)
-      .querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')
-      ?.focus();
   }
   private async validateUtf8(): Promise<void> {
     if (
@@ -801,6 +820,7 @@ export class HexViewer extends WebUIElement {
         this.viewport.focus({ preventScroll: true });
       }
     }
+    this.resolveMenuClosed();
   }
   async menuKeyboard(event: KeyboardEvent): Promise<void> {
     const target = event.target as HTMLButtonElement;
@@ -839,13 +859,25 @@ export class HexViewer extends WebUIElement {
     buttons[index]?.focus();
   }
   menuToggle(event: ToggleEvent): void {
-    if (event.newState === "closed") {
+    if (
+      event.newState === "closed" &&
+      this.menuPresented &&
+      !this.contextMenu.matches(":popover-open")
+    ) {
       this.copyMenuOpen = false;
+      this.resolveMenuClosed();
     }
+  }
+
+  private resolveMenuClosed(): void {
+    this.menuClosed?.resolve();
+    this.menuClosed = null;
+    this.menuPresented = false;
   }
 
   disconnectedCallback(): void {
     this.stopDrag();
+    this.resolveMenuClosed();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.copyRevision++;

@@ -523,23 +523,32 @@ impl ContentBodyPipeline {
         &mut self,
         frame: BodyFrame,
     ) -> Result<Vec<BodyFrame>, ContentPipelineError> {
-        if self.decoders.is_empty() {
-            self.process_hook_input(vec![frame], self.decoded_source_frames)
-                .await
+        let decoded = if self.decoders.is_empty() {
+            if !self.decoded_source_frames {
+                return self.process_hook_input(vec![frame], false).await;
+            }
+            Ok(vec![frame])
         } else {
-            let decoded = {
-                let _timing = self.body.measure_work("decode", "Content decoding");
-                self.decoders.process(frame).await
-            };
-            self.accept_decoded_input(decoded).await
-        }
+            let _timing = self.body.measure_work("decode", "Content decoding");
+            self.decoders.process(frame).await
+        };
+        self.accept_decoded_input(decoded).await
     }
 
     async fn accept_decoded_input(
         &mut self,
         decoded: Result<Vec<BodyFrame>, ContentCodecError>,
     ) -> Result<Vec<BodyFrame>, ContentPipelineError> {
-        let frames = decoded.map_err(ContentPipelineError::from);
+        let frames = decoded
+            .map_err(ContentPipelineError::from)
+            .and_then(|frames| {
+                for frame in &frames {
+                    if let BodyFrame::Data(bytes) = frame {
+                        self.budget.record_decoded(bytes.len())?;
+                    }
+                }
+                Ok(frames)
+            });
         match frames {
             Ok(frames) => self.process_hook_input(frames, true).await,
             Err(error)
@@ -565,9 +574,6 @@ impl ContentBodyPipeline {
         let mut output = Vec::new();
         for mut frame in frames {
             if decoded {
-                if let BodyFrame::Data(bytes) = &frame {
-                    self.budget.record_decoded(bytes.len())?;
-                }
                 self.repair_trailers(&mut frame);
             }
             output.extend(self.body.process(frame).await?);

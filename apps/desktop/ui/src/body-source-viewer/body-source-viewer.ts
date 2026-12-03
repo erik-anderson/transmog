@@ -31,6 +31,17 @@ let modelSequence = 0;
 const syntaxFailureNotice = "Syntax preview unavailable. Plain text remains available.";
 const largePreviewNotice =
   "This larger preview is shown as plain text. Syntax highlighting, folding and Find are available for previews up to 1 MiB; lower Preview limit in Body options to use them.";
+const requiresFallback = (text: string): boolean =>
+  text.length > SOURCE_EDITOR_BYTES || new TextEncoder().encode(text).length > SOURCE_EDITOR_BYTES;
+const sameSource = (current: BodySourcePreview, next: BodySourcePreview): boolean =>
+  current.text === next.text &&
+  current.originalText === next.originalText &&
+  current.formatted === next.formatted &&
+  current.mediaType === next.mediaType;
+const incompleteJsonNotice = (truncated: boolean): string =>
+  truncated
+    ? "JSON fields are unavailable for this incomplete preview. Source copying remains available."
+    : "JSON fields are unavailable because this preview is not a complete JSON document. Source copying remains available.";
 /** An inert, bounded source view. The host owns copying; Monaco owns navigation. */
 export class BodySourceViewer extends WebUIElement {
   @attr({ mode: "boolean" }) active = false;
@@ -65,6 +76,11 @@ export class BodySourceViewer extends WebUIElement {
   private savedView: Monaco.editor.ICodeEditorViewState | null = null;
   private loading = false;
   private deferred = false;
+  private sourceCopy: {
+    current: () => boolean;
+    completion: Promise<void>;
+    release: () => void;
+  } | null = null;
   private pendingFind = false;
   private readonly cancelFind = (): void => {
     this.pendingFind = false;
@@ -122,7 +138,56 @@ export class BodySourceViewer extends WebUIElement {
   sourceEditorLimitedChanged(): void {
     this.$emit("source-limited", this.sourceEditorLimited);
   }
-  previewChanged(): void {
+  previewChanged(previous: BodySourcePreview | null | undefined): void {
+    const { preview, editor, model } = this;
+    if (preview && previous?.key === preview.key && sameSource(previous, preview)) {
+      if (previous.truncated !== preview.truncated) {
+        this.sourceStatus = this.sourceStatus.replace(
+          incompleteJsonNotice(previous.truncated),
+          incompleteJsonNotice(preview.truncated),
+        );
+      }
+      return;
+    }
+    if (
+      preview?.liveUpdate &&
+      previous &&
+      editor &&
+      model &&
+      this.isSourceAppend(previous, preview) &&
+      !requiresFallback(preview.text)
+    ) {
+      const priorText = previous.text;
+      let start = priorText.length;
+      // Monaco already normalized a trailing CR to LF before the next chunk arrived.
+      if (priorText.endsWith("\r") && preview.text[start] === "\n") {
+        start++;
+      }
+      const tail = preview.text.slice(start).replace(/\r\n?/g, "\n");
+      const end = model.getPositionAt(model.getValueLength());
+      const view = editor.saveViewState();
+      model.applyEdits([
+        {
+          range: {
+            startLineNumber: end.lineNumber,
+            startColumn: end.column,
+            endLineNumber: end.lineNumber,
+            endColumn: end.column,
+          },
+          text: tail,
+        },
+      ]);
+      if (view) {
+        editor.restoreViewState(view);
+      }
+      this.bodySourceText = preview.text;
+      if (this.jsonPrepared) {
+        this.releaseJson(true);
+        this.sourceStatus = "";
+        this.prepareJson();
+      }
+      return;
+    }
     this.pendingFind = false;
     this.pendingReveal = null;
     this.releaseJson(true);
@@ -135,6 +200,67 @@ export class BodySourceViewer extends WebUIElement {
     this.sourceStatus = "";
     this.reconcile();
   }
+  private isSourceAppend(current: BodySourcePreview, next: BodySourcePreview): boolean {
+    return (
+      current.key === next.key &&
+      !current.formatted &&
+      !next.formatted &&
+      current.mediaType === next.mediaType &&
+      next.text.length > current.text.length &&
+      next.text.startsWith(current.text)
+    );
+  }
+  shouldDeferLiveUpdate(next: BodySourcePreview | null): boolean {
+    const current = this.preview;
+    if (!current || (next && sameSource(current, next))) {
+      return false;
+    }
+    if (this.sourceMode === "fields" && this.sourceHasFields) {
+      // Replacing the structured snapshot resets the field selection and expansion.
+      return true;
+    }
+    if (next && this.isSourceAppend(current, next)) {
+      if (this.editor && this.model) {
+        return requiresFallback(next.text);
+      }
+      return this.readingFallback(true);
+    }
+    return !!this.copyInteractionCompletion || this.isReadingSource();
+  }
+  get copyInteractionCompletion(): Promise<void> | null {
+    return this.sourceCopy?.current() ? this.sourceCopy.completion : null;
+  }
+  private isReadingSource(): boolean {
+    const { editor } = this;
+    const selection = editor?.getSelection();
+    return (
+      (!!editor &&
+        (editor.hasWidgetFocus() ||
+          (!!selection && !selection.isEmpty()) ||
+          editor.getScrollTop() > 0 ||
+          editor.getScrollLeft() > 0)) ||
+      this.readingFallback(true)
+    );
+  }
+  private readingFallback(considerScroll = false): boolean {
+    if (!this.fallback || this.sourceEditorReady) {
+      return false;
+    }
+    const root = this.getRootNode(),
+      focused = root instanceof ShadowRoot ? root.activeElement : document.activeElement;
+    const selection =
+      (root as Document & { getSelection?: () => Selection | null }).getSelection?.() ??
+      document.getSelection();
+    return (
+      !!this.copyInteractionCompletion ||
+      focused === this.fallback ||
+      (considerScroll && (this.fallback.scrollTop > 0 || this.fallback.scrollLeft > 0)) ||
+      (!!selection &&
+        !selection.isCollapsed &&
+        !!selection.rangeCount &&
+        selection.getRangeAt(0).intersectsNode(this.fallback))
+    );
+  }
   private reconcile(): void {
     if (!this.active || !this.visible || !this.preview || !this.isConnected) {
       this.generation++;
@@ -145,9 +271,7 @@ export class BodySourceViewer extends WebUIElement {
     this.prepareJson();
     if (this.measuredText !== this.bodySourceText) {
       this.measuredText = this.bodySourceText;
-      this.sourceEditorLimited =
-        this.bodySourceText.length > SOURCE_EDITOR_BYTES ||
-        new TextEncoder().encode(this.bodySourceText).length > SOURCE_EDITOR_BYTES;
+      this.sourceEditorLimited = requiresFallback(this.bodySourceText);
     }
     if (this.sourceMode === "fields" && this.jsonDocument) {
       if (this.editor || this.loading) {
@@ -209,9 +333,7 @@ export class BodySourceViewer extends WebUIElement {
       this.sourceStatus =
         error instanceof JsonSourceError && error.reason === "limit"
           ? "JSON fields exceed the structured preview limit. Showing original text preview."
-          : this.preview.truncated
-            ? "JSON fields are unavailable for this incomplete preview. Source copying remains available."
-            : "JSON fields are unavailable because this preview is not a complete JSON document. Source copying remains available.";
+          : incompleteJsonNotice(this.preview.truncated);
     }
   }
   private releaseJson(clearCapability = false): void {
@@ -359,19 +481,7 @@ export class BodySourceViewer extends WebUIElement {
       // Preserve passive reading until focus and selection leave. A still-current
       // explicit Find or Show in source request takes precedence over old reading;
       // later input cancels that intent before this asynchronous continuation.
-      const root = this.getRootNode(),
-        focused = root instanceof ShadowRoot ? root.activeElement : document.activeElement;
-      const selection =
-        (root as Document & { getSelection?: () => Selection | null }).getSelection?.() ??
-        document.getSelection();
-      this.deferred =
-        !this.pendingFind &&
-        !this.pendingReveal &&
-        (focused === this.fallback ||
-          (!!selection &&
-            !selection.isCollapsed &&
-            !!selection.rangeCount &&
-            selection.getRangeAt(0).intersectsNode(this.fallback)));
+      this.deferred = !this.pendingFind && !this.pendingReveal && this.readingFallback();
       if (this.deferred) {
         return;
       }
@@ -561,7 +671,7 @@ export class BodySourceViewer extends WebUIElement {
       caret = position && editor.getScrolledVisiblePosition(position),
       rect = this.editorHost.getBoundingClientRect();
     this.openCopy(event, source, selected, {
-      current: () => this.editor === editor && this.model === model,
+      editorCurrent: () => this.editor === editor && this.model === model,
       restoreFocus: () => editor.focus(),
       ...(targetNode ? { semanticId: targetNode.id } : {}),
       ...(event instanceof KeyboardEvent && caret
@@ -639,7 +749,7 @@ export class BodySourceViewer extends WebUIElement {
     source: HTMLElement,
     selected: string,
     options: {
-      current?: () => boolean;
+      editorCurrent?: () => boolean;
       restoreFocus?: () => void;
       anchor?: { x: number; y: number };
       semanticId?: string;
@@ -675,16 +785,43 @@ export class BodySourceViewer extends WebUIElement {
         read: () => selected,
       });
     }
+    const sourceCurrent = (): boolean => {
+      const next = this.preview;
+      if (next === preview) {
+        return this.bodySourceText === text;
+      }
+      if (!next?.liveUpdate || next.key !== preview.key) {
+        return false;
+      }
+      // Menu actions captured the source when opened. A status update or an append
+      // to the same Monaco model leaves that evidence valid.
+      return (
+        (this.bodySourceText === text && sameSource(preview, next)) ||
+        (options.editorCurrent !== undefined && this.isSourceAppend(preview, next))
+      );
+    };
+    const current = (): boolean =>
+      this.isConnected &&
+      this.active &&
+      this.visible &&
+      (options.editorCurrent?.() ?? true) &&
+      sourceCurrent();
     requestCopy(event, {
       source,
       actions,
-      current: () =>
-        this.isConnected &&
-        this.active &&
-        this.visible &&
-        this.preview === preview &&
-        this.bodySourceText === text &&
-        (options.current?.() ?? true),
+      current,
+      holdSource: () => {
+        const completion = Promise.withResolvers<void>();
+        const release = () => {
+          completion.resolve();
+          if (this.sourceCopy?.release === release) {
+            this.sourceCopy = null;
+            this.resume();
+          }
+        };
+        this.sourceCopy = { current, completion: completion.promise, release };
+        return release;
+      },
       ...(options.restoreFocus ? { restoreFocus: options.restoreFocus } : {}),
       ...(options.anchor ? { anchor: options.anchor } : {}),
     });
@@ -712,6 +849,7 @@ export class BodySourceViewer extends WebUIElement {
   }
   disconnectedCallback(): void {
     this.generation++;
+    this.sourceCopy?.release();
     this.disposeEditor();
     this.releaseJson();
     this.observer?.disconnect();

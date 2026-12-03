@@ -191,7 +191,7 @@ impl BufferedBody {
         self
     }
 
-    /// Applies a head-only edit made against the original wire representation.
+    /// Associates a head edit made against the original wire representation.
     #[must_use]
     pub fn with_wire_head(mut self, head: BufferedHead) -> Self {
         self.head = Some(Box::new(head));
@@ -609,6 +609,7 @@ impl BodyStage {
 #[allow(clippy::struct_excessive_bools)] // Independent stream, decoding, and head-commit properties.
 pub struct BodyPipeline {
     head: Option<BufferedHead>,
+    wire_audit_head: Option<BufferedHead>,
     buffers_head: bool,
     stages: Vec<BodyStage>,
     head_fallbacks: Vec<BodyStage>,
@@ -676,6 +677,7 @@ impl BodyPipeline {
         }
         Ok(Self {
             head: None,
+            wire_audit_head: None,
             buffers_head,
             stages,
             head_fallbacks: Vec::new(),
@@ -696,6 +698,10 @@ impl BodyPipeline {
     /// Supplies the message head to complete-message hooks.
     #[must_use]
     pub fn with_head(mut self, head: BufferedHead) -> Self {
+        self.wire_audit_head = (matches!(head, BufferedHead::Response(_))
+            && self.representation == BodyRepresentation::DecodedIfSupported
+            && self.optional_message_limit().is_some())
+        .then(|| head.clone());
         self.head = Some(head);
         self
     }
@@ -1290,7 +1296,13 @@ impl BodyPipeline {
         let Some(head) = body.head.as_deref() else {
             return Ok(body);
         };
-        if self.head.as_ref() == Some(head) {
+        let audit_head = self
+            .wire_audit_head
+            .as_ref()
+            .filter(|_| body.edited_wire_head)
+            .or(self.head.as_ref());
+        let audit_changed = audit_head != Some(head);
+        if self.head.as_ref() == Some(head) && !audit_changed {
             return Ok(body);
         }
         if !edits_head {
@@ -1315,6 +1327,10 @@ impl BodyPipeline {
             (Some(BufferedHead::Response(before)), BufferedHead::Response(after))
                 if before.source_version == after.source_version =>
             {
+                let before = match audit_head {
+                    Some(BufferedHead::Response(wire)) => wire,
+                    _ => before,
+                };
                 super::HookEffectAction::ReplaceResponseHead(super::audit::response_changes(
                     before, after,
                 ))
@@ -1325,7 +1341,7 @@ impl BodyPipeline {
                 );
             }
         };
-        if let Some(identity) = identity {
+        if audit_changed && let Some(identity) = identity {
             self.context
                 .audit()
                 .record(identity.clone(), phase, action, true);
