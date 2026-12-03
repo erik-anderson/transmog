@@ -2,6 +2,14 @@ use http::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Header names whose values are removed by the traffic redaction policy.
+pub const SENSITIVE_HEADER_NAMES: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+];
+
 /// A validated header field that retains its original name bytes and position.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HeaderField {
@@ -138,14 +146,9 @@ impl HeaderBlock {
     /// Removes sensitive values without losing presence or size evidence.
     pub fn redact_sensitive(&mut self) {
         for field in &mut self.0 {
-            if [
-                "authorization",
-                "proxy-authorization",
-                "cookie",
-                "set-cookie",
-            ]
-            .iter()
-            .any(|name| field.name_eq(name))
+            if SENSITIVE_HEADER_NAMES
+                .iter()
+                .any(|name| field.name_eq(name))
             {
                 field.redact_value();
             }

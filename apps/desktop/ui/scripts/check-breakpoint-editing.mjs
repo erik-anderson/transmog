@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { checkMonacoIcons } from "./check-monaco-icons.mjs";
 
-async function tabTo(page, target) {
+export async function tabTo(page, target) {
   await target.waitFor({ state: "visible" });
   for (let i = 0; i < 130; i++) {
     if (await target.evaluate((element) => element.matches(":focus"))) return;
@@ -20,6 +20,21 @@ async function typeValue(page, target, value) {
   await page.keyboard.type(value);
 }
 
+function setBreakpointTime(page, time) {
+  // Breakpoint deadlines read wall time. Keep native timers and performance entries for Monaco.
+  return page.evaluate((fixedTime) => {
+    const state = globalThis.__workspaceFixture;
+    const nativeNow = state.breakpointNativeNow ?? Date.now;
+    if (fixedTime === null) {
+      Date.now = nativeNow;
+      delete state.breakpointNativeNow;
+    } else {
+      state.breakpointNativeNow = nativeNow;
+      Date.now = () => fixedTime;
+    }
+  }, time);
+}
+
 export async function checkBreakpointEditing(page, root) {
   const originalSize = page.viewportSize();
   await page.setViewportSize({ width: 800, height: 600 });
@@ -34,7 +49,7 @@ export async function checkBreakpointEditing(page, root) {
   await page.waitForFunction(() => document.querySelector("app-shell")?.traffic?.queryLoaded);
   const start = Date.now();
   const pathAndQuery = "/checkout?raw=%2f+%2B&" + "segment%20".repeat(560) + "&end=%2F&flag&empty=";
-  await page.clock.setFixedTime(start);
+  await setBreakpointTime(page, start);
   await page.evaluate(async (pathAndQuery) => {
     const state = globalThis.__workspaceFixture;
     state.lifecycle = "running";
@@ -133,6 +148,7 @@ export async function checkBreakpointEditing(page, root) {
   await checkLongPausedIdentity(page, root, editor, compactAddress, "compact");
   await checkDuplicateManagedHeaders(editor);
   const value = editor.getByRole("textbox", { name: "Header value 1", exact: true });
+  await checkResetWhileInspecting(editor, value);
   await typeValue(page, value, "reviewed");
   await editor
     .getByRole("button", { name: "Send edited response", exact: true })
@@ -185,7 +201,7 @@ export async function checkBreakpointEditing(page, root) {
   await tabTo(page, editRule);
   await page.keyboard.press("Enter");
   await dialog.waitFor({ state: "visible" });
-  await page.clock.setFixedTime(start + 16000);
+  await setBreakpointTime(page, start + 16000);
   await page.evaluate(() => {
     const state = globalThis.__workspaceFixture;
     const first = state.paused.shift();
@@ -232,13 +248,14 @@ export async function checkBreakpointEditing(page, root) {
   assert.equal(decision.correlation.decisionId, 2);
   assert.match(JSON.stringify(decision.action), /115,101,110,116/);
   const editorCounts = await checkBreakpointSavedResponse(page, root, workspace, editor);
-  await page.clock.setSystemTime(new Date());
+  await setBreakpointTime(page, null);
   if (originalSize) await page.setViewportSize(originalSize);
   return editorCounts;
 }
 
 async function checkPausedFocusOnResize(page, row, editor, back) {
   const compact = { width: 800, height: 600 };
+  const intermediate = { width: 1200, height: 800 };
   const wide = { width: 1440, height: 900 };
   await page.evaluate(() => {
     globalThis.__workspaceFixture.delayBreakpointResizeDetail = true;
@@ -247,7 +264,7 @@ async function checkPausedFocusOnResize(page, row, editor, back) {
   await page.waitForFunction(() =>
     Boolean(globalThis.__workspaceFixture.releaseBreakpointResizeDetail),
   );
-  await page.setViewportSize(compact);
+  await page.setViewportSize(intermediate);
   await row.waitFor({ state: "visible" });
   assert.equal(await row.evaluate((element) => element.matches(":focus")), true);
 
@@ -258,6 +275,11 @@ async function checkPausedFocusOnResize(page, row, editor, back) {
 
   await page.setViewportSize(wide);
   await status.focus();
+  await page.setViewportSize(intermediate);
+  await status.waitFor({ state: "visible" });
+  assert.equal(await status.evaluate((element) => element.matches(":focus")), true);
+  await row.waitFor({ state: "hidden" });
+
   await page.setViewportSize(compact);
   await status.waitFor({ state: "visible" });
   assert.equal(await status.evaluate((element) => element.matches(":focus")), true);
@@ -293,6 +315,22 @@ async function checkDuplicateManagedHeaders(editor) {
   );
   await editor.getByRole("button", { name: "Remove header 4", exact: true }).click();
   await send.waitFor({ state: "hidden" });
+}
+
+async function checkResetWhileInspecting(editor, value) {
+  const original = await value.inputValue();
+  const edited = "draft-before-reset";
+  await value.fill(edited);
+  await editor.getByRole("button", { name: "Inspect", exact: true }).click();
+  const inspector = editor.locator('message-inspector[side="response"]');
+  await inspector.getByRole("button", { name: "Headers", exact: true }).click();
+  const changed = inspector.getByRole("cell", { name: edited, exact: true });
+  await changed.waitFor();
+  await editor.getByRole("button", { name: "Reset draft", exact: true }).click();
+  await changed.waitFor({ state: "hidden" });
+  await inspector.getByRole("cell", { name: original, exact: true }).waitFor();
+  await editor.getByRole("button", { name: "Edit", exact: true }).click();
+  assert.equal(await value.inputValue(), original);
 }
 
 async function checkManagedRequestHost(editor) {
@@ -618,7 +656,11 @@ async function checkBodyEditorEntry(page, { preloaded, expire, returnToBack = fa
     if (expire === "styles") {
       assert.equal(await outcome.isVisible(), true);
     } else {
-      await editor.locator("paused-body-editor :is(textarea, [contenteditable]):focus").waitFor();
+      await editor
+        .locator("paused-body-editor")
+        .getByRole("textbox", { name: "Body text", exact: true })
+        .and(editor.locator(":focus"))
+        .waitFor();
     }
   } finally {
     stylesheetReady.resolve();
@@ -640,7 +682,7 @@ async function checkDetailAfterDeadline(page, workspace, editor) {
     });
   try {
     // Advance the deadline clock while the expiry timer and queue refresh cannot publish it.
-    await page.clock.setFixedTime(expiresAt + 1);
+    await setBreakpointTime(page, expiresAt + 1);
     await page.evaluate(() => globalThis.__workspaceFixture.releaseBreakpointDetail());
     const focused = workspace.locator(":focus");
     const provisional = workspace.getByText("Time ran out. Checking the exchange outcome…", {
@@ -655,7 +697,7 @@ async function checkDetailAfterDeadline(page, workspace, editor) {
     await confirmed.and(focused).waitFor();
   } finally {
     await releaseStatus();
-    await page.clock.setSystemTime(new Date());
+    await setBreakpointTime(page, null);
   }
 }
 
@@ -981,7 +1023,7 @@ async function checkExpiredEditorFocus(page) {
   await page.goto("https://workspace.test/");
   await page.waitForFunction(() => document.querySelector("app-shell")?.traffic?.queryLoaded);
   const start = Date.now();
-  await page.clock.setFixedTime(start);
+  await setBreakpointTime(page, start);
   await page.evaluate(() => {
     const state = globalThis.__workspaceFixture;
     state.paused = ["request-head", "response-message", "request-head", "request-head"].map(
@@ -1027,7 +1069,7 @@ async function checkExpiredEditorFocus(page) {
   await typeValue(page, method, "POST");
   const send = editor.getByRole("button", { name: "Send edited request", exact: true });
   await tabTo(page, send);
-  await page.clock.setFixedTime(start + 30_001);
+  await setBreakpointTime(page, start + 30_001);
   await outcome.and(editor.locator(":focus")).waitFor({ state: "visible" });
   assert.equal(await send.isDisabled(), true);
   await tabTo(page, back);
@@ -1045,7 +1087,7 @@ async function checkExpiredEditorFocus(page) {
     exact: true,
   });
   await tabTo(page, continueExpanded);
-  await page.clock.setFixedTime(start + 60_001);
+  await setBreakpointTime(page, start + 60_001);
   await expandedFeedback
     .getByRole("status")
     .and(editor.locator(":focus"))
@@ -1057,7 +1099,7 @@ async function checkExpiredEditorFocus(page) {
 
   await activate(3);
   await typeValue(page, method, "PATCH");
-  await page.clock.setFixedTime(start + 90_001);
+  await setBreakpointTime(page, start + 90_001);
   await outcome.waitFor({ state: "visible" });
   assert.equal(await method.evaluate((element) => element.matches(":focus")), true);
   assert.equal(await method.inputValue(), "PATCH");
@@ -1070,7 +1112,7 @@ async function checkExpiredEditorFocus(page) {
     exact: true,
   });
   await tabTo(page, processShortcut);
-  await page.clock.setFixedTime(start + 120_001);
+  await setBreakpointTime(page, start + 120_001);
   await outcome.and(editor.locator(":focus")).waitFor({ state: "visible" });
   await processShortcut.waitFor({ state: "hidden" });
 }
@@ -1131,7 +1173,7 @@ async function checkExpiredRowFocus(page, workspace, editor) {
   await expiring.waitFor({ state: "visible" });
   await page.keyboard.press("Control+End");
   await workspace.locator('[data-decision-id="98"]:focus').waitFor({ state: "visible" });
-  await page.clock.setFixedTime(expiresAt + 1);
+  await setBreakpointTime(page, expiresAt + 1);
   await expiring.waitFor({ state: "detached" });
   await first.waitFor({ state: "visible" });
   await page.evaluate(() => {
@@ -1208,6 +1250,21 @@ async function checkBreakpointSavedResponse(page, root, workspace, editor) {
     const editorsBefore = await bodyEditor.count();
     assert.equal(editorsBefore, 0, "A header-only breakpoint allocated a body editor");
     await page.keyboard.press("Enter");
+    const requestSide = editor.getByRole("radio", { name: "Request", exact: true });
+    const responseSide = editor.getByRole("radio", { name: "Response", exact: true });
+    const localReply = editor.getByRole("region", { name: "Respond locally" });
+    await localReply.waitFor({ state: "visible" });
+    assert.equal(await responseSide.isChecked(), true, "Opening a local reply selects Response");
+    await responseSide.focus();
+    await page.keyboard.press("ArrowLeft");
+    await editor.getByText("At breakpoint", { exact: true }).waitFor({ state: "visible" });
+    await editor
+      .locator('message-inspector[side="request"]')
+      .getByRole("button", { name: "Headers", exact: true })
+      .waitFor({ state: "visible" });
+    await localReply.waitFor({ state: "hidden" });
+    await page.keyboard.press("ArrowRight");
+    await localReply.waitFor({ state: "visible" });
     const choose = editor.getByRole("button", { name: "Use saved response…" });
     await tabTo(page, choose);
     await page.keyboard.press("Enter");
@@ -1268,6 +1325,11 @@ async function checkBreakpointSavedResponse(page, root, workspace, editor) {
     await page.keyboard.press("Enter");
     await bodyEditor.waitFor({ state: "detached" });
     assert.equal(
+      await requestSide.isChecked(),
+      true,
+      "Returning to the paused request selects Request",
+    );
+    assert.equal(
       await models.evaluate((api) => api.getModels().length),
       0,
       "Closing the body editor retained its model",
@@ -1279,11 +1341,8 @@ async function checkBreakpointSavedResponse(page, root, workspace, editor) {
       await editor.getByRole("textbox", { name: "Status", exact: true }).inputValue(),
       "503",
     );
-    const send = editor
-      .getByRole("button", { name: "Send local response", exact: true })
-      .filter({ visible: true });
-    await tabTo(page, send);
-    await page.keyboard.press("Enter");
+    await tabTo(page, editor.getByRole("textbox", { name: "Status", exact: true }));
+    await page.keyboard.press("Control+Enter");
     await editor
       .getByRole("status")
       .filter({ hasText: /upstream server was skipped/ })
@@ -1355,7 +1414,7 @@ async function checkSavedResponseExpiry(page, workspace, editor) {
       });
       return pause.expiresAtUnixMs;
     });
-    await page.clock.setFixedTime(expiresAt + 1);
+    await setBreakpointTime(page, expiresAt + 1);
     await editor
       .getByText("Request closed when time ran out.", { exact: true })
       .filter({ visible: true })

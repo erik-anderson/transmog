@@ -1,0 +1,6 @@
+<template>
+  <div class="message-side-options" role="group" aria-label="Message to inspect">
+    <label><input type="radio" name="inspector-side" value="request" ?checked="{{selectedSide == 'request'}}" @change="{select('request')}">Request</label>
+    <label><input type="radio" name="inspector-side" value="response" ?checked="{{selectedSide == 'response'}}" @change="{select('response')}">Response</label>
+  </div>
+</template>

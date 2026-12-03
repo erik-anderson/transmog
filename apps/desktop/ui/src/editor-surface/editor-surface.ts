@@ -1,4 +1,5 @@
 import { WebUIElement, attr, observable } from "@microsoft/webui-framework";
+import { activeElement } from "../rendering.js";
 
 /** A roomy embedded editor that can become a modal child-window surface. */
 export class EditorSurface extends WebUIElement {
@@ -25,11 +26,28 @@ export class EditorSurface extends WebUIElement {
       this.surface.show();
     }
   }
-  private restore(): void {
+  hasModalFocus(): boolean {
+    if (!this.expanded) {
+      return false;
+    }
+    // The native top layer can bypass the host's :focus-within state.
+    let active: Node | null = activeElement(this.ownerDocument);
+    while (active && active !== this.surface) {
+      active =
+        (active instanceof Element && active.assignedSlot) ||
+        (active instanceof ShadowRoot ? active.host : active.parentNode);
+    }
+    return active === this.surface;
+  }
+  restore(restoreFocus = true): boolean {
+    if (!this.expanded) {
+      return false;
+    }
     this.surface.close();
     this.surface.show();
     this.expanded = false;
-    this.$emit("editor-restored");
+    this.$emit("editor-restored", restoreFocus);
+    return true;
   }
 }
 EditorSurface.define("editor-surface");

@@ -10,8 +10,24 @@ use transmog_core::observe::{
     BodyObservation, BoxObserverFuture, ObservationInterest, Observer, ObserverConfig,
     ObserverDeliveryPolicy, ObserverEvent,
 };
+use transmog_runtime::SensitiveHeaderRedaction;
 
 use crate::{CaptureManager, ControlConnector, SessionCatalog};
+
+#[derive(Clone, Debug)]
+enum RedactionPolicy {
+    SharedToggle(Arc<AtomicBool>),
+    Revisioned(Arc<SensitiveHeaderRedaction>),
+}
+
+impl RedactionPolicy {
+    fn enabled(&self) -> bool {
+        match self {
+            Self::SharedToggle(policy) => policy.load(Ordering::Acquire),
+            Self::Revisioned(policy) => policy.enabled(),
+        }
+    }
+}
 
 /// Observer that feeds the authoritative catalog and optional dynamic capture.
 #[derive(Clone, Debug)]
@@ -19,7 +35,7 @@ pub struct SessionObserver {
     catalog: SessionCatalog,
     capture: CaptureManager,
     control: Option<ControlConnector>,
-    redact_sensitive: Arc<AtomicBool>,
+    redact_sensitive: RedactionPolicy,
     retain_traffic: bool,
 }
 
@@ -30,7 +46,7 @@ impl SessionObserver {
             catalog,
             capture,
             control: None,
-            redact_sensitive: Arc::new(AtomicBool::new(true)),
+            redact_sensitive: RedactionPolicy::SharedToggle(Arc::new(AtomicBool::new(true))),
             retain_traffic: true,
         }
     }
@@ -45,7 +61,15 @@ impl SessionObserver {
     /// Shares the application's dynamically saved privacy choice.
     #[must_use]
     pub fn with_redaction_policy(mut self, policy: Arc<AtomicBool>) -> Self {
-        self.redact_sensitive = policy;
+        self.redact_sensitive = RedactionPolicy::SharedToggle(policy);
+        self
+    }
+
+    pub(crate) fn with_revisioned_redaction_policy(
+        mut self,
+        policy: Arc<SensitiveHeaderRedaction>,
+    ) -> Self {
+        self.redact_sensitive = RedactionPolicy::Revisioned(policy);
         self
     }
     /// Selects whether this run publishes retained Traffic entries.
@@ -69,7 +93,7 @@ impl SessionObserver {
 impl Observer for SessionObserver {
     fn on_event(&self, event: ObserverEvent) -> BoxObserverFuture<'_> {
         Box::pin(async move {
-            let event = if self.redact_sensitive.load(Ordering::Acquire) {
+            let event = if self.redact_sensitive.enabled() {
                 event.redacted()
             } else {
                 event
@@ -127,7 +151,8 @@ mod tests {
     use tokio::sync::Notify;
 
     use transmog_core::{
-        ConnectionId, HttpLegVersion, SessionId, SessionMetadata, StreamId, Target,
+        ConnectionId, HeaderBlock, HeaderField, HttpLegVersion, RequestHead, SessionId,
+        SessionMetadata, StreamId, Target,
         intercept::{
             ExchangeFailure, ExchangeFailureKind, ExchangeId, ExchangeMetadata, ExchangeStage,
         },
@@ -180,6 +205,54 @@ mod tests {
             .unwrap();
         assert!(catalog.get(ExchangeId(1)).is_some());
         assert_eq!(capture.status(), CaptureStatus::Idle);
+        capture.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_embedder_can_change_the_shared_redaction_toggle() {
+        let catalog = SessionCatalog::new(SessionLimits::default());
+        let capture = CaptureManager::new(NonZeroUsize::new(2).unwrap()).unwrap();
+        let policy = Arc::new(AtomicBool::new(false));
+        let observer = SessionObserver::new(catalog.clone(), capture.clone())
+            .with_redaction_policy(Arc::clone(&policy));
+        for (id, redact) in [(1, false), (2, true), (3, false)] {
+            policy.store(redact, Ordering::Release);
+            let metadata = metadata(id);
+            let head = RequestHead {
+                method: "GET".into(),
+                target: metadata.original_target.as_target().clone(),
+                headers: HeaderBlock::from_fields(vec![
+                    HeaderField::try_new("Authorization", "fixture").unwrap(),
+                ]),
+                source_version: HttpLegVersion::Http1,
+            };
+            for (sequence, kind) in [
+                (1, ObserverEventKind::ExchangeStarted { metadata }),
+                (
+                    2,
+                    ObserverEventKind::RequestHeadObserved {
+                        boundary: ExchangeBoundary::ClientRequest,
+                        head,
+                    },
+                ),
+            ] {
+                observer
+                    .on_event(ObserverEvent {
+                        exchange_id: ExchangeId(id),
+                        sequence,
+                        kind,
+                    })
+                    .await
+                    .unwrap();
+            }
+            let session = catalog.get(ExchangeId(id)).unwrap();
+            let field = session.request_heads[0].head.headers.iter().next().unwrap();
+            assert_eq!(field.is_redacted(), redact);
+            assert_eq!(
+                field.value(),
+                if redact { b"".as_slice() } else { b"fixture" }
+            );
+        }
         capture.shutdown().await;
     }
 

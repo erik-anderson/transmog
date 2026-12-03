@@ -1,6 +1,6 @@
 <template>
   <if condition="editorLoaded"><link w-ref="{breakpointBodyStyles}" rel="stylesheet" href="/monaco.css"></if>
-  <editor-surface w-ref="{bodySurface}" label="{{label}}" @editor-expanded="{setExpanded(true)}" @editor-restored="{setExpanded(false)}">
+  <editor-surface w-ref="{bodySurface}" label="{{label}}" @editor-expanded="{setExpanded()}" @editor-restored="{setRestored(e)}">
     <span slot="header-actions" class="paused-expanded-deadline" ?hidden="{{!breakpointExpanded || breakpointExpandedOutcome}}">{{breakpointExpandedDeadline}}</span>
     <div slot="actions" class="paused-body-actions">
       <button class="secondary compact-button" type="button" aria-pressed="{{breakpointBodyMode == 'text'}}" ?disabled="{{disabled}}" @click="{changeMode('text')}">Text</button>

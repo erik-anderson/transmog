@@ -20,7 +20,7 @@ use transmog_core::{
     intercept::{ExchangeCancellation, InterceptorRegistration, InterceptorRequirement},
     observe::Observer,
 };
-use transmog_runtime::{ProxyComponents, ProxyControl, ProxyServer};
+use transmog_runtime::{ProxyComponents, ProxyControl, ProxyServer, SensitiveHeaderRedaction};
 
 use crate::{
     AttachedController, CaptureManager, CaptureServiceError, CaptureStart, CaptureStatus,
@@ -135,7 +135,7 @@ struct Lifecycle {
 }
 
 struct ServiceInner {
-    redact_sensitive: Arc<AtomicBool>,
+    redact_sensitive: Arc<SensitiveHeaderRedaction>,
     catalog: SessionCatalog,
     capture: CaptureManager,
     controller: ControlConnector,
@@ -185,8 +185,12 @@ impl ApplicationSessionService {
     /// Returns a typed capture-worker or control-build-identity error.
     pub fn new(config: ServiceConfig) -> Result<Self, ServiceError> {
         let capture = CaptureManager::new(config.capture_queue_capacity)?;
-        let controller = ControlConnector::new(config.control_build_id)
-            .map_err(|error| ServiceError::Runtime(error.to_string()))?;
+        let redact_sensitive = Arc::new(SensitiveHeaderRedaction::default());
+        let controller = ControlConnector::with_redaction_policy(
+            config.control_build_id,
+            redact_sensitive.clone(),
+        )
+        .map_err(|error| ServiceError::Runtime(error.to_string()))?;
         Ok(Self {
             inner: Arc::new(ServiceInner {
                 catalog: SessionCatalog::new(config.sessions),
@@ -205,7 +209,7 @@ impl ApplicationSessionService {
                 operation: Arc::new(AsyncMutex::new(())),
                 finalization: AsyncMutex::new(()),
                 stopping: tokio::sync::Notify::new(),
-                redact_sensitive: Arc::new(AtomicBool::new(true)),
+                redact_sensitive,
             }),
         })
     }
@@ -230,7 +234,7 @@ impl ApplicationSessionService {
     ) -> ProxyComponents {
         let observer = SessionObserver::new(self.inner.catalog.clone(), self.inner.capture.clone())
             .with_control(self.inner.controller.clone())
-            .with_redaction_policy(Arc::clone(&self.inner.redact_sensitive))
+            .with_revisioned_redaction_policy(Arc::clone(&self.inner.redact_sensitive))
             .with_traffic_retention(retain);
         components
             .with_interceptor(InterceptorRegistration::named(
@@ -252,7 +256,12 @@ impl ApplicationSessionService {
 
     /// Sets credential-value redaction for subsequently observed events.
     pub fn set_redact_sensitive_headers(&self, redact: bool) {
-        self.inner.redact_sensitive.store(redact, Ordering::Release);
+        self.inner.redact_sensitive.set_enabled(redact);
+    }
+
+    /// Whether subsequently observed credential values must be masked.
+    pub fn redact_sensitive_headers(&self) -> bool {
+        self.inner.redact_sensitive.enabled()
     }
 
     /// Returns the dynamic native-capture controller.

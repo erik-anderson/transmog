@@ -1,7 +1,7 @@
 import { observable, WebUIElement } from "@microsoft/webui-framework";
 import { invoke } from "@tauri-apps/api/core";
 import { captureFocus, capturePresentationIntent, captureRenderScope } from "../rendering.js";
-import type { BreakpointStatus } from "../models.js";
+import type { BreakpointRearm, BreakpointStatus } from "../models.js";
 import { describeError } from "../utilities.js";
 import {
   conditionsOf,
@@ -106,6 +106,14 @@ export interface RulePauseContext {
   outcome: string;
 }
 
+export interface BreakpointRuleRearm {
+  id: string;
+  name: string;
+  completion: Promise<BreakpointRearm | null>;
+  ruleListUnchanged: () => boolean;
+  closeRuleList: () => void;
+}
+
 export class BreakpointRulesElement extends WebUIElement {
   @observable accepting = false;
   @observable spentRuleIds: string[] = [];
@@ -147,12 +155,14 @@ export class BreakpointRulesElement extends WebUIElement {
   @observable preview: BreakpointRulePreview | null = null;
   @observable previewStatus = "";
   dialog!: HTMLDialogElement;
+  ruleList!: HTMLDetailsElement;
   timeoutForm!: HTMLFormElement;
   newRuleButton!: HTMLButtonElement;
   nameInput!: HTMLInputElement;
   private key = 0;
   private presentation = 0;
   private configurationRead = 0;
+  private ruleListRevision = 0;
   private timeoutEdit = 0;
   private previewRead = 0;
   private session: DraftSession | null = null;
@@ -278,12 +288,45 @@ export class BreakpointRulesElement extends WebUIElement {
     }
   }
 
+  ruleListUsed(): void {
+    this.ruleListRevision++;
+  }
+
   rearmRule(id: string): void {
-    if (this.configuration && this.accepting) {
-      void this.changeConfiguration("rearm_breakpoint_rule", {
-        id,
-        expectedRevision: this.configuration.revision,
-      });
+    const configuration = this.configuration;
+    const rule = this.savedRule(id);
+    if (!configuration || !rule || !this.accepting || this.rulesBusy || this.draftBusy) {
+      return;
+    }
+    const ruleListRevision = this.ruleListRevision;
+    const ruleListUnchanged = () => this.ruleListRevision === ruleListRevision;
+    const completion = this.rearm(id, configuration.revision);
+    this.$emit("breakpoint-rearm", {
+      id,
+      name: rule.name,
+      completion,
+      ruleListUnchanged,
+      closeRuleList: () => {
+        this.ruleList.open = false;
+      },
+    } satisfies BreakpointRuleRearm);
+  }
+
+  private async rearm(id: string, expectedRevision: number): Promise<BreakpointRearm | null> {
+    this.rulesBusy = true;
+    this.rulesError = "";
+    try {
+      return await invoke<BreakpointRearm>("rearm_breakpoint_rule", { id, expectedRevision });
+    } catch (error: unknown) {
+      if (isConflict(error)) {
+        await this.refreshRules();
+      }
+      if (this.isConnected) {
+        this.rulesError = describeError(error);
+      }
+      return null;
+    } finally {
+      this.rulesBusy = false;
     }
   }
 

@@ -808,4 +808,17 @@ impl Application {
         self.rearm_live_breakpoint_rule(id)?;
         Ok(book.clone())
     }
+
+    /// Rearms a saved rule and identifies its next-match revision for the desktop.
+    /// # Errors
+    /// Reports stale revisions, stopped controllers or unavailable rules.
+    pub fn rearm_saved_desktop_breakpoint_rule(
+        &self,
+        id: &str,
+        expected_revision: u64,
+    ) -> Result<crate::BreakpointRearm, AppError> {
+        let book = self.breakpoint_rules.lock()?;
+        book.check_revision(expected_revision)?;
+        self.breakpoints.rearm_rule_with_ticket(id)
+    }
 }

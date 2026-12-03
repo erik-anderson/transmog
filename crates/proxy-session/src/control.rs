@@ -32,7 +32,7 @@ use transmog_core::{
 };
 
 mod live;
-pub use live::{LiveBreakpointRules, validate_breakpoint_action};
+pub use live::{LiveBreakpointRules, ResponseFollowStatus, validate_breakpoint_action};
 
 pub use transmog_capture::INTERACTIVE_CONTROL_HOOK_ID;
 
@@ -133,6 +133,7 @@ struct ConnectorState {
 #[derive(Debug)]
 struct ConnectorInner {
     build_id: Arc<str>,
+    redact_sensitive: Arc<transmog_runtime::SensitiveHeaderRedaction>,
     state: Mutex<ConnectorState>,
     published: AtomicU64,
     dropped: AtomicU64,
@@ -151,6 +152,13 @@ impl ControlConnector {
     ///
     /// Returns [`ControlConnectionError::Handshake`] when `build_id` is empty.
     pub fn new(build_id: impl Into<Arc<str>>) -> Result<Self, ControlConnectionError> {
+        Self::with_redaction_policy(build_id, Arc::default())
+    }
+
+    pub(crate) fn with_redaction_policy(
+        build_id: impl Into<Arc<str>>,
+        redact_sensitive: Arc<transmog_runtime::SensitiveHeaderRedaction>,
+    ) -> Result<Self, ControlConnectionError> {
         let build_id = build_id.into();
         Handshake::v0(build_id.to_string(), 1)
             .validate()
@@ -160,6 +168,7 @@ impl ControlConnector {
         Ok(Self {
             inner: Arc::new(ConnectorInner {
                 build_id,
+                redact_sensitive,
                 state: Mutex::new(ConnectorState::default()),
                 published: AtomicU64::new(0),
                 dropped: AtomicU64::new(0),
@@ -258,6 +267,11 @@ impl ControlConnector {
                 self.inner.dropped.fetch_add(1, Ordering::Relaxed);
                 return;
             };
+            if matches!(&kind, EventKind::Completed | EventKind::Failed { .. })
+                && let Some(live) = &attachment.live
+            {
+                live.end_response_follow(ControlExchangeId(event.exchange_id.0));
+            }
             attachment.next_event = attachment.next_event.saturating_add(1);
             (attachment.producer.clone(), attachment.next_event)
         };
@@ -967,10 +981,22 @@ mod tests {
         let context = context_for(50);
         let new = factory.create(context.metadata()).unwrap();
         assert_request_continues(&*new, &context).await;
+        assert!(
+            context
+                .extensions()
+                .get::<transmog_runtime::BreakpointSentRequest>()
+                .is_some()
+        );
         assert!(matches!(
-            new.on_response_head(error_response(context)).await,
+            new.on_response_head(error_response(context.clone())).await,
             ResponseHeadAction::Continue
         ));
+        assert!(
+            context
+                .extensions()
+                .get::<transmog_runtime::BreakpointSentRequest>()
+                .is_none()
+        );
 
         release_responses.wait().await;
         let mut saw_winner = false;

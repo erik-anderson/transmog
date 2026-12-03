@@ -4,12 +4,18 @@ import "../editor-surface/editor-surface.js";
 import "../query-editor/query-editor.js";
 import { formatJsonSource, parseJsonSource } from "../body-source-viewer/json-source.js";
 import { loadMonaco, waitForStyles } from "../editor-runtime.js";
+import type { EditorSurface } from "../editor-surface/editor-surface.js";
 import type { QueryChangeDetail } from "../query-editor/query-editor.js";
 import { captureFocus } from "../rendering.js";
 import type { BodyMode } from "../response-body-codec.js";
 import { describeError } from "../utilities.js";
 import { WorkspaceElement } from "../workspace-element.js";
 import { changeBreakpointBodyMode, type BreakpointBodyDraft } from "./body-draft.js";
+
+export interface BreakpointBodyExpansion {
+  expanded: boolean;
+  restoreFocus: boolean;
+}
 
 export class PausedBodyEditor extends WorkspaceElement {
   @attr theme = "system";
@@ -32,7 +38,7 @@ export class PausedBodyEditor extends WorkspaceElement {
   @observable breakpointExpandedOutcome = "";
   @observable breakpointExpandedError = "";
   @observable breakpointExpandedValidation = "";
-  bodySurface?: HTMLElement;
+  bodySurface?: EditorSurface;
   breakpointBodyFallback!: HTMLTextAreaElement;
   breakpointBodyHost!: HTMLDivElement;
   breakpointBodyStyles!: HTMLLinkElement;
@@ -186,9 +192,21 @@ export class PausedBodyEditor extends WorkspaceElement {
     }
   }
 
-  setExpanded(expanded: boolean): void {
-    this.breakpointExpanded = expanded;
+  setExpanded(): void {
+    this.breakpointExpanded = true;
+    this.$emit("breakpoint-body-expansion", {
+      expanded: true,
+      restoreFocus: false,
+    } satisfies BreakpointBodyExpansion);
     this.focusEditor();
+  }
+
+  setRestored(event: CustomEvent<boolean>): void {
+    this.breakpointExpanded = false;
+    this.$emit("breakpoint-body-expansion", {
+      expanded: false,
+      restoreFocus: event.detail,
+    } satisfies BreakpointBodyExpansion);
   }
 
   chooseDecision(action: "continue" | "edited" | "abort" | "local"): void {

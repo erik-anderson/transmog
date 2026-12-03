@@ -268,20 +268,9 @@ pub(crate) fn converter_header_input_from_snapshot(
             false,
         )
     })?;
-    let operation = if field.name.eq_ignore_ascii_case("authentication-info")
-        || field.name.eq_ignore_ascii_case("proxy-authentication-info")
-    {
-        Some("digest-parse")
-    } else if !field.name.eq_ignore_ascii_case("location")
-        && transmog_auth::is_candidate_header(&field.name)
-    {
-        Some("auth-decode")
-    } else {
-        None
-    };
     Ok(crate::format_converter::ConverterText {
         text,
-        operation: operation.map(str::to_owned),
+        operation: crate::format_converter::header_operation(&field.name).map(str::to_owned),
     })
 }
 

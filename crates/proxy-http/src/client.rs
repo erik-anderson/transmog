@@ -118,6 +118,23 @@ impl std::fmt::Debug for HyperUpgradeResponse {
 }
 
 impl HyperOriginClient {
+    /// Returns the Host value Hyper supplies after Auto negotiates HTTP/1.
+    #[must_use]
+    pub fn auto_http1_host(head: &RequestHead) -> Option<String> {
+        let uri = origin_request_uri(head).ok()?;
+        let host = uri.host()?;
+        // Match hyper-util's implicit Host handling for the URI passed to its client.
+        let default_port = match uri.scheme_str() {
+            Some("https" | "wss") => 443,
+            _ => 80,
+        };
+        Some(
+            uri.port()
+                .filter(|port| port.as_u16() != default_port)
+                .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}")),
+        )
+    }
+
     /// Enables or disables physical connection sharing for subsequent requests.
     pub fn set_server_connection_reuse(&self, enabled: bool) {
         self.protocols.set_reuse_connections(enabled);
@@ -1119,6 +1136,39 @@ mod tests {
     use std::time::{Instant, SystemTime};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use transmog_tls::{SystemTrustSource, TrustSnapshot, UpstreamTlsPolicy};
+
+    #[test]
+    fn auto_http1_host_omits_default_ports_and_preserves_ipv6_brackets() {
+        for (scheme, authority, expected) in [
+            ("http", "example.test:80", "example.test"),
+            ("http", "example.test:8080", "example.test:8080"),
+            ("https", "example.test:443", "example.test"),
+            ("https", "example.test:8443", "example.test:8443"),
+            ("http", "[::1]:80", "[::1]"),
+            ("https", "[::1]:443", "[::1]"),
+            ("https", "[::1]:8443", "[::1]:8443"),
+        ] {
+            let tunnel: crate::ConnectAuthority = authority.parse().unwrap();
+            let head = RequestHead {
+                method: "GET".into(),
+                target: transmog_core::Target {
+                    scheme: scheme.into(),
+                    authority: tunnel.to_string(),
+                    host: tunnel.host().into(),
+                    port: tunnel.port(),
+                    path: "/".into(),
+                    query: None,
+                },
+                headers: HeaderBlock::new(),
+                source_version: HttpLegVersion::Http1,
+            };
+            assert_eq!(
+                HyperOriginClient::auto_http1_host(&head).as_deref(),
+                Some(expected),
+                "{scheme}://{authority}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn http1_get_and_head_send_chunked_bodies_with_trailers() {

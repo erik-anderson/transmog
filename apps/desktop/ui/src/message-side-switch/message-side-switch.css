@@ -1,0 +1,60 @@
+message-side-switch { display: none; }
+
+@container message-panes (max-width: 60rem) {
+  message-side-switch { display: block; align-self: center; justify-self: start; }
+}
+
+message-side-switch[hidden] { display: none; }
+
+.message-side-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding: .125rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel-subtle);
+  font-size: .75rem;
+}
+
+.message-side-options label {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 1.5rem;
+  padding: .15rem .55rem;
+  border-radius: 999px;
+  color: var(--muted);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.message-side-options input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.message-side-options label:hover { background: var(--row-hover); }
+.message-side-options label:has(input:checked) {
+  color: var(--panel);
+  background: var(--accent-strong);
+  font-weight: 650;
+}
+.message-side-options label:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+@container message-panes (max-width: 24rem) {
+  .message-side-options label { padding-inline: .4rem; }
+}
+
+@media (forced-colors: active) {
+  .message-side-options label:has(input:checked) {
+    color: HighlightText;
+    background: Highlight;
+    forced-color-adjust: none;
+  }
+}

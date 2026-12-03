@@ -138,8 +138,8 @@ pub use body_store::{
 };
 pub use breakpoints::{
     BreakpointCorrelation, BreakpointDecision, BreakpointDetail, BreakpointOutcome,
-    BreakpointOutcomeKind, BreakpointPhaseInput, BreakpointQueueStatus, BreakpointSettings,
-    BreakpointSkip, BreakpointStatus, PausedExchange, PausedSummary,
+    BreakpointOutcomeKind, BreakpointPhaseInput, BreakpointQueueStatus, BreakpointRearm,
+    BreakpointSettings, BreakpointSkip, BreakpointStatus, PausedExchange, PausedSummary,
 };
 pub use build_info::{BuildDependency, BuildIdentity, BuildInfo, BundledSource, HostBuildInfo};
 pub use captured_page::{CapturedPage, CapturedResource};
@@ -3167,6 +3167,11 @@ impl Application {
     /// Reads the desktop queue without transferring editable bodies or headers.
     pub fn breakpoint_queue_status(&self) -> BreakpointQueueStatus {
         self.breakpoints.queue_status()
+    }
+
+    /// Reads the queue with terminal evidence for a specific followed exchange.
+    pub fn breakpoint_queue_status_following(&self, exchange_id: &str) -> BreakpointQueueStatus {
+        self.breakpoints.queue_status_following(exchange_id)
     }
 
     /// Reads full content for one correlated current pause.

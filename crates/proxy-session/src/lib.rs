@@ -29,7 +29,8 @@ pub use catalog::{
 };
 pub use control::{
     AttachedController, ControlConnectionError, ControlConnector, ControlPhase, ControlPolicy,
-    ControlStats, INTERACTIVE_CONTROL_HOOK_ID, LiveBreakpointRules, validate_breakpoint_action,
+    ControlStats, INTERACTIVE_CONTROL_HOOK_ID, LiveBreakpointRules, ResponseFollowStatus,
+    validate_breakpoint_action,
 };
 pub use host::{HostIntegration, HostIntegrationError, HostIntegrationPlan, HostRestoreToken};
 pub use observer::{SessionObserver, session_observer_config};

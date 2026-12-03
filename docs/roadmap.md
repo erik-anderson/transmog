@@ -12,6 +12,34 @@ below is planned.
   bytes to retain, how to protect them, and how matching works during replay.
 - Let headless tools manage saved automation rules and script workspaces.
 
+### Following an exchange through Breakpoints
+
+The shared inspector and navigation portion of this plan is implemented in
+[Pause and edit live traffic](product-shell.md#pause-and-edit-live-traffic).
+
+1. Share Traffic's request and response inspector layout. Give the two messages
+   priority when two panes fit. In a compact window, switch message sides
+   without losing a draft, reading position or deadline.
+2. Follow **Continue and pause response** through the waiting state to the
+   response for that exchange. Keep the submitted request available for
+   reference. Show the **Prepared for server** stage when available. A 304 response
+   opens on its headers with a bodyless explanation and a continuation action.
+3. On **Pause on next match**, show which rule is waiting and open its next
+   match. If the user is working on another live pause, offer **Open next
+   match** and preserve the current draft. Navigation while waiting takes
+   precedence over automatic focus.
+4. Verify both paths by keyboard at 800×600 with overlapping traffic. Check
+   the prepared request after an edit, an immediate 304, and a decision accepted
+   or rejected after the displayed deadline. Rearm a rule from both a completed
+   exchange and an open draft. At 1200px, verify that both messages fit and
+   narrowing the window preserves focus in the pane being read. Follow from an
+   expanded body editor and return to each submitted request when two responses
+   are paused. At 1440px, verify that the queue and both messages fit together.
+
+Future format-specific field editing can reuse the structured body viewer.
+An editor would rebuild a complete body, preserve unknown fields, and return
+the result to the breakpoint draft for explicit sending.
+
 ## Capture and inspection fidelity
 
 - Add case inspection/validation/unpacking, rule validation and recorded-evidence

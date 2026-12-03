@@ -4,8 +4,8 @@
       <button w-ref="{newRuleButton}" type="button" class="secondary compact-button" ?disabled="{{rulesBusy}}" @click="{newRule()}">New breakpoint rule…</button>
       <button type="button" class="secondary compact-button" ?hidden="{{!accepting && !hasEnabledRules}}" ?disabled="{{rulesBusy}}" @click="{togglePausing()}"><if condition="accepting">Stop pausing new traffic</if><if condition="!accepting">Resume pausing new traffic</if></button>
     </div>
-    <details class="breakpoint-rule-list">
-      <summary>Breakpoint rules ({{ruleRows.length}})</summary>
+    <details class="breakpoint-rule-list" w-ref="{ruleList}">
+      <summary @click="{ruleListUsed()}">Breakpoint rules ({{ruleRows.length}})</summary>
       <if condition="!configuration && !rulesError"><p role="status">Loading breakpoint rules…</p></if>
       <if condition="configuration && !ruleRows.length"><p>Create a rule to pause matching traffic.</p></if>
       <if condition="ruleRows.length">

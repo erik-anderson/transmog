@@ -13,7 +13,14 @@ import type {
 import { describeError } from "../utilities.js";
 import { formatBytes } from "../table-model.js";
 import { opaqueConnectTransport } from "../connection-evidence.js";
-import { copyGesture, requestCopy, copyScalar, CopyError } from "../inspection-copy.js";
+import {
+  boundedCopy,
+  copyGesture,
+  requestCopy,
+  copyScalar,
+  CopyError,
+  type CopyAction,
+} from "../inspection-copy.js";
 import { selectedConverterText } from "../converter-selection.js";
 import { readBodyRange } from "../body-range.js";
 import { decodeBytes } from "../hex-viewer/hex-formats.js";
@@ -26,6 +33,11 @@ import { authBodyFormats } from "../auth-inspector/models.js";
 import type { AuthInspector } from "../auth-inspector/auth-inspector.js";
 import type { BodySourcePreview } from "../body-source-viewer/source.js";
 import type { BodySourceViewer } from "../body-source-viewer/body-source-viewer.js";
+import {
+  copyPausedHeaders,
+  inspectPausedDraft,
+  type PausedInspectorSource,
+} from "./paused-source.js";
 
 const stages: Record<string, string> = {
   "client-request": "Original request",
@@ -42,6 +54,7 @@ export class MessageInspector extends WebUIElement {
   private renderScope(): () => boolean {
     return captureRenderScope(this, () => [
       this.detail?.id,
+      this.liveSource,
       this.boundary,
       this.mode,
       this.viewer,
@@ -225,65 +238,87 @@ export class MessageInspector extends WebUIElement {
     }
     const source = event.currentTarget as HTMLElement,
       id = this.detail?.id,
+      liveSource = this.liveSource,
+      liveField = liveSource?.head?.headers[Number(header.id)],
       boundary = this.boundary,
       headers = this.headerGeneration;
-    if (!id) {
+    if (!id && !liveField) {
       return;
     }
     const current = (): boolean =>
       this.isConnected &&
       headers === this.headerGeneration &&
       this.detail?.id === id &&
+      this.liveSource === liveSource &&
       this.boundary === boundary;
-    const read = () =>
-      invoke<{ name: string; value: string | null; binary: boolean }>("copy_header_field", {
+    const read = async () => {
+      if (liveField) {
+        return {
+          name: liveField.name,
+          value: liveField.sensitive
+            ? null
+            : (liveField.sourceText ?? liveField.value.toUpperCase()),
+        };
+      }
+      return invoke<{ name: string; value: string | null }>("copy_header_field", {
         id,
         boundary,
         index: Number(header.id),
       });
+    };
+    const actions: CopyAction[] = [
+      { id: "name", label: "Copy name", read: async () => copyScalar((await read()).name) },
+      {
+        id: "value",
+        label: "Copy value",
+        disabled: header.sensitive,
+        read: async () => {
+          const field = await read();
+          if (field.value === null) {
+            throw new CopyError("The captured value was redacted.");
+          }
+          return copyScalar(field.value);
+        },
+      },
+      {
+        id: "pair",
+        label: "Copy name and value",
+        disabled: header.sensitive,
+        read: async () => {
+          const field = await read();
+          if (field.value === null) {
+            throw new CopyError("The captured value was redacted.");
+          }
+          return copyScalar(field.name) + ": " + copyScalar(field.value);
+        },
+      },
+    ];
+    if (!liveField || liveField.sourceText !== null || liveField.sensitive) {
+      actions.push({
+        id: "converter",
+        label: "Open in Format converter",
+        disabled: header.sensitive,
+        convert: true,
+        readConversion: async () =>
+          liveField
+            ? {
+                text: liveField.sourceText ?? "",
+                operation: await invoke<string | null>("converter_header_operation", {
+                  name: liveField.name,
+                }),
+              }
+            : invoke<ConverterText>("converter_header_input", {
+                id,
+                boundary,
+                index: Number(header.id),
+              }),
+      });
+    }
     requestCopy(event, {
       source,
       current,
       note: header.sensitive ? "The captured value was redacted." : undefined,
-      actions: [
-        { id: "name", label: "Copy name", read: async () => copyScalar((await read()).name) },
-        {
-          id: "value",
-          label: "Copy value",
-          disabled: header.sensitive,
-          read: async () => {
-            const field = await read();
-            if (field.value === null) {
-              throw new CopyError("The captured value was redacted.");
-            }
-            return copyScalar(field.value);
-          },
-        },
-        {
-          id: "pair",
-          label: "Copy name and value",
-          disabled: header.sensitive,
-          read: async () => {
-            const field = await read();
-            if (field.value === null) {
-              throw new CopyError("The captured value was redacted.");
-            }
-            return copyScalar(field.name) + ": " + copyScalar(field.value);
-          },
-        },
-        {
-          id: "converter",
-          label: "Open in Format converter",
-          disabled: header.sensitive,
-          convert: true,
-          readConversion: () =>
-            invoke<ConverterText>("converter_header_input", {
-              id,
-              boundary,
-              index: Number(header.id),
-            }),
-        },
-      ],
+      actions,
     });
   }
   @attr side = "response";
@@ -312,6 +347,10 @@ export class MessageInspector extends WebUIElement {
   private preferredProtocol: string | null = null;
   private rejectedAutomatic = new Set<string>();
   @observable detail: SessionDetail | null = null;
+  @observable liveSource: PausedInspectorSource | null = null;
+  @observable copyUrlAvailable = false;
+  private sentCapture: SessionDetail | null = null;
+  private sentCaptureRead: Promise<boolean> | null = null;
   @observable mode = "body";
   @observable boundaries: Array<{ id: string; label: string }> = [];
   @observable boundary = "";
@@ -457,6 +496,7 @@ export class MessageInspector extends WebUIElement {
       }
     });
     this.choiceObserver.observe(this);
+    void this.refreshSentCapture();
   }
   private watchChoices(): void {
     const generation = ++this.choiceListenerGeneration;
@@ -541,7 +581,7 @@ export class MessageInspector extends WebUIElement {
     if (
       this.viewer !== "auto" ||
       this.bodyChoice?.key !== key ||
-      this.detail?.id !== selection.sessionId ||
+      this.retainedDetail()?.id !== selection.sessionId ||
       this.boundary !== selection.boundary
     ) {
       return;
@@ -553,25 +593,26 @@ export class MessageInspector extends WebUIElement {
     }
   }
   private async refreshChoices(force = false): Promise<void> {
-    if (!this.isConnected || !this.choiceVisible || !this.detail) {
+    const detail = this.retainedDetail();
+    if (!this.isConnected || !this.choiceVisible || !detail || !this.headerSelection) {
       return;
     }
     const key = JSON.stringify([
-      this.detail.id,
+      detail.id,
       this.boundary,
-      ...this.detail.requests.map((head) => [
+      ...detail.requests.map((head) => [
         head.boundary,
         head.method,
         head.summary?.totalFields,
         head.summary?.serializedBytes,
       ]),
-      ...this.detail.responses.map((head) => [
+      ...detail.responses.map((head) => [
         head.boundary,
         head.status,
         head.summary?.totalFields,
         head.summary?.serializedBytes,
       ]),
-      ...this.detail.storedBodies.map((body) => [
+      ...detail.storedBodies.map((body) => [
         body.boundary,
         body.availability,
         body.availability === "complete" ? body.retainedBytes : null,
@@ -584,7 +625,7 @@ export class MessageInspector extends WebUIElement {
     this.choiceKey = key;
     this.rejectedAutomatic.clear();
     const generation = ++this.choiceGeneration,
-      sessionId = this.detail.id,
+      sessionId = detail.id,
       boundary = this.boundary;
     try {
       const results = await Promise.all(
@@ -632,12 +673,108 @@ export class MessageInspector extends WebUIElement {
     }
     this.updateMessage();
   }
+  liveSourceChanged(previous?: PausedInspectorSource | null): void {
+    const source = this.liveSource;
+    if (previous?.key !== source?.key) {
+      const sameExchange =
+        previous &&
+        source &&
+        previous.correlation.controllerId === source.correlation.controllerId &&
+        previous.correlation.exchangeId === source.correlation.exchangeId;
+      this.sentCapture = null;
+      this.sentCaptureRead = null;
+      this.headerSelection = null;
+      this.bodySelection = null;
+      this.headerOffset = 0;
+      this.authSourceNotice = "";
+      this.authCount = -1;
+      this.authScanFailed = false;
+      this.preferredProtocol = null;
+      this.preferredMode = sameExchange ? this.mode : this.side === "request" ? "headers" : "body";
+      this.preferredBodyViewer =
+        sameExchange && ["formatted", "original-text", "bytes"].includes(this.viewer)
+          ? this.viewer
+          : "auto";
+      this.preferredHeaderViewer = "raw";
+      this.generation++;
+      this.inspectedBodyKey = null;
+      this.resetViewers(this.preferredBodyViewer);
+      void this.refreshSentCapture();
+    }
+    this.updateMessage();
+  }
+  private retainedDetail(): SessionDetail | null {
+    return this.liveSource ? this.sentCapture : this.detail;
+  }
+  private refreshSentCapture(): Promise<boolean> | null {
+    const source = this.liveSource;
+    if (source?.kind !== "sent" || !source.head) {
+      return null;
+    }
+    if (this.sentCaptureRead) {
+      return this.sentCaptureRead;
+    }
+    const { exchangeId: sessionId } = source.correlation;
+    const read: Promise<boolean> = invoke<SessionDetail>("session_detail", { id: sessionId })
+      .catch(() => null)
+      .then((result) => {
+        if (this.sentCaptureRead !== read) {
+          return false;
+        }
+        this.sentCaptureRead = null;
+        if (this.liveSource?.key !== source.key || !this.isConnected) {
+          return false;
+        }
+        const detail = result?.id === sessionId ? result : null;
+        this.sentCapture = detail;
+        const capturedHead = detail?.requests.find((head) => head.boundary === "upstream-request");
+        const captured =
+          capturedHead &&
+          source.head?.headers.every(
+            (field) =>
+              !field.sensitive ||
+              capturedHead.headers.some(
+                (capturedField) => field.index === capturedField.index && capturedField.sensitive,
+              ),
+          );
+        this.headerSelection = captured
+          ? { sessionId, boundary: "upstream-request", surface: "headers" }
+          : null;
+        this.bodySelection = captured
+          ? { sessionId, boundary: "upstream-request", surface: "body" }
+          : null;
+        if (!captured && (this.choiceKey || this.bodyChoice || this.headerChoice)) {
+          this.resetChoices();
+        }
+        this.bodyMetadata = this.retainedBody();
+        void this.refreshChoices();
+        if (this.mode === "body" || this.mode === "split") {
+          void this.inspectBody(false);
+        }
+        return true;
+      });
+    this.sentCaptureRead = read;
+    return read;
+  }
+  private retainedBody(): StoredBodyMetadata | null {
+    return (
+      this.retainedDetail()?.storedBodies.find((body) => body.boundary === this.boundary) ?? null
+    );
+  }
   private heads(): HeadView[] {
+    if (this.liveSource) {
+      return this.liveSource.head ? [this.liveSource.head] : [];
+    }
     return this.side === "request" ? (this.detail?.requests ?? []) : (this.detail?.responses ?? []);
   }
   private updateMessage(): void {
+    this.copyUrlAvailable = this.liveSource ? !!this.liveSource.url : !!this.detail;
     this.headerGeneration++;
     this.headersBusy = false;
+    if (this.liveSource) {
+      this.updateLiveMessage(this.liveSource);
+      return;
+    }
     const heads = this.heads();
     const expected = this.side === "request" ? "client-request" : "client-response";
     this.boundaries = heads.map((head) => ({
@@ -722,6 +859,25 @@ export class MessageInspector extends WebUIElement {
       this.bodySummary = "";
     }
   }
+  private updateLiveMessage(source: PausedInspectorSource): void {
+    const { head } = source;
+    this.boundaries = [];
+    this.boundary = head?.boundary ?? "";
+    this.headSummary =
+      head?.method && head.target
+        ? `${head.method} ${head.target}`
+        : head?.status
+          ? `HTTP ${head.status}`
+          : "";
+    this.sourceIp = "";
+    this.detailsText = "";
+    this.authSelection = null;
+    this.bodyMetadata = this.retainedBody();
+    this.renderLiveHeaders(this.headerOffset);
+    if (this.mode === "body" || this.mode === "split") {
+      void this.inspectBody(false);
+    }
+  }
   showMode(mode: string): void {
     if (mode === "auth") {
       this.authSourceNotice = "";
@@ -732,11 +888,22 @@ export class MessageInspector extends WebUIElement {
     this.mode = mode;
     this.rememberView();
     if (mode === "body" || mode === "split") {
+      if (!this.retainedBody()) {
+        void this.refreshSentCapture();
+      }
       void this.inspectBody(false);
     }
   }
-  private resetViewers(): void {
-    this.viewer = "auto";
+  private resetViewers(viewer = "auto"): void {
+    this.resetChoices(viewer);
+    this.mode = this.preferredProtocol
+      ? this.side === "request"
+        ? "headers"
+        : "body"
+      : this.preferredMode || this.mode;
+  }
+  private resetChoices(viewer = "auto"): void {
+    this.viewer = viewer;
     this.headerViewer = "raw";
     this.headerChoice = null;
     this.bodyChoice = null;
@@ -746,11 +913,6 @@ export class MessageInspector extends WebUIElement {
     this.choiceKey = "";
     this.choiceGeneration++;
     this.rejectedAutomatic.clear();
-    this.mode = this.preferredProtocol
-      ? this.side === "request"
-        ? "headers"
-        : "body"
-      : this.preferredMode || this.mode;
   }
   changeBoundary(event: Event): void {
     this.authSourceNotice = "";
@@ -763,7 +925,7 @@ export class MessageInspector extends WebUIElement {
     this.largestFirst = !this.largestFirst;
     this.headerOffset = 0;
     const head = this.heads().find((head) => head.boundary === this.boundary);
-    if ((head?.summary?.totalFields ?? 0) > 512) {
+    if (this.liveSource || (head?.summary?.totalFields ?? 0) > 512) {
       void this.loadHeaderPage(0);
     } else {
       this.sortHeaders();
@@ -828,6 +990,10 @@ export class MessageInspector extends WebUIElement {
         : "";
   }
   private async loadHeaderPage(offset: number): Promise<void> {
+    if (this.liveSource) {
+      this.renderLiveHeaders(offset);
+      return;
+    }
     if (!this.detail) {
       return;
     }
@@ -861,6 +1027,42 @@ export class MessageInspector extends WebUIElement {
         this.headersBusy = false;
       }
     }
+  }
+  private renderLiveHeaders(requestedOffset: number): void {
+    const head = this.liveSource?.head;
+    const fields = head?.headers ?? [];
+    const totalFields = fields.length;
+    const offset = Math.min(
+      requestedOffset,
+      Math.max(0, Math.floor((totalFields - 1) / 512) * 512),
+    );
+    const ordered = this.largestFirst
+      ? [...fields].sort((left, right) => (right.fieldBytes ?? 0) - (left.fieldBytes ?? 0))
+      : fields;
+    this.headerOffset = offset;
+    this.renderHeaders(
+      ordered.slice(offset, offset + 512),
+      head
+        ? {
+            totalFields,
+            serializedBytes: fields.every((field) => field.fieldBytes != null)
+              ? fields.reduce((sum, field) => sum + (field.fieldBytes ?? 0), 2)
+              : null,
+            valueBytes: fields.every((field) => field.valueBytes != null)
+              ? fields.reduce((sum, field) => sum + (field.valueBytes ?? 0), 0)
+              : null,
+            authorization: fields.some((field) => field.name.toLowerCase() === "authorization")
+              ? "present"
+              : "absent",
+            proxyAuthorization: fields.some(
+              (field) => field.name.toLowerCase() === "proxy-authorization",
+            )
+              ? "present"
+              : "absent",
+          }
+        : undefined,
+      offset,
+    );
   }
   private sortHeaders(): void {
     this.headerRows = [...this.headerRows].sort(
@@ -898,12 +1100,15 @@ export class MessageInspector extends WebUIElement {
     this.$emit("inspector-resize", { side: this.side, ...event.detail });
   }
   private bodyInspectionKey(): string {
-    const body = this.detail?.storedBodies.find((body) => body.boundary === this.boundary);
+    const body = this.retainedBody();
+    const live = this.liveSource;
     const status = this.heads().find((head) => head.boundary === this.boundary)?.status;
     // Session detail objects also change for unrelated traffic and timing updates.
     // Only the selected body evidence and its interpretation invalidate this view.
     return JSON.stringify([
-      this.detail?.id,
+      this.retainedDetail()?.id,
+      live?.kind === "draft" ? live.bodyKey : live?.key,
+      !!this.sentCaptureRead && !body,
       this.side,
       this.boundary,
       this.viewer,
@@ -947,8 +1152,15 @@ export class MessageInspector extends WebUIElement {
     }
     this.inspectedBodyKey = inspectionKey;
     const generation = ++this.generation;
-    const body = this.detail?.storedBodies.find((body) => body.boundary === this.boundary);
-    const previewKey = [this.detail?.id, this.boundary, this.viewer, this.decodeContent].join(":");
+    const live = this.liveSource;
+    const detail = this.retainedDetail();
+    const body = this.retainedBody();
+    const previewKey = [
+      live?.key ?? detail?.id,
+      this.boundary,
+      this.viewer,
+      this.decodeContent,
+    ].join(":");
     if (this.hexPreview?.key !== previewKey) {
       this.hexPreview = null;
     }
@@ -959,7 +1171,24 @@ export class MessageInspector extends WebUIElement {
     this.bodySource = null;
     this.bodyNotice = "";
     this.bodyCopyLabel = "Body preview";
-    if (!this.detail) {
+    if (live?.kind === "draft") {
+      this.inspectDraft(live, inspectionKey, previewKey);
+      return;
+    }
+    if (live?.kind === "sent" && !body) {
+      this.hexPreview = null;
+      this.bodyFacts = "";
+      this.bodySummary = "";
+      this.viewerLabel = "Unavailable";
+      this.loading = Boolean(this.sentCaptureRead);
+      this.bodyNotice = this.loading
+        ? "Checking for retained request body bytes…"
+        : live.head
+          ? "The prepared request body is unavailable in Traffic. Use Refresh preview to check again."
+          : live.headNotice;
+      return;
+    }
+    if (!detail) {
       this.hexPreview = null;
       return;
     }
@@ -967,10 +1196,10 @@ export class MessageInspector extends WebUIElement {
     this.bodyFacts = body ? this.retentionFacts(body) : "";
     this.bodySummary = body ? formatBytes(body.retainedBytes) + " · " + body.availability : "";
     this.viewerLabel = this.viewer === "auto" ? "Auto" : this.viewer;
-    const tunnel = opaqueConnectTransport(this.detail);
+    const tunnel = !live && opaqueConnectTransport(detail);
     if (tunnel) {
       this.hexPreview = null;
-      const reason = this.detail.routeSelection?.startsWith("process-bypass-tunnel:")
+      const reason = detail.routeSelection?.startsWith("process-bypass-tunnel:")
         ? "The caller was excluded by the process filter. Only connection context was retained; CONNECT headers were not recorded."
         : "HTTPS decryption was disabled.";
       this.bodyNotice =
@@ -1025,7 +1254,7 @@ export class MessageInspector extends WebUIElement {
       }
       const inspection = await invoke<BodyInspection>("inspect_body", {
         request: {
-          sessionId: this.detail.id,
+          sessionId: detail.id,
           boundary: this.boundary,
           representation: this.viewer,
           decodeContent: this.viewer !== "bytes" && this.decodeContent,
@@ -1130,11 +1359,62 @@ export class MessageInspector extends WebUIElement {
       }
     }
   }
+  async refreshPreview(): Promise<void> {
+    const current = this.renderScope();
+    const generation = this.generation;
+    const read = this.refreshSentCapture();
+    if ((!read || (await read)) && current() && generation === this.generation) {
+      await this.inspectBody();
+    }
+  }
+  private inspectDraft(
+    source: Extract<PausedInspectorSource, { kind: "draft" }>,
+    inspectionKey: string,
+    previewKey: string,
+  ): void {
+    const result = inspectPausedDraft(
+      source,
+      this.viewer,
+      Number(this.bodyLimit?.value ?? 262144),
+      inspectionKey,
+    );
+    const decoded = source.body !== null && source.contentEncodings.length > 0;
+    this.bodyFacts = [
+      source.contentType ?? "Unknown content type",
+      decoded ? `Originally encoded with ${source.contentEncodings.join(", ")}` : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    const bodySizeSource = result.declared ? "declared" : decoded ? "decoded draft" : "draft";
+    this.bodySummary =
+      result.total == null ? "" : `${formatBytes(result.total)} · ${bodySizeSource}`;
+    const label = result.bytes
+      ? "Hex"
+      : result.source?.formatted
+        ? "JSON"
+        : result.source
+          ? "Text"
+          : result.total === 0
+            ? "No body"
+            : "Unavailable";
+    this.viewerLabel = (this.viewer === "auto" && label !== "Unavailable" ? "Auto · " : "") + label;
+    this.bodyNotice = [
+      result.notice,
+      result.truncated ? "Preview limited to the displayed portion." : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    this.bodySource = result.source ?? null;
+    this.hexPreview = result.bytes
+      ? { key: previewKey, bytes: result.bytes, offset: 0, truncated: Boolean(result.truncated) }
+      : null;
+  }
   private async inspectRawHex(key: string, generation: number, warning = ""): Promise<void> {
-    if (!this.detail) {
+    const detail = this.retainedDetail();
+    if (!detail) {
       return;
     }
-    const sessionId = this.detail.id,
+    const sessionId = detail.id,
       boundary = this.boundary;
     const page = await readBodyRange(sessionId, boundary, "0", 65536);
     if (generation !== this.generation || !this.isConnected) {
@@ -1199,6 +1479,17 @@ export class MessageInspector extends WebUIElement {
     );
   }
   async copyHeaders(): Promise<void> {
+    if (this.liveSource) {
+      const head = this.liveSource.head;
+      if (head) {
+        try {
+          await this.copy(boundedCopy(copyPausedHeaders(head)), "Message headers copied.");
+        } catch (error: unknown) {
+          this.$emit("diagnostic", "Headers could not be copied. " + describeError(error));
+        }
+      }
+      return;
+    }
     if (!this.detail) {
       return;
     }
@@ -1213,6 +1504,12 @@ export class MessageInspector extends WebUIElement {
     }
   }
   async copyUrl(): Promise<void> {
+    if (this.liveSource) {
+      if (this.liveSource.url) {
+        await this.copy(this.liveSource.url, "Request URL copied.");
+      }
+      return;
+    }
     if (!this.detail) {
       return;
     }
@@ -1274,6 +1571,7 @@ export class MessageInspector extends WebUIElement {
     this.unwatchChoices();
     this.headerGeneration++;
     this.generation++;
+    this.sentCaptureRead = null;
     this.inspectedBodyKey = null;
     super.disconnectedCallback();
   }

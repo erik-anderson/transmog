@@ -113,6 +113,10 @@ when changing the experience.
   workspaces so content cannot push navigation beyond the viewport. Temporary
   inspector expansion preserves selection and reading position without changing
   saved splits; keep the return to the list visible and available by keyboard.
+- When authoring a response, prioritize the request and response over the
+  queue when two panes fit. A deliberate follow action may open its matching
+  pause. Keep the user's current editor when they have moved on to another
+  task, and make the waiting match reachable from there.
 - Important labels wrap or reflow. Abbreviated metadata must have an accessible
   complete form; essential actions and state must not depend on tooltips.
 - Use native controls with accessible names, visible focus and logical tab order.

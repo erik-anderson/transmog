@@ -135,6 +135,15 @@ pub struct BreakpointContext {
     /// Request method after previous authorized edits, when known.
     #[serde(default)]
     pub effective_method: Option<String>,
+    /// Read-only head observed at the upstream boundary for a response pause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_request: Option<RequestHead>,
+    /// Original value lengths by position for the sent request's redacted fields.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent_request_redactions: Vec<(usize, Option<usize>)>,
+    /// Whether the pause's read-only draft evidence must mask credential headers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redact_draft_headers: bool,
     /// Original destination scheme.
     pub scheme: String,
     /// Original destination host.

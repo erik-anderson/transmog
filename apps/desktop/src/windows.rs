@@ -2284,6 +2284,11 @@ async fn converter_header_input(
 }
 
 #[tauri::command]
+fn converter_header_operation(name: &str) -> Option<&'static str> {
+    transmog_app::format_converter::header_operation(name)
+}
+
+#[tauri::command]
 async fn converter_header_value(
     id: String,
     boundary: String,
@@ -2798,8 +2803,14 @@ async fn enable_breakpoints(
 }
 
 #[tauri::command]
-fn breakpoint_status(state: WorkspaceState) -> BreakpointQueueStatus {
-    state.application.breakpoint_queue_status()
+fn breakpoint_status(
+    follow_exchange_id: Option<String>,
+    state: WorkspaceState,
+) -> BreakpointQueueStatus {
+    follow_exchange_id.as_deref().map_or_else(
+        || state.application.breakpoint_queue_status(),
+        |id| state.application.breakpoint_queue_status_following(id),
+    )
 }
 
 #[tauri::command]
@@ -3522,6 +3533,7 @@ pub fn run() {
                 inspect_headers,
                 converter_header_value,
                 converter_header_input,
+                converter_header_operation,
                 auth::auth_converter_input,
                 copy_header_field,
                 copy_message_headers,

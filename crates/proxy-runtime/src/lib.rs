@@ -1,7 +1,15 @@
 //! Runtime orchestration with safe listener defaults.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::{
+    borrow::Cow,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
+use transmog_core::RequestHead;
 use transmog_core::intercept::HookLimits;
 
 use thiserror::Error;
@@ -42,6 +50,82 @@ pub struct ClientHttpVersion(
 
 /// The upstream response body was known to be empty when its head arrived.
 pub struct UpstreamResponseEndedAtHeaders;
+
+/// Application policy for masking retained HTTP credential headers.
+#[derive(Debug)]
+pub struct SensitiveHeaderRedaction(AtomicU64);
+
+impl Default for SensitiveHeaderRedaction {
+    fn default() -> Self {
+        Self(AtomicU64::new(1))
+    }
+}
+
+impl SensitiveHeaderRedaction {
+    /// Updates the policy and advances its revision if the setting changed.
+    pub fn set_enabled(&self, enabled: bool) {
+        let _ = self
+            .0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |revision| {
+                (Self::redacts(revision) != enabled).then_some(revision.wrapping_add(1))
+            });
+    }
+
+    /// Whether newly retained credential header values are masked.
+    pub fn enabled(&self) -> bool {
+        Self::redacts(self.revision())
+    }
+
+    fn revision(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    const fn redacts(revision: u64) -> bool {
+        revision % 2 == 1
+    }
+}
+
+/// Exchange-local request evidence enabled by the live breakpoint controller.
+pub struct BreakpointSentRequest {
+    head: OnceLock<(RequestHead, u64)>,
+    redact_sensitive: Arc<SensitiveHeaderRedaction>,
+}
+
+impl BreakpointSentRequest {
+    /// Enables the snapshot using the same redaction policy as live Traffic.
+    pub fn new(redact_sensitive: Arc<SensitiveHeaderRedaction>) -> Self {
+        Self {
+            head: OnceLock::new(),
+            redact_sensitive,
+        }
+    }
+
+    /// Returns the observed upstream request head, if the exchange reached that boundary.
+    pub fn head(&self) -> Option<Cow<'_, RequestHead>> {
+        let (head, revision) = self.head.get()?;
+        // Traffic observes this boundary asynchronously. Mask the copy if a preference
+        // change could have caused Traffic to redact its copy while the response was pending.
+        if !SensitiveHeaderRedaction::redacts(*revision)
+            && *revision != self.redact_sensitive.revision()
+        {
+            let mut head = head.clone();
+            head.headers.redact_sensitive();
+            return Some(Cow::Owned(head));
+        }
+        Some(Cow::Borrowed(head))
+    }
+
+    fn record(&self, head: &RequestHead) {
+        self.head.get_or_init(|| {
+            let revision = self.redact_sensitive.revision();
+            let mut head = head.clone();
+            if SensitiveHeaderRedaction::redacts(revision) {
+                head.headers.redact_sensitive();
+            }
+            (head, revision)
+        });
+    }
+}
 
 /// The interactive breakpoint generated the exchange's local reply.
 pub struct BreakpointLocalResponse;
@@ -160,6 +244,42 @@ pub enum ListenerConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sent_request_masks_credentials_after_a_privacy_change() {
+        let privacy = Arc::new(SensitiveHeaderRedaction::default());
+        privacy.set_enabled(false);
+        let sent = BreakpointSentRequest::new(Arc::clone(&privacy));
+        let head = RequestHead {
+            method: "GET".to_owned(),
+            target: transmog_core::Target {
+                scheme: "http".to_owned(),
+                authority: "example.test".to_owned(),
+                host: "example.test".to_owned(),
+                port: 80,
+                path: "/".to_owned(),
+                query: None,
+            },
+            headers: transmog_core::HeaderBlock::from_fields(vec![
+                transmog_core::HeaderField::try_new("Authorization", "fixture").unwrap(),
+            ]),
+            source_version: transmog_core::HttpLegVersion::Http1,
+        };
+        sent.record(&head);
+        privacy.set_enabled(false);
+        assert_eq!(
+            sent.head().unwrap().headers.iter().next().unwrap().value(),
+            b"fixture"
+        );
+
+        privacy.set_enabled(true);
+        privacy.set_enabled(false);
+        let head = sent.head().unwrap();
+        let authorization = head.headers.iter().next().unwrap();
+        assert!(authorization.is_redacted());
+        assert_eq!(authorization.original_value_bytes(), Some(7));
+        assert_eq!(authorization.value(), b"");
+    }
 
     #[test]
     fn loopback_is_default_and_remote_requires_opt_in() {

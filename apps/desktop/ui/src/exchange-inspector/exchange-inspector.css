@@ -1,0 +1,37 @@
+:host {
+  display: block;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  --request-pane-share: attr(data-request-share type(<percentage>), 45%);
+  --message-pane-divider: 1px;
+}
+
+:host([data-resizable]) { --message-pane-divider: 6px; }
+:host([hidden]) { display: none; }
+
+.message-panes {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 45%) var(--message-pane-divider) minmax(0, 1fr);
+  height: 100%;
+}
+
+@supports (width: attr(data-size type(<percentage>))) {
+  .message-panes {
+    grid-template-columns: minmax(0, var(--request-pane-share)) var(--message-pane-divider) minmax(0, 1fr);
+  }
+}
+
+::slotted(*) { min-width: 0; min-height: 0; }
+slot[name="request"]::slotted(*) { grid-column: 1; }
+slot[name="divider"]::slotted(*), .message-pane-divider { grid-column: 2; }
+slot[name="response"]::slotted(*) { grid-column: 3; }
+.message-pane-divider { background: var(--line); }
+
+@container message-panes (max-width: 60rem) {
+  .message-panes { grid-template-columns: minmax(0, 1fr); }
+  slot[name="response"]::slotted(*) { grid-column: 1; }
+  slot[name="divider"], slot[name="divider"]::slotted(*) { display: none !important; }
+  :host([data-side="response"]) slot[name="request"]::slotted(*),
+  :host([data-side="request"]) slot[name="response"]::slotted(*) { display: none !important; }
+}

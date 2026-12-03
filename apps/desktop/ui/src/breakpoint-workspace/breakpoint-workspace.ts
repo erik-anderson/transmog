@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import "../breakpoint-rules/breakpoint-rules.js";
 import "../paused-exchange/paused-exchange.js";
 import type {
+  BreakpointRuleRearm,
   BreakpointRulesElement,
   RulePauseContext,
 } from "../breakpoint-rules/breakpoint-rules.js";
@@ -11,12 +12,17 @@ import {
   type BreakpointRuleDraft,
 } from "../breakpoint-rules/rule-model.js";
 import { ListSelection } from "../list-selection.js";
+import {
+  submittedRequestInspection,
+  type SubmittedRequestInspection,
+} from "../message-inspector/paused-source.js";
 import type {
   BreakpointCorrelation,
   BreakpointMatchReason,
   BreakpointOutcomeKind,
   BreakpointPauseSummary,
   BreakpointPhase,
+  BreakpointRearm,
   BreakpointSkip,
   BreakpointStatus,
   PausedExchange,
@@ -27,6 +33,7 @@ import type {
   BreakpointEditorChange,
   BreakpointEditorDecision,
   PausedExchangeElement,
+  ReleasedBreakpointRequest,
 } from "../paused-exchange/paused-exchange.js";
 import {
   activeElement,
@@ -34,6 +41,7 @@ import {
   capturePresentationIntent,
   captureRenderScope,
   renderPresentation,
+  trackScrollInput,
 } from "../rendering.js";
 import { describeError } from "../utilities.js";
 import { WorkspaceElement } from "../workspace-element.js";
@@ -56,6 +64,37 @@ interface SkippedRow {
 }
 
 type BatchEnd = "expired" | "continued" | "ended";
+
+interface FollowedRequest {
+  correlation: BreakpointCorrelation;
+  submitted: SubmittedRequestInspection | null;
+}
+
+type FollowTarget =
+  | (FollowedRequest & {
+      kind: "response";
+      released: boolean;
+    })
+  | {
+      kind: "rule";
+      id: string;
+      name: string;
+      ruleListUnchanged: () => boolean;
+      rearm: BreakpointRearm | null;
+    };
+
+interface FollowState {
+  target: FollowTarget;
+  intent: ReturnType<typeof capturePresentationIntent>;
+  reading: ReturnType<typeof trackScrollInput>;
+  navigation: number;
+  automatic: boolean;
+  matchKey: string | null;
+}
+
+// The controller retains at most this many response-follow records.
+const awaitingResponseLimit = 128;
+const responseInQueueNotice = "Request continued. Check paused traffic for its response.";
 
 function exchangeCount(count: number): string {
   return `${count} ${count === 1 ? "exchange" : "exchanges"}`;
@@ -94,6 +133,10 @@ function keyOf(
   return JSON.stringify([controllerId, item.exchangeId, item.phase, item.decisionId]);
 }
 
+function exchangeKey(controllerId: string, exchangeId: string): string {
+  return JSON.stringify([controllerId, exchangeId]);
+}
+
 function shortDeadline(expiresAt: number, now: number): string {
   const remaining = Math.max(0, Math.ceil((expiresAt - now) / 1000));
   return Math.floor(remaining / 60) + ":" + String(remaining % 60).padStart(2, "0");
@@ -118,6 +161,12 @@ export class BreakpointWorkspace extends WorkspaceElement {
   @observable selectedDetailError = "";
   @observable selectedDetailLoading = false;
   @observable selectedSourceStatus = "";
+  @observable selectedReleasedRequest: ReleasedBreakpointRequest | null = null;
+  @observable selectedFollowedResponse = false;
+  @observable selectedSubmittedRequest: SubmittedRequestInspection | null = null;
+  @observable followStatus = "";
+  @observable nextMatchLabel = "";
+  @observable nextMatchRequest = "";
   @observable rulePauseContext: RulePauseContext | null = null;
   @observable decisionBusy = false;
   @observable detailsOpen = false;
@@ -132,6 +181,8 @@ export class BreakpointWorkspace extends WorkspaceElement {
   breakpointManager!: HTMLElement;
   pausedQueue!: HTMLElement;
   pausedDetail!: HTMLElement;
+  followNotice?: HTMLElement;
+  followOpenButton?: HTMLButtonElement;
   pausedEditor?: PausedExchangeElement;
   pausedPlaceholderContinue?: HTMLButtonElement;
   pausedPlaceholderAbort?: HTMLButtonElement;
@@ -146,9 +197,14 @@ export class BreakpointWorkspace extends WorkspaceElement {
   private readonly selection = new ListSelection();
   private readonly cache = new Map<string, PausedMessage>();
   private readonly dirty = new Set<string>();
+  private readonly awaitingResponses = new Map<string, FollowedRequest>();
+  private readonly followedResponses = new Map<string, SubmittedRequestInspection | null>();
   private pending = new Map<string, BreakpointPauseSummary>();
   private decisionActionFocus: { button: HTMLButtonElement; current: () => boolean } | null = null;
+  private dispatchingResponseKey: string | null = null;
   private selectedKey: string | null = null;
+  private initializePause = true;
+  private follow: FollowState | null = null;
   private rulePauseKey: string | null = null;
   private controllerId: string | null = null;
   private attached = false;
@@ -188,7 +244,11 @@ export class BreakpointWorkspace extends WorkspaceElement {
     window.clearTimeout(this.timer);
     if (
       this.isConnected &&
-      (this.view === "breakpoints" || this.attached || this.pending.size || this.breakpointError)
+      (this.view === "breakpoints" ||
+        this.attached ||
+        this.pending.size ||
+        this.breakpointError ||
+        this.follow)
     ) {
       this.timer = window.setTimeout(
         () => void this.refreshBreakpoints(),
@@ -255,8 +315,8 @@ export class BreakpointWorkspace extends WorkspaceElement {
     this.attached = status.enabled;
     if (admissionRevision === this.admissionRevision) {
       this.breakpointAccepting = status.accepting;
+      this.breakpointSpentRuleIds = status.spentRuleIds;
     }
-    this.breakpointSpentRuleIds = status.spentRuleIds;
     this.breakpointBodyLimit = status.bodyLimit;
     this.breakpointSkips = status.skips
       .slice(-10)
@@ -279,6 +339,8 @@ export class BreakpointWorkspace extends WorkspaceElement {
         this.dirty.delete(key);
       }
     }
+    this.associateFollowedResponses(status);
+    this.updateFollowedResponse();
     const selected = this.selectedPause;
     if (selected && this.selectedKey) {
       const current = this.pending.get(this.selectedKey);
@@ -286,7 +348,10 @@ export class BreakpointWorkspace extends WorkspaceElement {
         const owner = item.controllerId ?? previousController;
         return owner && keyOf(item, owner) === this.selectedKey;
       });
-      this.updateSelectedExpiry(!current || current.expiresAtUnixMs <= now);
+      this.updateSelectedExpiry(
+        !current || current.expiresAtUnixMs <= now,
+        !this.selectedReleasedRequest,
+      );
       if (outcome) {
         this.selectedOutcome = outcomeLabel[outcome.kind];
       } else if (
@@ -305,7 +370,13 @@ export class BreakpointWorkspace extends WorkspaceElement {
       }
     }
     this.selectionRows(now, status.outcomes);
-    if (!this.selectedPause && this.pausedExchanges.length) {
+    this.updateFollow(status, admissionRevision);
+    if (
+      this.initializePause &&
+      !this.follow &&
+      !this.selectedPause &&
+      this.pausedExchanges.length
+    ) {
       const initial = this.pausedExchanges[0]!.key;
       this.selection.replace(initial);
       this.inspect(initial);
@@ -330,26 +401,33 @@ export class BreakpointWorkspace extends WorkspaceElement {
     }
   }
 
-  private expireSelected(): void {
+  private expireSelected(moveFocus = true): void {
     if (this.selectedExpired) {
       return;
     }
     window.clearTimeout(this.expiryTimer);
-    this.updateSelectedExpiry(true);
+    if (this.dispatchingResponseKey && this.selectedKey === this.dispatchingResponseKey) {
+      // The deadline can pass in the UI after the controller accepted the decision.
+      this.selectedDeadline = "";
+      this.selectionRows(Date.now());
+      return;
+    }
+    this.updateSelectedExpiry(true, moveFocus);
     this.selectedOutcome = "Time ran out. Checking the exchange outcome…";
     this.updateRulePauseContext();
     this.selectionRows(Date.now());
     void this.refreshBreakpoints();
   }
 
-  private updateSelectedExpiry(expired: boolean): void {
+  private updateSelectedExpiry(expired: boolean, moveFocus = true): void {
     const becameExpired = expired && !this.selectedExpired && this.view === "breakpoints";
     const actionFocus = this.decisionActionFocus;
-    const origin = becameExpired
-      ? (this.pausedEditor?.shadowRoot?.activeElement ??
-        this.pausedDetail?.querySelector(":focus") ??
-        (actionFocus?.current() ? actionFocus.button : null))
-      : null;
+    const origin =
+      becameExpired && moveFocus
+        ? (this.pausedEditor?.shadowRoot?.activeElement ??
+          this.pausedDetail?.querySelector(":focus") ??
+          (actionFocus?.current() ? actionFocus.button : null))
+        : null;
     this.selectedExpired = expired;
     if (becameExpired) {
       this.finishPendingDetailEntry?.();
@@ -359,14 +437,14 @@ export class BreakpointWorkspace extends WorkspaceElement {
     }
   }
 
-  private async focusExpiredOutcome(origin: HTMLElement): Promise<void> {
+  private async focusExpiredOutcome(origin?: HTMLElement): Promise<void> {
     const scope = captureRenderScope(this, () => [this.view, this.selectedKey, this.navigation]);
     const intent = capturePresentationIntent(this);
     const current = (): boolean =>
       scope() &&
       intent.current() &&
       this.selectedExpired &&
-      (!origin.getClientRects().length || origin.matches(":disabled"));
+      (!origin || !origin.getClientRects().length || origin.matches(":disabled"));
     try {
       await this.$whenRendered();
       if (!current()) {
@@ -402,7 +480,10 @@ export class BreakpointWorkspace extends WorkspaceElement {
       return;
     }
     this.resetSourceCheck();
+    this.initializePause = false;
     this.selectedKey = key;
+    this.selectedReleasedRequest = null;
+    this.updateFollowedResponse();
     this.selectedPause = item;
     this.selectedReasons = item.matchedRules;
     this.selectedExpired = false;
@@ -565,11 +646,398 @@ export class BreakpointWorkspace extends WorkspaceElement {
     void this.refreshBreakpoints();
   }
 
+  async onRuleRearm(event: CustomEvent<BreakpointRuleRearm>): Promise<void> {
+    const { id, name, completion, ruleListUnchanged, closeRuleList } = event.detail;
+    const target: FollowTarget = { kind: "rule", id, name, ruleListUnchanged, rearm: null };
+    const follow = this.startFollow(target, !this.hasLiveSelection());
+    this.followStatus = `Rearming ${name}…`;
+    const rearm = await completion;
+    if (!this.isConnected) {
+      return;
+    }
+    if (rearm) {
+      this.admissionRevision++;
+      if (rearm.controllerId === this.controllerId) {
+        // Keep a prior status snapshot from offering the just-used action again.
+        this.breakpointSpentRuleIds = this.breakpointSpentRuleIds.filter((spent) => spent !== id);
+      }
+    }
+    if (this.follow !== follow) {
+      if (rearm) {
+        void this.refreshBreakpoints();
+      }
+      return;
+    }
+    if (!rearm) {
+      this.finishFollow(follow, "Could not rearm the breakpoint rule.");
+      return;
+    }
+    if (this.canNavigateFollow(follow) && !this.hasLiveSelection()) {
+      this.clearInspection();
+      this.selectionRows(Date.now());
+    }
+    this.followStatus = `Waiting for the next match · ${name}`;
+    if ((await this.focusFollowNotice(follow)) && this.followIntentCurrent(follow)) {
+      closeRuleList();
+    }
+    if (this.follow !== follow || !this.isConnected) {
+      return;
+    }
+    target.rearm = rearm;
+    void this.refreshBreakpoints();
+  }
+
+  private hasLiveSelection(): boolean {
+    return (
+      Boolean(this.selectedKey && this.live(this.selectedKey)) ||
+      [...this.selection.ids].some((key) => this.live(key))
+    );
+  }
+
+  private startFollow(target: FollowTarget, automatic = true): FollowState {
+    this.endFollow();
+    const follow = {
+      target,
+      intent: capturePresentationIntent(this),
+      reading: trackScrollInput(this.breakpointManager),
+      navigation: this.navigation,
+      automatic,
+      matchKey: null,
+    };
+    this.follow = follow;
+    return follow;
+  }
+
+  private endFollow(status = ""): void {
+    const target = this.follow?.target;
+    if (target?.kind === "response" && target.released) {
+      this.updateReleasedRequest(target, status || responseInQueueNotice);
+    }
+    this.follow?.intent.dispose();
+    this.follow?.reading.dispose();
+    this.follow = null;
+    this.followStatus = status;
+    this.nextMatchLabel = "";
+    this.nextMatchRequest = "";
+  }
+
+  private finishFollow(follow: FollowState, status: string): void {
+    const restore = this.followIntentCurrent(follow) || this.followOpenButton?.matches(":focus");
+    this.endFollow(status);
+    if (restore) {
+      void this.focusFinishedFollow();
+    }
+  }
+
+  private async focusFinishedFollow(): Promise<void> {
+    const current = await renderPresentation(this, () => [
+      this.view,
+      this.navigation,
+      this.followStatus,
+    ]);
+    if (current() && this.followNotice?.getClientRects().length) {
+      this.followNotice.focus({ preventScroll: true });
+    }
+  }
+
+  private async focusAfterAcceptedModal(follow: FollowState): Promise<void> {
+    const current = await renderPresentation(this, () => [this.view, this.navigation]);
+    if (
+      current() &&
+      this.view === "breakpoints" &&
+      (!this.follow || this.follow === follow) &&
+      this.followNotice?.getClientRects().length
+    ) {
+      this.followNotice.focus({ preventScroll: true });
+    }
+  }
+
+  private updateReleasedRequest(target: FollowedRequest, status: string): void {
+    const { correlation, submitted } = target;
+    if (
+      keyOf(correlation, correlation.controllerId) === this.selectedKey &&
+      (this.selectedReleasedRequest?.status ?? "") !== status
+    ) {
+      this.selectedReleasedRequest = { status, submitted };
+    }
+  }
+
+  private updateFollowedResponse(): void {
+    const selected = this.selectedKey;
+    for (const key of this.followedResponses.keys()) {
+      if (key !== selected && !this.live(key)) {
+        this.followedResponses.delete(key);
+      }
+    }
+    this.selectedFollowedResponse = selected !== null && this.followedResponses.has(selected);
+    this.selectedSubmittedRequest = selected
+      ? (this.followedResponses.get(selected) ?? null)
+      : null;
+  }
+
+  private rememberFollowedRequest(request: FollowedRequest): void {
+    const { controllerId, exchangeId } = request.correlation;
+    this.awaitingResponses.set(exchangeKey(controllerId, exchangeId), request);
+    if (this.awaitingResponses.size > awaitingResponseLimit) {
+      const oldest = this.awaitingResponses.keys().next().value;
+      if (oldest !== undefined) {
+        this.awaitingResponses.delete(oldest);
+      }
+    }
+  }
+
+  private associateFollowedResponses(status: BreakpointStatus): void {
+    const controllerId = status.controllerId;
+    if (!controllerId) {
+      this.awaitingResponses.clear();
+      return;
+    }
+    if (!this.awaitingResponses.size) {
+      return;
+    }
+    for (const [key, pause] of this.pending) {
+      if (!pause.phase.startsWith("response-") || !this.live(key)) {
+        continue;
+      }
+      const requestKey = exchangeKey(controllerId, pause.exchangeId);
+      const request = this.awaitingResponses.get(requestKey);
+      if (request) {
+        this.followedResponses.set(key, request.submitted);
+        this.awaitingResponses.delete(requestKey);
+      }
+    }
+    for (const [key, request] of this.awaitingResponses) {
+      if (request.correlation.controllerId !== controllerId) {
+        this.awaitingResponses.delete(key);
+      }
+    }
+    for (const exchange of [
+      ...(status.endedResponseFollows ?? []),
+      ...(status.skippedResponseFollows ?? []),
+    ]) {
+      this.awaitingResponses.delete(exchangeKey(controllerId, exchange));
+    }
+    for (const outcome of status.outcomes) {
+      if (outcome.phase.startsWith("response-")) {
+        this.awaitingResponses.delete(
+          exchangeKey(outcome.controllerId ?? controllerId, outcome.exchangeId),
+        );
+      }
+    }
+  }
+
+  private canNavigateFollow(follow: FollowState): boolean {
+    return (
+      follow.automatic &&
+      this.followIntentCurrent(follow) &&
+      !this.batchDialog?.open &&
+      !this.ruleControls?.dialog?.open
+    );
+  }
+
+  private followIntentCurrent(follow: FollowState): boolean {
+    return (
+      this.follow === follow &&
+      this.view === "breakpoints" &&
+      this.navigation === follow.navigation &&
+      (follow.target.kind !== "rule" || follow.target.ruleListUnchanged()) &&
+      follow.reading.unchanged() &&
+      follow.intent.current()
+    );
+  }
+
+  private async focusFollowNotice(follow: FollowState): Promise<boolean> {
+    if (!this.followIntentCurrent(follow)) {
+      return false;
+    }
+    await this.$whenRendered();
+    const notice = this.followNotice;
+    if (!this.followIntentCurrent(follow) || !notice?.getClientRects().length) {
+      return false;
+    }
+    notice.focus({ preventScroll: true });
+    follow.intent.dispose();
+    follow.intent = capturePresentationIntent(this);
+    return notice.matches(":focus");
+  }
+
+  private updateFollow(status: BreakpointStatus, admissionRevision: number): void {
+    const follow = this.follow;
+    if (!follow) {
+      return;
+    }
+    const { target } = follow;
+    const ticket =
+      target.kind === "rule" ? target.rearm : target.released ? target.correlation : null;
+    if (!ticket) {
+      return;
+    }
+    if (target.kind === "rule" && admissionRevision !== this.admissionRevision) {
+      return;
+    }
+    const response = target.kind === "response";
+    const ended = response
+      ? "The exchange ended before its response paused."
+      : "The breakpoint rule is no longer waiting for a match.";
+    if (ticket.controllerId !== status.controllerId) {
+      this.finishFollow(follow, ended);
+      return;
+    }
+    const match =
+      follow.matchKey ??
+      [...this.pending].find(
+        ([key, pause]) =>
+          this.live(key) &&
+          (target.kind === "response"
+            ? pause.exchangeId === target.correlation.exchangeId &&
+              pause.phase.startsWith("response-")
+            : pause.matchedRules.some(
+                (rule) => rule.id === target.id && rule.revision === target.rearm?.ruleRevision,
+              )),
+      )?.[0];
+    if (match && this.live(match)) {
+      follow.matchKey = match;
+      if (match === this.selectedKey) {
+        this.endFollow();
+      } else if (this.canNavigateFollow(follow) && (response || !this.hasLiveSelection())) {
+        void this.openFollowMatch();
+      } else {
+        if (target.kind === "response") {
+          this.followStatus = "The response is paused.";
+          this.updateReleasedRequest(target, this.followStatus);
+        } else {
+          this.followStatus = `Next match paused · ${target.name}`;
+        }
+        this.nextMatchLabel = response ? "Open paused response" : "Open next match";
+        const pause = this.pending.get(match)!;
+        this.nextMatchRequest = response ? "" : `${pause.method} ${pause.pathAndQuery}`;
+      }
+      return;
+    }
+    if (match) {
+      this.finishFollow(
+        follow,
+        response ? "The response is no longer paused." : "The next match is no longer paused.",
+      );
+    } else if (target.kind === "response") {
+      const exchange = target.correlation.exchangeId;
+      const responseEnded = status.outcomes.some(
+        (outcome) =>
+          outcome.exchangeId === exchange &&
+          outcome.phase.startsWith("response-") &&
+          (outcome.controllerId ?? status.controllerId) === ticket.controllerId,
+      );
+      if (responseEnded) {
+        this.finishFollow(follow, "The response is no longer paused.");
+      } else if (status.skippedResponseFollows?.includes(exchange)) {
+        this.finishFollow(follow, "The response could not pause because the queue was full.");
+      } else if (status.endedResponseFollows?.includes(exchange)) {
+        this.finishFollow(follow, ended);
+      } else if (status.responseFollowAvailable === false) {
+        this.awaitingResponses.delete(exchangeKey(ticket.controllerId, exchange));
+        this.finishFollow(follow, "Response tracking is no longer available.");
+      }
+    } else if (
+      status.resolvedRuleRevisions?.[target.id] === target.rearm?.ruleRevision &&
+      target.rearm
+    ) {
+      this.finishFollow(follow, "The next match is no longer paused.");
+    } else if (
+      !status.accepting ||
+      (status.armedRuleRevisions &&
+        status.armedRuleRevisions[target.id] !== target.rearm?.ruleRevision)
+    ) {
+      this.finishFollow(follow, ended);
+    }
+  }
+
+  async openFollowMatch(): Promise<void> {
+    const key = this.follow?.matchKey;
+    if (!key || !this.live(key) || this.view !== "breakpoints") {
+      return;
+    }
+    this.endFollow();
+    this.navigation++;
+    this.detailsOpen = true;
+    this.selection.replace(key);
+    this.inspect(key);
+    this.selectionRows(Date.now());
+    const scope = captureRenderScope(this, () => [this.view, this.selectedKey, this.navigation]);
+    let intent = capturePresentationIntent(this);
+    const current = () => scope() && intent.current();
+    let finishDetailWait: (() => void) | null = null;
+    try {
+      await this.$whenRendered();
+      if (!current()) {
+        return;
+      }
+      if (!this.pausedEditor) {
+        this.pausedDetail.focus({ preventScroll: true });
+        intent.dispose();
+        intent = capturePresentationIntent(this);
+        if (this.detailTask && !this.selectedExpired) {
+          const stopped = Promise.withResolvers<void>();
+          finishDetailWait = stopped.resolve;
+          this.finishPendingDetailEntry = finishDetailWait;
+          await Promise.race([this.detailTask, stopped.promise]);
+        }
+        if (!current()) {
+          return;
+        }
+        await this.$whenRendered();
+      }
+      const editor = this.pausedEditor;
+      if (
+        current() &&
+        editor &&
+        (await editor.waitForMountVisibility()) &&
+        current() &&
+        editor === this.pausedEditor
+      ) {
+        editor.focusOutcome(this.selectedExpired);
+      } else if (current() && !editor && this.selectedExpired) {
+        this.pausedPlaceholderOutcome?.focus({ preventScroll: true });
+      }
+    } finally {
+      if (this.finishPendingDetailEntry === finishDetailWait) {
+        this.finishPendingDetailEntry = null;
+      }
+      intent.dispose();
+    }
+  }
+
+  private clearInspection(): void {
+    this.initializePause = false;
+    this.resetSourceCheck();
+    this.finishPendingDetailEntry?.();
+    this.detailsOpen = false;
+    this.selectedKey = null;
+    this.selectedPause = null;
+    this.selectedMessage = null;
+    this.selectedReasons = [];
+    this.selectedExpired = false;
+    this.selectedDeadline = "";
+    this.selectedOutcome = "";
+    this.selectedDecisionError = "";
+    this.selectedDetailError = "";
+    this.selectedDetailLoading = false;
+    this.selectedReleasedRequest = null;
+    this.updateFollowedResponse();
+    this.detailTask = null;
+    this.detailGeneration++;
+  }
+
   private async readStatus(): Promise<boolean> {
     const generation = this.generation;
     const admissionRevision = this.admissionRevision;
     try {
-      const status = await invoke<BreakpointStatus>("breakpoint_status");
+      const target = this.follow?.target;
+      const status = await invoke<BreakpointStatus>(
+        "breakpoint_status",
+        target?.kind === "response" && target.released
+          ? { followExchangeId: target.correlation.exchangeId }
+          : undefined,
+      );
       if (generation !== this.generation || !this.isConnected) {
         return false;
       }
@@ -871,6 +1339,10 @@ export class BreakpointWorkspace extends WorkspaceElement {
   }
 
   async queueKeyboard(key: string, event: KeyboardEvent): Promise<void> {
+    if (event.repeat && (event.key === "Enter" || event.key === " ")) {
+      event.preventDefault();
+      return;
+    }
     const focus = captureFocus(this);
     const order = this.pausedExchanges.map((item) => item.key);
     if (!this.selection.key(key, order, event)) {
@@ -927,11 +1399,31 @@ export class BreakpointWorkspace extends WorkspaceElement {
     if (this.decisionBusy || key !== this.selectedKey || !this.live(key)) {
       return;
     }
+    const message = this.cache.get(key);
+    const follow = action.action.endsWith("-and-pause-response")
+      ? this.startFollow({
+          kind: "response",
+          correlation,
+          submitted: null,
+          released: false,
+        })
+      : undefined;
+    const continueResponse =
+      this.selectedFollowedResponse &&
+      correlation.phase.startsWith("response-") &&
+      (action.action === "continue" || action.action.startsWith("replace-response-"));
     void this.sendDecision(
       "decide_desktop_breakpoint",
       { correlation, action },
       [correlation],
       false,
+      {
+        follow,
+        continueResponse,
+        submittedInspection: follow
+          ? (redactedNames) => submittedRequestInspection(message, action, redactedNames)
+          : undefined,
+      },
     );
   }
 
@@ -954,9 +1446,14 @@ export class BreakpointWorkspace extends WorkspaceElement {
       { correlation, action },
       [correlation],
       false,
-      event.currentTarget === activeElement(this.ownerDocument)
-        ? { placeholderAction: kind }
-        : undefined,
+      {
+        placeholderAction:
+          event.currentTarget === activeElement(this.ownerDocument) ? kind : undefined,
+        continueResponse:
+          this.selectedFollowedResponse &&
+          kind === "continue" &&
+          correlation.phase.startsWith("response-"),
+      },
     );
   }
 
@@ -1159,7 +1656,17 @@ export class BreakpointWorkspace extends WorkspaceElement {
     {
       queueAction,
       placeholderAction,
-    }: { queueAction?: HTMLButtonElement; placeholderAction?: "continue" | "abort" } = {},
+      follow,
+      continueResponse,
+      submittedInspection,
+    }: {
+      queueAction?: HTMLButtonElement;
+      placeholderAction?: "continue" | "abort" | undefined;
+      follow?: FollowState | undefined;
+      continueResponse?: boolean;
+      submittedInspection?:
+        ((redactedNames: string[]) => SubmittedRequestInspection | null) | undefined;
+    } = {},
   ): Promise<void> {
     const key = this.selectedKey;
     const focus = captureFocus(this);
@@ -1167,6 +1674,8 @@ export class BreakpointWorkspace extends WorkspaceElement {
     const actionButton = queueAction ?? (focused instanceof HTMLButtonElement ? focused : null);
     const actionIntent = actionButton ? capturePresentationIntent(this) : null;
     const navigation = this.navigation;
+    const returnIntent = continueResponse ? capturePresentationIntent(this) : null;
+    const followedEditor = follow ? this.pausedEditor : undefined;
     const generation = ++this.generation;
     const admissionRevision = this.admissionRevision;
     const decisionActionFocus =
@@ -1178,6 +1687,10 @@ export class BreakpointWorkspace extends WorkspaceElement {
           }
         : null;
     this.decisionActionFocus = decisionActionFocus;
+    this.dispatchingResponseKey = follow ? key : null;
+    if (follow) {
+      this.followStatus = "Waiting for the decision…";
+    }
     this.decisionBusy = true;
     this.selectedDecisionError = "";
     this.batchFeedback = "";
@@ -1186,7 +1699,58 @@ export class BreakpointWorkspace extends WorkspaceElement {
       if (!this.isConnected || generation !== this.generation) {
         return;
       }
+      this.dispatchingResponseKey = null;
+      let recoverModalFocus = false;
+      if (follow?.target.kind === "response") {
+        const keepFollowFocus = this.followIntentCurrent(follow);
+        const closedModal =
+          key === this.selectedKey &&
+          followedEditor === this.pausedEditor &&
+          followedEditor?.restoreAcceptedFollow();
+        if (closedModal && keepFollowFocus) {
+          // The dialog restores native focus while returning to its inline editor.
+          follow.intent.dispose();
+          follow.intent = capturePresentationIntent(this);
+        } else if (closedModal && closedModal.hadFocus && this.follow === follow) {
+          follow.automatic = false;
+          recoverModalFocus = true;
+        }
+        follow.target.submitted =
+          submittedInspection?.(status.submittedRequestRedactedHeaderNames ?? []) ?? null;
+        follow.target.released = true;
+        this.rememberFollowedRequest(follow.target);
+        if (this.follow === follow) {
+          this.followStatus = "Waiting for the response…";
+          this.updateReleasedRequest(follow.target, "Waiting for response…");
+        } else {
+          this.updateReleasedRequest(follow.target, responseInQueueNotice);
+        }
+      }
+      const returningToQueue =
+        returnIntent?.current() &&
+        this.view === "breakpoints" &&
+        navigation === this.navigation &&
+        key === this.selectedKey &&
+        status.paused.some((item) => item.expiresAtUnixMs > Date.now()) &&
+        status.outcomes.some(
+          (outcome) =>
+            keyOf(outcome, outcome.controllerId ?? status.controllerId ?? "") === key &&
+            (outcome.kind === "continued" || outcome.kind === "edited"),
+        );
+      if (returningToQueue) {
+        this.clearInspection();
+      }
       this.renderBreakpoints(status, admissionRevision);
+      if (follow) {
+        if (recoverModalFocus) {
+          void this.focusAfterAcceptedModal(follow);
+        } else {
+          void this.focusFollowNotice(follow);
+        }
+      }
+      if (returningToQueue && returnIntent) {
+        void this.focusContinuedQueue(returnIntent, navigation);
+      }
       if (batch) {
         const continued = correlations.filter((item) =>
           status.outcomes.some(
@@ -1204,10 +1768,26 @@ export class BreakpointWorkspace extends WorkspaceElement {
       if (generation !== this.generation || !this.isConnected) {
         return;
       }
+      this.dispatchingResponseKey = null;
+      const rejectedExpiredFollow =
+        follow &&
+        key === this.selectedKey &&
+        this.selectedPause &&
+        this.selectedPause.expiresAtUnixMs <= Date.now();
+      const focusExpiry = rejectedExpiredFollow && this.followIntentCurrent(follow);
+      if (follow && this.follow === follow) {
+        this.endFollow();
+      }
       if (batch) {
         this.batchFeedback = "Could not continue the selection. " + describeError(error);
       } else if (key === this.selectedKey) {
         this.selectedDecisionError = "Decision failed. " + describeError(error);
+      }
+      if (rejectedExpiredFollow) {
+        this.expireSelected(false);
+        if (focusExpiry) {
+          void this.focusExpiredOutcome();
+        }
       }
     } finally {
       const restoreAction = actionIntent?.current();
@@ -1247,7 +1827,9 @@ export class BreakpointWorkspace extends WorkspaceElement {
             }
           }
         } else if (
+          !follow &&
           !decisionActionFocus &&
+          !this.selectedReleasedRequest &&
           this.selectedExpired &&
           key === this.selectedKey &&
           this.view === "breakpoints"
@@ -1270,10 +1852,30 @@ export class BreakpointWorkspace extends WorkspaceElement {
     }
   }
 
+  private async focusContinuedQueue(
+    intent: ReturnType<typeof capturePresentationIntent>,
+    navigation: number,
+  ): Promise<void> {
+    try {
+      await this.$whenRendered();
+      if (
+        intent.current() &&
+        navigation === this.navigation &&
+        this.pausedQueue.getClientRects().length
+      ) {
+        this.pausedQueue.focus({ preventScroll: true });
+      }
+    } finally {
+      intent.dispose();
+    }
+  }
+
   disconnectedCallback(): void {
     window.clearTimeout(this.timer);
     window.clearTimeout(this.expiryTimer);
     this.dismissBatch(false);
+    this.dispatchingResponseKey = null;
+    this.endFollow();
     this.generation++;
     this.detailGeneration++;
     super.disconnectedCallback();

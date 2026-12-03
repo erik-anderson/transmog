@@ -136,7 +136,7 @@ export function newPausedMessage(
   return { correlation, detail, original, draft: original };
 }
 
-function submittedHeaders(draft: HeaderDraft): BreakpointHeader[] {
+export function submittedHeaders(draft: HeaderDraft): BreakpointHeader[] {
   const fields =
     draft.mode === "text" ? parseHeaderText(draft.value, true) : enabledHeaderFields(draft.rows);
   if (draft.mode === "rows") {
@@ -291,8 +291,45 @@ function statusCode(value: string): number {
   return Number(value);
 }
 
+function responseWithoutBody(status: number): boolean {
+  return (status >= 100 && status < 200) || status === 204 || status === 205 || status === 304;
+}
+
+export function responseBodyPresentation(
+  detail: PausedExchange,
+  draftStatus: string,
+): { notice: string; originalEmpty: boolean; draftForbidden: boolean } {
+  if (!detail.phase.startsWith("response")) {
+    return { notice: "", originalEmpty: false, draftForbidden: false };
+  }
+  if (
+    detail.method.toUpperCase() === "HEAD" ||
+    detail.sentRequest?.method.toUpperCase() === "HEAD"
+  ) {
+    return {
+      notice: "Responses to HEAD requests have no body.",
+      originalEmpty: true,
+      draftForbidden: true,
+    };
+  }
+  const originalStatus = detail.status ?? detail.responseHead?.status;
+  const status = detail.responseHead ? draftStatus : String(originalStatus ?? "");
+  const originalEmpty = originalStatus !== undefined && responseWithoutBody(originalStatus);
+  const draftForbidden = /^\d{3}$/.test(status) && responseWithoutBody(Number(status));
+  let notice = "";
+  if (originalEmpty) {
+    notice =
+      status === String(originalStatus)
+        ? `HTTP ${originalStatus} responses have no body.`
+        : `The original HTTP ${originalStatus} response had no body.`;
+  } else if (draftForbidden) {
+    notice = `The draft uses HTTP ${status}, a status with no response body.`;
+  }
+  return { notice, originalEmpty, draftForbidden };
+}
+
 function checkBodyless(status: number, body: number[]): void {
-  if ([204, 205, 304].includes(status) && body.length) {
+  if (responseWithoutBody(status) && body.length) {
     throw new Error(`Status ${status} requires an empty body.`);
   }
 }

@@ -9,6 +9,13 @@ import type {
   HeaderEditor,
 } from "../header-editor/header-editor.js";
 import { boundedCopy, CopyError } from "../inspection-copy.js";
+import {
+  breakpointDraftInspection,
+  breakpointSentInspection,
+  type PausedInspectorSource,
+  type SubmittedRequestInspection,
+} from "../message-inspector/paused-source.js";
+import type { MessageSide } from "../message-side-switch/message-side-switch.js";
 import type {
   AutomationStatus,
   BreakpointCorrelation,
@@ -16,9 +23,12 @@ import type {
   ResponseAsset,
 } from "../models.js";
 import type { BreakpointBodyDraft } from "../paused-body-editor/body-draft.js";
-import type { PausedBodyEditor } from "../paused-body-editor/paused-body-editor.js";
+import type {
+  BreakpointBodyExpansion,
+  PausedBodyEditor,
+} from "../paused-body-editor/paused-body-editor.js";
 import type { QueryChangeDetail } from "../query-editor/query-editor.js";
-import { captureFocus } from "../rendering.js";
+import { captureFocus, renderPresentation } from "../rendering.js";
 import { describeError } from "../utilities.js";
 import { WorkspaceElement } from "../workspace-element.js";
 import { breakpointAddress } from "./address.js";
@@ -29,6 +39,7 @@ import {
   localResponseAction,
   localResponseFromAsset,
   messageChanges,
+  responseBodyPresentation,
   validateRequestHost,
   type BreakpointAction,
   type LocalResponseDraft,
@@ -49,11 +60,19 @@ export interface BreakpointEditorDecision {
   action: BreakpointAction;
 }
 
+export interface ReleasedBreakpointRequest {
+  status: string;
+  submitted: SubmittedRequestInspection | null;
+}
+
 export class PausedExchangeElement extends WorkspaceElement {
   @attr theme = "system";
   @observable message: PausedMessage | null = null;
+  @observable submittedRequest: SubmittedRequestInspection | null = null;
   @observable busy = false;
   @observable expired = false;
+  @observable releasedRequest: ReleasedBreakpointRequest | null = null;
+  @observable followedResponse = false;
   @observable pauseDeadline = "";
   @observable pauseOutcome = "";
   @observable pauseDecisionError = "";
@@ -63,12 +82,22 @@ export class PausedExchangeElement extends WorkspaceElement {
   @observable pausedUrlCopyStatus = "";
   @observable pausedContext = "";
   @observable pausedDirection = "Request";
+  @observable pausedSide: MessageSide = "request";
+  @observable pausedEditSide: MessageSide = "request";
+  @observable pausedOtherSide: MessageSide = "response";
+  @observable pausedInspect = false;
+  @observable pausedInspection: PausedInspectorSource | null = null;
+  @observable requestReference: PausedInspectorSource | null = null;
+  @observable submittedRequestInspection: PausedInspectorSource | null = null;
+  @observable requestReferenceStage = "sent";
   @observable pausedOrigin = "";
   @observable pausedMethod = "";
   @observable pausedPath = "";
   @observable pausedStatus = "";
   @observable pausedHasHead = false;
   @observable pausedHasBody = false;
+  @observable pausedBodylessNotice = "";
+  @observable pausedBodyEditorHidden = false;
   @observable pausedCanFollow = false;
   @observable pausedFollow = false;
   @observable pausedChanged = false;
@@ -99,6 +128,7 @@ export class PausedExchangeElement extends WorkspaceElement {
   pausedUrlButton?: HTMLButtonElement;
   pausedUrlPopover?: HTMLElement;
   pausedUrlField?: HTMLTextAreaElement;
+  pausedFields!: HTMLDivElement;
   pausedMethodInput?: HTMLInputElement;
   pausedStatusInput?: HTMLInputElement;
   pausedLocalStatusInput?: HTMLInputElement;
@@ -108,6 +138,7 @@ export class PausedExchangeElement extends WorkspaceElement {
   pausedHeadersEditor?: HeaderEditor;
   pausedLocalHeadersEditor?: HeaderEditor;
   pausedLocalButton?: HTMLButtonElement;
+  private sentRequestInspection: PausedInspectorSource | null = null;
   private draft: PausedMessageDraft | null = null;
   private savedResponsesGeneration = 0;
   private pausedUrlPresentation = 0;
@@ -129,6 +160,14 @@ export class PausedExchangeElement extends WorkspaceElement {
     this.pausedFullUrl = address.url;
     this.pausedOrigin = address.destination;
     this.pausedDirection = detail.phase.startsWith("request") ? "Request" : "Response";
+    this.placeEditor(this.pausedDirection === "Request" ? "request" : "response");
+    this.pausedSide = this.pausedEditSide;
+    this.pausedInspect = false;
+    this.pausedInspection = null;
+    this.sentRequestInspection =
+      this.pausedEditSide === "response" ? breakpointSentInspection(message) : null;
+    this.requestReferenceStage = "sent";
+    this.submittedRequestChanged();
     const { requestHead } = detail;
     this.pausedHeaderConstraint =
       this.pausedDirection === "Request" && requestHead
@@ -154,6 +193,61 @@ export class PausedExchangeElement extends WorkspaceElement {
     this.pausedCanFollow = detail.phase === "request-head" || detail.phase === "request-message";
     this.pausedBodyInfo = this.bodyInfo(detail);
     this.loadDraft(message.draft);
+    this.releasedRequestChanged();
+  }
+
+  releasedRequestChanged(): void {
+    if (this.releasedRequest) {
+      this.pausedInspection = this.releasedRequest.submitted;
+    }
+  }
+
+  submittedRequestChanged(): void {
+    const current = this.message?.correlation;
+    const submitted = this.submittedRequest;
+    this.submittedRequestInspection =
+      submitted &&
+      this.pausedDirection === "Response" &&
+      current?.exchangeId === submitted.correlation.exchangeId &&
+      current.controllerId === submitted.correlation.controllerId
+        ? submitted
+        : null;
+    if (!this.pausedLocalOpen) {
+      this.showRequestStage(this.requestReferenceStage);
+    }
+  }
+
+  chooseRequestStage(event: Event): void {
+    this.showRequestStage((event.currentTarget as HTMLSelectElement).value);
+  }
+
+  private showRequestStage(stage: string): void {
+    const submitted = stage === "submitted" ? this.submittedRequestInspection : null;
+    this.requestReferenceStage = submitted ? "submitted" : "sent";
+    this.requestReference = submitted ?? this.sentRequestInspection;
+  }
+
+  showPausedSide(event: CustomEvent<MessageSide>): void {
+    this.pausedSide = event.detail;
+  }
+
+  rememberFocusedSide(side: MessageSide): void {
+    this.pausedSide = side;
+  }
+
+  private placeEditor(side: MessageSide): void {
+    this.pausedEditSide = side;
+    this.pausedOtherSide = side === "request" ? "response" : "request";
+  }
+
+  togglePausedInspection(): void {
+    if (!this.message || !this.draft) {
+      return;
+    }
+    if (!this.pausedInspect) {
+      this.pausedInspection = breakpointDraftInspection(this.message, this.draft);
+    }
+    this.pausedInspect = !this.pausedInspect;
   }
 
   expiredChanged(): void {
@@ -236,6 +330,7 @@ export class PausedExchangeElement extends WorkspaceElement {
     this.pausedMethod = draft.method;
     this.pausedPath = draft.path;
     this.pausedStatus = draft.status;
+    this.updateBodyless();
     this.pausedFollow = draft.pauseResponse;
     this.pausedHeaders = { ...draft.headers };
     this.pausedBody = draft.body ? { ...draft.body } : null;
@@ -268,8 +363,39 @@ export class PausedExchangeElement extends WorkspaceElement {
       this.draft &&
       !this.busy &&
       !this.expired &&
+      !this.releasedRequest &&
       Date.now() < this.message.detail.expiresAtUnixMs,
     );
+  }
+
+  private updateBodyless(expanded = this.pausedBodyEditor?.breakpointExpanded): void {
+    const body = this.draft?.body;
+    const evidence =
+      this.message && responseBodyPresentation(this.message.detail, this.pausedStatus);
+    const empty = !body?.viewBytes.length && !body?.text.length;
+    this.pausedBodylessNotice = empty ? (evidence?.notice ?? "") : "";
+    this.pausedBodyEditorHidden = !expanded && empty && Boolean(evidence?.draftForbidden);
+  }
+
+  async bodyExpansionChanged(event: CustomEvent<BreakpointBodyExpansion>): Promise<void> {
+    const { expanded, restoreFocus } = event.detail;
+    this.updateBodyless(expanded);
+    if (!restoreFocus) {
+      return;
+    }
+    const editor = this.pausedBodyEditor;
+    if (!this.pausedBodyEditorHidden) {
+      editor?.focusEditor();
+      return;
+    }
+    const current = await renderPresentation(this, () => [
+      this.message,
+      this.pausedBodyEditor,
+      this.pausedBodyEditorHidden,
+    ]);
+    if (current() && this.pausedBodyEditorHidden) {
+      this.focusEditor();
+    }
   }
 
   private updateChanges(): void {
@@ -300,6 +426,10 @@ export class PausedExchangeElement extends WorkspaceElement {
     }
     this.draft = draft;
     this.pausedValidationError = "";
+    if (this.pausedInspect) {
+      this.pausedInspection = breakpointDraftInspection(this.message, draft);
+    }
+    this.updateBodyless();
     this.updateChanges();
     this.$emit("breakpoint-draft-change", {
       correlation: this.message.correlation,
@@ -385,12 +515,17 @@ export class PausedExchangeElement extends WorkspaceElement {
   }
 
   async toggleLocal(open: boolean): Promise<void> {
-    if (!this.draft || (open && !this.canEdit())) {
+    const message = this.message;
+    if (!message || !this.draft || (open && !this.canEdit())) {
       return;
     }
-    const message = this.message;
     const focus = captureFocus(this);
     this.pausedLocalOpen = open;
+    this.pausedInspect = false;
+    this.pausedInspection = null;
+    this.placeEditor(open ? "response" : "request");
+    this.pausedSide = this.pausedEditSide;
+    this.requestReference = open ? breakpointDraftInspection(message, message.original) : null;
     if (!open) {
       this.closeSavedResponses();
     }
@@ -535,13 +670,15 @@ export class PausedExchangeElement extends WorkspaceElement {
   }
 
   focusEditor(): void {
-    if (this.expired) {
+    if (this.releasedRequest) {
+      this.focusOutcome();
+    } else if (this.expired) {
       this.focusOutcome(true);
     } else if (this.pausedMethodInput?.getClientRects().length) {
       this.pausedMethodInput.focus();
     } else if (this.pausedStatusInput?.getClientRects().length) {
       this.pausedStatusInput.focus();
-    } else if (this.pausedBodyEditor) {
+    } else if (this.pausedBodyEditor?.getClientRects().length) {
       this.pausedBodyEditor.focusEditor();
     } else {
       this.pausedHeading?.focus();
@@ -565,9 +702,19 @@ export class PausedExchangeElement extends WorkspaceElement {
     }
   }
 
+  restoreAcceptedFollow(): { hadFocus: boolean } | null {
+    const surface = this.pausedBodyEditor?.bodySurface;
+    if (!surface?.expanded) {
+      return null;
+    }
+    const hadFocus = surface.hasModalFocus();
+    return surface.restore(false) ? { hadFocus } : null;
+  }
+
   waitForEditorVisibility(): Promise<boolean> {
     const bodySurface =
       !this.expired &&
+      !this.releasedRequest &&
       !this.pausedMethodInput?.getClientRects().length &&
       !this.pausedStatusInput?.getClientRects().length
         ? this.pausedBodyEditor?.bodySurface
@@ -655,11 +802,14 @@ export class PausedExchangeElement extends WorkspaceElement {
     if (!(target instanceof HTMLElement)) {
       return;
     }
-    const canSendFromTarget = target.closest(".monaco-editor")
-      ? this.pausedBodyEditor?.hasTextFocus()
-      : target.matches(':read-write, button[aria-keyshortcuts="Control+Enter"]');
+    const editableTarget =
+      path.includes(this.pausedFields) &&
+      (target.closest(".monaco-editor")
+        ? this.pausedBodyEditor?.hasTextFocus()
+        : target.matches(":read-write"));
+    const sendButton = target.matches('button[aria-keyshortcuts="Control+Enter"]');
     if (
-      !canSendFromTarget ||
+      (!editableTarget && !sendButton) ||
       path.some((node) => node instanceof HTMLElement && node.matches(":popover-open")) ||
       !this.canEdit() ||
       this.pauseSavedResponsesBusy ||

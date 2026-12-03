@@ -1,5 +1,6 @@
 import { createBrowserCheckRunner, reportBrowserCheckFailure } from "./browser-check-report.mjs";
 import { checkBreakpointEditing } from "./check-breakpoint-editing.mjs";
+import { checkBreakpointFollowing } from "./check-breakpoint-following.mjs";
 import { checkBreakpointBulkConfirmation } from "./check-breakpoint-bulk-confirmation.mjs";
 import { checkBreakpointShortcut } from "./check-breakpoint-shortcut.mjs";
 import { checkBreakpointRules } from "./check-breakpoint-rules.mjs";
@@ -5475,6 +5476,12 @@ const cancelRule = async () => {
 const runBrowserCheck = createBrowserCheckRunner();
 
 try {
+  if (process.argv.includes("--breakpoint-follow-only")) {
+    await runBrowserCheck(checkBreakpointFollowing, page, root);
+    assert.deepEqual(errors, []);
+    await browser.close();
+    process.exit(0);
+  }
   if (process.argv.includes("--breakpoint-rules-only")) {
     await runBrowserCheck(checkBreakpointRules, page, root);
     assert.deepEqual(errors, []);
@@ -5486,6 +5493,7 @@ try {
     await runBrowserCheck(checkBreakpointBulkConfirmation, page, root);
     await runBrowserCheck(checkBreakpointShortcut, page, root);
     await runBrowserCheck(checkBreakpointEditing, page, root);
+    await runBrowserCheck(checkBreakpointFollowing, page, root);
     assert.deepEqual(errors, []);
     await browser.close();
     process.stdout.write("Breakpoint editing and compact keyboard walkthrough verified.\n");
@@ -9687,6 +9695,7 @@ try {
   await runBrowserCheck(checkScriptDiagnostics, page, root);
   await runBrowserCheck(checkBreakpointRules, page, root);
   await runBrowserCheck(checkBreakpointBulkConfirmation, page, root);
+  await runBrowserCheck(checkBreakpointFollowing, page, root);
   await runBrowserCheck(checkBreakpointShortcut, page, root);
   const { editorsBefore, editorsVisible } = await runBrowserCheck(
     checkBreakpointEditing,

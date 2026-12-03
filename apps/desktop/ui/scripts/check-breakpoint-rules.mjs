@@ -96,7 +96,7 @@ export async function checkBreakpointRules(page) {
           throw new Error("The breakpoint rule cannot be rearmed");
         }
         state.spentBreakpointRules = state.spentBreakpointRules.filter((id) => id !== args.id);
-        return structuredClone(state.breakpointBook);
+        return { controllerId: "desktop-test", ruleRevision: state.breakpointBook.revision + 1 };
       }
       return invoke(command, args);
     };
@@ -522,6 +522,8 @@ export async function checkBreakpointRules(page) {
     "Resuming preserves the spent rule and its rearm action",
   );
   await rearm.click();
+  await controls.locator(".breakpoint-rule-list[open]").waitFor({ state: "hidden" });
+  await controls.locator(".breakpoint-rule-list summary").click();
   await rearm.waitFor({ state: "hidden" });
 
   await controls.getByRole("button", { name: "Disable Every request", exact: true }).click();

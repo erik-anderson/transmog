@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, VecDeque},
     convert::Infallible,
     future::Future,
@@ -1003,6 +1004,36 @@ type ConnectionPoolLease =
     Arc<std::sync::Mutex<Option<(u64, NetworkIsolationKey, Arc<UpstreamGeneration>)>>>;
 
 impl UpstreamGeneration {
+    fn observed_hyper_host<'a>(
+        &self,
+        mode: HyperEgressMode,
+        head: &'a RequestHead,
+        hyper_selected: bool,
+    ) -> Option<Cow<'a, str>> {
+        // Forced HTTP/1 rebuilds Host from the target. Auto delegates it to Hyper.
+        if mode == HyperEgressMode::Http1Only {
+            return Some(Cow::Borrowed(&head.target.authority));
+        }
+        if mode != HyperEgressMode::Auto {
+            return None;
+        }
+        // Only immutable profile settings can rule out every other protocol on
+        // HTTPS, since the dynamic admission policy preserves pooled sockets.
+        // A previously selected Hyper path has already ruled out HTTP/3.
+        let http1_profile = self
+            .partitions
+            .tls
+            .network_profile()
+            .is_some_and(|profile| {
+                let allowed = profile.settings.protocols;
+                allowed.http1 && !allowed.http2 && (hyper_selected || !allowed.http3)
+            });
+        if head.target.scheme == "http" || http1_profile {
+            return HyperOriginClient::auto_http1_host(head).map(Cow::Owned);
+        }
+        None
+    }
+
     fn observed(&self, performance: Option<PerformanceRecorder>) -> Self {
         Self {
             pool_generation: self.pool_generation,
@@ -1794,7 +1825,7 @@ impl ProxyState {
                 ))
                 .await;
         }
-        observe_request_head(chain, ExchangeBoundary::ClientRequest, &request_head).await;
+        observe_request_head(chain, ExchangeBoundary::ClientRequest, &request_head, None).await;
         let request_outcome = chain.request_head(request_head).await;
         observe_hook_effects(chain).await;
         let request_outcome = match request_outcome {
@@ -2131,10 +2162,11 @@ impl ProxyState {
         }
 
         let route = plan.pool_key.version_policy;
-        let intended = match route {
-            RoutePolicy::Http1Only => HttpLegVersion::Http1,
-            RoutePolicy::Http2Only | RoutePolicy::Auto => HttpLegVersion::Http2,
-            RoutePolicy::Http3Only => HttpLegVersion::Http3,
+        let (intended, hyper_mode) = match route {
+            RoutePolicy::Http1Only => (HttpLegVersion::Http1, Some(HyperEgressMode::Http1Only)),
+            RoutePolicy::Http2Only => (HttpLegVersion::Http2, None),
+            RoutePolicy::Auto => (HttpLegVersion::Http2, Some(HyperEgressMode::Auto)),
+            RoutePolicy::Http3Only => (HttpLegVersion::Http3, None),
         };
         let prepared_request_headers = prepare_headers(
             &request_head.headers,
@@ -2159,7 +2191,15 @@ impl ProxyState {
                 return Err(error.into());
             }
         };
-        observe_request_head(&chain, ExchangeBoundary::UpstreamRequest, &request_head).await;
+        let origin_host =
+            hyper_mode.and_then(|mode| upstream.observed_hyper_host(mode, &request_head, false));
+        observe_request_head(
+            &chain,
+            ExchangeBoundary::UpstreamRequest,
+            &request_head,
+            origin_host.as_deref(),
+        )
+        .await;
         let request = CanonicalRequest {
             head: request_head.clone(),
             body: request_body,
@@ -2385,7 +2425,7 @@ impl ProxyState {
         };
         let upstream_version = sent_head.source_version;
         session.egress_version = Some(upstream_version);
-        observe_request_head(&chain, ExchangeBoundary::UpstreamRequest, sent_head).await;
+        observe_request_head(&chain, ExchangeBoundary::UpstreamRequest, sent_head, None).await;
         let HyperUpgradeResponse::Switched {
             head: upstream_head,
             upgraded: upstream_upgrade,
@@ -2850,6 +2890,13 @@ impl ProxyState {
                 .await;
         }
 
+        observe_request_head(
+            &chain,
+            ExchangeBoundary::UpstreamRequest,
+            &request_head,
+            None,
+        )
+        .await;
         let capacity = NonZeroUsize::new(self.config.limits.body_channel_capacity)
             .ok_or(ProxyRuntimeError::InvalidConfiguration)?;
         let (request_sender, request_body) = BodyStream::channel(capacity);
@@ -3036,6 +3083,15 @@ impl ProxyState {
                 .finish_local_response(response, &session, &request_head, chain)
                 .await;
         }
+        observe_request_head(
+            &chain,
+            ExchangeBoundary::UpstreamRequest,
+            &request_head,
+            upstream_generation
+                .observed_hyper_host(mode, &request_head, true)
+                .as_deref(),
+        )
+        .await;
         let capacity = NonZeroUsize::new(self.config.limits.body_channel_capacity)
             .ok_or(ProxyRuntimeError::InvalidConfiguration)?;
         let (request_sender, request_body) = BodyStream::channel(capacity);
@@ -3246,6 +3302,13 @@ impl ProxyState {
                 .finish_local_response(response, &session, &request_head, chain)
                 .await;
         }
+        observe_request_head(
+            &chain,
+            ExchangeBoundary::UpstreamRequest,
+            &request_head,
+            None,
+        )
+        .await;
         let capacity = NonZeroUsize::new(self.config.limits.body_channel_capacity)
             .ok_or(ProxyRuntimeError::InvalidConfiguration)?;
         let (request_sender, request_body) = BodyStream::channel(capacity);
@@ -4142,7 +4205,6 @@ impl ProxyState {
         {
             finalize_request_length(request_head, frames);
         }
-        observe_request_head(chain, ExchangeBoundary::UpstreamRequest, request_head).await;
         Ok(pipeline)
     }
 
@@ -4816,16 +4878,33 @@ async fn observe_request_head(
     chain: &ExchangeChain,
     boundary: ExchangeBoundary,
     head: &RequestHead,
+    origin_host: Option<&str>,
 ) {
-    if boundary == ExchangeBoundary::UpstreamRequest {
+    let sent = if boundary == ExchangeBoundary::UpstreamRequest {
         publish_performance(chain, Some(Milestone::UpstreamBegin)).await;
+        chain
+            .context()
+            .extensions()
+            .get::<crate::BreakpointSentRequest>()
+    } else {
+        None
+    };
+    let observer = runtime_observer(chain);
+    if sent.is_none() && observer.is_none() {
+        return;
     }
-    if let Some(observer) = runtime_observer(chain) {
+    let mut head = head.clone();
+    if let Some(host) = origin_host
+        && let Ok(field) = HeaderField::try_new("host", host.as_bytes())
+    {
+        head.headers.replace_all(field);
+    }
+    if let Some(sent) = sent {
+        sent.record(&head);
+    }
+    if let Some(observer) = observer {
         observer
-            .emit(ObserverEventKind::RequestHeadObserved {
-                boundary,
-                head: head.clone(),
-            })
+            .emit(ObserverEventKind::RequestHeadObserved { boundary, head })
             .await;
     }
 }
@@ -9610,7 +9689,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connect_tls_is_intercepted_without_certificate_bypass() {
+    async fn auto_https_prepares_host_only_when_http1_is_known() {
+        for (allow_h3, h3_alternative) in [(false, false), (true, false), (true, true)] {
+            check_auto_https_prepared_host(allow_h3, h3_alternative).await;
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn check_auto_https_prepared_host(allow_h3: bool, h3_alternative: bool) {
+        use transmog_core::{
+            network_profile::{NetworkProfileSnapshot, RootStore},
+            observe::{BoxObserverFuture, ObserverEvent},
+        };
+
+        #[derive(Default)]
+        struct PreparedRequestObserver(StdMutex<Option<RequestHead>>);
+
+        impl Observer for PreparedRequestObserver {
+            fn on_event(&self, event: ObserverEvent) -> BoxObserverFuture<'_> {
+                if let ObserverEventKind::RequestHeadObserved {
+                    boundary: ExchangeBoundary::UpstreamRequest,
+                    head,
+                } = event.kind
+                {
+                    *self.0.lock().unwrap() = Some(head);
+                }
+                Box::pin(async { Ok(()) })
+            }
+        }
+
         let origin_ca = ProxyCa::generate("Transmog origin test root", 2).unwrap();
         let origin_leaf = origin_ca
             .issue(EndpointIdentity::parse("localhost").unwrap(), 1)
@@ -9628,6 +9735,7 @@ mod tests {
             let request = read_http_head(&mut stream).await;
             let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
             assert!(text.contains("x-from-breakpoint: yes"));
+            assert!(text.contains(&format!("host: localhost:{}\r\n", origin_addr.port())));
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
                 .await
@@ -9649,13 +9757,68 @@ mod tests {
             )
             .unwrap(),
         );
+        let mut profile = NetworkProfileSnapshot {
+            id: "custom-without-http2".into(),
+            name: "HTTP/2 disabled".into(),
+            ..NetworkProfileSnapshot::default()
+        };
+        profile.settings.root_store = RootStore::Os;
+        profile.settings.protocols = AllowedHttpProtocols {
+            http1: true,
+            http2: false,
+            http3: allow_h3,
+        };
         let config = ProxyConfig {
-            route_policy: RoutePolicy::Http1Only,
+            network_profile: Some(profile),
+            route_policy: RoutePolicy::Auto,
+            h3: H3TransportLimits {
+                idle_timeout: Duration::from_millis(100),
+                ..H3TransportLimits::default()
+            },
             ..ProxyConfig::default()
         };
-        let proxy = ProxyServer::bind(config, proxy_ca, origin_trust, Arc::new(EditingHandler))
+        let certificates = Arc::new(
+            CachedMitmCertificateResolver::new(
+                proxy_ca,
+                config.limits.leaf_cache_capacity,
+                config.limits.leaf_validity_days,
+            )
+            .unwrap(),
+        );
+        let hooks = InterceptorChainFactory::new(
+            vec![InterceptorRegistration::new(
+                "application",
+                Arc::new(EditingHandler),
+                InterceptorRequirement::Required,
+            )],
+            config.limits.hooks,
+        );
+        let observed_request = Arc::new(PreparedRequestObserver::default());
+        let components = ProxyComponents::new(hooks, certificates)
+            .with_observer(observed_request.clone(), ObserverConfig::default());
+        let proxy = ProxyServer::bind_with_components(config, origin_trust, components)
             .await
             .unwrap();
+        if h3_alternative {
+            proxy
+                .state
+                .upstream
+                .read()
+                .await
+                .partitions
+                .alt_svc
+                .lock()
+                .await
+                .observe(
+                    Origin {
+                        host: "localhost".to_owned(),
+                        port: origin_addr.port(),
+                    },
+                    &format!("h3=\":{}\"; ma=60", origin_addr.port()),
+                    Instant::now(),
+                )
+                .unwrap();
+        }
         let proxy_addr = proxy.local_addr().unwrap();
         let mut evidence = proxy.subscribe_evidence();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -9698,19 +9861,35 @@ mod tests {
             .await
             .unwrap();
         let mut response = Vec::new();
-        browser.read_to_end(&mut response).await.unwrap();
+        timeout(Duration::from_secs(4), browser.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(http1_response_body(&response), b"edited");
         let response = String::from_utf8_lossy(&response).to_ascii_lowercase();
         assert!(response.contains("x-intercepted: yes"));
-        assert!(response.contains("\r\nedited\r\n"));
 
         let proof = evidence.recv().await.unwrap();
         assert_eq!(proof.ingress_version, HttpLegVersion::Http1);
         assert_eq!(proof.egress_version, HttpLegVersion::Http1);
         assert_eq!(proof.trust_generation, 23);
+        assert_eq!(
+            proof
+                .route_attempts
+                .iter()
+                .any(|attempt| attempt.protocol == HttpLegVersion::Http3),
+            h3_alternative
+        );
 
         shutdown_tx.send(()).unwrap();
         proxy_task.await.unwrap().unwrap();
         origin_task.await.unwrap();
+        let prepared = observed_request.0.lock().unwrap().take().unwrap();
+        let authority = format!("localhost:{}", origin_addr.port());
+        assert_eq!(
+            prepared.headers.values("host").collect::<Vec<_>>(),
+            (!h3_alternative).then_some(authority.as_bytes()).as_slice()
+        );
     }
 
     #[tokio::test]

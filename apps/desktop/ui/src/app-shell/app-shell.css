@@ -234,7 +234,6 @@ tbody tr:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; 
 .method-badge, .status-badge { min-width: 3.3rem; padding: .18rem .45rem; border-radius: 999px; color: var(--text); background: var(--panel-raised); font-size: .66rem; font-weight: 750; text-align: center; white-space: nowrap; }
 .status-badge[data-success] { color: var(--accent-strong); background: var(--accent-soft); }
 .status-badge[data-auto-response] { color: #fff; background: var(--accent-strong); }
-.exchange-inspector { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); min-height: 0; overflow: hidden; }
 .message-pane { display: grid; grid-template-rows: auto minmax(0, 1fr); min-width: 0; min-height: 0; overflow: hidden; }
 .request-pane { border-right: 1px solid var(--line-strong); }
 .response-pane { grid-template-rows: auto minmax(4.5rem, 1fr) auto minmax(3.5rem, 1fr); }
@@ -410,7 +409,6 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
   .nav-label { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .view-title span { display: none; }
   .filters { grid-template-columns: 5rem minmax(7rem, 1fr) auto; }
-  .exchange-inspector { grid-template-columns: 1fr 1fr; }
   .body-toolbar { grid-template-columns: minmax(6rem, 1fr) minmax(5rem, 1fr) auto; }
   .body-toolbar .checkbox-label, .body-toolbar button { align-self: end; }
   .settings-grid { grid-template-columns: 1fr; }
@@ -427,7 +425,6 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
   .notice { grid-template-columns: 1fr auto; }
   .notice > div { grid-column: 1 / -1; }
   .traffic-workspace { grid-template-rows: minmax(8rem, 45%) minmax(0, 1fr); }
-  .exchange-inspector { grid-template-columns: 1fr; overflow: auto; }
   .message-pane { min-height: 14rem; }
   .request-pane { border-right: 0; border-bottom: 1px solid var(--line-strong); }
 }

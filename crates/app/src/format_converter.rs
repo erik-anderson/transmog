@@ -25,6 +25,19 @@ pub struct ConverterText {
     pub operation: Option<String>,
 }
 
+/// Operation suggested by a header name, independent of its value or capture source.
+pub fn header_operation(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case("authentication-info")
+        || name.eq_ignore_ascii_case("proxy-authentication-info")
+    {
+        Some("digest-parse")
+    } else if !name.eq_ignore_ascii_case("location") && transmog_auth::is_candidate_header(name) {
+        Some("auth-decode")
+    } else {
+        None
+    }
+}
+
 /// Representation of bytes in an editor.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -561,6 +574,20 @@ mod tests {
     }
     fn run(operation: Operation, text: &str) -> ConversionOutput {
         convert(&request(operation, text), &AtomicBool::new(false)).unwrap()
+    }
+
+    #[test]
+    fn header_operation_matches_retained_auth_conventions() {
+        for (name, expected) in [
+            ("Authorization", Some("auth-decode")),
+            ("X-Access-Token", Some("auth-decode")),
+            ("Authentication-Info", Some("digest-parse")),
+            ("proxy-Authentication-Info", Some("digest-parse")),
+            ("Location", None),
+            ("Content-Type", None),
+        ] {
+            assert_eq!(header_operation(name), expected, "{name}");
+        }
     }
 
     #[test]

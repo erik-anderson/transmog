@@ -15,7 +15,7 @@ export interface BreakpointBodyDraft {
   viewBytes: number[];
 }
 
-function encodingOf(bytes: number[], contentType: string | null): string | null {
+export function breakpointBodyEncoding(bytes: number[], contentType: string | null): string | null {
   const signature = bytes.slice(0, 4).join(",");
   if (signature === "255,254,0,0") {
     return "utf-32le-bom";
@@ -39,7 +39,7 @@ export function newBreakpointBody(
   bytes: number[],
   contentType: string | null,
 ): BreakpointBodyDraft {
-  const encoding = encodingOf(bytes, contentType);
+  const encoding = breakpointBodyEncoding(bytes, contentType);
   const mediaType = contentType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
   const binary =
     /^(?:audio|font|video)\//.test(mediaType) ||
@@ -102,7 +102,7 @@ export function changeBreakpointBodyMode(
   contentType: string | null,
 ): BreakpointBodyDraft {
   const bytes = breakpointBodyBytes(draft, contentType);
-  const encoding = mode === "text" ? encodingOf(bytes, contentType) : draft.encoding;
+  const encoding = mode === "text" ? breakpointBodyEncoding(bytes, contentType) : draft.encoding;
   return bodyDraftInMode(bytes, mode, encoding);
 }
 

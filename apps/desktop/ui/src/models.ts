@@ -348,6 +348,9 @@ export interface BreakpointResponseHead {
 export interface PausedExchange extends BreakpointPauseSummary {
   requestHead: BreakpointRequestHead | null;
   responseHead: BreakpointResponseHead | null;
+  sentRequest?: BreakpointRequestHead | null;
+  sentRequestRedactions?: Array<[number, number | null]>;
+  draftRedactedHeaderNames?: string[];
   bodyHex: string | null;
   contentType: string | null;
   bodySize: number | null;
@@ -382,7 +385,12 @@ export interface BreakpointSkip {
   kind: "body-too-large" | "streaming-body" | "unsupported-body" | "queue-full";
   matchedRules: BreakpointMatchReason[];
 }
+export interface BreakpointRearm {
+  controllerId: string;
+  ruleRevision: number;
+}
 export interface BreakpointStatus {
+  submittedRequestRedactedHeaderNames?: string[];
   controllerId: string | null;
   enabled: boolean;
   accepting: boolean;
@@ -390,6 +398,11 @@ export interface BreakpointStatus {
   outcomes: BreakpointOutcome[];
   skips: BreakpointSkip[];
   spentRuleIds: string[];
+  armedRuleRevisions?: Record<string, number>;
+  resolvedRuleRevisions?: Record<string, number>;
+  endedResponseFollows?: string[];
+  skippedResponseFollows?: string[];
+  responseFollowAvailable?: boolean;
   bodyLimit: number;
 }
 export interface ComposerSnapshot {

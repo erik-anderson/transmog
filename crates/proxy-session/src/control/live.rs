@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     num::NonZeroUsize,
     sync::{
         Arc, Mutex,
@@ -7,6 +7,7 @@ use std::{
     },
     time::Duration,
 };
+use transmog_runtime::BreakpointSentRequest;
 
 use bytes::Bytes;
 use http::{Method, uri::PathAndQuery};
@@ -91,15 +92,85 @@ struct LiveState {
     rules: Arc<[Arc<LiveRule>]>,
 }
 
-/// Shared desktop rule admission state for one exclusive controller attachment.
-#[derive(Clone, Debug, Default)]
-pub struct LiveBreakpointRules(Arc<Mutex<LiveState>>);
+const RECENT_RESPONSE_FOLLOWS: usize = 128;
 
-impl LiveBreakpointRules {
-    fn lock(&self) -> std::sync::MutexGuard<'_, LiveState> {
+/// Latest state of a request explicitly released with a response pause.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResponseFollowStatus {
+    /// The exchange can still pause on its response.
+    Waiting,
+    /// The exchange ended.
+    Ended,
+    /// The response reached the pause but had to continue because its queue was full.
+    QueueFull,
+}
+
+#[derive(Debug, Default)]
+struct ResponseFollows(Mutex<VecDeque<(ControlExchangeId, ResponseFollowStatus)>>);
+
+impl ResponseFollows {
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, VecDeque<(ControlExchangeId, ResponseFollowStatus)>> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn finish(&self, exchange_id: ControlExchangeId, outcome: ResponseFollowStatus) {
+        if let Some((_, status)) = self
+            .lock()
+            .iter_mut()
+            .find(|(id, status)| *id == exchange_id && *status == ResponseFollowStatus::Waiting)
+        {
+            *status = outcome;
+        }
+    }
+}
+
+/// Shared desktop rule admission state for one exclusive controller attachment.
+#[derive(Clone, Debug, Default)]
+pub struct LiveBreakpointRules {
+    admission: Arc<Mutex<LiveState>>,
+    response_follows: Arc<ResponseFollows>,
+}
+
+impl LiveBreakpointRules {
+    fn lock(&self) -> std::sync::MutexGuard<'_, LiveState> {
+        self.admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Records a response follow if releasing its request succeeds.
+    ///
+    /// The tracker stays locked across the reply so fast responses cannot finish before the
+    /// follow is registered.
+    ///
+    /// # Errors
+    /// Returns an error from the reply.
+    pub fn begin_response_follow<T, E>(
+        &self,
+        exchange_id: ControlExchangeId,
+        reply: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut follows = self.response_follows.lock();
+        let result = reply()?;
+        if follows.len() == RECENT_RESPONSE_FOLLOWS {
+            follows.pop_front();
+        }
+        follows.push_back((exchange_id, ResponseFollowStatus::Waiting));
+        Ok(result)
+    }
+
+    /// Returns the currently tracked response follows and their latest state.
+    pub fn response_follows(&self) -> Vec<(ControlExchangeId, ResponseFollowStatus)> {
+        self.response_follows.lock().iter().copied().collect()
+    }
+
+    pub(super) fn end_response_follow(&self, exchange_id: ControlExchangeId) {
+        self.response_follows
+            .finish(exchange_id, ResponseFollowStatus::Ended);
     }
 
     /// Applies a prevalidated snapshot to requests admitted after this call.
@@ -153,18 +224,22 @@ impl LiveBreakpointRules {
 
     /// Starts a new one-shot claim lifetime on a saved enabled rule.
     pub fn rearm(&self, id: &str) -> bool {
+        self.rearm_with_revision(id).is_some()
+    }
+
+    /// Returns the new one-shot revision so the desktop can follow its next match.
+    pub fn rearm_with_revision(&self, id: &str) -> Option<u64> {
         let mut state = self.lock();
-        let Some(index) = state.rules.iter().position(|rule| {
+        let index = state.rules.iter().position(|rule| {
             rule.authored.id == id
                 && rule.authored.enabled
                 && rule.authored.mode == BreakpointMode::Next
-        }) else {
-            return false;
-        };
+        })?;
         state.next_revision = state.next_revision.saturating_add(1);
+        let revision = state.next_revision;
         let previous = &state.rules[index];
         let rearmed = Arc::new(LiveRule {
-            revision: state.next_revision,
+            revision,
             authored: previous.authored.clone(),
             compiled: previous.compiled.clone(),
             claim: Arc::new(AtomicU8::new(ClaimState::Available as u8)),
@@ -176,7 +251,17 @@ impl LiveBreakpointRules {
         let mut rules = state.rules.to_vec();
         rules[index] = rearmed;
         state.rules = rules.into();
-        true
+        Some(revision)
+    }
+
+    /// Returns the current revision of each enabled one-shot rule.
+    pub fn one_shot_revisions(&self) -> BTreeMap<String, u64> {
+        self.lock()
+            .rules
+            .iter()
+            .filter(|rule| rule.authored.enabled && rule.authored.mode == BreakpointMode::Next)
+            .map(|rule| (rule.authored.id.clone(), rule.revision))
+            .collect()
     }
 
     /// Returns the rule IDs whose current one-shot has claimed an exchange.
@@ -208,6 +293,7 @@ impl LiveBreakpointRules {
             limit: attachment.policy.body_limit,
             metadata: metadata.clone(),
             exchange: Arc::new(Mutex::new(ExchangeRules::default())),
+            response_follows: self.response_follows.clone(),
         })
     }
 }
@@ -234,6 +320,7 @@ pub(super) struct LiveExchange {
     limit: NonZeroUsize,
     metadata: ExchangeMetadata,
     exchange: Arc<Mutex<ExchangeRules>>,
+    response_follows: Arc<ResponseFollows>,
 }
 
 impl LiveExchange {
@@ -248,6 +335,11 @@ impl LiveExchange {
     }
 
     pub(super) async fn request_head(&self, event: RequestHeadEvent) -> RequestHeadAction {
+        if self.snapshot.iter().any(|rule| {
+            rule.authored.enabled && rule.authored.direction != BreakpointDirection::Request
+        }) {
+            self.retain_sent_request(&event.context);
+        }
         let instance = event
             .context
             .extensions()
@@ -295,6 +387,20 @@ impl LiveExchange {
             .await
     }
 
+    fn retain_sent_request(&self, context: &HookContext) {
+        let extensions = context.extensions();
+        if extensions.get::<BreakpointSentRequest>().is_none() {
+            extensions.insert(BreakpointSentRequest::new(
+                self.connector.inner.redact_sensitive.clone(),
+            ));
+        }
+    }
+
+    fn follow_response(&self, context: &HookContext) {
+        self.lock().pause_response = true;
+        self.retain_sent_request(context);
+    }
+
     async fn pause_request_head(
         &self,
         head: &RequestHead,
@@ -306,7 +412,7 @@ impl LiveExchange {
         match self.pause(input, head, None, None, context, stop).await {
             Ok(DecisionAction::Continue) => RequestHeadAction::Continue,
             Ok(DecisionAction::ContinueAndPauseResponse) => {
-                self.lock().pause_response = true;
+                self.follow_response(context);
                 RequestHeadAction::Continue
             }
             Ok(DecisionAction::ReplaceRequestHead { head: replacement }) => {
@@ -316,7 +422,7 @@ impl LiveExchange {
                 )
             }
             Ok(DecisionAction::ReplaceRequestHeadAndPauseResponse { head: replacement }) => {
-                self.lock().pause_response = true;
+                self.follow_response(context);
                 request_from_control(replacement, head).map_or_else(
                     |reason| RequestHeadAction::Abort(HookAbort::Policy(reason)),
                     RequestHeadAction::Replace,
@@ -380,6 +486,7 @@ impl LiveExchange {
             return ResponseHeadAction::Continue;
         }
         if !self.lock().pause_response && stop.head_rules.is_empty() {
+            event.context.extensions().remove::<BreakpointSentRequest>();
             return ResponseHeadAction::Continue;
         }
         self.pause_response_head(
@@ -725,17 +832,31 @@ impl LiveExchange {
         context: &HookContext,
         stop: MatchedStop,
     ) -> Result<DecisionAction, String> {
+        let sent_request =
+            response.and_then(|_| context.extensions().remove::<BreakpointSentRequest>());
         if stop.rules.is_empty() && !stop.forced {
             return Ok(DecisionAction::Continue);
         }
 
-        let break_context = self.summary(
+        let mut break_context = self.summary(
             request,
             response,
             wire_headers,
             input.body.as_ref().map(Vec::len),
             stop.rules.iter().map(|rule| rule.reason()).collect(),
         );
+        if let Some(snapshot) = sent_request
+            && let Some(sent) = snapshot.head()
+        {
+            break_context.sent_request = Some(request_to_control(&sent));
+            break_context.sent_request_redactions = sent
+                .headers
+                .iter()
+                .enumerate()
+                .filter(|(_, field)| field.is_redacted())
+                .map(|(index, field)| (index, field.original_value_bytes()))
+                .collect();
+        }
         let _timing = context.measure_work("pause", "Breakpoint decision");
         let cancellation = RequestCancellation::new();
         let phase = input.phase;
@@ -761,6 +882,12 @@ impl LiveExchange {
                         state.claimed_for_response.remove(&rule.revision);
                         rule.release_claim();
                     }
+                }
+                if stop.forced {
+                    self.response_follows.finish(
+                        ControlExchangeId(self.metadata.exchange_id.0),
+                        ResponseFollowStatus::QueueFull,
+                    );
                 }
                 self.publish_skip(phase, BreakpointSkipKind::QueueFull, &stop.rules);
                 Ok(DecisionAction::Continue)
@@ -816,6 +943,9 @@ impl LiveExchange {
             authority: Some(target.authority.clone()),
             port: target.port,
             effective_method: Some(request.method.clone()),
+            sent_request: None,
+            sent_request_redactions: Vec::new(),
+            redact_draft_headers: self.connector.inner.redact_sensitive.enabled(),
             path_and_query: path_and_query(&target.path, target.query.as_deref()),
             status: response.map(|head| head.status),
             caller,
@@ -915,6 +1045,9 @@ impl BufferedBodyHandler for LiveBodyHandler {
     }
 
     fn skipped_on_overflow(&mut self) {
+        if self.response.is_some() && !self.has_head_fallback() {
+            self.context.extensions().remove::<BreakpointSentRequest>();
+        }
         self.live.skip(
             LiveExchange::message_phase(self.response.is_some()),
             BreakpointSkipKind::BodyTooLarge,
@@ -923,6 +1056,9 @@ impl BufferedBodyHandler for LiveBodyHandler {
     }
 
     fn skipped_unsupported_encoding(&mut self) {
+        if self.response.is_some() && !self.has_head_fallback() {
+            self.context.extensions().remove::<BreakpointSentRequest>();
+        }
         self.live.skip(
             LiveExchange::message_phase(self.response.is_some()),
             BreakpointSkipKind::UnsupportedBody,
@@ -1004,7 +1140,7 @@ impl BufferedBodyHandler for LiveBodyHandler {
                 DecisionAction::ContinueAndPauseResponse
                     | DecisionAction::ReplaceRequestMessageAndPauseResponse { .. }
             ) {
-                self.live.lock().pause_response = true;
+                self.live.follow_response(&self.context);
             }
             match action {
                 DecisionAction::Continue | DecisionAction::ContinueAndPauseResponse => Ok(body),
@@ -2376,6 +2512,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_only_nonmatches_do_not_retain_a_sent_request() {
+        let (connector, _controller, rules) = attach(
+            serde_json::json!([
+                {"id":"request","name":"Unrelated path","enabled":true,"mode":"every",
+                 "direction":"request","capture":"head","filter":{"mode":"all","conditions":[
+                    {"field":"path","op":"is","value":"/unrelated"}
+                 ]}}
+            ]),
+            NonZeroUsize::MIN,
+        );
+        let (request, metadata) = bounded_request();
+        let live = rules
+            .admit(connector.clone(), &connector.current().unwrap(), &metadata)
+            .unwrap();
+        let context = HookContext::new(metadata, Duration::from_secs(3));
+        assert!(matches!(
+            live.request_head(RequestHeadEvent {
+                context: context.clone(),
+                head: request,
+            })
+            .await,
+            RequestHeadAction::Continue
+        ));
+        assert!(
+            context
+                .extensions()
+                .get::<BreakpointSentRequest>()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn saturated_queue_reports_exact_matches_and_ruleless_follow_up() {
         let (connector, mut controller, rules) = attach(
             serde_json::json!([
@@ -2424,7 +2592,11 @@ mod tests {
             assert_eq!(rules.spent(), Vec::<String>::new());
             assert_queue_full(&mut controller, BreakpointPhase::RequestHead, &["headers"]).await;
 
-            live.lock().pause_response = true;
+            let exchange_id = ControlExchangeId(live.metadata.exchange_id.0);
+            rules
+                .begin_response_follow(exchange_id, || Ok::<_, ()>(()))
+                .unwrap();
+            live.follow_response(&context);
             let response = ResponseHead {
                 status: 200,
                 headers: HeaderBlock::new(),
@@ -2436,6 +2608,17 @@ mod tests {
             handler.head_rules.clear();
             handler.message_rules = vec![response_rule.clone()];
             assert_eq!(handler.on_body(original.clone()).await.unwrap(), original);
+            rules.end_response_follow(exchange_id);
+            assert_eq!(
+                rules.response_follows(),
+                [(exchange_id, ResponseFollowStatus::QueueFull)]
+            );
+            assert!(
+                context
+                    .extensions()
+                    .get::<BreakpointSentRequest>()
+                    .is_none()
+            );
             assert_queue_full(&mut controller, BreakpointPhase::ResponseHead, &[]).await;
 
             pending
@@ -2493,7 +2676,9 @@ mod tests {
         assert!(original.try_claim());
         assert_eq!(live.spent(), ["next"]);
         live.stop();
+        assert!(!live.rearm("unavailable"));
         assert!(live.rearm("next"));
+        let revision = live.one_shot_revisions()["next"];
         assert!(!live.accepting());
         assert_eq!(live.spent(), Vec::<String>::new());
 
@@ -2501,6 +2686,8 @@ mod tests {
         original.release_claim();
         assert!(!original.try_claim());
         let rearmed = live.lock().rules[0].clone();
+        assert_eq!(revision, rearmed.revision);
+        assert_eq!(live.one_shot_revisions().get("next"), Some(&revision));
         assert_ne!(original.revision, rearmed.revision);
         assert!(rearmed.try_claim());
         rearmed.release_claim();

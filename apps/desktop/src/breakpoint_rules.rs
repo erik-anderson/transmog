@@ -1,6 +1,6 @@
 use super::WorkspaceState;
 use transmog_app::{
-    AppError, BreakpointQueueStatus,
+    AppError, BreakpointQueueStatus, BreakpointRearm,
     breakpoint_rules::{BreakpointPreview, BreakpointRule, BreakpointRuleBook},
 };
 
@@ -68,10 +68,10 @@ pub(super) fn rearm_breakpoint_rule(
     id: String,
     expected_revision: u64,
     state: WorkspaceState,
-) -> Result<BreakpointRuleBook, AppError> {
+) -> Result<BreakpointRearm, AppError> {
     state
         .application
-        .rearm_saved_breakpoint_rule(&id, expected_revision)
+        .rearm_saved_desktop_breakpoint_rule(&id, expected_revision)
 }
 
 #[tauri::command]

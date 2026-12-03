@@ -27,6 +27,7 @@ import "../traffic-timeline/traffic-timeline.js";
 import type { TrafficTimeline } from "../traffic-timeline/traffic-timeline.js";
 import type { TrafficTimelineRow } from "../models.js";
 import type { MessageInspector } from "../message-inspector/message-inspector.js";
+import type { MessageSide } from "../message-side-switch/message-side-switch.js";
 import type { PortableCase } from "../portable-case/portable-case.js";
 import { bodyEditSummary } from "../text-edit-report.js";
 import { responseEvidence } from "../response-evidence.js";
@@ -2238,6 +2239,9 @@ export class TrafficWorkspace extends WorkspaceElement {
   }
   showInspectorSide(side: string): void {
     this.inspectorSide = side;
+  }
+  onInspectorSideChange(event: CustomEvent<MessageSide>): void {
+    this.showInspectorSide(event.detail);
   }
   @observable reuseDisabled = true;
   @observable reuseTitle = "";

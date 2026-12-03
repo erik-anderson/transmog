@@ -253,6 +253,11 @@ Saving applies to future requests. An exchange already in progress keeps its
 original rule, deadline, and message draft. After a one-time rule has matched,
 choose **Pause on next match** to arm it again.
 
+If the previous pause has finished, rearming shows the paused traffic queue
+while you wait. The next match for that rule opens in the editor. If you're
+working on a live pause, **Open next match** takes you to the new match.
+You can return to an earlier draft while its exchange is still paused.
+
 Select a paused exchange by method, address and caller. The editor includes
 non-default ports in the address. **Show full URL** reveals a shortened address
 for inspection or copying. In a narrow window,
@@ -266,7 +271,30 @@ including in the expanded body editor or while composing a local reply.
 the exchange without forwarding the paused message. A request-side
 pause also lets you pause on its response or choose **Respond locally**. Enter
 a reply or load a saved response, review it, and choose **Send local response**.
-The client gets that reply without contacting the upstream server.
+The client gets that reply without contacting the upstream server. The request
+marked **At breakpoint** includes any changes made before the breakpoint paused.
+
+Choose **Pause on this request’s response** and continue the request to follow
+the exchange in place. When the response pauses, Breakpoints opens it and
+keeps the request available for reference. If you scroll through the request
+while waiting, choose **Open paused response** when you're ready. For example,
+a **304 Not Modified** response has headers and no body. Compare the request's
+`If-None-Match` to the response's `ETag`, then continue the response. If the
+pause queue fills before the response arrives, the proxy lets the response
+through. Breakpoints shows that outcome in the editor.
+
+The editor uses Traffic's request and response panes. When both fit you can
+read the request alongside the response you are authoring. In a compact
+window use the **Request** and **Response** switch. Switching sides preserves
+the draft and its deadline. On a followed response, use **Request stage** to
+compare **Prepared for server** with **Submitted draft**. The prepared stage
+shows the outbound request at the proxy boundary, including the destination
+`Host` when the route is known to use HTTP/1. Protocol negotiation and request
+framing can add further transport headers. The submitted stage shows the draft
+you chose to continue from Breakpoints. The inspector identifies unavailable
+content. When credential redaction is enabled,
+the read-only inspector masks those header values. The live editor keeps the
+bytes needed to forward the request or response.
 
 **Stop pausing new traffic** leaves current pauses available to finish. When
 continuing several exchanges, the action shows how many unedited messages it

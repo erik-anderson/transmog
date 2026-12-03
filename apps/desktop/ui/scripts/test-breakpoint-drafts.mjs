@@ -9,6 +9,7 @@ const output = await build({
       export * from "./paused-exchange/address.ts";
       export * from "./paused-exchange/draft.ts";
       export * from "./paused-body-editor/body-draft.ts";
+      export * from "./message-inspector/paused-source.ts";
       export * from "./breakpoint-rules/rule-model.ts";
       export * from "./breakpoint-rules/traffic-draft.ts";
     `,
@@ -30,6 +31,11 @@ const {
   breakpointBodyBytes,
   breakpointBodyChanged,
   changeBreakpointBodyMode,
+  breakpointDraftInspection,
+  breakpointSentInspection,
+  submittedRequestInspection,
+  copyPausedHeaders,
+  inspectPausedDraft,
   breakpointFromTrafficRow,
   fieldIssue,
   initialRuleDraft,
@@ -79,6 +85,335 @@ const paused = {
   wireBodySize: 3,
   hookId: "desktop-breakpoint",
 };
+
+test("draft inspection uses edited headers and exact current body bytes", () => {
+  const message = newPausedMessage(correlation, paused);
+  const text = '{"number":9007199254740993,"item":1,"item":2}';
+  const body = { ...newBreakpointBody(bytes("{}"), "application/json"), text };
+  const draft = {
+    ...message.draft,
+    method: "POST",
+    path: "/edited",
+    headers: {
+      ...message.draft.headers,
+      rows: [
+        { name: "x-repeat", value: "edited" },
+        { name: "x-repeat", value: "disabled", enabled: false },
+        { name: "x-repeat", value: "", valueHex: "ff 80" },
+        { name: "content-type", value: "application/json" },
+      ],
+    },
+    body,
+  };
+  const source = breakpointDraftInspection(message, draft);
+  assert.equal(source.head.method, "POST");
+  assert.equal(source.url, "https://api.example.test/edited");
+  assert.throws(() => copyPausedHeaders(source.head), /Use Copy value to get its hex bytes/);
+  assert.equal(source.head.headers[1].valueBytes, 2);
+  assert.equal(source.head.headers[1].fieldBytes, "x-repeat".length + 2 + 4);
+  const json = inspectPausedDraft(source, "auto", 262144, source.bodyKey);
+  assert.equal(json.source.formatted, true);
+  assert.equal(json.source.originalText, text);
+  const hex = inspectPausedDraft(source, "bytes", 1, source.bodyKey);
+  assert.deepEqual([...hex.bytes], bytes(text));
+  const invalid = breakpointDraftInspection(message, {
+    ...draft,
+    body: { ...body, mode: "hex", text: "f" },
+  });
+  assert.match(inspectPausedDraft(invalid, "bytes", 262144, invalid.bodyKey).notice, /two digits/);
+});
+
+test("bulk header copy keeps HTTP text and the original UTF-8 values in order", () => {
+  const message = newPausedMessage(correlation, {
+    ...paused,
+    requestHead: {
+      ...paused.requestHead,
+      headers: [
+        header("X-Repeat", " é\t "),
+        header("x-repeat", ""),
+        header("X-UTF8-Control", "\u0085"),
+      ],
+    },
+  });
+  const source = breakpointDraftInspection(message, message.draft);
+  assert.equal(
+    copyPausedHeaders(source.head),
+    "X-Repeat:  é\t \r\nx-repeat: \r\nX-UTF8-Control: \u0085",
+  );
+});
+
+test("a followed request keeps an independent copy of only the submitted payload", () => {
+  const message = newPausedMessage(correlation, paused);
+  const body = { ...message.draft.body, text: "changed" };
+  message.draft = { ...message.draft, body, pauseResponse: true };
+  const action = editedAction(message, 1024);
+  const submitted = submittedRequestInspection(message, action);
+  assert.ok(submitted.body instanceof Uint8Array);
+  action.body.fill(0);
+  assert.equal(
+    inspectPausedDraft(submitted, "original-text", 3, submitted.bodyKey).source.text,
+    "cha",
+  );
+  assert.deepEqual(
+    [...inspectPausedDraft(submitted, "bytes", 1, submitted.bodyKey).bytes],
+    bytes("changed"),
+  );
+
+  message.draft = message.original;
+  const original = submittedRequestInspection(message, { action: "continue-and-pause-response" });
+  assert.deepEqual([...original.body], bytes("a\r\n"));
+  assert.equal(
+    submittedRequestInspection(newPausedMessage(correlation, { ...paused, bodyHex: null }), {
+      action: "continue-and-pause-response",
+    }).body,
+    null,
+  );
+});
+
+test("encoded draft inspection keeps the draft count separate from the original wire length", () => {
+  const message = newPausedMessage(correlation, {
+    ...paused,
+    requestHead: {
+      ...paused.requestHead,
+      headers: [header("content-encoding", "gzip"), header("content-length", "23")],
+    },
+    bodyEncodings: ["identity", "gzip"],
+    wireBodySize: 23,
+  });
+  message.draft = {
+    ...message.draft,
+    body: { ...message.draft.body, text: "rewritten" },
+    pauseResponse: true,
+  };
+  const action = editedAction(message, 1024);
+  for (const source of [
+    breakpointDraftInspection(message, message.draft),
+    submittedRequestInspection(message, action),
+  ]) {
+    assert.deepEqual(source.contentEncodings, ["gzip"]);
+    assert.equal(source.head.headers[1].value, "23");
+    const inspection = inspectPausedDraft(source, "bytes", 262144, source.bodyKey);
+    assert.equal(inspection.total, 9);
+    assert.deepEqual([...inspection.bytes], bytes("rewritten"));
+  }
+});
+
+test("read-only evidence masks credentials without changing the editable or submitted bytes", () => {
+  const names = ["authorization", "cookie", "set-cookie"];
+  const secret = header("aUtHoRizATiOn", "Bearer fixture");
+  const binary = header("Cookie", [0xff, 0x80]);
+  const empty = header("Set-Cookie", "");
+  const requestHead = { ...paused.requestHead, headers: [secret, binary, empty] };
+  const message = newPausedMessage(correlation, {
+    ...paused,
+    requestHead,
+    draftRedactedHeaderNames: names,
+  });
+  message.draft = { ...message.draft, method: "POST", pauseResponse: true };
+  const action = editedAction(message, 1024);
+  assert.deepEqual(action.head.headers, [secret, binary, empty]);
+
+  const visible = newPausedMessage(correlation, { ...paused, requestHead });
+  for (const source of [
+    breakpointDraftInspection(message, message.original),
+    breakpointDraftInspection(message, message.draft),
+    submittedRequestInspection(message, action),
+    submittedRequestInspection(visible, action, names),
+  ]) {
+    assert.deepEqual(
+      source.head.headers.map(({ sensitive, value, sourceText, valueBytes }) => [
+        sensitive,
+        value,
+        sourceText,
+        valueBytes,
+      ]),
+      [
+        [true, "", null, secret.value.length],
+        [true, "", null, 2],
+        [true, "", null, 0],
+      ],
+    );
+    assert.equal(
+      copyPausedHeaders(source.head),
+      "aUtHoRizATiOn: [redacted]\r\nCookie: [redacted]\r\nSet-Cookie: [redacted]",
+    );
+  }
+  assert.equal(submittedRequestInspection(visible, action).head.headers[0].value, "Bearer fixture");
+});
+
+test("inspecting a bodyless response distinguishes zero bytes from a headers-only capture", () => {
+  const response = { ...correlation, phase: "response-head" };
+  for (const status of [101, 103, 200, 204, 205, 304]) {
+    const message = newPausedMessage(response, {
+      ...paused,
+      ...response,
+      status,
+      requestHead: null,
+      responseHead: { status, headers: [] },
+      bodyHex: null,
+      wireBodySize: status === 200 ? null : 0,
+    });
+    const source = breakpointDraftInspection(message, message.draft);
+    const preview = inspectPausedDraft(source, "auto", 262144, source.bodyKey);
+    if (status === 200) {
+      assert.equal(preview.total, undefined);
+      assert.match(preview.notice, /unavailable/);
+      const edited = breakpointDraftInspection(message, { ...message.draft, status: "304" });
+      const editedPreview = inspectPausedDraft(edited, "auto", 262144, edited.bodyKey);
+      assert.equal(editedPreview.total, undefined);
+      assert.match(editedPreview.notice, /draft uses HTTP 304.*unavailable/);
+      assert.throws(
+        () => editedAction({ ...message, draft: { ...message.draft, status: "101" } }, 100),
+        /Enter a response status from 200 through 599/,
+      );
+    } else {
+      assert.equal(preview.total, 0);
+      assert.equal(preview.notice, `HTTP ${status} responses have no body.`);
+      const edited = breakpointDraftInspection(message, { ...message.draft, status: "200" });
+      const editedPreview = inspectPausedDraft(edited, "auto", 262144, edited.bodyKey);
+      assert.equal(editedPreview.total, 0);
+      assert.equal(editedPreview.notice, `The original HTTP ${status} response had no body.`);
+    }
+  }
+  for (const methods of [{ method: "HEAD" }, { method: "GET", sentRequest: { method: "HEAD" } }]) {
+    const message = newPausedMessage(response, {
+      ...paused,
+      ...response,
+      ...methods,
+      requestHead: null,
+      responseHead: { status: 200, headers: [] },
+      bodyHex: null,
+      wireBodySize: 0,
+    });
+    const source = breakpointDraftInspection(message, { ...message.draft, status: "201" });
+    const preview = inspectPausedDraft(source, "auto", 262144, source.bodyKey);
+    assert.equal(preview.total, 0);
+    assert.match(preview.notice, /HEAD/);
+  }
+});
+
+test("headers-only inspection identifies a declared zero without treating it as draft bytes", () => {
+  const headers = [header("Content-Length", "0")];
+  for (const phase of ["request-head", "response-head"]) {
+    const stop = { ...correlation, phase };
+    const message = newPausedMessage(stop, {
+      ...paused,
+      ...stop,
+      requestHead: phase === "request-head" ? { ...paused.requestHead, headers } : null,
+      responseHead: phase === "response-head" ? { status: 200, headers } : null,
+      status: phase === "response-head" ? 200 : null,
+      bodyHex: null,
+      bodySize: null,
+      wireBodySize: 0,
+    });
+    const source = breakpointDraftInspection(message, message.draft);
+    assert.deepEqual(inspectPausedDraft(source, "auto", 262144, source.bodyKey), {
+      total: 0,
+      declared: true,
+      notice: "Content-Length declares a 0-byte body at this pause.",
+    });
+    const withBytes = { ...source, body: Uint8Array.of(0x61) };
+    assert.deepEqual(inspectPausedDraft(withBytes, "bytes", 262144, source.bodyKey), {
+      total: 1,
+      bytes: Uint8Array.of(0x61),
+      truncated: false,
+    });
+  }
+});
+
+function draftBodySource(bodyBytes, contentType) {
+  const message = newPausedMessage(correlation, paused);
+  return breakpointDraftInspection(message, {
+    ...message.draft,
+    headers: {
+      ...message.draft.headers,
+      rows: [{ name: "content-type", value: contentType }],
+    },
+    body: newBreakpointBody(bodyBytes, contentType),
+  });
+}
+
+test("draft Auto and Text show complete Unicode characters within the preview limit", () => {
+  const cases = [
+    ["utf-8", bytes("Aé"), 2],
+    ["utf-16le", [0x41, 0, 0x3d, 0xd8, 0, 0xde], 5],
+    ["utf-16be", [0xfe, 0xff, 0, 0x41, 0xd8, 0x3d, 0xde, 0], 6],
+    ["utf-32le", [0xff, 0xfe, 0, 0, 0x41, 0, 0, 0, 0xe9, 0, 0, 0], 11],
+  ];
+  for (const [charset, bodyBytes, limit] of cases) {
+    const source = draftBodySource(bodyBytes, `text/plain; charset=${charset}`);
+    for (const viewer of ["auto", "original-text"]) {
+      const preview = inspectPausedDraft(source, viewer, limit, source.bodyKey);
+      assert.equal(preview.source?.text, "A", `${charset} in ${viewer}`);
+      assert.equal(preview.bytes, undefined);
+      assert.equal(preview.truncated, true);
+      assert.equal(preview.source.truncated, true);
+      assert.equal(preview.total, bodyBytes.length);
+    }
+  }
+  const source = draftBodySource(bytes("é"), "text/plain");
+  const preview = inspectPausedDraft(source, "auto", 1, source.bodyKey);
+  assert.equal(preview.source?.text, "");
+  assert.equal(preview.truncated, true);
+});
+
+test("draft Auto bounds binary previews while explicit Hex shows all bytes", () => {
+  const bodyBytes = [0x41, 0xff, 0x42, 0x43];
+  for (const contentType of ["application/octet-stream", "text/plain"]) {
+    const source = draftBodySource(bodyBytes, contentType);
+    const auto = inspectPausedDraft(source, "auto", 2, source.bodyKey);
+    assert.deepEqual([...auto.bytes], [0x41, 0xff]);
+    assert.equal(auto.truncated, true);
+    assert.equal(auto.total, bodyBytes.length);
+    const full = inspectPausedDraft(source, "bytes", 2, source.bodyKey);
+    assert.deepEqual([...full.bytes], bodyBytes);
+    assert.equal(full.truncated, false);
+  }
+});
+
+test("sent inspection preserves asterisk-form and redacted or unavailable fields", () => {
+  const response = { ...correlation, decisionId: 4, phase: "response-head" };
+  const message = newPausedMessage(response, {
+    ...paused,
+    ...response,
+    requestHead: null,
+    responseHead: { status: 204, headers: [] },
+    bodyHex: null,
+    sentRequest: {
+      ...paused.requestHead,
+      method: "OPTIONS",
+      path_and_query: "*",
+      headers: [
+        header("authorization", "masked input"),
+        header("cookie", []),
+        header("x-observed", "yes"),
+      ],
+    },
+    sentRequestRedactions: [
+      [0, 13],
+      [1, null],
+    ],
+  });
+  const sent = breakpointSentInspection(message);
+  assert.equal(sent.head.method, "OPTIONS");
+  assert.equal(sent.head.target, "*");
+  assert.equal(sent.url, "https://api.example.test");
+  assert.equal(sent.head.headers[0].sensitive, true);
+  assert.equal(sent.head.headers[0].value, "");
+  assert.equal(sent.head.headers[0].sourceText, null);
+  assert.equal(sent.head.headers[0].valueBytes, 13);
+  assert.equal(sent.head.headers[1].fieldBytes, null);
+  assert.equal(
+    copyPausedHeaders(sent.head),
+    "authorization: [redacted]\r\ncookie: [redacted]\r\nx-observed: yes",
+  );
+  const absent = breakpointSentInspection({
+    ...message,
+    detail: { ...message.detail, sentRequest: null },
+  });
+  assert.equal(absent.head, null);
+  assert.match(absent.headNotice, /No prepared request is available/);
+});
 
 test("the paused full URL retains explicit HTTPS ports and IPv6 authority", () => {
   assert.deepEqual(breakpointAddress({ ...paused, authority: "api.example.test:443" }), {

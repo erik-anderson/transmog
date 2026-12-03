@@ -3,8 +3,13 @@ breakpoint-workspace { display:contents; }
 .breakpoint-header { display:flex; align-items:baseline; flex-wrap:wrap; gap:.45rem 1rem; min-width:0; }
 .breakpoint-header h1 { margin:0; font-size:1.15rem; }
 .breakpoint-header breakpoint-rules { flex:1; min-width:0; }
-.breakpoint-refresh-error { grid-row:2; margin:0; }
-.breakpoint-manager { grid-row:3; display:grid; grid-template-columns:minmax(15rem,34%) minmax(0,1fr); min-height:0; min-width:0; overflow:hidden; border:1px solid var(--line); border-radius:.35rem; }
+.breakpoint-feedback { grid-row:2; min-width:0; }
+.breakpoint-feedback p { margin:0; overflow-wrap:anywhere; }
+.breakpoint-follow-status { display:flex; flex-wrap:wrap; align-items:baseline; gap:.2rem .5rem; color:var(--muted); font-size:.8125rem; }
+.breakpoint-follow-notice { display:flex; flex:1 1 14rem; align-items:baseline; gap:.25rem; min-width:0; }
+.breakpoint-follow-notice span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.breakpoint-follow-request { flex:1; }
+.breakpoint-manager { grid-row:3; display:grid; grid-template-columns:clamp(14rem,19%,18rem) minmax(0,1fr); min-height:0; min-width:0; overflow:hidden; border:1px solid var(--line); border-radius:.35rem; }
 .paused-queue { min-width:0; min-height:0; display:grid; grid-template-rows:auto minmax(0,1fr) auto; }
 .paused-queue-header { padding:.45rem .55rem; display:flex; align-items:baseline; flex-wrap:wrap; gap:.15rem .6rem; }
 .paused-queue-header h2 { margin:0; font-size:.875rem; }
@@ -28,6 +33,7 @@ breakpoint-workspace { display:contents; }
 .paused-queue-actions button { max-width:100%; text-align:start; white-space:normal; }
 .paused-queue-actions .batch-discard { color:var(--danger); }
 .paused-detail { display:grid; grid-template-rows:auto minmax(0,1fr); min-width:0; min-height:0; border-left:1px solid var(--line); --panel-editor-height:15rem; --panel-editor-min-height:12rem; }
+.paused-detail:focus-visible { outline:2px solid var(--focus); outline-offset:-2px; }
 .paused-detail-header { display:flex; align-items:baseline; flex-wrap:wrap; gap:.35rem; padding:.35rem .55rem .2rem; max-height:min(30dvh,9rem); overflow:auto; min-width:0; }
 .paused-reasons { color:var(--muted); font-size:.8125rem; max-width:100%; }
 .paused-reasons summary { cursor:pointer; }
@@ -47,7 +53,8 @@ breakpoint-workspace { display:contents; }
 .batch-dialog h2 { margin:0; font-size:1rem; }
 .batch-dialog .actions { flex-wrap:wrap; }
 .batch-dialog .actions button { white-space:normal; }
-@container (max-width:52rem) {
+/* Give the message panes the full width before a visible queue would force a side switch. */
+@container (max-width:75rem) {
   .breakpoint-manager { --breakpoint-compact:1; grid-template-columns:minmax(0,1fr); }
   .breakpoint-manager:not([data-detail]) .paused-detail { display:none; }
   .breakpoint-manager[data-detail] .paused-queue { display:none; }

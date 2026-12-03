@@ -35,7 +35,7 @@ pub use body::{
     BoundedBodyBuffer, content_type_charset, decode_body_text,
 };
 pub use extensions::ExchangeExtensions;
-pub use header::{HeaderBlock, HeaderError, HeaderField};
+pub use header::{HeaderBlock, HeaderError, HeaderField, SENSITIVE_HEADER_NAMES};
 pub use message::{
     CanonicalRequest, CanonicalResponse, LocalStreamingResponse, RequestHead, ResponseHead,
     StreamingRequest, StreamingResponse, Target,

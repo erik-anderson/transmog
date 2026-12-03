@@ -86,10 +86,7 @@
         <header class="selection-bar" ?hidden="{{!selectedSessionId}}" ?data-auto-response="{{selectedDetail.autoResponse}}">
           <span class="method-badge">{{selectedMethodText}}</span><button id="inspector-heading" class="selected-url" type="button" title="Show full URL" popovertarget="selected-url-full" ?disabled="{{!selectedSessionId}}">{{selectedUrlText}}</button><span class="status-badge" data-tone="{{selectedTone}}">{{selectedStatusText}}</span>
           <if condition="selectedTrafficPaused"><button type="button" class="secondary compact-button traffic-paused-inspector" @click="{openPausedTraffic(selectedSessionId,e)}">Paused · Open in Breakpoints</button></if>
-          <div class="compact-inspector-side" ?hidden="{{streamPanel}}" role="group" aria-label="Message to inspect">
-            <label><input type="radio" name="inspector-side" value="request" ?checked="{{inspectorSide == 'request'}}" @change="{showInspectorSide('request')}">Request</label>
-            <label><input type="radio" name="inspector-side" value="response" ?checked="{{inspectorSide == 'response'}}" @change="{showInspectorSide('response')}">Response</label>
-          </div>
+          <message-side-switch class="compact-inspector-side" ?hidden="{{streamPanel}}" :selectedSide="{{inspectorSide}}" @message-side-change="{onInspectorSideChange(e)}"></message-side-switch>
           <div class="selection-actions"><if condition="authReturnAvailable"><button type="button" class="secondary compact-button" @click="{returnToAuth()}" ?disabled="{{authReturnBusy}}">Back to auth source</button></if><button type="button" class="secondary compact-button" w-ref="{inspectorExpandButton}" @click="{toggleInspector()}" aria-expanded="{{inspectorExpanded}}" aria-keyshortcuts="Control+Shift+Enter" title="Expand inspector or restore Traffic (Ctrl+Shift+Enter)"><if condition="!inspectorExpanded"><span class="inspector-expand-label">Expand inspector</span><span class="inspector-expand-short">Expand</span></if><if condition="inspectorExpanded">Restore</if></button><button type="button" w-ref="{detailsButton}" class="secondary compact-button" @click="{showTimings()}" ?disabled="{{!selectedDetail}}">Details…</button><button type="button" class="secondary compact-button" w-ref="{actionsButton}" @click="{prepareInspectorContext()}" popovertarget="selected-request-actions" ?disabled="{{!selectedDetail}}">Actions</button><button type="button" class="secondary compact-button" @click="{showMatchedAutoResponse()}" ?hidden="{{!matchedRuleId}}">{{matchedRuleLabel}}</button></div>
           <span class="auto-response-notice" ?hidden="{{!selectedDetail.autoResponse}}"><strong>Auto-responded</strong> · {{selectedDetail.autoResponse.ruleName}}</span>
         </header>
@@ -97,12 +94,12 @@
 
         <div class="stream-tabs" ?hidden="{{!selectedDetail || !selectedDetail.stream}}"><button class="secondary compact-button" type="button" ?data-selected="{{streamPanel}}" @click="{showStream(true)}">Messages / Events</button><button class="secondary compact-button" type="button" ?data-selected="{{!streamPanel}}" @click="{showStream(false)}">HTTP handshake</button></div>
         <stream-inspector ?hidden="{{!selectedSessionId || !streamPanel}}" :detail="{{selectedDetail}}"></stream-inspector>
-        <div class="exchange-inspector" ?hidden="{{!selectedSessionId || streamPanel}}" data-side="{{inspectorSide}}" data-request-share="{{requestShare}}" @inspector-resize="{resizeMessage(e)}">
-          <message-inspector w-ref="{requestMessage}" @auth-traffic-request="{onAuthTraffic(e)}" pane="traffic-request" side="request" split="{{preferences.requestBodySplit}}" :detail="{{selectedDetail}}"></message-inspector>
-          <if condition="!inspectorExpanded"><pane-divider orientation="vertical" label="Resize request and response inspectors" value="{{preferences.requestSplit}}" initial="45" @pane-resize="{resizeRequest(e)}"></pane-divider></if>
-          <if condition="inspectorExpanded"><pane-divider orientation="vertical" label="Resize request and response inspectors" value="{{expandedRequestSplit}}" initial="45" @pane-resize="{resizeRequest(e)}"></pane-divider></if>
-          <message-inspector w-ref="{responseMessage}" @auth-traffic-request="{onAuthTraffic(e)}" pane="traffic-response" side="response" split="{{preferences.responseBodySplit}}" :detail="{{selectedDetail}}"></message-inspector>
-        </div>
+        <exchange-inspector class="exchange-inspector" data-resizable ?hidden="{{!selectedSessionId || streamPanel}}" data-side="{{inspectorSide}}" data-request-share="{{requestShare}}" @inspector-resize="{resizeMessage(e)}">
+          <message-inspector slot="request" w-ref="{requestMessage}" @auth-traffic-request="{onAuthTraffic(e)}" pane="traffic-request" side="request" split="{{preferences.requestBodySplit}}" :detail="{{selectedDetail}}"></message-inspector>
+          <if condition="!inspectorExpanded"><pane-divider slot="divider" orientation="vertical" label="Resize request and response inspectors" value="{{preferences.requestSplit}}" initial="45" @pane-resize="{resizeRequest(e)}"></pane-divider></if>
+          <if condition="inspectorExpanded"><pane-divider slot="divider" orientation="vertical" label="Resize request and response inspectors" value="{{expandedRequestSplit}}" initial="45" @pane-resize="{resizeRequest(e)}"></pane-divider></if>
+          <message-inspector slot="response" w-ref="{responseMessage}" @auth-traffic-request="{onAuthTraffic(e)}" pane="traffic-response" side="response" split="{{preferences.responseBodySplit}}" :detail="{{selectedDetail}}"></message-inspector>
+        </exchange-inspector>
       </section>
     </div>
 

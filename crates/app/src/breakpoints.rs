@@ -8,14 +8,15 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use transmog_control_model::{
-    BreakpointPhase, BreakpointReason, BreakpointSkipKind, Capability, DecisionAction,
-    DecisionCommand, EventKind, Handshake,
+    BreakpointPhase, BreakpointReason, BreakpointSkipKind, Capability, ControlExchangeId,
+    DecisionAction, DecisionCommand, EventKind, Handshake,
 };
 use transmog_control_transport::TransportConfig;
+use transmog_core::{SENSITIVE_HEADER_NAMES, intercept::ExchangeId};
 use transmog_session::{
     ApplicationSessionService, AttachedController, BreakpointRule, ControlConnectionError,
     ControlPhase, ControlPolicy, ControllerMessage, DecisionEnd, LiveBreakpointRules,
-    PendingDecision, validate_breakpoint_action,
+    PendingDecision, ResponseFollowStatus, ServiceStatus, validate_breakpoint_action,
 };
 
 use crate::{AppError, ErrorCategory};
@@ -170,6 +171,13 @@ pub struct BreakpointDetail {
     pub request_head: Option<transmog_control_model::RequestHead>,
     /// Editable head for a response pause.
     pub response_head: Option<transmog_control_model::ResponseHead>,
+    /// Request head observed at the upstream boundary, independent of the editable response.
+    pub sent_request: Option<transmog_control_model::RequestHead>,
+    /// Original value lengths by position for redacted request headers.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sent_request_redactions: Vec<(usize, Option<usize>)>,
+    /// Header names masked when inspecting this draft outside its live editor.
+    pub draft_redacted_header_names: &'static [&'static str],
     /// Complete decoded body bytes as hexadecimal.
     pub body_hex: Option<String>,
     /// Hook identity used for effect attribution.
@@ -248,6 +256,16 @@ pub struct BreakpointSkip {
     pub matched_rules: Vec<BreakpointReason>,
 }
 
+/// Identifies the new live claim created by rearming one saved rule.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BreakpointRearm {
+    /// Opaque controller admission identity.
+    pub controller_id: String,
+    /// Live rule revision included in the next matching pause.
+    pub rule_revision: u64,
+}
+
 /// Current desktop breakpoint queue and recent decisions.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -268,6 +286,26 @@ pub struct BreakpointQueueStatus {
     pub skips: Vec<BreakpointSkip>,
     /// One-shot rules that already claimed an exchange.
     pub spent_rule_ids: Vec<String>,
+    /// Live revisions of the currently enabled one-shot rules.
+    pub armed_rule_revisions: BTreeMap<String, u64>,
+    /// Rearmed revisions whose pause has already ended.
+    pub resolved_rule_revisions: BTreeMap<String, u64>,
+    /// Tracked exchanges that ended after the operator requested a response pause.
+    pub ended_response_follows: Vec<String>,
+    /// Tracked responses that continued when the breakpoint queue was full.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_response_follows: Vec<String>,
+    /// Whether the specifically requested follow still has capture or controller evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_follow_available: Option<bool>,
+    /// Additional header names to mask in a newly released request snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub submitted_request_redacted_header_names: Option<&'static [&'static str]>,
+}
+
+struct RearmedRule {
+    revision: u64,
+    resolved: bool,
 }
 
 struct State {
@@ -278,6 +316,7 @@ struct State {
     live: Option<LiveBreakpointRules>,
     outcomes: VecDeque<BreakpointOutcome>,
     skips: VecDeque<BreakpointSkip>,
+    rearmed_rules: BTreeMap<String, RearmedRule>,
 }
 
 #[derive(Clone)]
@@ -300,6 +339,7 @@ impl BreakpointManager {
                 live: None,
                 outcomes: VecDeque::new(),
                 skips: VecDeque::new(),
+                rearmed_rules: BTreeMap::new(),
             })),
         }
     }
@@ -472,6 +512,10 @@ impl BreakpointManager {
         if let Some(live) = &state.live {
             persist()?;
             live.apply(compiled, Duration::from_millis(timeout_ms), accepting);
+            let revisions = live.one_shot_revisions();
+            state
+                .rearmed_rules
+                .retain(|id, rule| revisions.get(id) == Some(&rule.revision));
         } else if accepting {
             if state.enabled {
                 return Err(attachment_conflict());
@@ -510,17 +554,75 @@ impl BreakpointManager {
 
     pub(crate) fn rearm_rule(&self, id: &str) -> Result<BreakpointQueueStatus, AppError> {
         let mut state = self.lock();
-        refresh(&mut state);
-        if !state.live.as_ref().is_some_and(|live| live.rearm(id)) {
-            return Err(invalid_input("Select an enabled one-shot breakpoint rule"));
-        }
+        Self::rearm_rule_locked(&mut state, id)?;
         Ok(queue_status(&state))
+    }
+
+    pub(crate) fn rearm_rule_with_ticket(&self, id: &str) -> Result<BreakpointRearm, AppError> {
+        let mut state = self.lock();
+        Self::rearm_rule_locked(&mut state, id)
+    }
+
+    fn rearm_rule_locked(state: &mut State, id: &str) -> Result<BreakpointRearm, AppError> {
+        refresh(state);
+        let unavailable = || invalid_input("Select an enabled one-shot breakpoint rule");
+        let controller_id = state.controller_id.clone().ok_or_else(unavailable)?;
+        let rule_revision = state
+            .live
+            .as_ref()
+            .and_then(|live| live.rearm_with_revision(id))
+            .ok_or_else(unavailable)?;
+        state.rearmed_rules.insert(
+            id.to_owned(),
+            RearmedRule {
+                revision: rule_revision,
+                resolved: false,
+            },
+        );
+        Ok(BreakpointRearm {
+            controller_id,
+            rule_revision,
+        })
     }
 
     pub(crate) fn queue_status(&self) -> BreakpointQueueStatus {
         let mut state = self.lock();
         refresh(&mut state);
         queue_status(&state)
+    }
+
+    pub(crate) fn queue_status_following(&self, exchange_id: &str) -> BreakpointQueueStatus {
+        let mut state = self.lock();
+        refresh(&mut state);
+        let Ok(id) = parse_exchange_id(exchange_id) else {
+            let mut status = queue_status(&state);
+            status.response_follow_available = Some(false);
+            return status;
+        };
+        let mut status = queue_status_for_follow(&state, Some(ControlExchangeId(id)));
+        drop(state);
+        let tracked = status.response_follow_available == Some(true);
+        let exchange_id = format!("{id:032x}");
+        if status.ended_response_follows.contains(&exchange_id)
+            || status.skipped_response_follows.contains(&exchange_id)
+        {
+            return status;
+        }
+        let ended = if tracked {
+            matches!(
+                self.service.status(),
+                ServiceStatus::Stopped | ServiceStatus::Failed { .. }
+            )
+        } else {
+            // Retained Traffic can provide terminal evidence after follow history expires.
+            let session = self.service.catalog().get_metadata(ExchangeId(id));
+            status.response_follow_available = Some(session.is_some());
+            session.is_some_and(|session| session.terminal.is_some())
+        };
+        if ended {
+            status.ended_response_follows.push(exchange_id);
+        }
+        status
     }
 
     pub(crate) fn verify_local_response_target(
@@ -555,6 +657,13 @@ impl BreakpointManager {
             summary: summary(pending),
             request_head: request.request_head.clone(),
             response_head: request.response_head.clone(),
+            sent_request: context.sent_request.clone(),
+            sent_request_redactions: context.sent_request_redactions.clone(),
+            draft_redacted_header_names: if context.redact_draft_headers {
+                SENSITIVE_HEADER_NAMES
+            } else {
+                &[]
+            },
             body_hex: None,
             hook_id: transmog_session::INTERACTIVE_CONTROL_HOOK_ID,
             content_type: context.content_type.clone(),
@@ -578,8 +687,26 @@ impl BreakpointManager {
         let pending = correlated(&state, correlation)?;
         validate_breakpoint_action(pending.request(), &action, pending.max_body_edit_bytes())
             .map_err(invalid_input)?;
-        reply(&mut state, correlation.decision_id, action)?;
-        Ok(queue_status(&state))
+        let follow = matches!(
+            &action,
+            DecisionAction::ContinueAndPauseResponse
+                | DecisionAction::ReplaceRequestHeadAndPauseResponse { .. }
+                | DecisionAction::ReplaceRequestMessageAndPauseResponse { .. }
+        )
+        .then_some(pending.request().exchange_id);
+        if let Some(exchange_id) = follow {
+            let live = state.live.clone().ok_or_else(stale_decision)?;
+            live.begin_response_follow(exchange_id, || {
+                reply(&mut state, correlation.decision_id, action)
+            })?;
+        } else {
+            reply(&mut state, correlation.decision_id, action)?;
+        }
+        let mut status = queue_status(&state);
+        if follow.is_some() && self.service.redact_sensitive_headers() {
+            status.submitted_request_redacted_header_names = Some(SENSITIVE_HEADER_NAMES);
+        }
+        Ok(status)
     }
 
     pub(crate) fn continue_paused(
@@ -703,7 +830,18 @@ impl Drop for BreakpointManager {
 }
 
 fn queue_status(state: &State) -> BreakpointQueueStatus {
+    queue_status_for_follow(state, None)
+}
+
+fn queue_status_for_follow(
+    state: &State,
+    requested_follow: Option<ControlExchangeId>,
+) -> BreakpointQueueStatus {
     let desktop_attached = state.enabled && state.live.is_some();
+    let response_follows = state
+        .live
+        .as_ref()
+        .map_or_else(Vec::new, LiveBreakpointRules::response_follows);
     BreakpointQueueStatus {
         controller_id: state.controller_id.clone().filter(|_| desktop_attached),
         enabled: desktop_attached,
@@ -724,6 +862,29 @@ fn queue_status(state: &State) -> BreakpointQueueStatus {
             .live
             .as_ref()
             .map_or_else(Vec::new, LiveBreakpointRules::spent),
+        armed_rule_revisions: state
+            .live
+            .as_ref()
+            .map_or_else(BTreeMap::new, LiveBreakpointRules::one_shot_revisions),
+        resolved_rule_revisions: state
+            .rearmed_rules
+            .iter()
+            .filter(|(_, rule)| rule.resolved)
+            .map(|(id, rule)| (id.clone(), rule.revision))
+            .collect(),
+        ended_response_follows: response_follows
+            .iter()
+            .filter(|(_, status)| *status == ResponseFollowStatus::Ended)
+            .map(|(id, _)| format!("{:032x}", id.0))
+            .collect(),
+        skipped_response_follows: response_follows
+            .iter()
+            .filter(|(_, status)| *status == ResponseFollowStatus::QueueFull)
+            .map(|(id, _)| format!("{:032x}", id.0))
+            .collect(),
+        response_follow_available: requested_follow
+            .map(|target| response_follows.iter().any(|(id, _)| *id == target)),
+        submitted_request_redacted_header_names: None,
     }
 }
 
@@ -796,6 +957,17 @@ fn remember<T>(history: &mut VecDeque<T>, value: T) {
     history.push_back(value);
 }
 
+fn resolve_rearmed_matches(rearmed: &mut BTreeMap<String, RearmedRule>, pending: &PendingDecision) {
+    for reason in &pending.request().context.matched_rules {
+        if let Some(rule) = rearmed
+            .get_mut(&reason.id)
+            .filter(|rule| rule.revision == reason.revision)
+        {
+            rule.resolved = true;
+        }
+    }
+}
+
 fn refresh(state: &mut State) {
     if state.worker.as_ref().is_some_and(JoinHandle::is_finished) {
         state.worker.take();
@@ -812,6 +984,7 @@ fn refresh(state: &mut State) {
             None => return true,
         };
         if state.live.is_some() {
+            resolve_rearmed_matches(&mut state.rearmed_rules, pending);
             remember(
                 &mut state.outcomes,
                 outcome(state.controller_id.as_deref(), pending, kind),
@@ -822,6 +995,7 @@ fn refresh(state: &mut State) {
 }
 
 fn detach(state: &mut State) {
+    state.rearmed_rules.clear();
     let live = state.live.take();
     if let Some(live) = &live {
         live.stop();
@@ -861,6 +1035,7 @@ fn reply(state: &mut State, id: u64, action: DecisionAction) -> Result<(), AppEr
             action,
         })
         .map_err(|error| AppError::new(ErrorCategory::Conflict, error.to_string(), false))?;
+    resolve_rearmed_matches(&mut state.rearmed_rules, pending);
     state.pending.remove(&id);
     if state.live.is_some() {
         remember(&mut state.outcomes, result);
