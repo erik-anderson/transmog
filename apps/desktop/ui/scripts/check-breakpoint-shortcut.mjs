@@ -125,11 +125,13 @@ export async function checkBreakpointShortcut(page) {
     await firstValue.dispatchEvent("keydown", { key: "Enter", ctrlKey: true, repeat: true });
     await firstValue.dispatchEvent("keydown", { key: "Enter", ctrlKey: true, isComposing: true });
     await firstValue.press("Control+Shift+Enter");
-    const newRule = workspace.getByRole("button", { name: "New breakpoint rule…" });
+    await workspace.getByRole("tab", { name: /^Rules/ }).click();
+    const newRule = workspace.getByRole("button", { name: "New rule", exact: true });
     await newRule.click();
     const rule = workspace.getByRole("dialog", { name: "New breakpoint rule" });
     await rule.getByLabel("Rule name").press("Control+Enter");
     await rule.getByRole("button", { name: "Cancel", exact: true }).click();
+    await workspace.getByRole("tab", { name: /^Paused traffic/ }).click();
     await back.click();
     await row(2).press("Control+Enter");
     assert.equal((await decisions()).length, 0, "Another surface submitted the draft");

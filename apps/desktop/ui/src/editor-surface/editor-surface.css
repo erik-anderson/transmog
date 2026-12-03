@@ -12,3 +12,7 @@ button:focus-visible { outline:2px solid var(--focus); outline-offset:2px; }
 .editor-actions:has(slot:empty) { min-height:0; }
 .editor-content { min-width:0; max-width:100%; overflow:hidden; }
 ::slotted(.monaco-editor-host), ::slotted(textarea) { height:var(--editor-height); min-height:var(--panel-editor-min-height,20rem); width:100%; margin:0; border:0; border-radius:0; }
+:host([contain-editor]) dialog:modal { display:flex; flex-direction:column; }
+:host([contain-editor]) dialog:modal :is(header,.editor-actions) { flex:none; }
+:host([contain-editor]) dialog:modal .editor-content { flex:1 1 auto; min-height:0; overflow:auto; }
+:host([contain-editor]) dialog:modal ::slotted([slot="feedback"]) { flex:none; }

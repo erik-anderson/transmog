@@ -554,8 +554,12 @@ try {
     const button = (label) => [...rules.querySelectorAll('button')].find((candidate) =>
       candidate.textContent.trim() === label && candidate.getClientRects().length && !candidate.disabled
     );
-    const toggle = async (label, accepting) => {
-      (await waitFor(() => button(label), 'Missing breakpoint action ' + label)).click();
+    const toggle = async (accepting) => {
+      const checkbox = await waitFor(() => {
+        const control = root.querySelector('.breakpoint-admission input');
+        return control && !control.disabled && control.checked !== accepting && control;
+      }, 'Missing Pause new matches control');
+      checkbox.click();
       await waitFor(async () => {
         if (rules.rulesError) throw new Error(rules.rulesError);
         const status = await invoke('breakpoint_status');
@@ -564,7 +568,8 @@ try {
     };
     try {
       if (!saved.rules.some((rule) => rule.enabled)) {
-        (await waitFor(() => button('New breakpoint rule…'), 'Missing new breakpoint rule action')).click();
+        root.querySelector('#breakpoint-rules-tab').click();
+        (await waitFor(() => button('New rule'), 'Missing new breakpoint rule action')).click();
         const dialog = await waitFor(() => rules.querySelector('dialog[open]'), 'Breakpoint authoring did not open');
         const name = dialog.querySelector('#breakpoint-rule-name');
         name.value = 'Stopped proxy smoke';
@@ -574,14 +579,14 @@ try {
         );
         scope.value = 'all';
         scope.dispatchEvent(new Event('change', { bubbles: true }));
-        (await waitFor(() => button('Save rule'), 'All-traffic rule draft could not be saved')).click();
+        (await waitFor(() => [...dialog.querySelectorAll('button[type=submit]')].find(button => !button.disabled), 'All-traffic rule draft could not be saved')).click();
         await waitFor(() => !dialog.open, 'Saving the breakpoint rule did not finish');
       } else if (!previouslyAccepting) {
-        await toggle('Resume pausing new traffic', true);
+        await toggle(true);
       }
       for (let cycle = 0; cycle < 2; cycle += 1) {
-        await toggle('Stop pausing new traffic', false);
-        await toggle('Resume pausing new traffic', true);
+        await toggle(false);
+        await toggle(true);
       }
       const after = await invoke('app_status');
       if (after.lifecycle !== 'stopped' || after.listener !== null) throw new Error('Editing breakpoint rules started the proxy');

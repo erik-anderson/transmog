@@ -5,11 +5,12 @@ import type { BreakpointRearm, BreakpointStatus } from "../models.js";
 import { describeError } from "../utilities.js";
 import {
   conditionsOf,
+  fieldGroups,
   fieldIssue,
   fields,
   initialRuleDraft,
   operatorNames,
-  ruleSummary,
+  ruleScope,
   type BreakpointCondition,
   type BreakpointField,
   type BreakpointFilter,
@@ -20,10 +21,12 @@ import {
   type BreakpointRulePreview,
 } from "./rule-model.js";
 
+type ConditionComparison = BreakpointOperator | "host-subdomains";
 type EditorCondition = BreakpointCondition & {
   key: number;
   label: string;
-  operators: { value: BreakpointOperator; label: string }[];
+  comparison: ConditionComparison;
+  comparisons: { value: ConditionComparison; label: string }[];
   issue: string;
   named: boolean;
   hint: string;
@@ -35,6 +38,7 @@ type EditorGroup = Omit<BreakpointFilter, "groups" | "conditions"> & {
   level: number;
   parent: number;
   appAlternatives: boolean;
+  matchDescription: string;
   conditions: EditorCondition[];
   groups: EditorGroup[];
 };
@@ -52,8 +56,14 @@ type DraftSession = {
 };
 
 const selectableFields = (Object.keys(fields) as BreakpointField[]).filter(
-  (field) => field !== "traffic-unavailable",
+  (field) => field !== "traffic-unavailable" && field !== "host-subdomains",
 );
+
+const directions: Record<BreakpointRule["direction"], string> = {
+  request: "Request",
+  response: "Response",
+  both: "Request and its response",
+};
 
 function wireFilter({ mode, negate, conditions, groups }: EditorGroup): BreakpointFilter {
   return {
@@ -82,14 +92,17 @@ function groupIssue(group: EditorGroup): string {
   );
 }
 
-function rowStatus(rule: BreakpointRule, accepting: boolean, spent: string[]): string {
+function rowStatus(rule: BreakpointRule, accepting: boolean, spent: boolean): string {
   if (!rule.enabled) {
-    return "Disabled";
+    return "Off";
   }
-  if (spent.includes(rule.id)) {
-    return accepting ? "Next match used" : "Next match used · pausing stopped";
+  if (spent) {
+    return "Matched once";
   }
-  return accepting ? "Enabled" : "Pausing stopped";
+  if (!accepting) {
+    return "On";
+  }
+  return rule.mode === "next" ? "Waiting for match" : "Watching";
 }
 
 function focusedElement(document: Document): Element | null {
@@ -110,19 +123,25 @@ export interface BreakpointRuleRearm {
   id: string;
   name: string;
   completion: Promise<BreakpointRearm | null>;
-  ruleListUnchanged: () => boolean;
-  closeRuleList: () => void;
+}
+
+export interface BreakpointRuleSummary {
+  count: number;
+  hasEnabled: boolean;
+  busy: boolean;
+  enabledIds: string[];
+  error: string;
 }
 
 export class BreakpointRulesElement extends WebUIElement {
+  @observable rulesVisible = false;
   @observable accepting = false;
   @observable spentRuleIds: string[] = [];
   @observable ruleRows: (BreakpointRule & {
-    summary: string;
+    scope: string;
+    pause: string;
     status: string;
     spent: boolean;
-    activation: string;
-    activationLabel: string;
   })[] = [];
   @observable configuration: BreakpointRuleConfiguration | null = null;
   @observable rulesError = "";
@@ -139,7 +158,6 @@ export class BreakpointRulesElement extends WebUIElement {
   @observable draftBusy = false;
   @observable draftDirty = false;
   @observable canSave = false;
-  @observable draftSummary = "";
   @observable draftIssue = "";
   @observable draftError = "";
   @observable dialogPrompt: RulePrompt = "none";
@@ -155,14 +173,12 @@ export class BreakpointRulesElement extends WebUIElement {
   @observable preview: BreakpointRulePreview | null = null;
   @observable previewStatus = "";
   dialog!: HTMLDialogElement;
-  ruleList!: HTMLDetailsElement;
   timeoutForm!: HTMLFormElement;
   newRuleButton!: HTMLButtonElement;
   nameInput!: HTMLInputElement;
   private key = 0;
   private presentation = 0;
   private configurationRead = 0;
-  private ruleListRevision = 0;
   private timeoutEdit = 0;
   private previewRead = 0;
   private session: DraftSession | null = null;
@@ -182,18 +198,41 @@ export class BreakpointRulesElement extends WebUIElement {
   }
   configurationChanged(): void {
     this.updateRows();
+    this.publishSummary();
+  }
+  rulesBusyChanged(): void {
+    this.publishSummary();
+  }
+  rulesErrorChanged(): void {
+    this.publishSummary();
+  }
+
+  private publishSummary(): void {
+    const rules = this.configuration?.rules ?? [];
+    const enabledIds = rules.filter((rule) => rule.enabled).map((rule) => rule.id);
+    this.$emit("breakpoint-rule-summary", {
+      count: rules.length,
+      hasEnabled: enabledIds.length > 0,
+      busy: this.rulesBusy,
+      enabledIds,
+      error: this.rulesError,
+    } satisfies BreakpointRuleSummary);
   }
 
   private updateRows(): void {
     const rules = this.configuration?.rules ?? [];
-    this.ruleRows = rules.map((rule) => ({
-      ...rule,
-      status: rowStatus(rule, this.accepting, this.spentRuleIds ?? []),
-      summary: ruleSummary(rule),
-      spent: this.spentRuleIds?.includes(rule.id) ?? false,
-      activation: rule.enabled ? "Disable" : "Enable",
-      activationLabel: `${rule.enabled ? "Disable" : "Enable"} ${rule.name}`,
-    }));
+    this.ruleRows = rules.map((rule) => {
+      const spent = rule.mode === "next" && (this.spentRuleIds?.includes(rule.id) ?? false);
+      const frequency = rule.mode === "next" ? "Next match" : "Every match";
+      const message = rule.capture === "head" ? "Headers" : "Headers and body";
+      return {
+        ...rule,
+        status: rowStatus(rule, this.accepting, spent),
+        scope: ruleScope(rule.filter),
+        pause: `${directions[rule.direction]} · ${frequency} · ${message}`,
+        spent,
+      };
+    });
     this.hasEnabledRules = rules.some((rule) => rule.enabled);
   }
 
@@ -275,40 +314,38 @@ export class BreakpointRulesElement extends WebUIElement {
     );
   }
 
-  toggleRule(rule: BreakpointRule): void {
+  toggleRule(id: string): void {
     const current = this.configuration;
     if (current) {
       void this.changeConfiguration("save_breakpoint_rules", {
         expectedRevision: current.revision,
         rules: current.rules.map((item) =>
-          item.id === rule.id ? { ...item, enabled: !item.enabled } : item,
+          item.id === id ? { ...item, enabled: !item.enabled } : item,
         ),
         timeoutMs: current.timeoutMs,
       });
     }
   }
 
-  ruleListUsed(): void {
-    this.ruleListRevision++;
-  }
-
   rearmRule(id: string): void {
     const configuration = this.configuration;
     const rule = this.savedRule(id);
-    if (!configuration || !rule || !this.accepting || this.rulesBusy || this.draftBusy) {
+    if (
+      !configuration ||
+      !rule?.enabled ||
+      rule.mode !== "next" ||
+      !this.spentRuleIds.includes(id) ||
+      !this.accepting ||
+      this.rulesBusy ||
+      this.draftBusy
+    ) {
       return;
     }
-    const ruleListRevision = this.ruleListRevision;
-    const ruleListUnchanged = () => this.ruleListRevision === ruleListRevision;
     const completion = this.rearm(id, configuration.revision);
     this.$emit("breakpoint-rearm", {
       id,
       name: rule.name,
       completion,
-      ruleListUnchanged,
-      closeRuleList: () => {
-        this.ruleList.open = false;
-      },
     } satisfies BreakpointRuleRearm);
   }
 
@@ -391,13 +428,21 @@ export class BreakpointRulesElement extends WebUIElement {
 
   private editableCondition(condition: BreakpointCondition, key: number): EditorCondition {
     const definition = fields[condition.field];
+    const host = condition.field === "host" || condition.field === "host-subdomains";
+    const comparisons: EditorCondition["comparisons"] = (
+      host ? fields.host.operators : definition.operators
+    ).map((value) => ({ value, label: operatorNames[value] }));
+    if (host) {
+      comparisons.splice(1, 0, { value: "host-subdomains", label: "domain and subdomains" });
+    }
     return {
       ...condition,
       key,
       label: definition.label,
-      operators: definition.operators.map((value) => ({ value, label: operatorNames[value] })),
+      comparison: condition.field === "host-subdomains" ? condition.field : condition.op,
+      comparisons,
       named: definition.named ?? false,
-      hint: definition.hint ?? "",
+      hint: definition.hint ?? "Value",
       inputMode: definition.number ? "numeric" : "text",
       issue: "",
       processLabel: "",
@@ -412,6 +457,7 @@ export class BreakpointRulesElement extends WebUIElement {
       level,
       parent,
       appAlternatives: false,
+      matchDescription: "",
       conditions: group.conditions.map((condition) =>
         this.editableCondition(condition, this.key++),
       ),
@@ -483,6 +529,7 @@ export class BreakpointRulesElement extends WebUIElement {
   private applyDraft(draft: EditorDraft): void {
     const annotate = (group: EditorGroup): EditorGroup => ({
       ...group,
+      matchDescription: `${group.negate ? "Exclude" : "Match"} ${group.mode === "all" ? "all" : "any"}`,
       appAlternatives:
         group.mode === "any" &&
         !group.negate &&
@@ -520,7 +567,6 @@ export class BreakpointRulesElement extends WebUIElement {
       : this.allTraffic
         ? ""
         : groupIssue(this.draft.filter);
-    this.draftSummary = ruleSummary(this.wireRule(this.draft, ""), this.allTraffic);
     const baseline = this.session?.baseline;
     this.draftDirty = Boolean(
       baseline &&
@@ -634,7 +680,22 @@ export class BreakpointRulesElement extends WebUIElement {
     if (event.defaultPrevented || event.isComposing) {
       return;
     }
-    if (event.key.toLowerCase() === "s" && event.ctrlKey && !event.altKey && !event.shiftKey) {
+    if (event.key === "Escape" && event.target instanceof Element) {
+      const options = event.target.closest<HTMLDetailsElement>(
+        ".breakpoint-condition-options[open], .breakpoint-group-options[open]",
+      );
+      if (options) {
+        event.preventDefault();
+        event.stopPropagation();
+        options.open = false;
+        options.querySelector("summary")?.focus();
+      }
+    } else if (
+      event.key.toLowerCase() === "s" &&
+      event.ctrlKey &&
+      !event.altKey &&
+      !event.shiftKey
+    ) {
       event.stopPropagation();
       void this.saveRule(event);
     } else if (event.key === "Enter" && event.target instanceof HTMLInputElement) {
@@ -644,7 +705,7 @@ export class BreakpointRulesElement extends WebUIElement {
 
   private filterFields(): void {
     const search = this.fieldSearch.trim().toLowerCase();
-    this.fieldResults = ["Caller", "Request", "Response", "Body"]
+    this.fieldResults = fieldGroups
       .map((label) => ({
         label,
         fields: selectableFields
@@ -784,7 +845,7 @@ export class BreakpointRulesElement extends WebUIElement {
   updateCondition(
     group: number,
     key: number,
-    input: "name" | "op" | "value" | "upper" | "negate",
+    input: "name" | "value" | "upper" | "negate",
     event: Event,
   ): void {
     const target = event.target as HTMLInputElement;
@@ -795,6 +856,23 @@ export class BreakpointRulesElement extends WebUIElement {
           ? { ...condition, [input]: input === "negate" ? target.checked : target.value }
           : condition,
       ),
+    }));
+  }
+
+  changeComparison(group: number, key: number, event: Event): void {
+    const comparison = (event.target as HTMLSelectElement).value as ConditionComparison;
+    this.updateGroup(group, (item) => ({
+      ...item,
+      conditions: item.conditions.map((condition) => {
+        if (condition.key !== key) {
+          return condition;
+        }
+        if (comparison === "host-subdomains") {
+          return this.editableCondition({ ...condition, field: "host-subdomains", op: "is" }, key);
+        }
+        const field = condition.field === "host-subdomains" ? "host" : condition.field;
+        return this.editableCondition({ ...condition, field, op: comparison }, key);
+      }),
     }));
   }
 

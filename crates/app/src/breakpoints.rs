@@ -173,6 +173,9 @@ pub struct BreakpointDetail {
     pub response_head: Option<transmog_control_model::ResponseHead>,
     /// Request head observed at the upstream boundary, independent of the editable response.
     pub sent_request: Option<transmog_control_model::RequestHead>,
+    /// Request method that governs body semantics for this response pause.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_body_method: Option<String>,
     /// Original value lengths by position for redacted request headers.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sent_request_redactions: Vec<(usize, Option<usize>)>,
@@ -190,6 +193,9 @@ pub struct BreakpointDetail {
     pub body_encodings: Vec<String>,
     /// Declared size of the source body, when known.
     pub wire_body_size: Option<u64>,
+    /// Why this pause fell back to headers, when complete-message editing was requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_unavailable_reason: Option<BreakpointSkipKind>,
 }
 
 /// Complete correlation for any operation on a paused desktop exchange.
@@ -658,6 +664,7 @@ impl BreakpointManager {
             request_head: request.request_head.clone(),
             response_head: request.response_head.clone(),
             sent_request: context.sent_request.clone(),
+            response_body_method: context.response_body_method.clone(),
             sent_request_redactions: context.sent_request_redactions.clone(),
             draft_redacted_header_names: if context.redact_draft_headers {
                 SENSITIVE_HEADER_NAMES
@@ -670,6 +677,7 @@ impl BreakpointManager {
             body_size: request.body.as_ref().map(Vec::len),
             body_encodings: context.body_encodings.clone(),
             wire_body_size: context.wire_body_size,
+            body_unavailable_reason: context.body_unavailable_reason,
         };
         let body = request.body.clone();
         drop(state);
@@ -901,7 +909,11 @@ fn summary(pending: &PendingDecision) -> PausedSummary {
         authority: context.authority.clone(),
         port: context.port,
         path_and_query: context.path_and_query.clone(),
-        status: context.status,
+        status: request
+            .response_head
+            .as_ref()
+            .map(|head| head.status)
+            .or(context.status),
         caller: context.caller.clone(),
         caller_instance: context.caller_instance.clone(),
         expires_at_unix_ms: pending.expires_at_unix_ms(),
@@ -1343,6 +1355,53 @@ mod tests {
             [] as [crate::PausedExchange; 0]
         );
         application.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn response_head_summary_uses_the_editable_status_after_a_wire_status_changes() {
+        let handshake = Handshake::v0("queue-test", 4);
+        let (producer, mut controller) =
+            transmog_control_transport::connect(&handshake, &handshake, TransportConfig::default())
+                .unwrap();
+        let cancellation = transmog_control_transport::RequestCancellation::new();
+        let (action, ()) = tokio::join!(
+            producer.request_with_context(
+                transmog_control_model::BreakpointInput {
+                    exchange_id: ControlExchangeId(3),
+                    phase: BreakpointPhase::ResponseHead,
+                    request_head: None,
+                    response_head: Some(transmog_control_model::ResponseHead {
+                        status: 304,
+                        headers: Vec::new(),
+                    }),
+                    body: None,
+                },
+                transmog_control_model::BreakpointContext {
+                    status: Some(200),
+                    body_unavailable_reason: Some(BreakpointSkipKind::StreamingBody),
+                    ..Default::default()
+                },
+                Duration::from_secs(2),
+                None,
+                &cancellation,
+            ),
+            async {
+                let pending = controller.recv_decision().await.unwrap();
+                let request = pending.request();
+                assert_eq!(request.context.status, Some(200));
+                let row = summary(&pending);
+                assert_eq!(row.phase, BreakpointPhaseInput::ResponseHead);
+                assert_eq!(row.status, Some(304));
+                pending
+                    .reply(DecisionCommand {
+                        exchange_id: request.exchange_id,
+                        decision_id: request.decision_id,
+                        action: DecisionAction::Continue,
+                    })
+                    .unwrap();
+            },
+        );
+        assert_eq!(action.unwrap(), DecisionAction::Continue);
     }
 
     #[tokio::test]

@@ -135,6 +135,9 @@ pub struct BreakpointContext {
     /// Request method after previous authorized edits, when known.
     #[serde(default)]
     pub effective_method: Option<String>,
+    /// Request method that governs body semantics for this response pause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_body_method: Option<String>,
     /// Read-only head observed at the upstream boundary for a response pause.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_request: Option<RequestHead>,
@@ -170,6 +173,9 @@ pub struct BreakpointContext {
     pub body_encodings: Vec<String>,
     /// Original wire-body byte size, when known.
     pub wire_body_size: Option<u64>,
+    /// Why a requested complete-message pause fell back to headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_unavailable_reason: Option<BreakpointSkipKind>,
 }
 
 /// Why a complete-message breakpoint could not pause.
@@ -182,6 +188,8 @@ pub enum BreakpointSkipKind {
     StreamingBody,
     /// Content coding or complete evidence was unsupported.
     UnsupportedBody,
+    /// A body rule could not evaluate the available bytes, leaving a headers-only pause.
+    UnreadableBodyEvidence,
     /// The controller already has its maximum number of paused decisions.
     QueueFull,
 }

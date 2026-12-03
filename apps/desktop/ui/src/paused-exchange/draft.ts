@@ -95,7 +95,7 @@ function isHostHeader(header: { name: string }): boolean {
   return header.name.toLowerCase() === "host";
 }
 
-function headerDraft(
+export function headerDraft(
   headers: BreakpointHeader[],
   phase?: BreakpointCorrelation["phase"],
 ): HeaderDraft {
@@ -302,19 +302,20 @@ export function responseBodyPresentation(
   if (!detail.phase.startsWith("response")) {
     return { notice: "", originalEmpty: false, draftForbidden: false };
   }
-  if (
-    detail.method.toUpperCase() === "HEAD" ||
-    detail.sentRequest?.method.toUpperCase() === "HEAD"
-  ) {
+  const responseMethod = detail.responseBodyMethod?.toUpperCase();
+  const headResponse = responseMethod
+    ? responseMethod === "HEAD"
+    : detail.method.toUpperCase() === "HEAD" || detail.sentRequest?.method.toUpperCase() === "HEAD";
+  if (headResponse) {
     return {
       notice: "Responses to HEAD requests have no body.",
       originalEmpty: true,
       draftForbidden: true,
     };
   }
-  const originalStatus = detail.status ?? detail.responseHead?.status;
+  const originalStatus = detail.responseHead?.status ?? detail.status;
   const status = detail.responseHead ? draftStatus : String(originalStatus ?? "");
-  const originalEmpty = originalStatus !== undefined && responseWithoutBody(originalStatus);
+  const originalEmpty = originalStatus != null && responseWithoutBody(originalStatus);
   const draftForbidden = /^\d{3}$/.test(status) && responseWithoutBody(Number(status));
   let notice = "";
   if (originalEmpty) {
@@ -322,10 +323,37 @@ export function responseBodyPresentation(
       status === String(originalStatus)
         ? `HTTP ${originalStatus} responses have no body.`
         : `The original HTTP ${originalStatus} response had no body.`;
+    if (originalStatus === 304) {
+      notice += " With a 304, the client can reuse its cached copy.";
+    }
   } else if (draftForbidden) {
     notice = `The draft uses HTTP ${status}, a status with no response body.`;
   }
   return { notice, originalEmpty, draftForbidden };
+}
+
+export function unavailableBodyNotice(detail: PausedExchange): string {
+  if (detail.bodyHex !== null) {
+    return "";
+  }
+  const side = detail.phase.startsWith("request") ? "request" : "response";
+  switch (detail.bodyUnavailableReason) {
+    case "body-too-large":
+      return `The ${side} body exceeds the breakpoint editing limit.`;
+    case "streaming-body":
+      return `The ${side} body is streaming or has an unknown length.`;
+    case "unsupported-body":
+      return `The proxy could not decode the ${side} body for editing.`;
+    case "unreadable-body-evidence":
+      return `A breakpoint condition could not read the ${side} body. This pause includes headers only.`;
+    default:
+      if (detail.matchedRules.length && detail.phase.endsWith("-head")) {
+        const rules =
+          detail.matchedRules.length === 1 ? "The matched rule pauses" : "The matched rules pause";
+        return `${rules} at headers only.`;
+      }
+      return `The ${side} body is unavailable for editing at this pause.`;
+  }
 }
 
 function checkBodyless(status: number, body: number[]): void {
@@ -338,12 +366,65 @@ function managedHeaders(fields: BreakpointHeader[]): BreakpointHeader[] {
   return fields.filter((field) => managedHeaderNames.has(field.name.toLowerCase()));
 }
 
+function validateHeadOnlyRange(
+  head: BreakpointResponseHead,
+  original: BreakpointResponseHead,
+): void {
+  if (head.status !== 206) {
+    return;
+  }
+  if (original.status !== 206) {
+    throw new Error(
+      "A new HTTP 206 response needs a complete response pause to verify its byte range. Choose a different status.",
+    );
+  }
+  const text = new TextDecoder("utf-8", { ignoreBOM: true });
+  const values = (head: BreakpointResponseHead, name: string): number[][] =>
+    head.headers.filter((field) => field.name.toLowerCase() === name).map((field) => field.value);
+  const sameValues = (left: number[][], right: number[][]): boolean =>
+    left.length === right.length && left.every((value, i) => equalBodyBytes(value, right[i]!));
+  const multipart = (types: number[][]): boolean =>
+    types.some((value) => {
+      const semicolon = value.indexOf(0x3b);
+      const mediaType = semicolon === -1 ? value : value.slice(0, semicolon);
+      return /^[\t\n\f\r ]*multipart\/byteranges[\t\n\f\r ]*$/i.test(
+        text.decode(Uint8Array.from(mediaType)),
+      );
+    });
+  const connection = new Set(
+    values(head, "connection").flatMap((value) =>
+      text
+        .decode(Uint8Array.from(value))
+        .split(",")
+        .map((name) => name.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "").toLowerCase()),
+    ),
+  );
+  const ranges = values(head, "content-range");
+  const types = values(head, "content-type");
+  const originalTypes = values(original, "content-type");
+  const preserved = multipart(types)
+    ? !ranges.length && !connection.has("content-type") && sameValues(types, originalTypes)
+    : !connection.has("content-range") &&
+      !multipart(originalTypes) &&
+      sameValues(ranges, values(original, "content-range"));
+  if (!preserved) {
+    throw new Error(
+      "Keep the original HTTP 206 range headers or choose a different status. A changed byte range needs a complete response pause.",
+    );
+  }
+}
+
 export function localResponseAction(
   draft: LocalResponseDraft,
   requestMethod: string,
   limit: number,
 ): BreakpointAction {
   const status = statusCode(draft.status);
+  if (status === 206) {
+    throw new Error(
+      "Choose a different status. A local response cannot verify an HTTP 206 byte range.",
+    );
+  }
   const headers = submittedHeaders(draft.headers);
   if (managedHeaders(headers).length) {
     throw new Error(
@@ -445,6 +526,9 @@ export function editedAction(message: PausedMessage, limit: number): BreakpointA
       };
     }
     if (head) {
+      if (phase === "response-head") {
+        validateHeadOnlyRange(head, responseHead);
+      }
       return { action: "replace-response-head", head };
     }
   }

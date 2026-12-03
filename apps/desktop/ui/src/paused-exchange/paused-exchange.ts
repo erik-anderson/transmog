@@ -1,8 +1,10 @@
 import { attr, observable } from "@microsoft/webui-framework";
 import { invoke } from "@tauri-apps/api/core";
+import "../breakpoint-draft-review/breakpoint-draft-review.js";
 import "../header-editor/header-editor.js";
 import "../paused-body-editor/paused-body-editor.js";
 import "../query-editor/query-editor.js";
+import type { BreakpointDraftReviewInput } from "../breakpoint-draft-review/breakpoint-draft-review.js";
 import type {
   HeaderConstraint,
   HeaderDraft,
@@ -12,6 +14,7 @@ import { boundedCopy, CopyError } from "../inspection-copy.js";
 import {
   breakpointDraftInspection,
   breakpointSentInspection,
+  type BreakpointJsonChange,
   type PausedInspectorSource,
   type SubmittedRequestInspection,
 } from "../message-inspector/paused-source.js";
@@ -19,6 +22,7 @@ import type { MessageSide } from "../message-side-switch/message-side-switch.js"
 import type {
   AutomationStatus,
   BreakpointCorrelation,
+  BreakpointMatchReason,
   PausedExchange,
   ResponseAsset,
 } from "../models.js";
@@ -40,6 +44,7 @@ import {
   localResponseFromAsset,
   messageChanges,
   responseBodyPresentation,
+  unavailableBodyNotice,
   validateRequestHost,
   type BreakpointAction,
   type LocalResponseDraft,
@@ -58,6 +63,11 @@ export interface BreakpointEditorChange {
 export interface BreakpointEditorDecision {
   correlation: BreakpointCorrelation;
   action: BreakpointAction;
+}
+
+export interface BreakpointEditRuleDetail {
+  correlation: BreakpointCorrelation;
+  ruleId: string;
 }
 
 export interface ReleasedBreakpointRequest {
@@ -97,12 +107,12 @@ export class PausedExchangeElement extends WorkspaceElement {
   @observable pausedHasHead = false;
   @observable pausedHasBody = false;
   @observable pausedBodylessNotice = "";
+  @observable pausedBodyRuleChoices: BreakpointMatchReason[] = [];
   @observable pausedBodyEditorHidden = false;
   @observable pausedCanFollow = false;
   @observable pausedFollow = false;
   @observable pausedChanged = false;
   @observable pausedDirty = false;
-  @observable pausedChanges = "";
   @observable pausedHeaders: HeaderDraft | null = null;
   @observable pausedHeaderConstraint: HeaderConstraint | null = null;
   @observable pausedBody: BreakpointBodyDraft | null = null;
@@ -115,6 +125,9 @@ export class PausedExchangeElement extends WorkspaceElement {
   @observable pausedLocalBodyType = "";
   @observable pausedValidationError = "";
   @observable pausedPrimaryLabel = "";
+  @observable pausedOriginalLabel = "Continue original";
+  @observable pausedOriginalShortcut: string | null = null;
+  @observable pausedReviewInput: BreakpointDraftReviewInput | null = null;
   @observable pauseSavedResponsesOpen = false;
   @observable pauseSavedResponsesBusy = false;
   @observable pauseSavedResponses: PauseSavedResponseChoice[] = [];
@@ -131,6 +144,7 @@ export class PausedExchangeElement extends WorkspaceElement {
   pausedFields!: HTMLDivElement;
   pausedMethodInput?: HTMLInputElement;
   pausedStatusInput?: HTMLInputElement;
+  pausedFollowInput?: HTMLInputElement;
   pausedLocalStatusInput?: HTMLInputElement;
   pausedContinueButton?: HTMLButtonElement;
   pausedAbortButton?: HTMLButtonElement;
@@ -149,6 +163,7 @@ export class PausedExchangeElement extends WorkspaceElement {
     this.closeFullUrl();
     const message = this.message;
     if (!message) {
+      this.pausedReviewInput = null;
       return;
     }
     const { detail } = message;
@@ -173,23 +188,29 @@ export class PausedExchangeElement extends WorkspaceElement {
       this.pausedDirection === "Request" && requestHead
         ? (fields) => validateRequestHost(fields, requestHead)
         : null;
-    const phase = detail.phase.endsWith("-message")
-      ? "headers and body"
-      : detail.phase.endsWith("-head")
-        ? "headers"
-        : "body";
-    this.pausedContext = [
-      this.pausedDirection + " " + phase,
-      detail.status,
-      detail.caller ?? "Caller unknown",
-    ]
-      .filter(Boolean)
-      .join(" · ");
     this.pausedHasHead =
       this.pausedDirection === "Request"
         ? Boolean(detail.requestHead)
         : Boolean(detail.responseHead);
     this.pausedHasBody = detail.bodyHex !== null;
+    const hasBody =
+      this.pausedHasBody &&
+      !responseBodyPresentation(detail, message.original.status).originalEmpty;
+    const scope = this.pausedHasHead
+      ? hasBody
+        ? "headers and body"
+        : "headers only"
+      : hasBody
+        ? "body"
+        : "message";
+    const status = detail.responseHead?.status ?? detail.status;
+    this.pausedContext = [
+      this.pausedDirection + " " + scope,
+      status ? `HTTP ${status}` : "",
+      detail.caller ?? "Caller unknown",
+    ]
+      .filter(Boolean)
+      .join(" · ");
     this.pausedCanFollow = detail.phase === "request-head" || detail.phase === "request-message";
     this.pausedBodyInfo = this.bodyInfo(detail);
     this.loadDraft(message.draft);
@@ -200,6 +221,14 @@ export class PausedExchangeElement extends WorkspaceElement {
     if (this.releasedRequest) {
       this.pausedInspection = this.releasedRequest.submitted;
     }
+  }
+
+  followedResponseChanged(): void {
+    this.updateChanges();
+  }
+
+  pauseBodyLimitChanged(): void {
+    this.updateReviewInput();
   }
 
   submittedRequestChanged(): void {
@@ -248,6 +277,24 @@ export class PausedExchangeElement extends WorkspaceElement {
       this.pausedInspection = breakpointDraftInspection(this.message, this.draft);
     }
     this.pausedInspect = !this.pausedInspect;
+  }
+
+  applyDraftJson(event: CustomEvent<BreakpointJsonChange>): void {
+    const { source, body } = event.detail;
+    if (
+      source !== this.pausedInspection ||
+      !this.pausedInspect ||
+      this.pausedBodyEditorHidden ||
+      !this.draft?.body
+    ) {
+      event.preventDefault();
+      return;
+    }
+    if (this.changeDraft({ ...this.draft, body })) {
+      this.pausedBody = { ...body };
+    } else {
+      event.preventDefault();
+    }
   }
 
   pausedBodySection?: HTMLElement;
@@ -335,12 +382,21 @@ export class PausedExchangeElement extends WorkspaceElement {
   }: PausedExchange): string {
     const sizeText =
       size === null ? "" : `${size.toLocaleString()} ${size === 1 ? "byte" : "bytes"}`;
-    const type = contentType || "No content type";
     if (!encodings.length) {
-      return [type, sizeText].filter(Boolean).join(" · ");
+      const before =
+        size === 0 ? "Original body is empty" : sizeText && `Original body · ${sizeText}`;
+      return [before, contentType].filter(Boolean).join(" · ");
     }
-    const wire = wireSize === null ? "" : ` · ${wireSize.toLocaleString()} wire bytes`;
-    return `${type} · ${sizeText} decoded · ${encodings.join(", ")} on wire${wire}`;
+    const wire = wireSize === null ? "" : `${wireSize.toLocaleString()} wire bytes`;
+    return [
+      "Original body",
+      sizeText ? `${sizeText} decoded` : "",
+      contentType,
+      `${encodings.join(", ")} on wire`,
+      wire,
+    ]
+      .filter(Boolean)
+      .join(" · ");
   }
 
   private loadDraft(draft: PausedMessageDraft): void {
@@ -388,11 +444,36 @@ export class PausedExchangeElement extends WorkspaceElement {
 
   private updateBodyless(expanded = this.pausedBodyEditor?.breakpointExpanded): void {
     const body = this.draft?.body;
-    const evidence =
-      this.message && responseBodyPresentation(this.message.detail, this.pausedStatus);
+    const detail = this.message?.detail;
+    if (!detail) {
+      return;
+    }
+    const evidence = responseBodyPresentation(detail, this.pausedStatus);
     const empty = !body?.viewBytes.length && !body?.text.length;
-    this.pausedBodylessNotice = empty ? (evidence?.notice ?? "") : "";
-    this.pausedBodyEditorHidden = !expanded && empty && Boolean(evidence?.draftForbidden);
+    const availability = evidence.originalEmpty ? "" : unavailableBodyNotice(detail);
+    this.pausedBodylessNotice = [evidence.notice, availability].filter(Boolean).join(" ");
+    this.pausedBodyEditorHidden = !expanded && empty && evidence.draftForbidden;
+    this.pausedBodyRuleChoices =
+      !evidence.originalEmpty &&
+      !detail.bodyUnavailableReason &&
+      !this.pausedHasBody &&
+      detail.phase.endsWith("-head")
+        ? detail.matchedRules
+        : [];
+  }
+
+  editBodyRule(ruleId: string): void {
+    if (
+      !this.message ||
+      this.busy ||
+      !this.pausedBodyRuleChoices.some((rule) => rule.id === ruleId)
+    ) {
+      return;
+    }
+    this.$emit("breakpoint-edit-rule", {
+      correlation: this.message.correlation,
+      ruleId,
+    } satisfies BreakpointEditRuleDetail);
   }
 
   async bodyExpansionChanged(event: CustomEvent<BreakpointBodyExpansion>): Promise<void> {
@@ -422,20 +503,36 @@ export class PausedExchangeElement extends WorkspaceElement {
     }
     const changes = messageChanges(this.draft, this.message.original, this.pausedBodyType);
     this.pausedChanged = changes.length > 0;
-    if (this.draft.pauseResponse) {
-      changes.push("pause on response");
-    }
     this.pauseLocalDirty = localDraftChanged(this.draft.local, this.message.original.local);
-    if (this.pauseLocalDirty) {
-      changes.push("local response draft");
-    }
-    this.pausedDirty = changes.length > 0;
-    this.pausedChanges = changes.join(", ");
+    const follow = this.pausedCanFollow && this.draft.pauseResponse;
+    this.pausedDirty = this.pausedChanged || follow || this.pauseLocalDirty;
     this.pausedPrimaryLabel = this.pausedChanged
       ? `Send edited ${this.pausedDirection.toLowerCase()}`
-      : this.draft.pauseResponse
-        ? "Continue and pause response"
-        : "";
+      : "";
+    if (this.pausedChanged) {
+      this.pausedOriginalLabel = "Send original";
+    } else if (follow) {
+      this.pausedOriginalLabel = "Continue and pause response";
+    } else {
+      this.pausedOriginalLabel = this.followedResponse ? "Continue response" : "Continue original";
+    }
+    this.pausedOriginalShortcut = follow && !this.pausedChanged ? "Control+Enter" : null;
+    this.updateReviewInput();
+  }
+
+  private updateReviewInput(): void {
+    const { message, draft } = this;
+    this.pausedReviewInput =
+      message && draft
+        ? {
+            message,
+            draft,
+            local: this.pausedLocalOpen,
+            editedForward: this.pausedChanged,
+            redactSensitive: Boolean(message.detail.draftRedactedHeaderNames?.length),
+            bodyLimit: this.pauseBodyLimit,
+          }
+        : null;
   }
 
   private changeDraft(draft: PausedMessageDraft): boolean {
@@ -514,10 +611,24 @@ export class PausedExchangeElement extends WorkspaceElement {
   }
 
   followChanged(event: Event): void {
-    if (!this.draft || !this.canEdit()) {
+    this.setFollow((event.currentTarget as HTMLInputElement).checked);
+  }
+
+  pausedFollowChanged(): void {
+    if (this.pausedFollowInput) {
+      this.pausedFollowInput.checked = this.pausedFollow;
+    }
+  }
+
+  expandedFollowChanged(event: CustomEvent<boolean>): void {
+    this.setFollow(event.detail);
+  }
+
+  private setFollow(checked: boolean): void {
+    if (!this.draft || !this.pausedCanFollow || !this.canEdit()) {
       return;
     }
-    this.pausedFollow = (event.currentTarget as HTMLInputElement).checked;
+    this.pausedFollow = checked;
     this.changeDraft({ ...this.draft, pauseResponse: this.pausedFollow });
   }
 
@@ -551,6 +662,7 @@ export class PausedExchangeElement extends WorkspaceElement {
     this.pausedHeaders = { ...this.draft.headers };
     this.pausedBody = this.draft.body ? { ...this.draft.body } : null;
     this.loadLocalDraft(this.draft.local);
+    this.updateReviewInput();
     await this.$whenRendered();
     if (
       !this.isConnected ||
@@ -825,20 +937,26 @@ export class PausedExchangeElement extends WorkspaceElement {
       (target.closest(".monaco-editor")
         ? this.pausedBodyEditor?.hasTextFocus()
         : target.matches(":read-write"));
-    const sendButton = target.matches('button[aria-keyshortcuts="Control+Enter"]');
+    const action = target.dataset.breakpointSend;
+    const sendButton = action === "local" || action === "edited" || action === "continue";
+    const followControl = target.matches("input[data-breakpoint-follow]");
     if (
-      (!editableTarget && !sendButton) ||
+      (!editableTarget && !sendButton && !followControl) ||
       path.some((node) => node instanceof HTMLElement && node.matches(":popover-open")) ||
       !this.canEdit() ||
       this.pauseSavedResponsesBusy ||
-      (!this.pausedLocalOpen && !this.pausedPrimaryLabel)
+      (!sendButton && !this.pausedLocalOpen && !this.pausedChanged && !this.pausedFollow)
     ) {
       return;
     }
     event.preventDefault();
     event.stopPropagation();
     if (!event.repeat) {
-      this.decide(this.pausedLocalOpen ? "local" : "edited");
+      if (sendButton) {
+        this.decide(action);
+      } else {
+        this.decide(this.pausedLocalOpen ? "local" : this.pausedChanged ? "edited" : "continue");
+      }
     }
   };
 
@@ -863,7 +981,12 @@ export class PausedExchangeElement extends WorkspaceElement {
       } else if (kind === "abort") {
         action = { action: "abort", reason: "aborted by Transmog operator" };
       } else {
-        action = { action: "continue" };
+        action = {
+          action:
+            this.pausedCanFollow && this.draft.pauseResponse
+              ? "continue-and-pause-response"
+              : "continue",
+        };
       }
       this.pausedValidationError = "";
       this.$emit("breakpoint-decision", {

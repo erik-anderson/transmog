@@ -1,6 +1,6 @@
 <template>
   <if condition="editorLoaded"><link w-ref="{breakpointBodyStyles}" rel="stylesheet" href="/monaco.css"></if>
-  <editor-surface w-ref="{bodySurface}" label="{{label}}" @editor-expanded="{setExpanded()}" @editor-restored="{setRestored(e)}">
+  <editor-surface w-ref="{bodySurface}" label="{{label}}" contain-editor @editor-expanded="{setExpanded()}" @editor-restored="{setRestored(e)}">
     <span slot="header-actions" class="paused-expanded-deadline" ?hidden="{{!breakpointExpanded || breakpointExpandedOutcome}}">{{breakpointExpandedDeadline}}</span>
     <div slot="actions" class="paused-body-actions">
       <button class="secondary compact-button" type="button" aria-pressed="{{breakpointBodyMode == 'text'}}" ?disabled="{{disabled}}" @click="{changeMode('text')}">Text</button>
@@ -13,13 +13,15 @@
     <p class="field-error" role="status" ?hidden="{{!bodyEditorError}}">{{bodyEditorError}}</p>
     <div slot="feedback" class="paused-expanded-feedback" ?hidden="{{!breakpointExpanded}}">
       <p w-ref="{breakpointBodyOutcome}" tabindex="-1" role="status" ?hidden="{{!breakpointExpandedOutcome}}">{{breakpointExpandedOutcome}}</p>
+      <if condition="breakpointExpanded"><breakpoint-draft-review :reviewInput="{{breakpointExpandedReview}}"></breakpoint-draft-review></if>
       <p class="field-error" role="status" ?hidden="{{!breakpointExpandedValidation}}">{{breakpointExpandedValidation}}</p>
       <p class="field-error" role="status" ?hidden="{{!breakpointExpandedError}}">{{breakpointExpandedError}}</p>
       <div class="paused-body-actions">
-        <if condition="breakpointExpandedLocal"><button type="button" aria-keyshortcuts="Control+Enter" ?disabled="{{disabled}}" @click="{chooseDecision('local')}">Send local response <kbd aria-hidden="true">Ctrl+Enter</kbd></button></if>
+        <if condition="breakpointExpandedLocal"><button type="button" data-breakpoint-send="local" aria-keyshortcuts="Control+Enter" ?disabled="{{disabled}}" @click="{chooseDecision('local')}">Send local response <kbd aria-hidden="true">Ctrl+Enter</kbd></button></if>
         <if condition="!breakpointExpandedLocal">
-          <button type="button" aria-keyshortcuts="Control+Enter" ?hidden="{{!breakpointExpandedPrimaryLabel}}" ?disabled="{{disabled}}" @click="{chooseDecision('edited')}">{{breakpointExpandedPrimaryLabel}} <kbd aria-hidden="true">Ctrl+Enter</kbd></button>
-          <button type="button" ?data-secondary="{{breakpointExpandedPrimaryLabel}}" ?disabled="{{disabled}}" @click="{chooseDecision('continue')}">Continue original</button>
+          <label class="paused-expanded-follow" ?hidden="{{!breakpointExpandedCanFollow}}"><input type="checkbox" data-breakpoint-follow w-ref="{breakpointExpandedFollowInput}" ?checked="{{breakpointExpandedFollow}}" ?disabled="{{disabled}}" @change="{toggleResponsePause(e)}">Pause on this request’s response</label>
+          <button type="button" data-breakpoint-send="edited" aria-keyshortcuts="Control+Enter" ?hidden="{{!breakpointExpandedPrimaryLabel}}" ?disabled="{{disabled}}" @click="{chooseDecision('edited')}">{{breakpointExpandedPrimaryLabel}} <kbd aria-hidden="true">Ctrl+Enter</kbd></button>
+          <button type="button" data-breakpoint-send="continue" aria-keyshortcuts="{{breakpointExpandedOriginalShortcut}}" ?data-secondary="{{breakpointExpandedPrimaryLabel}}" ?disabled="{{disabled}}" @click="{chooseDecision('continue')}">{{breakpointExpandedOriginalLabel}}<kbd aria-hidden="true" ?hidden="{{!breakpointExpandedOriginalShortcut}}">Ctrl+Enter</kbd></button>
           <button type="button" class="secondary pause-abort" ?hidden="{{!breakpointExpandedAbort}}" ?disabled="{{disabled}}" @click="{chooseDecision('abort')}">Abort exchange</button>
         </if>
       </div>

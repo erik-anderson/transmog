@@ -6,6 +6,13 @@
       <pre w-ref="{fallback}" class="body-preview source-fallback" tabindex="0" aria-label="Body source preview" ?data-nowrap="{{!sourceWrap}}" ?hidden="{{sourceEditorReady}}" @contextmenu="{fallbackContext(e)}" @keydown="{fallbackKey(e)}" @copy="{fallbackCopy(e)}">{{bodySourceText}}</pre>
       <div w-ref="{editorHost}" class="source-code-host" ?hidden="{{!sourceEditorReady}}"></div>
     </div>
+    <if condition="jsonEditName"><dialog class="json-value-dialog" aria-label="Edit JSON value" w-ref="{jsonEditDialog}" @cancel="{cancelJsonEdit(e)}">
+      <form class="json-value-editor" @submit="{applyJsonEdit(e)}" @keydown="{jsonEditKey(e)}">
+        <label>{{jsonEditName}}<textarea rows="4" spellcheck="false" autocapitalize="off" value="{{jsonEditText}}" autofocus w-ref="{jsonEditInput}"></textarea></label>
+        <div class="actions"><button type="submit" class="compact-button" aria-keyshortcuts="Control+Enter">Apply to draft</button><button type="button" class="secondary compact-button" @click="{closeJsonEdit()}">Cancel</button></div>
+        <p class="field-error" role="status" ?hidden="{{!jsonEditError}}">{{jsonEditError}}</p>
+      </form>
+    </dialog></if>
     <if condition="sourceSnapshot"><extension-visualizer class="json-fields" slot="body-json-fields" ?active="{{active}}" :snapshot="{{sourceSnapshot}}"></extension-visualizer></if>
     <div w-ref="{overflowHost}" class="source-overflow monaco-editor"></div>
   </section>

@@ -1,0 +1,23 @@
+<template>
+  <details w-ref="{reviewDetails}" ?hidden="{{!summary}}" @toggle="{reviewToggled()}">
+    <summary>{{summary}}</summary>
+    <if condition="review">
+      <div class="breakpoint-review-content" role="region" aria-label="Draft review" tabindex="0">
+        <if condition="review.rows.length"><table aria-label="Draft changes">
+          <thead><tr><th scope="col">Field</th><th scope="col">Before</th><th scope="col">Draft</th></tr></thead>
+          <tbody><for each="row in review.rows"><tr>
+            <th scope="row">{{row.label}}</th>
+            <td><if condition="row.beforeNote"><span class="breakpoint-review-note">{{row.beforeNote}}</span></if><if condition="row.before"><pre>{{row.before}}</pre></if></td>
+            <td><if condition="row.afterNote"><span class="breakpoint-review-note">{{row.afterNote}}</span></if><if condition="row.after"><pre>{{row.after}}</pre></if></td>
+          </tr></for></tbody>
+        </table></if>
+        <if condition="review.body"><section class="breakpoint-review-body" aria-label="Changed body excerpt">
+          <p>{{review.body.label}}</p>
+          <div><span>Before</span><pre>{{review.body.before}}</pre></div>
+          <div><span>Draft</span><pre>{{review.body.after}}</pre></div>
+        </section></if>
+        <for each="effect in review.effects"><p class="breakpoint-review-effect">{{effect}}</p></for>
+      </div>
+    </if>
+  </details>
+</template>

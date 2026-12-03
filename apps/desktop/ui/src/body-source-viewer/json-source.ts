@@ -92,6 +92,7 @@ export function parseJsonSource(source: string): JsonSourceDocument {
     named: boolean,
     keyToken: string | null,
     nameStart: number,
+    id: string,
   ): JsonSourceNode => {
     if (depth > 32 || nodes.size >= 10000) {
       throw new JsonSourceError("limit");
@@ -99,7 +100,7 @@ export function parseJsonSource(source: string): JsonSourceDocument {
     whitespace();
     const start = offset;
     const node: JsonSourceNode = {
-      id: "json-" + nodes.size,
+      id,
       name,
       named,
       keyToken,
@@ -133,7 +134,9 @@ export function parseJsonSource(source: string): JsonSourceDocument {
               invalid();
             }
           }
-          node.children.push(parse(depth + 1, childName, true, key, nameAt));
+          node.children.push(
+            parse(depth + 1, childName, true, key, nameAt, `${id}.${node.children.length}`),
+          );
           whitespace();
           if (source[offset] === close) {
             break;
@@ -175,7 +178,7 @@ export function parseJsonSource(source: string): JsonSourceDocument {
     node.end = offset;
     return node;
   };
-  const root = parse(0, "JSON", false, null, prefixLength);
+  const root = parse(0, "JSON", false, null, prefixLength, "json-0");
   whitespace();
   if (offset !== source.length) {
     invalid();
@@ -202,6 +205,30 @@ export function parseJsonSource(source: string): JsonSourceDocument {
   };
   pointers(root, "");
   return { source, root, nodes, prefixLength };
+}
+
+export function replaceJsonSourceValue(
+  document: JsonSourceDocument,
+  node: JsonSourceNode,
+  value: string,
+): string {
+  const { source } = document;
+  const original = source.slice(node.start, node.end);
+  // A text control normalizes line endings. Applying an untouched value is a no-op.
+  if (value === original.replace(/\r\n?/g, "\n")) {
+    return source;
+  }
+  const replacement = parseJsonSource(value);
+  if (replacement.prefixLength) {
+    throw new JsonSourceError("invalid");
+  }
+  const newline = source.match(/\r\n|\r|\n/)?.[0] ?? "\n";
+  const token = value
+    .slice(replacement.root.start, replacement.root.end)
+    .replace(/\r\n?|\n/g, newline);
+  const edited = source.slice(0, node.start) + token + source.slice(node.end);
+  parseJsonSource(edited);
+  return edited;
 }
 
 /** Indentation changes whitespace only; keys, duplicate occurrences and tokens stay exact. */
@@ -291,6 +318,7 @@ export function jsonSnapshot(
   document: JsonSourceDocument,
   id: string,
   showSource: (id: string) => void,
+  editValue?: (id: string) => void,
 ): StructuredSnapshot {
   const convert = (node: JsonSourceNode): VisualizerNode => {
     let value: Value;
@@ -318,7 +346,7 @@ export function jsonSnapshot(
     id,
     document: {
       title: "JSON fields",
-      status: "Read only",
+      status: editValue ? "Draft" : "Read only",
       presentation: "tree",
       summary: document.nodes.size.toLocaleString() + " JSON values",
       roots: [convert(document.root)],
@@ -360,6 +388,7 @@ export function jsonSnapshot(
       return jsonCopyActions(document, node);
     },
     showSource,
+    ...(editValue ? { editValue } : {}),
     about: "Built-in JSON fields",
   };
 }

@@ -142,7 +142,8 @@ export async function checkBreakpointEditing(page, root) {
     "Skipped · pause queue full · Response headers · Checkout errors",
   );
   const compactAddress = "[2001:db8::9]:8443" + pathAndQuery;
-  assert.equal(await row.locator("strong").textContent(), "POST " + compactAddress);
+  assert.equal(await row.locator("strong").textContent(), "POST " + pathAndQuery);
+  assert.match(await row.textContent(), /\[2001:db8::9\]:8443 · checkout\.exe/);
   await page.keyboard.press("Enter");
   const editor = workspace.locator("paused-exchange");
   await checkLongPausedIdentity(page, root, editor, compactAddress, "compact");
@@ -175,7 +176,7 @@ export async function checkBreakpointEditing(page, root) {
       expiresAtUnixMs: Date.now() + 120000,
     });
   });
-  const save = dialog.getByRole("button", { name: "Save rule", exact: true });
+  const save = dialog.getByRole("button", { name: "Save changes", exact: true });
   await tabTo(page, save);
   await page.screenshot({
     path: resolve(root, "../../../target/ui-check/breakpoints-rule-compact.png"),
@@ -199,6 +200,8 @@ export async function checkBreakpointEditing(page, root) {
   await page.screenshot({ path: resolve(root, "../../../target/ui-check/breakpoints-small.png") });
   await checkExpiredRowFocus(page, workspace, editor);
   await tabTo(page, editRule);
+  const fields = editor.locator(".paused-fields");
+  const scrollBeforeRule = await fields.evaluate((pane) => pane.scrollTop);
   await page.keyboard.press("Enter");
   await dialog.waitFor({ state: "visible" });
   await setBreakpointTime(page, start + 16000);
@@ -218,6 +221,9 @@ export async function checkBreakpointEditing(page, root) {
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "hidden" });
   await editor.getByText(/time ran out/i).waitFor({ state: "visible" });
+  assert.equal(await fields.evaluate((pane) => pane.scrollTop), scrollBeforeRule);
+  // Tab traversal can scroll the fields. Check the identity layout at the start of the pane.
+  await fields.evaluate((pane) => pane.scrollTo({ top: 0 }));
   await checkPausedIdentityLayout(editor, true);
   assert.equal(
     await page.evaluate(() => globalThis.__workspaceFixture.breakpointDecisions.length),
@@ -230,7 +236,8 @@ export async function checkBreakpointEditing(page, root) {
   const second = workspace.locator('[data-decision-id="2"]');
   await tabTo(page, second);
   const wideAddress = "[2001:db8::9]:9443" + pathAndQuery;
-  assert.equal(await second.locator("strong").textContent(), "POST " + wideAddress);
+  assert.equal(await second.locator("strong").textContent(), "POST " + pathAndQuery);
+  assert.match(await second.textContent(), /\[2001:db8::9\]:9443 · checkout\.exe/);
   await checkPausedFocusOnResize(page, second, editor, back);
   await checkLongPausedIdentity(page, root, editor, wideAddress, "wide");
   await page.screenshot({ path: resolve(root, "../../../target/ui-check/breakpoints-wide.png") });

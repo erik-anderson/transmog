@@ -92,6 +92,7 @@ export interface StructuredSnapshot {
   /** Host adapters apply producer semantics without granting an extension capability. */
   copyActions?: (nodeId: string) => CopyAction[];
   showSource?: (nodeId: string) => void;
+  editValue?: (nodeId: string) => void;
   /** Display-only text; node identity, values and copy semantics remain unchanged. */
   nodePresentation?: NodePresentation;
   about?: string;

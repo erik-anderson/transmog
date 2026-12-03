@@ -18,13 +18,38 @@ const bundled = await build({
   format: "esm",
   write: false,
 });
-const { parseJsonSource, formatJsonSource, jsonCopyActions, jsonNodeAt, jsonSnapshot } =
-  await import(
-    "data:text/javascript;base64," + Buffer.from(bundled.outputFiles[0].text).toString("base64")
-  );
+const {
+  parseJsonSource,
+  formatJsonSource,
+  jsonCopyActions,
+  jsonNodeAt,
+  jsonSnapshot,
+  replaceJsonSourceValue,
+} = await import(
+  "data:text/javascript;base64," + Buffer.from(bundled.outputFiles[0].text).toString("base64")
+);
 const { treeRows, tablePage } = await import(
   "data:text/javascript;base64," + Buffer.from(bundled.outputFiles[1].text).toString("base64")
 );
+
+test("replacing a JSON value preserves every token and space around one duplicate occurrence", () => {
+  const source = '  {\r\n  "dup":9007199254740993,\n "du\\u0070" :null, "other" : 9E+7\r\n }\t';
+  const document = parseJsonSource(source);
+  const second = document.root.children[1];
+  const updated = replaceJsonSourceValue(document, second, " [\n1.200,\n  2 ] ");
+  assert.equal(updated, source.replace("null", "[\r\n1.200,\r\n  2 ]"));
+  const edited = parseJsonSource(updated);
+  assert.equal(edited.root.children[2].id, document.root.children[2].id);
+  for (const invalid of ['"a" true', 'null,"extra":1', ")]}'\nnull", "01", ""]) {
+    assert.throws(() => replaceJsonSourceValue(document, second, invalid), { reason: "invalid" });
+  }
+  assert.equal(
+    replaceJsonSourceValue(document, document.root, source.trim().replace(/\r\n?/g, "\n")),
+    source,
+  );
+  assert.equal(jsonSnapshot(document, "readonly", () => {}).editValue, undefined);
+});
+
 const read = async (document, node, label) =>
   jsonCopyActions(document, node)
     .find((action) => action.label === label)
@@ -108,7 +133,7 @@ test("readable copies retain escaped scalar conventions while JSON copies remain
   assert.equal(snapshot.document.roots[0].value.count, 3);
   assert.equal(
     await snapshot
-      .copyActions("json-1")
+      .copyActions(document.root.children[0].id)
       .find((action) => action.label === "Copy value")
       .read(() => true),
     "",

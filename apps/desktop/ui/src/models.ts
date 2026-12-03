@@ -356,6 +356,9 @@ export interface PausedExchange extends BreakpointPauseSummary {
   bodySize: number | null;
   bodyEncodings: string[];
   wireBodySize: number | null;
+  bodyUnavailableReason?:
+    "body-too-large" | "streaming-body" | "unsupported-body" | "unreadable-body-evidence";
+  responseBodyMethod?: string | null;
   hookId: string;
 }
 export interface BreakpointCorrelation {

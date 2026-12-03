@@ -10,4 +10,6 @@ paused-body-editor .editor-surface > .field-error { margin:.25rem .5rem; }
 .paused-expanded-deadline { font-size:.8125rem; color:var(--muted); font-variant-numeric:tabular-nums; }
 .paused-expanded-feedback { display:grid; gap:.3rem; padding:.5rem .7rem; border-top:1px solid var(--line); }
 .paused-expanded-feedback p { margin:0; }
+.paused-expanded-follow { display:flex; align-items:center; flex-basis:100%; gap:.35rem; color:var(--muted); font-size:.8125rem; }
+.paused-expanded-follow input { accent-color:var(--accent); margin:0; }
 .paused-expanded-feedback .pause-abort { color:var(--danger); margin-inline-start:auto; }

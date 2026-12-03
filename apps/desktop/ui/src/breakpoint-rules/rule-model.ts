@@ -85,7 +85,8 @@ const named = [...text, "present"] as BreakpointOperator[];
 const number: BreakpointOperator[] = ["is", "greater-than", "less-than", "range"];
 const exact: BreakpointOperator[] = ["is"];
 
-type FieldGroup = "Caller" | "Request" | "Response" | "Body";
+export const fieldGroups = ["Caller", "Request", "Response", "Body"] as const;
+type FieldGroup = (typeof fieldGroups)[number];
 interface FieldDefinition {
   label: string;
   group: FieldGroup;
@@ -109,11 +110,22 @@ export const fields: Record<BreakpointField, FieldDefinition> = {
     operators: exact,
   },
   "client-ip": { label: "Client IP", group: "Caller", operators: text },
-  scheme: { label: "Scheme", group: "Caller", operators: exact },
-  host: { label: "Host", group: "Caller", operators: text },
-  "host-subdomains": { label: "Host or subdomain", group: "Caller", operators: exact },
-  port: { label: "Port", group: "Caller", operators: number, number: true },
-  "http-version": { label: "HTTP version", group: "Caller", operators: exact, hint: "HTTP/2" },
+  scheme: { label: "Scheme", group: "Request", operators: exact },
+  host: {
+    label: "Host",
+    group: "Request",
+    operators: text,
+    searchAliases: "hostname domain and subdomains host or subdomain",
+    hint: "example.com",
+  },
+  "host-subdomains": {
+    label: "Host",
+    group: "Request",
+    operators: exact,
+    hint: "example.com",
+  },
+  port: { label: "Port", group: "Request", operators: number, number: true },
+  "http-version": { label: "HTTP version", group: "Request", operators: exact, hint: "HTTP/2" },
   method: { label: "Method", group: "Request", operators: text, hint: "GET" },
   url: { label: "Full URL", group: "Request", operators: text },
   path: { label: "Path", group: "Request", operators: text },
@@ -212,7 +224,11 @@ function conditionSummary({ field, op, name, value, upper, negate }: BreakpointC
   if (field === "traffic-unavailable") {
     return "unavailable Traffic condition";
   }
-  const label = fields[field].label.toLowerCase();
+  if (field === "host-subdomains") {
+    const scope = `Host is ${shortValue(value)} or a subdomain`;
+    return negate ? `exclude (${scope})` : scope;
+  }
+  const label = fields[field].label;
   const subject = name ? `${label} ${shortValue(name)}` : label;
   const comparison = op === "range" && value === upper ? "is" : operatorNames[op];
   const lower =
@@ -241,19 +257,14 @@ function filterSummary(filter: BreakpointFilter, remaining: { conditions: number
   return filter.negate ? `exclude (${summary})` : summary;
 }
 
-export function ruleSummary(rule: BreakpointRuleDraft, allTraffic = true): string {
-  const count = conditionsOf(rule.filter).length;
-  if (!allTraffic && !count) {
-    return "Choose which traffic to pause.";
-  }
-  const timing = rule.mode === "next" ? "the next" : "every";
-  const direction = rule.direction === "both" ? "request and its response" : rule.direction;
+export function ruleScope(filter: BreakpointFilter): string {
+  const count = conditionsOf(filter).length;
   if (!count) {
-    return `Pause ${timing} ${direction} for all traffic.`;
+    return "All traffic";
   }
   const max = 3;
-  const scope = filterSummary(rule.filter, { conditions: max });
+  const scope = filterSummary(filter, { conditions: max });
   const more =
     count > max ? ` · ${count - max} more ${count - max === 1 ? "condition" : "conditions"}` : "";
-  return `Pause ${timing} ${direction} when ${scope}${more}.`;
+  return scope.charAt(0).toUpperCase() + scope.slice(1) + more;
 }

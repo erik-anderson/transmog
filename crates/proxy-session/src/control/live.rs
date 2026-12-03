@@ -306,9 +306,28 @@ struct ExchangeRules {
     request_http_version: Option<&'static str>,
     claimed_for_response: BTreeSet<u64>,
     pause_response: bool,
-    request_head_selected: bool,
-    request_head_deferred: bool,
+    local_response: bool,
+    request_head_pause: RequestHeadPause,
     deferred_response: Option<DeferredResponseStop>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RequestHeadPause {
+    #[default]
+    None,
+    Deferred,
+    Selected,
+}
+
+impl ExchangeRules {
+    fn response_body_request<'a>(&'a self, request: &'a RequestHead) -> &'a RequestHead {
+        let original = self.original_request.as_deref().unwrap_or(request);
+        if self.local_response || original.method.eq_ignore_ascii_case("HEAD") {
+            original
+        } else {
+            request
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -377,15 +396,24 @@ impl LiveExchange {
         }
         let stop = self.plan(&event.head, None, &event.context, None, true);
         if !stop.message_rules.is_empty() {
-            self.lock().request_head_deferred = !stop.head_rules.is_empty();
+            self.lock().request_head_pause = if stop.head_rules.is_empty() {
+                RequestHeadPause::None
+            } else {
+                RequestHeadPause::Deferred
+            };
             return RequestHeadAction::Continue;
         }
         if stop.head_rules.is_empty() {
             return RequestHeadAction::Continue;
         }
-        self.lock().request_head_selected = true;
-        self.pause_request_head(&event.head, &event.context, &stop.head_rules)
-            .await
+        self.lock().request_head_pause = RequestHeadPause::Selected;
+        self.pause_request_head(
+            &event.head,
+            &event.context,
+            &stop.head_rules,
+            stop.body_unavailable_reason,
+        )
+        .await
     }
 
     fn retain_sent_request(&self, context: &HookContext) {
@@ -407,9 +435,11 @@ impl LiveExchange {
         head: &RequestHead,
         context: &HookContext,
         rules: &[Arc<LiveRule>],
+        body_unavailable_reason: Option<BreakpointSkipKind>,
     ) -> RequestHeadAction {
         let input = self.input(BreakpointPhase::RequestHead, Some(head), None, None);
-        let stop = self.select(head, None, None, rules);
+        let mut stop = self.select(head, None, None, rules);
+        stop.body_unavailable_reason = body_unavailable_reason;
         match self.pause(input, head, None, None, context, stop).await {
             Ok(DecisionAction::Continue) => RequestHeadAction::Continue,
             Ok(DecisionAction::ContinueAndPauseResponse) => {
@@ -472,6 +502,11 @@ impl LiveExchange {
     }
 
     pub(super) async fn response_head(&self, event: ResponseHeadEvent) -> ResponseHeadAction {
+        let follow = {
+            let mut state = self.lock();
+            state.local_response = event.local_response;
+            state.pause_response
+        };
         let stop = self.plan(
             &event.request_head,
             Some(&event.head),
@@ -479,19 +514,22 @@ impl LiveExchange {
             event.local_body_length,
             true,
         );
-        let follow = self.lock().pause_response;
-        if !stop.message_rules.is_empty()
-            || follow
-                && response_coding_supported(&event.head.headers)
-                && self
-                    .message_skip(
-                        &event.request_head,
-                        Some(&event.head),
-                        &event.context,
-                        event.local_body_length,
-                    )
-                    .is_none()
-        {
+        let body_unavailable_reason = stop.body_unavailable_reason.or_else(|| {
+            if !follow {
+                return None;
+            }
+            self.message_skip(
+                &event.request_head,
+                Some(&event.head),
+                &event.context,
+                event.local_body_length,
+            )
+            .or_else(|| {
+                (!response_coding_supported(&event.head.headers))
+                    .then_some(BreakpointSkipKind::UnsupportedBody)
+            })
+        });
+        if !stop.message_rules.is_empty() || follow && body_unavailable_reason.is_none() {
             self.lock().deferred_response = Some(DeferredResponseStop {
                 wire_head: event.head,
                 plan: stop,
@@ -508,6 +546,7 @@ impl LiveExchange {
             &event.head,
             &event.context,
             &stop.head_rules,
+            body_unavailable_reason,
         )
         .await
     }
@@ -520,6 +559,7 @@ impl LiveExchange {
         &self,
         event: ResponseHeadEvent,
     ) -> ResponseHeadAction {
+        self.lock().local_response = event.local_response;
         let reason = self.message_skip(
             &event.request_head,
             Some(&event.head),
@@ -555,6 +595,7 @@ impl LiveExchange {
             &deferred.wire_head,
             &event.context,
             &deferred.plan.head_rules,
+            Some(reason.unwrap_or(BreakpointSkipKind::UnsupportedBody)),
         )
         .await
     }
@@ -566,9 +607,11 @@ impl LiveExchange {
         wire_head: &ResponseHead,
         context: &HookContext,
         rules: &[Arc<LiveRule>],
+        body_unavailable_reason: Option<BreakpointSkipKind>,
     ) -> ResponseHeadAction {
         let input = self.input(BreakpointPhase::ResponseHead, None, Some(head), None);
-        let stop = self.select(request, Some(wire_head), None, rules);
+        let mut stop = self.select(request, Some(wire_head), None, rules);
+        stop.body_unavailable_reason = body_unavailable_reason;
         match self
             .pause(input, request, Some(wire_head), None, context, stop)
             .await
@@ -588,16 +631,15 @@ impl LiveExchange {
     }
 
     pub(super) fn request_body(&self, event: RequestBodyEvent) -> RequestBodyAction {
-        let request_head_deferred = {
-            let state = self.lock();
-            if state.request_head_selected {
-                return RequestBodyAction::pass_through();
-            }
-            state.request_head_deferred
-        };
+        let request_head_pause = self.lock().request_head_pause;
+        if request_head_pause == RequestHeadPause::Selected {
+            return RequestBodyAction::pass_through();
+        }
         let stop = self.plan(&event.head, None, &event.context, None, false);
         // A one-time body rule can be claimed elsewhere after we defer the header stop.
-        if stop.message_rules.is_empty() && (!request_head_deferred || stop.head_rules.is_empty()) {
+        if stop.message_rules.is_empty()
+            && (request_head_pause != RequestHeadPause::Deferred || stop.head_rules.is_empty())
+        {
             return RequestBodyAction::pass_through();
         }
         RequestBodyAction::decoded_if_supported(self.body_plan(
@@ -610,7 +652,12 @@ impl LiveExchange {
     }
 
     pub(super) fn response_body(&self, event: ResponseBodyEvent) -> ResponseBodyAction {
-        let Some(deferred) = self.lock().deferred_response.take() else {
+        let deferred = {
+            let mut state = self.lock();
+            state.local_response = event.local_response;
+            state.deferred_response.take()
+        };
+        let Some(deferred) = deferred else {
             return ResponseBodyAction::pass_through();
         };
         ResponseBodyAction::decoded_if_supported(self.body_plan(
@@ -640,6 +687,7 @@ impl LiveExchange {
                 response,
                 head_rules: stop.head_rules,
                 message_rules: stop.message_rules,
+                body_unavailable_reason: stop.body_unavailable_reason,
                 report: None,
             }),
         }
@@ -694,9 +742,10 @@ impl LiveExchange {
             }
         }
         drop(state);
-        if !message_rules.is_empty()
-            && let Some(reason) = self.message_skip(request, response, context, local_body_length)
-        {
+        let body_unavailable_reason = (!message_rules.is_empty())
+            .then(|| self.message_skip(request, response, context, local_body_length))
+            .flatten();
+        if let Some(reason) = body_unavailable_reason {
             if report_skip {
                 self.skip(
                     Self::message_phase(response.is_some()),
@@ -709,6 +758,7 @@ impl LiveExchange {
         StopPlan {
             head_rules,
             message_rules,
+            body_unavailable_reason,
         }
     }
 
@@ -720,10 +770,6 @@ impl LiveExchange {
         local_body_length: Option<u64>,
     ) -> Option<BreakpointSkipKind> {
         let state = self.lock();
-        let original = state.original_request.as_deref().unwrap_or(request);
-        if original.method.eq_ignore_ascii_case("HEAD") && response.is_some() {
-            return Some(BreakpointSkipKind::StreamingBody);
-        }
         let headers = response.map_or(&request.headers, |head| &head.headers);
         let wire_size = if response.is_some() {
             local_body_length.or_else(|| {
@@ -736,12 +782,12 @@ impl LiveExchange {
         } else {
             self.metadata.client_body_length
         };
-        let wire_request = if local_body_length.is_some() {
-            original
+        let body_request = if response.is_some() {
+            state.response_body_request(request)
         } else {
             request
         };
-        breakpoint_message_skip(wire_request, response, headers, wire_size, self.limit)
+        breakpoint_message_skip(body_request, response, headers, wire_size, self.limit)
     }
 
     fn evidence<'a>(
@@ -805,6 +851,7 @@ impl LiveExchange {
             new_claims: Vec::new(),
             forced: response.is_some() && state.pause_response,
             can_edit_response_range: false,
+            body_unavailable_reason: None,
         };
         let mut unreadable = Vec::new();
         for rule in candidates {
@@ -840,11 +887,14 @@ impl LiveExchange {
                 .map(|rule| rule.revision),
         );
         drop(state);
-        self.skip(
-            Self::message_phase(response.is_some()),
-            BreakpointSkipKind::UnsupportedBody,
-            &unreadable,
-        );
+        if !unreadable.is_empty() {
+            stop.body_unavailable_reason = Some(BreakpointSkipKind::UnreadableBodyEvidence);
+            self.skip(
+                Self::message_phase(response.is_some()),
+                BreakpointSkipKind::UnsupportedBody,
+                &unreadable,
+            );
+        }
         stop
     }
 
@@ -870,6 +920,7 @@ impl LiveExchange {
             input.body.as_ref().map(Vec::len),
             stop.rules.iter().map(|rule| rule.reason()).collect(),
         );
+        break_context.body_unavailable_reason = stop.body_unavailable_reason;
         if let Some(snapshot) = sent_request
             && let Some(sent) = snapshot.head()
         {
@@ -938,6 +989,8 @@ impl LiveExchange {
         let wire_headers = wire_headers.unwrap_or(headers);
         let state = self.lock();
         let method = &state.original_request.as_deref().unwrap_or(request).method;
+        let response_body_method =
+            response.map(|_| state.response_body_request(request).method.clone());
         let caller = match &self.metadata.client_identity {
             ClientIdentity::LocalProcess { pid, name } => {
                 Some(name.clone().unwrap_or_else(|| format!("Process {pid}")))
@@ -968,6 +1021,7 @@ impl LiveExchange {
             authority: Some(target.authority.clone()),
             port: target.port,
             effective_method: Some(request.method.clone()),
+            response_body_method,
             sent_request: None,
             sent_request_redactions: Vec::new(),
             redact_draft_headers: self.connector.inner.redact_sensitive.enabled(),
@@ -983,6 +1037,7 @@ impl LiveExchange {
                 .map(str::to_owned),
             body_encodings,
             wire_body_size,
+            body_unavailable_reason: None,
         }
     }
 
@@ -1020,6 +1075,7 @@ struct DeferredResponseStop {
 struct StopPlan {
     head_rules: Vec<Arc<LiveRule>>,
     message_rules: Vec<Arc<LiveRule>>,
+    body_unavailable_reason: Option<BreakpointSkipKind>,
 }
 
 struct MatchedStop {
@@ -1027,6 +1083,7 @@ struct MatchedStop {
     new_claims: Vec<Arc<LiveRule>>,
     forced: bool,
     can_edit_response_range: bool,
+    body_unavailable_reason: Option<BreakpointSkipKind>,
 }
 
 fn content_length(headers: &HeaderBlock) -> Option<u64> {
@@ -1049,6 +1106,7 @@ struct LiveBodyHandler {
     response: Option<ResponseHead>,
     head_rules: Vec<Arc<LiveRule>>,
     message_rules: Vec<Arc<LiveRule>>,
+    body_unavailable_reason: Option<BreakpointSkipKind>,
     report: Option<BodyEditReport>,
 }
 
@@ -1074,6 +1132,7 @@ impl BufferedBodyHandler for LiveBodyHandler {
     }
 
     fn skipped_on_overflow(&mut self) {
+        self.body_unavailable_reason = Some(BreakpointSkipKind::BodyTooLarge);
         if self.response.is_some() && !self.has_head_fallback() {
             self.context.extensions().remove::<BreakpointSentRequest>();
         }
@@ -1085,6 +1144,7 @@ impl BufferedBodyHandler for LiveBodyHandler {
     }
 
     fn skipped_unsupported_encoding(&mut self) {
+        self.body_unavailable_reason = Some(BreakpointSkipKind::UnsupportedBody);
         if self.response.is_some() && !self.has_head_fallback() {
             self.context.extensions().remove::<BreakpointSentRequest>();
         }
@@ -1108,7 +1168,12 @@ impl BufferedBodyHandler for LiveBodyHandler {
                 Some(BufferedHead::Request(request)) => {
                     match self
                         .live
-                        .pause_request_head(request, &self.context, &self.head_rules)
+                        .pause_request_head(
+                            request,
+                            &self.context,
+                            &self.head_rules,
+                            self.body_unavailable_reason,
+                        )
                         .await
                     {
                         RequestHeadAction::Continue => Ok(head),
@@ -1131,6 +1196,7 @@ impl BufferedBodyHandler for LiveBodyHandler {
                             self.response.as_ref().unwrap_or(response),
                             &self.context,
                             &self.head_rules,
+                            self.body_unavailable_reason,
                         )
                         .await
                     {
@@ -1288,6 +1354,12 @@ impl LiveBodyHandler {
                 .rules
                 .iter()
                 .any(|rule| rule.authored.capture == BreakpointCapture::Message);
+        stop.body_unavailable_reason = if captures_body {
+            None
+        } else {
+            stop.body_unavailable_reason
+                .or(self.body_unavailable_reason)
+        };
         let phase = match (response.is_some(), captures_body) {
             (false, false) => BreakpointPhase::RequestHead,
             (true, false) => BreakpointPhase::ResponseHead,
@@ -1765,7 +1837,7 @@ mod tests {
         intercept::{
             BodyPipelineLimits, BoxHookFuture, ExchangeInterceptor, HookInitError, HookLimits,
             InterceptorChainFactory, InterceptorFactory, InterceptorRegistration,
-            InterceptorRequirement, RequestHeadOutcome,
+            InterceptorRequirement, RequestHeadOutcome, ResponseHeadOutcome,
         },
     };
 
@@ -1964,6 +2036,127 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Compare complete hook flows for both response origins."
+    )]
+    async fn response_pause_uses_the_client_method_for_local_bodies_after_request_rewrites() {
+        for (local_response, buffered) in [(false, false), (true, true), (true, false)] {
+            let (connector, mut controller, _) = attach(
+                serde_json::json!([
+                    {"id":"headers","name":"Response headers","enabled":true,"mode":"every",
+                     "direction":"response","capture":"head","filter":{"mode":"all"}},
+                    {"id":"message","name":"Complete response","enabled":true,"mode":"every",
+                     "direction":"response","capture":"message","filter":{"mode":"all"}}
+                ]),
+                NonZeroUsize::MIN,
+            );
+            let factory = InterceptorChainFactory::new(
+                vec![
+                    InterceptorRegistration::named(
+                        "rewrite-method",
+                        "Rewrite method",
+                        Arc::new(RewriteMethod("HEAD")),
+                        InterceptorRequirement::Required,
+                    ),
+                    InterceptorRegistration::named(
+                        INTERACTIVE_CONTROL_HOOK_ID,
+                        "Interactive controller",
+                        connector.interceptor_factory(),
+                        InterceptorRequirement::Required,
+                    ),
+                ],
+                HookLimits::default(),
+            );
+            let (mut request, metadata) = bounded_request();
+            request.method = "GET".into();
+            request.headers = HeaderBlock::new();
+            let mut chain = factory.create_exchange(metadata).unwrap();
+            let RequestHeadOutcome::Continue { head: request, .. } =
+                chain.request_head(request).await.unwrap()
+            else {
+                panic!("response-only rules must allow the request to continue");
+            };
+            let bytes = Bytes::from_static(b"local");
+            let mut headers = HeaderBlock::new();
+            if local_response && !buffered {
+                headers.push(transmog_core::HeaderField::try_new("Content-Length", "5").unwrap());
+            }
+            let response = CanonicalResponse::local(200, headers, bytes.clone());
+            tokio::join!(
+                async {
+                    let ResponseHeadOutcome::Continue {
+                        head,
+                        replacement_body,
+                        ..
+                    } = chain
+                        .response_head(
+                            &request,
+                            response.head,
+                            buffered.then_some(response.body),
+                            local_response,
+                        )
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("the response must continue after the pause");
+                    };
+                    if local_response {
+                        assert_eq!(replacement_body.is_some(), buffered);
+                        let mut pipeline = chain
+                            .response_body_pipeline(
+                                &request,
+                                &head,
+                                local_response,
+                                BodyPipelineLimits::default(),
+                            )
+                            .await
+                            .unwrap();
+                        let expected = [BodyFrame::Data(bytes)];
+                        for frame in replacement_body.unwrap_or_else(|| expected.to_vec()) {
+                            assert_eq!(
+                                pipeline.process(frame).await.unwrap(),
+                                Vec::<BodyFrame>::new()
+                            );
+                        }
+                        assert_eq!(pipeline.finish().await.unwrap(), expected);
+                    }
+                },
+                async {
+                    let pending =
+                        tokio::time::timeout(Duration::from_secs(2), controller.recv_decision())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    let pause = pending.request();
+                    assert_eq!(pause.context.effective_method.as_deref(), Some("HEAD"));
+                    if local_response {
+                        assert_eq!(pause.phase, BreakpointPhase::ResponseMessage);
+                        assert_eq!(pause.context.response_body_method.as_deref(), Some("GET"));
+                        assert_eq!(pause.body.as_deref(), Some(&b"local"[..]));
+                        assert_eq!(pause.context.body_unavailable_reason, None);
+                    } else {
+                        assert_eq!(pause.phase, BreakpointPhase::ResponseHead);
+                        assert_eq!(pause.context.response_body_method.as_deref(), Some("HEAD"));
+                        assert!(pause.body.is_none());
+                        assert_eq!(
+                            pause.context.body_unavailable_reason,
+                            Some(BreakpointSkipKind::StreamingBody)
+                        );
+                    }
+                    pending
+                        .reply(DecisionCommand {
+                            exchange_id: pause.exchange_id,
+                            decision_id: pause.decision_id,
+                            action: DecisionAction::Continue,
+                        })
+                        .unwrap();
+                },
+            );
         }
     }
 
@@ -2383,6 +2576,10 @@ mod tests {
                 assert_eq!(request.phase, BreakpointPhase::RequestHead);
                 assert_eq!(request.exchange_id, skip.exchange_id);
                 assert!(request.body.is_none());
+                assert_eq!(
+                    request.context.body_unavailable_reason,
+                    Some(BreakpointSkipKind::StreamingBody)
+                );
                 assert_eq!(request.context.matched_rules.len(), 1);
                 assert_eq!(request.context.matched_rules[0].id, "headers");
                 pending
@@ -2488,9 +2685,15 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Compare the skip event, headers pause and forwarded bytes in the same exchange."
+    )]
     async fn unreadable_body_reports_only_rules_that_could_match_with_readable_evidence() {
         let (connector, mut controller, rules) = attach(
             serde_json::json!([
+                {"id":"headers","name":"Request headers","enabled":true,"mode":"every",
+                 "direction":"request","capture":"head","filter":{"mode":"all"}},
                 {"id":"text","name":"Body text exclusion","enabled":true,"mode":"next",
                  "direction":"request","capture":"message","filter":{"mode":"all", "conditions":[
                     {"field":"body-text", "op":"is", "value":"original", "negate":true}
@@ -2549,7 +2752,30 @@ mod tests {
             pipeline.process(data.clone()).await.unwrap(),
             Vec::<BodyFrame>::new(),
         );
-        assert_eq!(pipeline.finish().await.unwrap(), [data]);
+        let (forwarded, ()) = tokio::join!(pipeline.finish(), async {
+            let pending = tokio::time::timeout(Duration::from_secs(2), controller.recv_decision())
+                .await
+                .unwrap()
+                .unwrap();
+            let request = pending.request();
+            assert_eq!(request.phase, BreakpointPhase::RequestHead);
+            assert_eq!(request.exchange_id, exchange_id);
+            assert!(request.body.is_none());
+            assert_eq!(
+                request.context.body_unavailable_reason,
+                Some(BreakpointSkipKind::UnreadableBodyEvidence),
+            );
+            assert_eq!(request.context.matched_rules.len(), 1);
+            assert_eq!(request.context.matched_rules[0].id, "headers");
+            pending
+                .reply(DecisionCommand {
+                    exchange_id,
+                    decision_id: request.decision_id,
+                    action: DecisionAction::Continue,
+                })
+                .unwrap();
+        });
+        assert_eq!(forwarded.unwrap(), [data]);
 
         let skip = tokio::time::timeout(Duration::from_secs(2), controller.recv_event())
             .await
@@ -2646,6 +2872,7 @@ mod tests {
                 response: None,
                 head_rules: vec![header_rule.clone()],
                 message_rules: vec![message_rule.clone()],
+                body_unavailable_reason: None,
                 report: None,
             };
             let original = BufferedBody::try_new(8, Bytes::from_static(b"original"), None)

@@ -4332,6 +4332,10 @@ impl ProxyState {
             )
             .await?;
         observe_hook_effects(chain).await;
+        let client_method = local_response.then(|| client_request_method(chain));
+        let response_method = client_method
+            .as_ref()
+            .map_or(request_head.method.as_str(), |method| method.0.as_str());
         self.process_body_pipeline(
             chain,
             ExchangeBoundary::ClientResponse,
@@ -4339,7 +4343,7 @@ impl ProxyState {
             &response_head.headers,
             frames,
             self.config.limits.max_response_body_bytes,
-            Some(&request_head.method),
+            Some(response_method),
         )
         .await
     }

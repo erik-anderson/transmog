@@ -784,6 +784,7 @@ export async function checkJsonFields(page) {
     return (await page.evaluate(() => navigator.clipboard.readText())).replaceAll("\r\n", "\n");
   };
   await row("rate").click();
+  assert.equal(await fields.getByRole("button", { name: "Edit value", exact: true }).count(), 0);
   const selection = await fields.getByRole("tree").getAttribute("aria-activedescendant");
   assert.equal(await copy(row("wide"), "Copy value"), "9007199254740993");
   assert.equal(await fields.getByRole("tree").getAttribute("aria-activedescendant"), selection);

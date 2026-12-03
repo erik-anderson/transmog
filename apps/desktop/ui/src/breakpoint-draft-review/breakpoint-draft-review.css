@@ -1,0 +1,15 @@
+breakpoint-draft-review { display:block; min-width:0; }
+breakpoint-draft-review summary { width:fit-content; max-width:100%; font-size:.8125rem; overflow-wrap:anywhere; }
+breakpoint-draft-review summary:focus-visible { outline:2px solid var(--focus); outline-offset:2px; }
+breakpoint-draft-review .breakpoint-review-content { display:grid; gap:.35rem; max-height:min(14rem,22vh); overflow:auto; margin-block-start:.3rem; padding:.35rem .5rem; border:1px solid var(--line); background:var(--panel); font-size:.78rem; }
+breakpoint-draft-review .breakpoint-review-content:focus-visible { outline:2px solid var(--focus); outline-offset:-2px; }
+breakpoint-draft-review table { width:100%; border-collapse:collapse; table-layout:fixed; }
+breakpoint-draft-review th,breakpoint-draft-review td { padding:.18rem .35rem; text-align:left; vertical-align:top; overflow-wrap:anywhere; }
+breakpoint-draft-review th:first-child { width:26%; }
+breakpoint-draft-review tbody tr,breakpoint-draft-review .breakpoint-review-body { border-block-start:1px solid var(--line); }
+breakpoint-draft-review pre { white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; margin:0; font:.75rem/1.45 "Cascadia Mono",Consolas,monospace; }
+breakpoint-draft-review .breakpoint-review-note { display:block; color:var(--muted); font-style:italic; }
+breakpoint-draft-review p { margin:0; overflow-wrap:anywhere; }
+breakpoint-draft-review .breakpoint-review-body { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.25rem .75rem; padding-block-start:.3rem; }
+breakpoint-draft-review .breakpoint-review-body p { grid-column:1/-1; font-weight:600; }
+breakpoint-draft-review .breakpoint-review-body span,breakpoint-draft-review .breakpoint-review-effect { color:var(--muted); }

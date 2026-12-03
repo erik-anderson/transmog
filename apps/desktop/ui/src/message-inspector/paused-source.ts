@@ -5,8 +5,10 @@ import type { HeadView, HeaderView, BreakpointCorrelation, BreakpointHeader } fr
 import { breakpointAddress } from "../paused-exchange/address.js";
 import {
   draftContentType,
+  headerDraft,
   responseBodyPresentation,
   submittedHeaders,
+  unavailableBodyNotice,
   type BreakpointAction,
   type PausedMessage,
   type PausedMessageDraft,
@@ -14,9 +16,15 @@ import {
 import {
   breakpointBodyBytes,
   breakpointBodyEncoding,
+  bodyDraftInMode,
   type BreakpointBodyDraft,
 } from "../paused-body-editor/body-draft.js";
-import { bytesToHex, MAX_RESPONSE_BODY_BYTES, renderBodyBytes } from "../response-body-codec.js";
+import {
+  bytesToHex,
+  encodeBody,
+  MAX_RESPONSE_BODY_BYTES,
+  renderBodyBytes,
+} from "../response-body-codec.js";
 import { describeError } from "../utilities.js";
 
 const draftBodyIds = new WeakMap<BreakpointBodyDraft, number>();
@@ -43,6 +51,7 @@ interface DraftInspectorSource extends PausedInspectorHead {
   contentEncodings: string[];
   bodyKey: string;
   emptyBodyNotice: string;
+  bodyUnavailableNotice: string;
   originalBodyEmpty: boolean;
   declaredEmptyBody: boolean;
 }
@@ -56,6 +65,11 @@ interface SentInspectorSource extends PausedInspectorHead {
 }
 
 export type PausedInspectorSource = DraftInspectorSource | SentInspectorSource;
+
+export interface BreakpointJsonChange {
+  source: PausedInspectorSource;
+  body: BreakpointBodyDraft;
+}
 
 function headerView(
   { name, value }: BreakpointHeader,
@@ -185,6 +199,7 @@ export function breakpointDraftInspection(
       (encoding) => encoding.toLowerCase() !== "identity",
     ),
     emptyBodyNotice,
+    bodyUnavailableNotice: detail.bodyUnavailableReason ? unavailableBodyNotice(detail) : "",
     originalBodyEmpty,
     declaredEmptyBody,
     bodyKey: JSON.stringify([key, bodyId, contentType, emptyBodyNotice, declaredEmptyBody]),
@@ -199,13 +214,40 @@ export function submittedRequestInspection(
   if (!message) {
     return null;
   }
+  const head = "head" in action && action.head && "method" in action.head ? action.head : null;
+  const sourceDraft: PausedMessageDraft = head
+    ? {
+        ...message.original,
+        method: head.method,
+        path: head.path_and_query,
+        headers: headerDraft(head.headers, message.detail.phase),
+      }
+    : message.original;
   const bytes = ("body" in action ? action.body : undefined) ?? message.original.body?.viewBytes;
   // Only the submitted message is needed after this stop. Release original wire data,
   // editing buffers, and any local reply the operator chose not to send.
   return {
-    ...breakpointDraftInspection(message, message.draft, redactedNames),
+    ...breakpointDraftInspection(message, sourceDraft, redactedNames),
     body: bytes ? Uint8Array.from(bytes) : null,
   };
+}
+
+export function breakpointJsonBody(
+  source: DraftInspectorSource,
+  text: string,
+  limit: number,
+): BreakpointBodyDraft {
+  const { body, contentType } = source;
+  if (!body || body instanceof Uint8Array) {
+    throw new Error("This body is no longer editable.");
+  }
+  const currentBytes = breakpointBodyBytes(body, contentType);
+  const encoding = breakpointBodyEncoding(currentBytes, contentType);
+  const bytes = encodeBody(text, "text", encoding);
+  if (bytes.length > limit) {
+    throw new Error(`The body exceeds the ${limit.toLocaleString()}-byte breakpoint limit.`);
+  }
+  return bodyDraftInMode(bytes, body.mode, encoding);
 }
 
 export function breakpointSentInspection({
@@ -307,7 +349,7 @@ export function inspectPausedDraft(
     }
     const availabilityNotice = source.declaredEmptyBody
       ? "Content-Length declares a 0-byte body at this pause."
-      : "Body bytes are unavailable at this headers-only pause.";
+      : source.bodyUnavailableNotice || "Body bytes are unavailable at this headers-only pause.";
     return {
       ...(source.declaredEmptyBody ? { total: 0, declared: true } : {}),
       notice: [source.emptyBodyNotice, availabilityNotice].filter(Boolean).join(" "),

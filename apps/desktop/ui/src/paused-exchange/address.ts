@@ -6,7 +6,7 @@ export function breakpointAddress(
     BreakpointPauseSummary,
     "method" | "scheme" | "host" | "port" | "authority" | "pathAndQuery"
   >,
-): { label: string; url: string; destination: string } {
+): { label: string; url: string; destination: string; authority: string } {
   const { method, scheme, host, port, pathAndQuery } = target;
   const hostname = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
   const defaultPort = scheme === "https" ? 443 : scheme === "http" ? 80 : null;
@@ -14,6 +14,7 @@ export function breakpointAddress(
   const origin = `${scheme}://${target.authority ?? labelAuthority}`;
   const asterisk = pathAndQuery === "*";
   return {
+    authority: labelAuthority,
     label: `${method} ${labelAuthority}${asterisk ? " *" : pathAndQuery}`,
     // The asterisk-form addresses the server as a whole and has no URL path.
     url: asterisk ? origin : origin + pathAndQuery,

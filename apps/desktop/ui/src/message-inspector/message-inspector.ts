@@ -1,5 +1,5 @@
 import { WebUIElement, attr, observable } from "@microsoft/webui-framework";
-import { captureFocus, captureRenderScope } from "../rendering.js";
+import { captureFocus, captureRenderScope, renderPresentation } from "../rendering.js";
 import type { ConverterText } from "../converter-selection.js";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import type {
@@ -35,8 +35,10 @@ import type { AuthInspector } from "../auth-inspector/auth-inspector.js";
 import type { BodySourcePreview } from "../body-source-viewer/source.js";
 import type { BodySourceViewer } from "../body-source-viewer/body-source-viewer.js";
 import {
+  breakpointJsonBody,
   copyPausedHeaders,
   inspectPausedDraft,
+  type BreakpointJsonChange,
   type PausedInspectorSource,
 } from "./paused-source.js";
 
@@ -367,6 +369,8 @@ export class MessageInspector extends WebUIElement {
   private rejectedAutomatic = new Set<string>();
   @observable detail: SessionDetail | null = null;
   @observable liveSource: PausedInspectorSource | null = null;
+  @attr({ mode: "boolean" }) draftBodyEditable = false;
+  @observable draftBodyLimit = 4 * 1024 * 1024;
   @observable copyUrlAvailable = false;
   private sentCapture: SessionDetail | null = null;
   private sentCaptureRead: Promise<boolean> | null = null;
@@ -450,6 +454,22 @@ export class MessageInspector extends WebUIElement {
   sourceLimited(event: CustomEvent<boolean>): void {
     event.stopPropagation();
     this.bodySourceLimited = event.detail;
+  }
+  async restoreDraftEditFocus(event: CustomEvent<Element | null>): Promise<void> {
+    const origin = event.detail;
+    const current = await renderPresentation(this, () => [
+      this.liveSource?.key,
+      this.viewer,
+      this.mode,
+      this.draftBodyEditable,
+    ]);
+    if (
+      current() &&
+      !origin?.getClientRects().length &&
+      this.bodyViewerControl?.getClientRects().length
+    ) {
+      this.bodyViewerControl.focus({ preventScroll: true });
+    }
   }
   async changeSourceMode(mode: string, event?: Event): Promise<void> {
     const focus = captureFocus(this);
@@ -1879,7 +1899,34 @@ export class MessageInspector extends WebUIElement {
     ]
       .filter(Boolean)
       .join("\n");
-    this.bodySource = result.source ?? null;
+    const preview = result.source;
+    const hasDraftBody = source.body && !(source.body instanceof Uint8Array);
+    if (preview && hasDraftBody) {
+      preview.draftKey = [source.key, this.viewer].join(":");
+    }
+    if (preview && hasDraftBody && !preview.truncated) {
+      preview.draftEdit = (text) => {
+        const current = this.liveSource;
+        if (
+          !this.draftBodyEditable ||
+          current?.kind !== "draft" ||
+          current.bodyKey !== source.bodyKey ||
+          this.bodySource !== preview
+        ) {
+          throw new Error("The draft has changed. Reopen the JSON value to edit it.");
+        }
+        const body = breakpointJsonBody(current, text, this.draftBodyLimit);
+        if (
+          !this.$emit("draft-json-change", {
+            source: current,
+            body,
+          } satisfies BreakpointJsonChange)
+        ) {
+          throw new Error("The paused message is no longer available for editing.");
+        }
+      };
+    }
+    this.bodySource = preview ?? null;
     this.hexPreview = result.bytes
       ? { key: previewKey, bytes: result.bytes, offset: 0, truncated: Boolean(result.truncated) }
       : null;

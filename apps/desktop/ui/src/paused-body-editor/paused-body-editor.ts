@@ -1,8 +1,10 @@
 import { attr, observable } from "@microsoft/webui-framework";
 import type * as Monaco from "monaco-editor/editor/editor.api";
+import "../breakpoint-draft-review/breakpoint-draft-review.js";
 import "../editor-surface/editor-surface.js";
 import "../query-editor/query-editor.js";
 import { formatJsonSource, parseJsonSource } from "../body-source-viewer/json-source.js";
+import type { BreakpointDraftReviewInput } from "../breakpoint-draft-review/breakpoint-draft-review.js";
 import { loadMonaco, waitForStyles } from "../editor-runtime.js";
 import type { EditorSurface } from "../editor-surface/editor-surface.js";
 import type { QueryChangeDetail } from "../query-editor/query-editor.js";
@@ -31,7 +33,12 @@ export class PausedBodyEditor extends WorkspaceElement {
   @observable breakpointBodyJson = false;
   @observable breakpointBodyForm = false;
   @observable breakpointExpanded = false;
+  @observable breakpointExpandedReview: BreakpointDraftReviewInput | null = null;
   @observable breakpointExpandedPrimaryLabel = "";
+  @observable breakpointExpandedOriginalLabel = "Continue original";
+  @observable breakpointExpandedOriginalShortcut: string | null = null;
+  @observable breakpointExpandedCanFollow = false;
+  @observable breakpointExpandedFollow = false;
   @observable breakpointExpandedLocal = false;
   @observable breakpointExpandedAbort = false;
   @observable breakpointExpandedDeadline = "";
@@ -43,6 +50,7 @@ export class PausedBodyEditor extends WorkspaceElement {
   breakpointBodyHost!: HTMLDivElement;
   breakpointBodyStyles!: HTMLLinkElement;
   breakpointBodyOutcome!: HTMLParagraphElement;
+  breakpointExpandedFollowInput?: HTMLInputElement;
   private draft: BreakpointBodyDraft | null = null;
   private suppliedDraft: BreakpointBodyDraft | null = null;
   private editor: Monaco.editor.IStandaloneCodeEditor | null = null;
@@ -211,6 +219,16 @@ export class PausedBodyEditor extends WorkspaceElement {
 
   chooseDecision(action: "continue" | "edited" | "abort" | "local"): void {
     this.$emit("breakpoint-body-decision", action);
+  }
+
+  toggleResponsePause(event: Event): void {
+    this.$emit("breakpoint-body-follow", (event.currentTarget as HTMLInputElement).checked);
+  }
+
+  breakpointExpandedFollowChanged(): void {
+    if (this.breakpointExpandedFollowInput) {
+      this.breakpointExpandedFollowInput.checked = this.breakpointExpandedFollow;
+    }
   }
 
   hasTextFocus(): boolean {

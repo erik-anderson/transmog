@@ -128,6 +128,7 @@ export class ExtensionVisualizer extends WebUIElement {
   private revision = 0;
   private pending: { slot: string; generation: string; pageId: string } | null = null;
   private signature = "";
+  private acceptedSnapshot: StructuredSnapshot | null = null;
   private inViewport = false;
   private suspended = false;
   private paused = false;
@@ -251,9 +252,9 @@ export class ExtensionVisualizer extends WebUIElement {
       if (signature !== this.signature) {
         this.stop();
         this.signature = signature;
-        if (signature) {
-          this.acceptSnapshot(this.snapshot);
-        }
+      }
+      if (signature && this.acceptedSnapshot !== this.snapshot) {
+        this.acceptSnapshot(this.snapshot);
       }
       return;
     }
@@ -398,6 +399,7 @@ export class ExtensionVisualizer extends WebUIElement {
     }
   }
   private clear(): void {
+    this.acceptedSnapshot = null;
     this.developerDetails = [];
     this.lastGoodDetails = null;
     this.view = null;
@@ -913,9 +915,13 @@ export class ExtensionVisualizer extends WebUIElement {
     }
   }
   private acceptSnapshot(snapshot: StructuredSnapshot): void {
+    this.acceptedSnapshot = snapshot;
     const document = snapshot.document;
     this.root = documentNode(document);
     this.nodes = nodeIndex(this.root);
+    if (!this.nodes.has(this.selected)) {
+      this.selected = DOCUMENT_NODE;
+    }
     this.visualizerTitle = document.title;
     this.visualizerStatus = document.status;
     this.visualizerSummary = document.summary ?? "";
@@ -1235,6 +1241,9 @@ export class ExtensionVisualizer extends WebUIElement {
   }
   showNativeSource(): void {
     this.snapshot?.showSource?.(this.selected);
+  }
+  editNativeValue(): void {
+    this.snapshot?.editValue?.(this.selected);
   }
   copyCell(
     cell: { nodeId: string; name: string; full: string | null },

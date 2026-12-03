@@ -3,12 +3,14 @@ import { invoke } from "@tauri-apps/api/core";
 import "../breakpoint-rules/breakpoint-rules.js";
 import "../paused-exchange/paused-exchange.js";
 import type {
+  BreakpointRuleSummary,
   BreakpointRuleRearm,
   BreakpointRulesElement,
   RulePauseContext,
 } from "../breakpoint-rules/breakpoint-rules.js";
 import {
   breakpointFromProcessInstance,
+  initialRuleDraft,
   type BreakpointRuleDraft,
 } from "../breakpoint-rules/rule-model.js";
 import { ListSelection } from "../list-selection.js";
@@ -32,6 +34,7 @@ import { newPausedMessage, type PausedMessage } from "../paused-exchange/draft.j
 import type {
   BreakpointEditorChange,
   BreakpointEditorDecision,
+  BreakpointEditRuleDetail,
   PausedExchangeElement,
   ReleasedBreakpointRequest,
 } from "../paused-exchange/paused-exchange.js";
@@ -50,6 +53,8 @@ interface PausedRow {
   key: string;
   decisionId: number;
   name: string;
+  fullUrl: string;
+  source: string;
   subtitle: string;
   deadline: string;
   selected: boolean;
@@ -68,6 +73,7 @@ type BatchEnd = "expired" | "continued" | "ended";
 interface FollowedRequest {
   correlation: BreakpointCorrelation;
   submitted: SubmittedRequestInspection | null;
+  rules: BreakpointMatchReason[];
 }
 
 type FollowTarget =
@@ -79,7 +85,6 @@ type FollowTarget =
       kind: "rule";
       id: string;
       name: string;
-      ruleListUnchanged: () => boolean;
       rearm: BreakpointRearm | null;
     };
 
@@ -153,7 +158,24 @@ export class BreakpointWorkspace extends WorkspaceElement {
   @observable breakpointBodyLimit = 4 * 1024 * 1024;
   @observable selectedPause: BreakpointPauseSummary | null = null;
   @observable selectedMessage: PausedMessage | null = null;
-  @observable selectedReasons: BreakpointMatchReason[] = [];
+  @observable selectedReasons: (BreakpointMatchReason & {
+    canRearm: boolean;
+    followedRequestDescription: string | null;
+  })[] = [];
+  @observable showingRules = false;
+  @observable pausedTabSelected = "true";
+  @observable rulesTabSelected = "false";
+  @observable pausedTabIndex = "0";
+  @observable rulesTabIndex = "-1";
+  @observable admissionStopped = false;
+  @observable admissionUnavailable = true;
+  @observable breakpointRuleSummary: BreakpointRuleSummary = {
+    count: 0,
+    hasEnabled: false,
+    enabledIds: [],
+    busy: false,
+    error: "",
+  };
   @observable selectedExpired = false;
   @observable selectedDeadline = "";
   @observable selectedOutcome = "";
@@ -189,6 +211,8 @@ export class BreakpointWorkspace extends WorkspaceElement {
   pausedPlaceholderOutcome?: HTMLParagraphElement;
   queueBack?: HTMLButtonElement;
   ruleControls!: BreakpointRulesElement;
+  pausedTab!: HTMLButtonElement;
+  rulesTab!: HTMLButtonElement;
   batchDialog!: HTMLDialogElement;
   batchCleanButton!: HTMLButtonElement;
   batchDiscardButton!: HTMLButtonElement;
@@ -198,7 +222,7 @@ export class BreakpointWorkspace extends WorkspaceElement {
   private readonly cache = new Map<string, PausedMessage>();
   private readonly dirty = new Set<string>();
   private readonly awaitingResponses = new Map<string, FollowedRequest>();
-  private readonly followedResponses = new Map<string, SubmittedRequestInspection | null>();
+  private readonly followedResponses = new Map<string, FollowedRequest>();
   private pending = new Map<string, BreakpointPauseSummary>();
   private decisionActionFocus: { button: HTMLButtonElement; current: () => boolean } | null = null;
   private dispatchingResponseKey: string | null = null;
@@ -272,19 +296,22 @@ export class BreakpointWorkspace extends WorkspaceElement {
       this.selection.focused =
         this.selectedKey && keys.has(this.selectedKey) ? this.selectedKey : (live[0]?.[0] ?? null);
     }
-    this.pausedExchanges = live.map(([key, item]) => ({
-      key,
-      decisionId: item.decisionId,
-      name: breakpointAddress(item).label,
-      subtitle: [phaseLabel[item.phase], item.status, item.caller ?? "Caller unknown"]
-        .filter(Boolean)
-        .join(" · "),
-      deadline: shortDeadline(item.expiresAtUnixMs, now),
-      selected: this.selection.ids.has(key),
-      inspected: this.selectedKey === key,
-      dirty: this.dirty.has(key),
-      tabIndex: this.selection.focused === key ? "0" : "-1",
-    }));
+    this.pausedExchanges = live.map(([key, item]) => {
+      const address = breakpointAddress(item);
+      return {
+        key,
+        decisionId: item.decisionId,
+        name: `${item.method} ${item.pathAndQuery}`,
+        fullUrl: address.url,
+        source: [address.authority, item.caller ?? "Caller unknown"].join(" · "),
+        subtitle: [phaseLabel[item.phase], item.status].filter(Boolean).join(" · "),
+        deadline: shortDeadline(item.expiresAtUnixMs, now),
+        selected: this.selection.ids.has(key),
+        inspected: this.selectedKey === key,
+        dirty: this.dirty.has(key),
+        tabIndex: this.selection.focused === key ? "0" : "-1",
+      };
+    });
     const count = live.length;
     this.breakpointText = count
       ? `${count} paused ${count === 1 ? "exchange" : "exchanges"}`
@@ -483,9 +510,8 @@ export class BreakpointWorkspace extends WorkspaceElement {
     this.initializePause = false;
     this.selectedKey = key;
     this.selectedReleasedRequest = null;
-    this.updateFollowedResponse();
     this.selectedPause = item;
-    this.selectedReasons = item.matchedRules;
+    this.updateFollowedResponse();
     this.selectedExpired = false;
     this.selectedOutcome = "";
     this.selectedDecisionError = "";
@@ -646,9 +672,73 @@ export class BreakpointWorkspace extends WorkspaceElement {
     void this.refreshBreakpoints();
   }
 
+  onRuleSummary(event: CustomEvent<BreakpointRuleSummary>): void {
+    this.breakpointRuleSummary = event.detail;
+    this.updateAdmissionState();
+    this.updateSelectedReasons();
+  }
+
+  breakpointAcceptingChanged(): void {
+    this.updateAdmissionState();
+  }
+
+  private updateAdmissionState(): void {
+    const rules = this.breakpointRuleSummary;
+    this.admissionStopped = !this.breakpointAccepting && !!rules?.hasEnabled;
+    this.admissionUnavailable = !!rules?.busy || (!this.breakpointAccepting && !rules?.hasEnabled);
+  }
+
+  togglePausing(event: Event): void {
+    // A failed or delayed command must keep showing the last confirmed setting.
+    (event.currentTarget as HTMLInputElement).checked = this.breakpointAccepting;
+    if (!this.admissionUnavailable) {
+      void this.ruleControls.togglePausing();
+    }
+  }
+
+  refreshRules(): void {
+    void this.ruleControls.refreshRules();
+  }
+
+  createFirstRule(): void {
+    void this.openRule(initialRuleDraft());
+  }
+
+  chooseTab(rules: boolean): void {
+    if (this.showingRules !== rules) {
+      this.navigation++;
+      this.showingRules = rules;
+      this.pausedEditor?.closeFullUrl();
+    }
+  }
+
+  showingRulesChanged(): void {
+    this.pausedTabSelected = String(!this.showingRules);
+    this.rulesTabSelected = String(this.showingRules);
+    this.pausedTabIndex = this.showingRules ? "-1" : "0";
+    this.rulesTabIndex = this.showingRules ? "0" : "-1";
+  }
+
+  tabKey(event: KeyboardEvent): void {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+      return;
+    }
+    if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)) {
+      return;
+    }
+    event.preventDefault();
+    const rules = event.key === "End" || (event.key !== "Home" && !this.showingRules);
+    this.chooseTab(rules);
+    (rules ? this.rulesTab : this.pausedTab).focus();
+  }
+
+  rearmRule(ruleId: string): void {
+    this.ruleControls.rearmRule(ruleId);
+  }
+
   async onRuleRearm(event: CustomEvent<BreakpointRuleRearm>): Promise<void> {
-    const { id, name, completion, ruleListUnchanged, closeRuleList } = event.detail;
-    const target: FollowTarget = { kind: "rule", id, name, ruleListUnchanged, rearm: null };
+    const { id, name, completion } = event.detail;
+    const target: FollowTarget = { kind: "rule", id, name, rearm: null };
     const follow = this.startFollow(target, !this.hasLiveSelection());
     this.followStatus = `Rearming ${name}…`;
     const rearm = await completion;
@@ -660,6 +750,7 @@ export class BreakpointWorkspace extends WorkspaceElement {
       if (rearm.controllerId === this.controllerId) {
         // Keep a prior status snapshot from offering the just-used action again.
         this.breakpointSpentRuleIds = this.breakpointSpentRuleIds.filter((spent) => spent !== id);
+        this.updateSelectedReasons();
       }
     }
     if (this.follow !== follow) {
@@ -678,7 +769,7 @@ export class BreakpointWorkspace extends WorkspaceElement {
     }
     this.followStatus = `Waiting for the next match · ${name}`;
     if ((await this.focusFollowNotice(follow)) && this.followIntentCurrent(follow)) {
-      closeRuleList();
+      this.showingRules = false;
     }
     if (this.follow !== follow || !this.isConnected) {
       return;
@@ -699,7 +790,7 @@ export class BreakpointWorkspace extends WorkspaceElement {
     const follow = {
       target,
       intent: capturePresentationIntent(this),
-      reading: trackScrollInput(this.breakpointManager),
+      reading: trackScrollInput(this),
       navigation: this.navigation,
       automatic,
       matchKey: null,
@@ -771,8 +862,38 @@ export class BreakpointWorkspace extends WorkspaceElement {
     }
     this.selectedFollowedResponse = selected !== null && this.followedResponses.has(selected);
     this.selectedSubmittedRequest = selected
-      ? (this.followedResponses.get(selected) ?? null)
+      ? (this.followedResponses.get(selected)?.submitted ?? null)
       : null;
+    this.updateSelectedReasons();
+  }
+
+  private updateSelectedReasons(): void {
+    const matched = this.selectedPause?.matchedRules ?? [];
+    const matchedIds = new Set(matched.map((rule) => rule.id));
+    const followed = this.selectedKey ? this.followedResponses.get(this.selectedKey)?.rules : null;
+    const reasons = [...matched, ...(followed ?? []).filter((rule) => !matchedIds.has(rule.id))];
+    const updated = reasons.map((rule) => ({
+      ...rule,
+      canRearm:
+        this.breakpointSpentRuleIds.includes(rule.id) &&
+        this.breakpointRuleSummary.enabledIds.includes(rule.id),
+      followedRequestDescription: matchedIds.has(rule.id) ? null : "Matched the followed request.",
+    }));
+    if (
+      updated.length !== this.selectedReasons.length ||
+      updated.some((rule, index) => {
+        const current = this.selectedReasons[index];
+        return (
+          current?.id !== rule.id ||
+          current.revision !== rule.revision ||
+          current.name !== rule.name ||
+          current.canRearm !== rule.canRearm ||
+          current.followedRequestDescription !== rule.followedRequestDescription
+        );
+      })
+    ) {
+      this.selectedReasons = updated;
+    }
   }
 
   private rememberFollowedRequest(request: FollowedRequest): void {
@@ -802,7 +923,7 @@ export class BreakpointWorkspace extends WorkspaceElement {
       const requestKey = exchangeKey(controllerId, pause.exchangeId);
       const request = this.awaitingResponses.get(requestKey);
       if (request) {
-        this.followedResponses.set(key, request.submitted);
+        this.followedResponses.set(key, request);
         this.awaitingResponses.delete(requestKey);
       }
     }
@@ -840,7 +961,6 @@ export class BreakpointWorkspace extends WorkspaceElement {
       this.follow === follow &&
       this.view === "breakpoints" &&
       this.navigation === follow.navigation &&
-      (follow.target.kind !== "rule" || follow.target.ruleListUnchanged()) &&
       follow.reading.unchanged() &&
       follow.intent.current()
     );
@@ -958,6 +1078,7 @@ export class BreakpointWorkspace extends WorkspaceElement {
     }
     this.endFollow();
     this.navigation++;
+    this.showingRules = false;
     this.detailsOpen = true;
     this.selection.replace(key);
     this.inspect(key);
@@ -1058,13 +1179,16 @@ export class BreakpointWorkspace extends WorkspaceElement {
     }
   }
 
-  async openRule(draft: BreakpointRuleDraft): Promise<boolean> {
+  async openRule(draft: BreakpointRuleDraft, fromPause = false): Promise<boolean> {
+    if (!fromPause) {
+      this.chooseTab(true);
+    }
     const current = await renderPresentation(this, () => [this.view, this.navigation]);
     return (
       current() &&
       this.view === "breakpoints" &&
       Boolean(this.ruleControls) &&
-      this.ruleControls.openDraft(draft, this.focusFallback())
+      this.ruleControls.openDraft(draft, fromPause ? this.focusFallback() : this.rulesTab)
     );
   }
 
@@ -1072,6 +1196,16 @@ export class BreakpointWorkspace extends WorkspaceElement {
     this.rulePauseKey = this.selectedKey;
     this.updateRulePauseContext();
     void this.ruleControls.editRule(ruleId, this.focusFallback(), true);
+  }
+
+  editRuleFromBody(event: CustomEvent<BreakpointEditRuleDetail>): void {
+    const { correlation, ruleId } = event.detail;
+    if (
+      this.selectedKey === keyOf(correlation, correlation.controllerId) &&
+      this.selectedPause?.matchedRules.some((rule) => rule.id === ruleId)
+    ) {
+      this.editRule(ruleId);
+    }
   }
 
   private updateRulePauseContext(): void {
@@ -1095,7 +1229,7 @@ export class BreakpointWorkspace extends WorkspaceElement {
   breakOnProcess(): void {
     const pause = this.selectedPause;
     if (pause?.callerInstance && !this.selectedExpired) {
-      void this.openRule(breakpointFromProcessInstance(pause.caller, pause.callerInstance));
+      void this.openRule(breakpointFromProcessInstance(pause.caller, pause.callerInstance), true);
     }
   }
 
@@ -1111,6 +1245,7 @@ export class BreakpointWorkspace extends WorkspaceElement {
       return false;
     }
     this.navigation++;
+    this.showingRules = false;
     this.selection.replace(key);
     this.detailsOpen = true;
     this.inspect(key);
@@ -1404,6 +1539,7 @@ export class BreakpointWorkspace extends WorkspaceElement {
       ? this.startFollow({
           kind: "response",
           correlation,
+          rules: message?.detail.matchedRules ?? this.selectedPause?.matchedRules ?? [],
           submitted: null,
           released: false,
         })

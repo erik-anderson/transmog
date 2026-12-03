@@ -58,8 +58,11 @@ async function setup(
     redactDraftHeaders = false,
     redactAtRelease = redactDraftHeaders,
     codedDraft = false,
+    requestHeadOnly = false,
     responseHeadOnly = false,
     responseStatus = 304,
+    responseBodyUnavailableReason,
+    responseBodyMethod,
     responseBodyText = "",
     extraRequestHeaders = 0,
   } = {},
@@ -77,6 +80,8 @@ async function setup(
       redactDraftHeaders,
       redactAtRelease,
       codedDraft,
+      responseBodyUnavailableReason,
+      responseBodyMethod,
       responseBodyText,
       extraRequestHeaders,
     }) => {
@@ -99,7 +104,7 @@ async function setup(
             name: "Wiki pages",
             enabled: true,
             direction: "request",
-            capture: "message",
+            capture: request.phase === "request-head" ? "head" : "message",
             mode: "next",
             filter: {
               mode: "all",
@@ -184,7 +189,7 @@ async function setup(
               (d) => d.correlation.exchangeId === result.exchangeId,
             );
             result.sentRequest = {
-              method: "GET",
+              method: responseBodyMethod ?? "GET",
               scheme: "https",
               authority: request.host,
               path_and_query: request.pathAndQuery,
@@ -221,10 +226,14 @@ async function setup(
             result.bodyEncodings = ["gzip"];
             result.contentType = "text/plain";
           }
-          if (result.phase === "response-head") {
+          if (result.phase.endsWith("-head")) {
             result.bodyHex = null;
             result.bodySize = null;
             result.wireBodySize = null;
+          }
+          if (result.phase === "response-head") {
+            result.bodyUnavailableReason = responseBodyUnavailableReason;
+            result.responseBodyMethod = responseBodyMethod;
           }
           if (state.delayBreakpointDetail === args.correlation.decisionId) {
             await new Promise((release) => {
@@ -250,7 +259,7 @@ async function setup(
       await document.querySelector("app-shell").refreshStatus();
     },
     {
-      request: pause(1),
+      request: pause(1, { phase: requestHeadOnly ? "request-head" : "request-message" }),
       response: {
         ...pause(3, {
           exchangeId: 1,
@@ -266,6 +275,8 @@ async function setup(
       redactDraftHeaders,
       redactAtRelease,
       codedDraft,
+      responseBodyUnavailableReason,
+      responseBodyMethod,
       responseBodyText,
       extraRequestHeaders,
     },
@@ -1295,7 +1306,19 @@ async function checkSentPreviewAppend(page, sent, mode = "text") {
     await explanationCopy.waitFor();
   }
   const copy = page.getByRole("menuitem", { name: "Copy", exact: true });
+  const scrollPane = sent.locator(".body-scroll");
+  const scrollPosition = () => scrollPane.evaluate((pane) => [pane.scrollTop, pane.scrollLeft]);
+  const beforeCopy = mode === "text" ? await scrollPosition() : null;
   if (mode === "text") {
+    assert.equal(
+      await source.evaluate((viewer) =>
+        viewer.editor
+          .getVisibleRanges()
+          .some((range) => range.containsPosition(viewer.editor.getSelection().getStartPosition())),
+      ),
+      false,
+      "The copy shortcut starts with the selected text outside the viewport",
+    );
     await page.evaluate(() => navigator.clipboard.writeText("before live source copy"));
     await page.keyboard.press("Shift+F10");
     await copy.waitFor();
@@ -1340,6 +1363,7 @@ async function checkSentPreviewAppend(page, sent, mode = "text") {
     await copy.click();
     await copy.waitFor({ state: "hidden" });
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "retained");
+    assert.deepEqual(await scrollPosition(), beforeCopy);
   }
   assert.deepEqual(await readingPosition(), before);
   if (utf8) {
@@ -1648,16 +1672,16 @@ async function expandedFollow(page, outcome) {
       return status;
     };
   }, outcome);
-  await press(
-    page,
-    editor.getByRole("checkbox", { name: /Pause on this request.s response/ }),
-    "Space",
-  );
   const body = editor.locator("paused-body-editor");
   await press(page, body.getByRole("button", { name: "Expand editor", exact: true }));
   const modal = body.locator("dialog:modal");
   const send = body.getByRole("button", { name: /Continue and pause response/ });
   await modal.waitFor();
+  await press(
+    page,
+    body.getByRole("checkbox", { name: /Pause on this request.s response/ }),
+    "Space",
+  );
   if (outcome === "response") {
     await body.locator(".monaco-editor-host[data-editor-ready]").waitFor();
     await body.evaluate((element) => element.focusEditor());
@@ -1792,6 +1816,7 @@ async function followResponse(page, root, immediate, acknowledgment) {
   const status = editor.getByRole("textbox", { name: "Status", exact: true });
   await status.waitFor();
   assert.equal(await status.inputValue(), "304");
+  await editor.getByText(/Response headers only · HTTP 304/).waitFor();
   await editor
     .getByText(/304.*no (response )?body/i)
     .filter({ visible: true })
@@ -2037,10 +2062,7 @@ async function releasedRequestEditorLifecycle(page) {
     await bodyTab.click();
     await submitted.getByText("3 B · decoded draft", { exact: true }).waitFor();
 
-    await workspace
-      .locator("summary")
-      .filter({ hasText: /Breakpoint rules/ })
-      .click();
+    await workspace.getByRole("tab", { name: /^Rules/ }).click();
     await page.evaluate(() => {
       const state = globalThis.__workspaceFixture;
       const invoke = window.__TAURI_INTERNALS__.invoke;
@@ -2055,6 +2077,7 @@ async function releasedRequestEditorLifecycle(page) {
     });
     await workspace.getByRole("button", { name: "Pause on next match for Wiki pages" }).click();
     await page.waitForFunction(() => globalThis.__workspaceFixture.releaseReplacementFollow);
+    await workspace.getByRole("tab", { name: /^Paused traffic/ }).click();
     await bodyTab.focus();
     await page.evaluate(() => globalThis.__workspaceFixture.releaseReplacementFollow());
     await workspace.getByText("Waiting for the next match · Wiki pages", { exact: true }).waitFor();
@@ -2101,14 +2124,12 @@ async function rearmBeforeResponseFollowReceipt(page) {
     await editor.getByRole("checkbox", { name: /Pause on this request.s response/ }).check();
     await editor.getByRole("button", { name: /Continue and pause response/ }).click();
     await page.waitForFunction(() => globalThis.__workspaceFixture.releaseDecisionAcknowledgment);
-    await workspace
-      .locator("summary")
-      .filter({ hasText: /Breakpoint rules/ })
-      .click();
+    await workspace.getByRole("tab", { name: /^Rules/ }).click();
     await workspace.getByRole("button", { name: "Pause on next match for Wiki pages" }).click();
     const waiting = workspace.getByText("Waiting for the next match · Wiki pages", { exact: true });
     await waiting.waitFor();
 
+    await workspace.getByRole("tab", { name: /^Paused traffic/ }).click();
     await page.evaluate(() => globalThis.__workspaceFixture.releaseDecisionAcknowledgment());
     const submitted = editor.locator('message-inspector[pane="breakpoint-current"]');
     await submitted.getByRole("row", { name: /Authorization \[redacted\]/ }).waitFor();
@@ -2263,6 +2284,187 @@ async function headersOnlyResponse(page) {
   assert.equal(await editor.getByRole("button", { name: "Edit body", exact: true }).count(), 0);
 }
 
+async function responseBodyUnavailable(page, { reason, method, notice }) {
+  const workspace = await setup(page, {
+    immediate: true,
+    responseHeadOnly: true,
+    responseStatus: 200,
+    responseBodyUnavailableReason: reason,
+    responseBodyMethod: method,
+  });
+  const editor = workspace.locator("paused-exchange");
+  await editor.getByRole("checkbox", { name: /Pause on this request.s response/ }).check();
+  await editor.getByRole("button", { name: "Continue and pause response" }).click();
+  await editor.getByText(notice, { exact: false }).waitFor();
+  assert.equal(await editor.getByRole("button", { name: "Edit body", exact: true }).count(), 0);
+  await editor.getByRole("textbox", { name: "Header value 1", exact: true }).fill("editable");
+  await editor.getByRole("button", { name: "Send edited response", exact: true }).waitFor();
+}
+
+async function configuredHeadersOnlyRule(page) {
+  const workspace = await setup(page, { requestHeadOnly: true });
+  const editor = workspace.locator("paused-exchange");
+  const path = editor.getByRole("textbox", { name: "Path and query", exact: true });
+  await path.fill("/draft-kept-after-editing-rule");
+  const note = editor.getByText("The matched rule pauses at headers only.", { exact: true });
+  await note.waitFor();
+  assert.equal(await editor.getByRole("button", { name: "Edit body", exact: true }).count(), 0);
+  await press(
+    page,
+    editor.getByRole("button", { name: "Edit rule for future matches · Wiki pages" }),
+  );
+  const dialog = workspace.getByRole("dialog", { name: "Edit breakpoint rule" });
+  await dialog.waitFor();
+  assert.equal(
+    await dialog.getByRole("combobox", { name: "Edit", exact: true }).inputValue(),
+    "head",
+  );
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  assert.equal(await path.inputValue(), "/draft-kept-after-editing-rule");
+  assert.equal(
+    await page.evaluate(() => globalThis.__workspaceFixture.breakpointDecisions.length),
+    0,
+  );
+}
+
+async function rearmFromCompletedFollowedResponse(page) {
+  const workspace = await setup(page, { immediate: true, responseHeadOnly: true });
+  const editor = workspace.locator("paused-exchange");
+  await editor.getByRole("checkbox", { name: /Pause on this request.s response/ }).check();
+  await editor.getByRole("button", { name: "Continue and pause response", exact: true }).click();
+  await editor.getByText(/304.*client can reuse its cached copy/).waitFor();
+  await workspace
+    .locator(".paused-rule-shortcut")
+    .filter({ hasText: /^Followed request rule · Wiki pages$/u })
+    .waitFor();
+  await editor.getByRole("button", { name: "Continue response", exact: true }).click();
+  await editor.getByText("Continued with the original message.", { exact: true }).waitFor();
+  const ruleAction = workspace.locator(".paused-detail-header").getByRole("button", {
+    name: "Pause on next match for Wiki pages",
+    exact: true,
+  });
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command === "rearm_breakpoint_rule" && !state.rejectPausedRuleRearm) {
+        await new Promise((release) => {
+          state.rejectPausedRuleRearm = release;
+        });
+        throw new Error("Could not rearm this rule in the test fixture.");
+      }
+      return invoke(command, args);
+    };
+  });
+  await press(page, ruleAction);
+  await page.waitForFunction(() => Boolean(globalThis.__workspaceFixture.rejectPausedRuleRearm));
+  await ruleAction.and(workspace.locator('[aria-disabled="true"]:focus')).waitFor();
+  await page.evaluate(() => globalThis.__workspaceFixture.rejectPausedRuleRearm());
+  const focusedNotice = workspace.locator(".breakpoint-follow-notice:focus");
+  await focusedNotice.getByText("Could not rearm the breakpoint rule.", { exact: true }).waitFor();
+
+  await press(page, ruleAction);
+  await focusedNotice
+    .getByText("Waiting for the next match · Wiki pages", { exact: true })
+    .waitFor();
+  await arrive(page, pause(5, { revision: 2, path: "/after-cached-response" }));
+  await editor.getByRole("textbox", { name: "Path and query", exact: true }).waitFor();
+  assert.equal(
+    await editor.getByRole("textbox", { name: "Path and query", exact: true }).inputValue(),
+    "/after-cached-response",
+  );
+}
+
+async function showFollowedRequestRuleProvenance(page) {
+  const workspace = await setup(page);
+  const editor = workspace.locator("paused-exchange");
+  await editor.getByRole("checkbox", { name: /Pause on this request.s response/ }).check();
+  await editor.getByRole("button", { name: "Continue and pause response", exact: true }).click();
+  const response = pause(3, { exchangeId: 1, phase: "response-head", matched: false });
+  response.matchedRules = [{ id: "response-status", name: "Cached response", revision: 1 }];
+  await arrive(page, response);
+  await editor.getByRole("button", { name: "Continue response", exact: true }).waitFor();
+  const rules = workspace.locator(".paused-reasons");
+  await rules.getByText("Breakpoint rules (2)", { exact: true }).click();
+  const responseRule = rules.getByRole("button", { name: "Edit breakpoint rule Cached response" });
+  const requestRule = rules.getByRole("button", { name: "Edit breakpoint rule Wiki pages" });
+  assert.equal(await responseRule.innerText(), "Cached response");
+  assert.equal(await responseRule.getAttribute("aria-description"), null);
+  assert.match(await requestRule.innerText(), /Followed request rule\s*·\s*Wiki pages/u);
+  assert.equal(await requestRule.getAttribute("aria-description"), "Matched the followed request.");
+  await rules.getByRole("button", { name: "Pause on next match for Wiki pages" }).waitFor();
+}
+
+async function forwardAfterEditing(page, { expanded, original }) {
+  const workspace = await setup(page, { immediate: true, codedDraft: true });
+  const editor = workspace.locator("paused-exchange");
+  const body = editor.locator("paused-body-editor");
+  await editor.getByRole("textbox", { name: "Path and query", exact: true }).fill("/edited-path");
+  await editor.getByRole("textbox", { name: "Header value 1", exact: true }).fill("edited-tag");
+  await body.scrollIntoViewIfNeeded();
+  await body.locator(".monaco-editor-host[data-editor-ready]").waitFor();
+  const pauseName = /Pause on this request.s response/;
+  const compactFollow = editor.locator(".paused-footer").getByRole("checkbox", { name: pauseName });
+  const expandedFollowControl = body.getByRole("checkbox", { name: pauseName });
+  const expand = body.getByRole("button", { name: "Expand editor", exact: true });
+  if (expanded) {
+    await compactFollow.check();
+    await expand.click();
+    assert.equal(await expandedFollowControl.isChecked(), true);
+    await expandedFollowControl.uncheck();
+    await body.getByRole("button", { name: "Return to panel", exact: true }).click();
+    assert.equal(await compactFollow.isChecked(), false);
+    await expand.click();
+  }
+  await body.evaluate((element) => element.focusEditor());
+  await page.keyboard.press("Control+a");
+  await page.keyboard.type("edited body");
+  const controls = expanded
+    ? body.locator(".paused-expanded-feedback")
+    : editor.locator(".paused-footer");
+  await controls.getByRole("checkbox", { name: pauseName }).check();
+  const send = controls.getByRole("button", {
+    name: original ? "Send original" : "Send edited request",
+    exact: true,
+  });
+  if (expanded && original) {
+    await send.press("Control+Enter");
+  } else if (expanded) {
+    await body.evaluate((element) => element.focusEditor());
+    await page.keyboard.press("Control+Enter");
+  } else {
+    await send.click();
+  }
+  await editor.getByRole("button", { name: "Continue response", exact: true }).waitFor();
+  const [decision] = await page.evaluate(() => globalThis.__workspaceFixture.breakpointDecisions);
+  if (original) {
+    assert.deepEqual(decision.action, { action: "continue-and-pause-response" });
+  } else {
+    assert.equal(decision.action.action, "replace-request-message-and-pause-response");
+    assert.equal(decision.action.head.path_and_query, "/edited-path");
+    assert.equal(Buffer.from(decision.action.body).toString(), "edited body");
+  }
+  await editor.getByRole("radio", { name: "Request", exact: true }).check();
+  const reference = editor.locator('message-inspector[pane="breakpoint-request-reference"]');
+  await editor.getByRole("combobox", { name: "Request stage" }).selectOption("submitted");
+  await reference
+    .getByRole("cell", { name: original ? "original-tag" : "edited-tag", exact: true })
+    .waitFor();
+  assert.equal(
+    await reference
+      .getByRole("cell", { name: original ? "edited-tag" : "original-tag", exact: true })
+      .count(),
+    0,
+  );
+  await reference.getByRole("button", { name: "Body", exact: true }).click();
+  const viewer = reference.getByRole("combobox", { name: "Body viewer", exact: true });
+  await viewer.selectOption("original-text");
+  await reference
+    .locator(".source-fallback")
+    .filter({ hasText: original ? /^abc$/ : /^edited body$/ })
+    .waitFor({ state: "attached" });
+}
+
 async function editedBodylessResponse(page, responseStatus) {
   const workspace = await setup(page, { immediate: true, responseHeadOnly: true, responseStatus });
   const editor = workspace.locator("paused-exchange");
@@ -2277,19 +2479,22 @@ async function editedBodylessResponse(page, responseStatus) {
   assert.equal(await status.inputValue(), String(responseStatus));
   assert.equal(await editor.getByRole("button", { name: "Edit body", exact: true }).count(), 0);
   await editor
-    .getByText(`HTTP ${responseStatus} responses have no body.`, { exact: true })
+    .getByText(`HTTP ${responseStatus} responses have no body.`, { exact: responseStatus !== 304 })
     .waitFor();
+  if (responseStatus === 304) {
+    await editor.getByText(/the client can reuse its cached copy/).waitFor();
+  }
   await page.keyboard.press("Control+a");
   await page.keyboard.type("200");
   const notice = `The original HTTP ${responseStatus} response had no body.`;
-  await editor.getByText(notice, { exact: true }).waitFor();
+  await editor.getByText(notice, { exact: responseStatus !== 304 }).waitFor();
   assert.equal(await editor.locator("paused-body-editor").count(), 0);
   await press(page, editor.getByRole("button", { name: "Remove header 1", exact: true }));
   await press(page, editor.getByRole("button", { name: "Inspect", exact: true }));
 
   const inspector = editor.locator('message-inspector[side="response"]');
   await press(page, inspector.getByRole("button", { name: "Body", exact: true }));
-  await inspector.getByText(notice, { exact: true }).waitFor();
+  await inspector.getByText(notice, { exact: responseStatus !== 304 }).waitFor();
   await inspector.getByText("0 B · draft", { exact: true }).waitFor();
   await press(page, inspector.getByRole("button", { name: "Headers", exact: true }));
   await inspector.getByText("No headers.", { exact: true }).waitFor();
@@ -2393,7 +2598,7 @@ async function nextMatch(page, root, keepDraft) {
       () => globalThis.__workspaceFixture.breakpointDecisions.length === 1,
     );
   }
-  await press(page, workspace.locator("summary").filter({ hasText: /Breakpoint rules/ }));
+  if (!keepDraft) await workspace.getByRole("tab", { name: /^Rules/ }).click();
   await press(page, workspace.getByRole("button", { name: "Pause on next match for Wiki pages" }));
   await page.waitForFunction(() => globalThis.__workspaceFixture.spentBreakpointRules.length === 0);
   if (!keepDraft) {
@@ -2439,9 +2644,12 @@ async function nextMatch(page, root, keepDraft) {
 
 async function rearmAcrossStaleStatus(page) {
   const workspace = await setup(page);
-  const summary = workspace.locator("summary").filter({ hasText: /Breakpoint rules/ });
-  const rearm = workspace.getByRole("button", { name: "Pause on next match for Wiki pages" });
-  await press(page, summary);
+  const rulesTab = workspace.getByRole("tab", { name: /^Rules/ });
+  const pausedTab = workspace.getByRole("tab", { name: /^Paused traffic/ });
+  const rearm = workspace
+    .locator("breakpoint-rules")
+    .getByRole("button", { name: "Pause on next match for Wiki pages" });
+  await rulesTab.click();
   await rearm.waitFor();
   await page.evaluate(() => {
     globalThis.__workspaceFixture.delayNextBreakpointStatus = true;
@@ -2450,10 +2658,8 @@ async function rearmAcrossStaleStatus(page) {
   await page.waitForFunction(() => globalThis.__workspaceFixture.releaseNextBreakpointStatus);
   await press(page, rearm);
   await workspace.locator(".breakpoint-follow-notice:focus").waitFor();
-  await workspace.locator(".breakpoint-rule-list").evaluate((details) => {
-    if (details.open) throw new Error("The rules list stayed open after rearm");
-  });
-  await press(page, summary);
+  await pausedTab.and(workspace.locator('[aria-selected="true"]')).waitFor();
+  await rulesTab.click();
   assert.equal(await rearm.count(), 0);
 
   await page.evaluate(async () => {
@@ -2474,7 +2680,6 @@ async function rearmAcrossStaleStatus(page) {
 async function nextMatchExpires(page, openMatch) {
   const workspace = await setup(page);
   const editor = workspace.locator("paused-exchange");
-  await press(page, workspace.locator("summary").filter({ hasText: /Breakpoint rules/ }));
   await press(page, workspace.getByRole("button", { name: "Pause on next match for Wiki pages" }));
   if (openMatch) {
     await page.evaluate(() => {
@@ -2727,6 +2932,26 @@ export async function checkBreakpointFollowing(page, root) {
     await rearmBeforeResponseFollowReceipt(page);
     await switchCachedPreparedRequests(page);
     await headersOnlyResponse(page);
+    await configuredHeadersOnlyRule(page);
+    await showFollowedRequestRuleProvenance(page);
+    await rearmFromCompletedFollowedResponse(page);
+    await responseBodyUnavailable(page, {
+      reason: "streaming-body",
+      notice: /is streaming or has an unknown length/,
+    });
+    await responseBodyUnavailable(page, {
+      reason: "body-too-large",
+      notice: /exceeds the breakpoint editing limit/,
+    });
+    await responseBodyUnavailable(page, {
+      reason: "unsupported-body",
+      notice: /could not decode the response body/,
+    });
+    await responseBodyUnavailable(page, {
+      reason: "streaming-body",
+      method: "HEAD",
+      notice: /Responses to HEAD requests have no body/,
+    });
     await editedBodylessResponse(page, 304);
     await editedBodylessResponse(page, 101);
     await expandedBodylessDraft(page, "restore", "abc", root);
@@ -2737,6 +2962,9 @@ export async function checkBreakpointFollowing(page, root) {
     await expandedFollow(page, "waiting");
     await expandedFollow(page, "focus-moved");
     await expandedFollow(page, "focus-outside");
+    await forwardAfterEditing(page, { expanded: false, original: true });
+    await forwardAfterEditing(page, { expanded: true, original: true });
+    await forwardAfterEditing(page, { expanded: true, original: false });
     await rejectedAfterDeadline(page, false);
     await rejectedAfterDeadline(page, true);
     await nextMatch(page, root, false);

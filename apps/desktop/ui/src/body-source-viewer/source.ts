@@ -7,6 +7,8 @@ export interface BodySourcePreview {
   formatted: boolean;
   truncated: boolean;
   liveUpdate?: true;
+  draftKey?: string;
+  draftEdit?: (text: string) => void;
 }
 export type SourceLanguage = "plaintext" | "json" | "html" | "xml" | "css" | "javascript";
 /** Larger loaded previews retain a scrollable plain-text surface. */

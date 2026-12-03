@@ -47,9 +47,11 @@
             <if condition="pausedDirection == 'Response' && pausedHasHead">
               <label class="paused-status">Status <input w-ref="{pausedStatusInput}" value="{{pausedStatus}}" inputmode="numeric" maxlength="3" ?readonly="{{busy || expired}}" @input="{input('status',e)}"></label>
             </if>
-            <if condition="pausedBodylessNotice"><p class="paused-help">{{pausedBodylessNotice}}</p></if>
-            <if condition="pausedDirection == 'Response' && pausedHasHead && !pausedHasBody && !pausedBodylessNotice && !expired">
-              <p class="paused-help">The response body is unavailable for editing at this pause.</p>
+            <if condition="pausedBodylessNotice">
+              <div class="paused-body-availability">
+                <p class="paused-help">{{pausedBodylessNotice}}</p>
+                <for each="rule in pausedBodyRuleChoices"><button key="{{rule.id}}" class="secondary compact-button" type="button" ?disabled="{{busy}}" @click="{editBodyRule(rule.id)}">Edit rule for future matches · {{rule.name}}</button></for>
+              </div>
             </if>
             <if condition="pausedHasHead">
               <header-editor allow-bytes label="{{pausedDirection}} headers" :draftState="{{pausedHeaders}}" :headerConstraint="{{pausedHeaderConstraint}}" ?readonly="{{busy || expired}}" w-ref="{pausedHeadersEditor}" @header-change="{headersChanged(false)}" @header-view-change="{headersChanged(false)}"></header-editor>
@@ -58,7 +60,7 @@
             <if condition="pausedHasBody">
               <section id="paused-message-body" class="paused-body" w-ref="{pausedBodySection}" ?hidden="{{pausedBodyEditorHidden}}">
                 <p class="paused-help">{{pausedBodyInfo}}</p>
-                <paused-body-editor w-ref="{pausedBodyEditor}" label="{{pausedDirection}} body" theme="{{theme}}" :draftState="{{pausedBody}}" :contentType="{{pausedBodyType}}" ?disabled="{{busy || expired}}" :breakpointExpandedPrimaryLabel="{{pausedPrimaryLabel}}" :breakpointExpandedAbort="{{pausedHasBody}}" :breakpointExpandedDeadline="{{pauseDeadline}}" :breakpointExpandedOutcome="{{pauseOutcome}}" :breakpointExpandedValidation="{{pausedValidationError}}" :breakpointExpandedError="{{pauseDecisionError}}" @breakpoint-body-change="{bodyChanged(false,e)}" @breakpoint-body-decision="{bodyDecision(e)}" @breakpoint-body-expansion="{bodyExpansionChanged(e)}"></paused-body-editor>
+                <paused-body-editor w-ref="{pausedBodyEditor}" label="{{pausedDirection}} body" theme="{{theme}}" :draftState="{{pausedBody}}" :contentType="{{pausedBodyType}}" ?disabled="{{busy || expired}}" :breakpointExpandedReview="{{pausedReviewInput}}" :breakpointExpandedPrimaryLabel="{{pausedPrimaryLabel}}" :breakpointExpandedOriginalLabel="{{pausedOriginalLabel}}" :breakpointExpandedOriginalShortcut="{{pausedOriginalShortcut}}" :breakpointExpandedCanFollow="{{pausedCanFollow}}" :breakpointExpandedFollow="{{pausedFollow}}" :breakpointExpandedAbort="{{pausedHasBody}}" :breakpointExpandedDeadline="{{pauseDeadline}}" :breakpointExpandedOutcome="{{pauseOutcome}}" :breakpointExpandedValidation="{{pausedValidationError}}" :breakpointExpandedError="{{pauseDecisionError}}" @breakpoint-body-change="{bodyChanged(false,e)}" @breakpoint-body-decision="{bodyDecision(e)}" @breakpoint-body-follow="{expandedFollowChanged(e)}" @breakpoint-body-expansion="{bodyExpansionChanged(e)}"></paused-body-editor>
               </section>
             </if>
           </if>
@@ -88,13 +90,13 @@
               </div>
               <label class="paused-status">Status <input w-ref="{pausedLocalStatusInput}" value="{{pausedLocalStatus}}" inputmode="numeric" maxlength="3" ?readonly="{{busy || expired}}" @input="{localStatusChanged(e)}"></label>
               <header-editor allow-bytes label="Local response headers" :draftState="{{pausedLocalHeaders}}" ?readonly="{{busy || expired}}" w-ref="{pausedLocalHeadersEditor}" @header-change="{headersChanged(true)}" @header-view-change="{headersChanged(true)}"></header-editor>
-              <paused-body-editor w-ref="{pausedBodyEditor}" label="Local response body" theme="{{theme}}" :draftState="{{pausedLocalBody}}" :contentType="{{pausedLocalBodyType}}" ?disabled="{{busy || expired || pauseSavedResponsesBusy}}" :breakpointExpandedLocal="{{pausedLocalOpen}}" :breakpointExpandedDeadline="{{pauseDeadline}}" :breakpointExpandedOutcome="{{pauseOutcome}}" :breakpointExpandedValidation="{{pausedValidationError}}" :breakpointExpandedError="{{pauseDecisionError}}" @breakpoint-body-change="{bodyChanged(true,e)}" @breakpoint-body-decision="{bodyDecision(e)}" @breakpoint-body-expansion="{bodyExpansionChanged(e)}"></paused-body-editor>
+              <paused-body-editor w-ref="{pausedBodyEditor}" label="Local response body" theme="{{theme}}" :draftState="{{pausedLocalBody}}" :contentType="{{pausedLocalBodyType}}" ?disabled="{{busy || expired || pauseSavedResponsesBusy}}" :breakpointExpandedReview="{{pausedReviewInput}}" :breakpointExpandedLocal="{{pausedLocalOpen}}" :breakpointExpandedDeadline="{{pauseDeadline}}" :breakpointExpandedOutcome="{{pauseOutcome}}" :breakpointExpandedValidation="{{pausedValidationError}}" :breakpointExpandedError="{{pauseDecisionError}}" @breakpoint-body-change="{bodyChanged(true,e)}" @breakpoint-body-decision="{bodyDecision(e)}" @breakpoint-body-expansion="{bodyExpansionChanged(e)}"></paused-body-editor>
             </section>
           </if>
         </div>
         <div id="paused-current-inspection" class="paused-inspection" ?hidden="{{!pausedInspect && !releasedRequest}}">
           <if condition="pausedInspection">
-            <message-inspector pane="breakpoint-current" side="{{pausedEditSide}}" hide-heading :liveSource="{{pausedInspection}}"></message-inspector>
+            <message-inspector pane="breakpoint-current" side="{{pausedEditSide}}" hide-heading :liveSource="{{pausedInspection}}" :draftBodyLimit="{{pauseBodyLimit}}" ?draft-body-editable="{{pausedHasBody && !pausedBodyEditorHidden && !busy && !expired && !releasedRequest}}" @draft-json-change="{applyDraftJson(e)}"></message-inspector>
           </if>
         </div>
       </section>
@@ -125,25 +127,24 @@
       </section>
     </exchange-inspector>
     <footer class="paused-footer" ?hidden="{{releasedRequest}}">
-      <div class="paused-feedback">
-        <p class="paused-help" ?hidden="{{!pausedDirty}}">Draft changes · {{pausedChanges}}</p>
+      <breakpoint-draft-review :reviewInput="{{pausedReviewInput}}"></breakpoint-draft-review>
+      <div class="paused-feedback" ?hidden="{{!pausedValidationError && !pauseDecisionError}}">
         <p class="field-error" role="status" ?hidden="{{!pausedValidationError}}">{{pausedValidationError}}</p>
         <p class="field-error" role="status" ?hidden="{{!pauseDecisionError}}">{{pauseDecisionError}}</p>
       </div>
       <if condition="pausedLocalOpen">
         <div class="paused-actions">
-          <button type="button" aria-keyshortcuts="Control+Enter" @click="{decide('local')}" ?disabled="{{busy || expired || pauseSavedResponsesBusy}}">Send local response <kbd aria-hidden="true">Ctrl+Enter</kbd></button>
+          <button type="button" data-breakpoint-send="local" aria-keyshortcuts="Control+Enter" @click="{decide('local')}" ?disabled="{{busy || expired || pauseSavedResponsesBusy}}">Send local response <kbd aria-hidden="true">Ctrl+Enter</kbd></button>
           <button type="button" class="secondary" @click="{toggleLocal(false)}">Back to paused request</button>
         </div>
       </if>
       <if condition="!pausedLocalOpen">
-        <label class="paused-follow" ?hidden="{{!pausedCanFollow}}"><input type="checkbox" ?checked="{{pausedFollow}}" ?disabled="{{busy || expired}}" @change="{followChanged(e)}">Pause on this request’s response</label>
+        <label class="paused-follow" ?hidden="{{!pausedCanFollow}}"><input type="checkbox" data-breakpoint-follow w-ref="{pausedFollowInput}" ?checked="{{pausedFollow}}" ?disabled="{{busy || expired}}" @change="{followChanged(e)}">Pause on this request’s response</label>
         <div class="paused-actions">
           <if condition="pausedChanged">
-            <button type="button" aria-keyshortcuts="Control+Enter" @click="{decide('edited')}" ?disabled="{{busy || expired}}"><if condition="pausedDirection == 'Request'">Send edited request</if><if condition="pausedDirection == 'Response'">Send edited response</if> <kbd aria-hidden="true">Ctrl+Enter</kbd></button>
+            <button type="button" data-breakpoint-send="edited" aria-keyshortcuts="Control+Enter" @click="{decide('edited')}" ?disabled="{{busy || expired}}">{{pausedPrimaryLabel}}<kbd aria-hidden="true">Ctrl+Enter</kbd></button>
           </if>
-          <if condition="pausedFollow && !pausedChanged"><button type="button" aria-keyshortcuts="Control+Enter" @click="{decide('edited')}" ?disabled="{{busy || expired}}">Continue and pause response <kbd aria-hidden="true">Ctrl+Enter</kbd></button></if>
-          <button type="button" w-ref="{pausedContinueButton}" ?data-secondary="{{pausedChanged || pausedFollow}}" @click="{decide('continue')}" ?disabled="{{busy || expired}}"><if condition="followedResponse && !pausedChanged">Continue response</if><if condition="!followedResponse || pausedChanged">Continue original</if></button>
+          <button type="button" data-breakpoint-send="continue" w-ref="{pausedContinueButton}" aria-keyshortcuts="{{pausedOriginalShortcut}}" ?data-secondary="{{pausedChanged}}" @click="{decide('continue')}" ?disabled="{{busy || expired}}">{{pausedOriginalLabel}}<kbd aria-hidden="true" ?hidden="{{!pausedOriginalShortcut}}">Ctrl+Enter</kbd></button>
           <button type="button" class="secondary" w-ref="{pausedLocalButton}" ?hidden="{{!pausedCanFollow}}" ?disabled="{{busy || expired}}" @click="{toggleLocal(true)}">Respond locally</button>
           <button type="button" class="secondary" ?hidden="{{!pausedDirty}}" ?disabled="{{busy || expired}}" @click="{resetDraft()}">Reset draft</button>
           <button type="button" class="secondary pause-abort" w-ref="{pausedAbortButton}" @click="{decide('abort')}" ?disabled="{{busy || expired}}">Abort exchange</button>

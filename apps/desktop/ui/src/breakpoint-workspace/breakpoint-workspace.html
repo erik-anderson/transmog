@@ -3,28 +3,39 @@
     <div class="breakpoint-page">
       <header class="breakpoint-header">
         <h1 id="breakpoints-heading">Breakpoints</h1>
-        <breakpoint-rules w-ref="{ruleControls}" :accepting="{{breakpointAccepting}}" :spentRuleIds="{{breakpointSpentRuleIds}}" :rulePauseContext="{{rulePauseContext}}" @breakpoint-rules-changed="{onRulesChanged(e)}" @breakpoint-rearm="{onRuleRearm(e)}"></breakpoint-rules>
+        <nav class="breakpoint-tabs" role="tablist" aria-label="Breakpoints" @keydown="{tabKey(e)}">
+          <button type="button" id="breakpoint-paused-tab" role="tab" aria-controls="breakpoint-paused-panel" aria-selected="{{pausedTabSelected}}" tabindex="{{pausedTabIndex}}" w-ref="{pausedTab}" @click="{chooseTab(false)}">Paused traffic <span>{{pausedExchanges.length}}</span></button>
+          <button type="button" id="breakpoint-rules-tab" role="tab" aria-controls="breakpoint-rules-panel" aria-selected="{{rulesTabSelected}}" tabindex="{{rulesTabIndex}}" w-ref="{rulesTab}" @click="{chooseTab(true)}">Rules <span>{{breakpointRuleSummary.count}}</span></button>
+        </nav>
+        <label class="breakpoint-admission"><input type="checkbox" ?checked="{{breakpointAccepting}}" ?disabled="{{!breakpointAccepting && !breakpointRuleSummary.hasEnabled}}" aria-disabled="{{admissionUnavailable}}" @change="{togglePausing(e)}"> Pause new matches</label>
       </header>
-      <div class="breakpoint-feedback" ?hidden="{{!breakpointError && !followStatus && !nextMatchLabel}}">
+      <div class="breakpoint-feedback">
         <p class="field-error" role="status" ?hidden="{{!breakpointError}}">{{breakpointError}}</p>
+        <p class="breakpoint-admission-status" ?hidden="{{!admissionStopped}}">New matches will pass through. <if condition="pausedExchanges.length">Current pauses can still be finished.</if></p>
+        <div class="field-error" role="status" ?hidden="{{showingRules || !breakpointRuleSummary.error}}">{{breakpointRuleSummary.error}} <button type="button" class="secondary compact-button" @click="{refreshRules()}">Refresh rules</button></div>
         <div class="breakpoint-follow-status" ?hidden="{{!followStatus && !nextMatchLabel}}">
           <p id="breakpoint-follow-notice" class="breakpoint-follow-notice" role="status" w-ref="{followNotice}" tabindex="-1" ?hidden="{{!followStatus}}"><span>{{followStatus}}</span><if condition="nextMatchRequest"><span class="breakpoint-follow-request" title="{{nextMatchRequest}}"> · {{nextMatchRequest}}</span></if></p>
           <button type="button" class="secondary compact-button" aria-describedby="breakpoint-follow-notice" w-ref="{followOpenButton}" ?hidden="{{!nextMatchLabel}}" @click="{openFollowMatch()}">{{nextMatchLabel}}</button>
         </div>
       </div>
-      <div class="breakpoint-manager" w-ref="{breakpointManager}" ?data-detail="{{detailsOpen}}">
+      <breakpoint-rules w-ref="{ruleControls}" ?data-active="{{showingRules}}" :rulesVisible="{{showingRules}}" :accepting="{{breakpointAccepting}}" :spentRuleIds="{{breakpointSpentRuleIds}}" :rulePauseContext="{{rulePauseContext}}" @breakpoint-rule-summary="{onRuleSummary(e)}" @breakpoint-rules-changed="{onRulesChanged(e)}" @breakpoint-rearm="{onRuleRearm(e)}"></breakpoint-rules>
+      <div class="breakpoint-manager" id="breakpoint-paused-panel" role="tabpanel" aria-labelledby="breakpoint-paused-tab" w-ref="{breakpointManager}" ?data-detail="{{detailsOpen}}" ?hidden="{{showingRules}}">
         <section class="paused-queue" aria-labelledby="paused-queue-heading" w-ref="{pausedQueue}" tabindex="-1" @focusin="{followPaneFocus(false)}">
           <header class="paused-queue-header">
             <h2 id="paused-queue-heading">Paused traffic</h2>
             <p id="paused-queue-count">{{breakpointText}}</p>
           </header>
           <div class="paused-queue-scroll">
+            <div class="breakpoint-empty" ?hidden="{{pausedExchanges.length || breakpointRuleSummary.count || followStatus}}">
+              <p>Create a rule to pause the requests or responses you want to inspect.</p>
+              <button type="button" class="secondary compact-button" @click="{createFirstRule()}">New rule</button>
+            </div>
             <table class="paused-table" role="grid" aria-label="Paused traffic" aria-multiselectable="true">
               <thead><tr><th>Exchange</th><th>Time left</th></tr></thead>
               <tbody>
                 <for each="item in pausedExchanges">
                   <tr key="{{item.key}}" data-decision-id="{{item.decisionId}}" ?data-selected="{{item.selected}}" ?data-inspected="{{item.inspected}}" aria-selected="{{item.selected}}" tabindex="{{item.tabIndex}}" @click="{choosePaused(item.key,e)}" @keydown="{queueKeyboard(item.key,e)}">
-                    <td><strong title="{{item.name}}">{{item.name}}</strong><span title="{{item.subtitle}}">{{item.subtitle}}<if condition="item.dirty"> · Draft</if></span></td>
+                    <td><strong title="{{item.fullUrl}}">{{item.name}}</strong><span title="{{item.source}}">{{item.source}}</span><span title="{{item.subtitle}}">{{item.subtitle}}<if condition="item.dirty"> · Draft</if></span></td>
                     <td class="paused-time">{{item.deadline}}</td>
                   </tr>
                 </for>
@@ -49,19 +60,19 @@
             <button type="button" class="secondary compact-button queue-back" w-ref="{queueBack}" aria-describedby="paused-queue-count" @click="{backToQueue()}"><span aria-hidden="true">←</span> Back to paused traffic <span class="queue-back-count" aria-hidden="true">({{pausedExchanges.length}})</span></button>
             <button type="button" class="secondary compact-button" ?hidden="{{!selectedPause}}" @click="{showSource()}">Show in Traffic</button>
             <if condition="selectedReasons.length == 1">
-              <for each="reason in selectedReasons"><button key="{{reason.id}}" type="button" class="secondary compact-button paused-rule-shortcut" aria-label="Edit breakpoint rule {{reason.name}}" @click="{editRule(reason.id)}">Edit breakpoint rule · {{reason.name}}</button></for>
+              <for each="reason in selectedReasons"><div key="{{reason.id}}" class="paused-rule-actions"><button type="button" class="secondary compact-button paused-rule-shortcut" aria-label="Edit breakpoint rule {{reason.name}}" aria-description="{{reason.followedRequestDescription}}" @click="{editRule(reason.id)}"><if condition="reason.followedRequestDescription">Followed request rule</if><if condition="!reason.followedRequestDescription">Rule</if> · {{reason.name}}</button><if condition="reason.canRearm"><button type="button" class="secondary compact-button" ?disabled="{{!breakpointAccepting}}" aria-disabled="{{breakpointRuleSummary.busy}}" aria-label="Pause on next match for {{reason.name}}" aria-description="{{reason.followedRequestDescription}}" @click="{rearmRule(reason.id)}">Pause on next match</button></if></div></for>
             </if>
             <details class="paused-reasons" ?hidden="{{selectedReasons.length < 2}}">
-              <summary>Matching rules ({{selectedReasons.length}})</summary>
+              <summary>Breakpoint rules ({{selectedReasons.length}})</summary>
               <ul>
-                <for each="reason in selectedReasons"><li key="{{reason.id}}"><button type="button" class="secondary compact-button" aria-label="Edit breakpoint rule {{reason.name}}" @click="{editRule(reason.id)}">{{reason.name}}</button></li></for>
+                <for each="reason in selectedReasons"><li key="{{reason.id}}" class="paused-rule-actions"><button type="button" class="secondary compact-button" aria-label="Edit breakpoint rule {{reason.name}}" aria-description="{{reason.followedRequestDescription}}" @click="{editRule(reason.id)}"><if condition="reason.followedRequestDescription">Followed request rule · </if>{{reason.name}}</button><if condition="reason.canRearm"><button type="button" class="secondary compact-button" ?disabled="{{!breakpointAccepting}}" aria-disabled="{{breakpointRuleSummary.busy}}" aria-label="Pause on next match for {{reason.name}}" aria-description="{{reason.followedRequestDescription}}" @click="{rearmRule(reason.id)}">Pause on next match</button></if></li></for>
               </ul>
             </details>
             <button type="button" class="secondary compact-button" ?hidden="{{!selectedPause.callerInstance || selectedExpired}}" @click="{breakOnProcess()}">Break on this process instance…</button>
             <span class="paused-source-status" role="status" ?hidden="{{!selectedSourceStatus}}">{{selectedSourceStatus}}</span>
           </header>
           <if condition="selectedMessage">
-            <paused-exchange w-ref="{pausedEditor}" :message="{{selectedMessage}}" :submittedRequest="{{selectedSubmittedRequest}}" :busy="{{decisionBusy}}" :expired="{{selectedExpired}}" :releasedRequest="{{selectedReleasedRequest}}" :followedResponse="{{selectedFollowedResponse}}" :pauseDeadline="{{selectedDeadline}}" :pauseOutcome="{{selectedOutcome}}" :pauseDecisionError="{{selectedDecisionError}}" :pauseBodyLimit="{{breakpointBodyLimit}}" theme="{{theme}}" @breakpoint-draft-change="{onDraftChange(e)}" @breakpoint-decision="{onDecision(e)}"></paused-exchange>
+            <paused-exchange w-ref="{pausedEditor}" :message="{{selectedMessage}}" :submittedRequest="{{selectedSubmittedRequest}}" :busy="{{decisionBusy}}" :expired="{{selectedExpired}}" :releasedRequest="{{selectedReleasedRequest}}" :followedResponse="{{selectedFollowedResponse}}" :pauseDeadline="{{selectedDeadline}}" :pauseOutcome="{{selectedOutcome}}" :pauseDecisionError="{{selectedDecisionError}}" :pauseBodyLimit="{{breakpointBodyLimit}}" theme="{{theme}}" @breakpoint-draft-change="{onDraftChange(e)}" @breakpoint-decision="{onDecision(e)}" @breakpoint-edit-rule="{editRuleFromBody(e)}"></paused-exchange>
           </if>
           <if condition="!selectedMessage">
             <div class="paused-placeholder">

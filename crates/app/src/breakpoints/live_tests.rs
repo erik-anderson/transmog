@@ -1,5 +1,6 @@
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -11,6 +12,10 @@ use tokio::{
     time::{sleep, timeout},
 };
 use transmog_control_model::{BreakpointSkipKind, DecisionAction, HeaderField};
+use transmog_core::intercept::{
+    BoxHookFuture, ExchangeInterceptor, ExchangeMetadata, HookInitError, InterceptorFactory,
+    RequestHeadAction, RequestHeadEvent,
+};
 use transmog_session::{BreakpointMode, BreakpointRule};
 
 use super::{BreakpointCorrelation, BreakpointOutcomeKind, BreakpointPhaseInput, PausedSummary};
@@ -134,6 +139,10 @@ async fn overlapping_stops_keep_headers_when_body_is_unreadable_and_include_avai
             assert_eq!(stop.phase, BreakpointPhaseInput::ResponseHead);
             assert_eq!(matched, if match_head { vec!["headers"] } else { vec![] });
             assert!(detail.body_hex.is_none());
+            assert_eq!(
+                detail.body_unavailable_reason,
+                Some(BreakpointSkipKind::UnsupportedBody)
+            );
             let mut head = detail.response_head.unwrap();
             assert!(head.headers.iter().any(
                 |field| field.name == "content-encoding" && field.value == encoding.as_bytes()
@@ -147,6 +156,7 @@ async fn overlapping_stops_keep_headers_when_body_is_unreadable_and_include_avai
             assert_eq!(stop.phase, BreakpointPhaseInput::ResponseMessage);
             assert_eq!(matched, ["headers", "message"]);
             assert_eq!(detail.body_hex.as_deref(), Some("70 61 79 6c 6f 61 64"));
+            assert_eq!(detail.body_unavailable_reason, None);
             DecisionAction::Continue
         };
         app.decide_desktop_breakpoint(&target, action).unwrap();
@@ -250,6 +260,78 @@ async fn response_pause_preserves_the_edited_upstream_request() {
     .unwrap();
     assert_eq!(retained, b"edited");
     app.decide_desktop_breakpoint(&target, DecisionAction::Continue)
+        .unwrap();
+    assert!(read_response(&mut client).await.ends_with("\r\n\r\nOK"));
+    timeout(Duration::from_secs(3), received)
+        .await
+        .unwrap()
+        .unwrap();
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn response_pause_preserves_unchanged_request_wire_bytes() {
+    let (app, listener) = start_breakpoint_proxy().await;
+    app.apply_breakpoint_rules_after(&[rule("request", "request", "message")], 30_000, || Ok(()))
+        .unwrap();
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = origin.local_addr().unwrap();
+    let payload = b"original payload";
+    let mut compressor = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    compressor.write_all(payload).unwrap();
+    let encoded = compressor.finish().unwrap();
+    let expected = Bytes::copy_from_slice(&encoded);
+    let received = tokio::spawn(async move {
+        let (socket, _) = origin.accept().await.unwrap();
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(
+                TokioIo::new(socket),
+                hyper::service::service_fn(move |request: http::Request<hyper::body::Incoming>| {
+                    let expected = expected.clone();
+                    async move {
+                        assert_eq!(request.method(), http::Method::POST);
+                        assert_eq!(request.uri().path(), "/original");
+                        assert_eq!(request.headers()[http::header::CONTENT_ENCODING], "gzip");
+                        assert_eq!(
+                            request.headers()[http::header::CONTENT_LENGTH]
+                                .to_str()
+                                .unwrap()
+                                .parse::<usize>()
+                                .unwrap(),
+                            expected.len()
+                        );
+                        assert_eq!(
+                            request.into_body().collect().await.unwrap().to_bytes(),
+                            expected
+                        );
+                        Ok::<_, std::convert::Infallible>(
+                            http::Response::builder()
+                                .header(http::header::CONNECTION, "close")
+                                .body(Full::new(Bytes::from_static(b"OK")))
+                                .unwrap(),
+                        )
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+    });
+    let mut client = TcpStream::connect(listener).await.unwrap();
+    client.write_all(format!("POST http://{addr}/original HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", encoded.len()).as_bytes()).await.unwrap();
+    client.write_all(&encoded).await.unwrap();
+    let stop = wait_pause(&app, "/original").await;
+    assert_eq!(stop.phase, BreakpointPhaseInput::RequestMessage);
+    let target = correlation(&app, &stop);
+    let detail = app.breakpoint_detail(&target).unwrap();
+    assert_eq!(detail.body_size, Some(payload.len()));
+    assert_eq!(detail.wire_body_size, Some(encoded.len() as u64));
+    assert_eq!(detail.body_encodings, ["gzip"]);
+    app.decide_desktop_breakpoint(&target, DecisionAction::ContinueAndPauseResponse)
+        .unwrap();
+
+    let response = wait_pause(&app, "/original").await;
+    assert_eq!(response.phase, BreakpointPhaseInput::ResponseMessage);
+    app.decide_desktop_breakpoint(&correlation(&app, &response), DecisionAction::Continue)
         .unwrap();
     assert!(read_response(&mut client).await.ends_with("\r\n\r\nOK"));
     timeout(Duration::from_secs(3), received)
@@ -1028,6 +1110,7 @@ async fn a_response_head_stop_exposes_wire_headers_after_a_decoded_body_rule_mis
     let target = correlation(&app, &stop);
     let detail = app.breakpoint_detail(&target).unwrap();
     assert!(detail.body_hex.is_none());
+    assert_eq!(detail.body_unavailable_reason, None);
     let sent = detail.sent_request.unwrap();
     assert_eq!(sent.method, "GET");
     assert_eq!(sent.path_and_query, "/gzip-head");
@@ -1264,6 +1347,120 @@ async fn request_head_fallback_can_reply_locally_after_body_decoding_fails() {
             .is_err()
     );
     wait_encoding_skip(&app, &target, BreakpointPhaseInput::RequestMessage).await;
+    app.shutdown().await.unwrap();
+}
+
+struct RewriteToHead;
+
+impl InterceptorFactory for RewriteToHead {
+    fn create(
+        &self,
+        _metadata: &ExchangeMetadata,
+    ) -> Result<Arc<dyn ExchangeInterceptor>, HookInitError> {
+        Ok(Arc::new(Self))
+    }
+}
+
+impl ExchangeInterceptor for RewriteToHead {
+    fn on_request_head(&self, event: RequestHeadEvent) -> BoxHookFuture<'_, RequestHeadAction> {
+        Box::pin(async move {
+            let mut head = event.head;
+            head.method = "HEAD".into();
+            RequestHeadAction::Replace(head)
+        })
+    }
+}
+
+#[tokio::test]
+async fn local_response_breakpoint_sends_an_edited_body_when_client_get_was_rewritten_to_head() {
+    use transmog_core::{
+        RoutePolicy,
+        intercept::{InterceptorChainFactory, InterceptorRegistration, InterceptorRequirement},
+    };
+    use transmog_runtime::{ProxyComponents, ProxyConfig, ProxyServer};
+    use transmog_tls::{CachedMitmCertificateResolver, ProxyCa, SystemTrustSource, TrustSnapshot};
+
+    let app = Application::new(AppConfig::default()).unwrap();
+    let config = ProxyConfig {
+        decrypt_https: false,
+        route_policy: RoutePolicy::Http1Only,
+        ..ProxyConfig::default()
+    };
+    let hooks = InterceptorChainFactory::new(
+        vec![InterceptorRegistration::named(
+            "rewrite-method",
+            "Rewrite method",
+            Arc::new(RewriteToHead),
+            InterceptorRequirement::Required,
+        )],
+        config.limits.hooks,
+    );
+    let certificates = Arc::new(
+        CachedMitmCertificateResolver::new(
+            ProxyCa::generate("Transmog breakpoint test", 2).unwrap(),
+            config.limits.leaf_cache_capacity,
+            config.limits.leaf_validity_days,
+        )
+        .unwrap(),
+    );
+    let components = app
+        .service
+        .prepare_components(ProxyComponents::new(hooks, certificates));
+    let trust = Arc::new(TrustSnapshot::load(&SystemTrustSource, 1).unwrap());
+    let server = ProxyServer::bind_with_components(config, trust, components)
+        .await
+        .unwrap();
+    let listener = app.service.start(server).await.unwrap();
+    app.apply_breakpoint_rules_after(
+        &[
+            rule("request", "request", "head"),
+            rule("response", "response", "message"),
+        ],
+        30_000,
+        || Ok(()),
+    )
+    .unwrap();
+
+    let mut client = TcpStream::connect(listener).await.unwrap();
+    client
+        .write_all(b"GET http://127.0.0.1:9/local HTTP/1.1\r\nHost: 127.0.0.1:9\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let request = wait_pause(&app, "/local").await;
+    assert_eq!(request.phase, BreakpointPhaseInput::RequestHead);
+    let target = correlation(&app, &request);
+    let detail = app.breakpoint_detail(&target).unwrap();
+    assert_eq!(detail.request_head.unwrap().method, "HEAD");
+    app.decide_desktop_breakpoint(
+        &target,
+        DecisionAction::RespondLocally {
+            head: transmog_control_model::ResponseHead {
+                status: 200,
+                headers: Vec::new(),
+            },
+            body: b"original local reply".to_vec(),
+        },
+    )
+    .unwrap();
+
+    let response = wait_pause(&app, "/local").await;
+    assert_eq!(response.phase, BreakpointPhaseInput::ResponseMessage);
+    let target = correlation(&app, &response);
+    let detail = app.breakpoint_detail(&target).unwrap();
+    assert_eq!(detail.response_body_method.as_deref(), Some("GET"));
+    assert_eq!(detail.body_size, Some(b"original local reply".len()));
+    app.decide_desktop_breakpoint(
+        &target,
+        DecisionAction::ReplaceResponseMessage {
+            head: None,
+            body: Some(b"edited local reply".to_vec()),
+        },
+    )
+    .unwrap();
+
+    let (headers, body) = read_binary_response(&mut client).await;
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    assert_eq!(body, b"edited local reply");
     app.shutdown().await.unwrap();
 }
 

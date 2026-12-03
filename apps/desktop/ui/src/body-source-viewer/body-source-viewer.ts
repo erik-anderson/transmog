@@ -10,6 +10,8 @@ import {
 } from "../inspection-copy.js";
 import { copied } from "../context-menu.js";
 import { selectedConverterText } from "../converter-selection.js";
+import { activeElement, captureFocus, renderPresentation, trackScrollInput } from "../rendering.js";
+import { describeError } from "../utilities.js";
 import {
   SOURCE_EDITOR_BYTES,
   sourceLanguage,
@@ -23,11 +25,18 @@ import {
   jsonSnapshot,
   JsonSourceError,
   parseJsonSource,
+  replaceJsonSourceValue,
   type JsonSourceDocument,
+  type JsonSourceNode,
 } from "./json-source.js";
 import type { StructuredSnapshot } from "../extension-visualizer/models.js";
 
 let modelSequence = 0;
+type SourceScroll = { scrollTop: number; scrollLeft: number };
+type SavedSourceScroll = {
+  position: SourceScroll;
+  input: ReturnType<typeof trackScrollInput> | null;
+};
 const syntaxFailureNotice = "Syntax preview unavailable. Plain text remains available.";
 const largePreviewNotice =
   "This larger preview is shown as plain text. Syntax highlighting, folding and Find are available for previews up to 1 MiB; lower Preview limit in Body options to use them.";
@@ -45,6 +54,7 @@ const incompleteJsonNotice = (truncated: boolean): string =>
 /** An inert, bounded source view. The host owns copying; Monaco owns navigation. */
 export class BodySourceViewer extends WebUIElement {
   @attr({ mode: "boolean" }) active = false;
+  @attr({ mode: "boolean" }) draftBodyEditable = false;
   @observable preview: BodySourcePreview | null = null;
   @observable bodySourceText = "";
   @observable sourceEditorReady = false;
@@ -56,6 +66,17 @@ export class BodySourceViewer extends WebUIElement {
   @observable sourceMode = "source";
   @observable sourceHasFields = false;
   @observable sourceSnapshot: StructuredSnapshot | null = null;
+  @observable jsonEditName = "";
+  @observable jsonEditText = "";
+  @observable jsonEditError = "";
+  jsonEditDialog?: HTMLDialogElement;
+  jsonEditInput?: HTMLTextAreaElement;
+  private jsonEdit: {
+    preview: BodySourcePreview;
+    node: JsonSourceNode;
+    origin: Element | null;
+  } | null = null;
+  private snapshotId: string | null = null;
   private jsonDocument: JsonSourceDocument | null = null;
   private displayDocument: JsonSourceDocument | null = null;
   private jsonPrepared = false;
@@ -74,6 +95,7 @@ export class BodySourceViewer extends WebUIElement {
   private visible = false;
   private observer: IntersectionObserver | null = null;
   private savedView: Monaco.editor.ICodeEditorViewState | null = null;
+  private savedScroll: SavedSourceScroll | null = null;
   private loading = false;
   private deferred = false;
   private sourceCopy: {
@@ -129,7 +151,17 @@ export class BodySourceViewer extends WebUIElement {
     this.reconcile();
   }
   sourceModeChanged(): void {
+    if (this.sourceMode === "fields") {
+      this.rememberFallbackScroll();
+    }
     this.generation++;
+    this.reconcile();
+  }
+  draftBodyEditableChanged(): void {
+    if (!this.draftBodyEditable) {
+      this.clearJsonEdit();
+    }
+    this.sourceSnapshot = null;
     this.reconcile();
   }
   sourceHasFieldsChanged(): void {
@@ -140,12 +172,24 @@ export class BodySourceViewer extends WebUIElement {
   }
   previewChanged(previous: BodySourcePreview | null | undefined): void {
     const { preview, editor, model } = this;
-    if (preview && previous?.key === preview.key && sameSource(previous, preview)) {
+    if (
+      preview &&
+      previous?.key === preview.key &&
+      sameSource(previous, preview) &&
+      previous.draftKey === preview.draftKey &&
+      Boolean(previous.draftEdit) === Boolean(preview.draftEdit)
+    ) {
       if (previous.truncated !== preview.truncated) {
         this.sourceStatus = this.sourceStatus.replace(
           incompleteJsonNotice(previous.truncated),
           incompleteJsonNotice(preview.truncated),
         );
+        if (preview.draftEdit) {
+          this.draftBodyEditableChanged();
+        }
+      }
+      if (this.jsonEdit?.preview === previous) {
+        this.jsonEdit.preview = preview;
       }
       return;
     }
@@ -190,10 +234,19 @@ export class BodySourceViewer extends WebUIElement {
     }
     this.pendingFind = false;
     this.pendingReveal = null;
-    this.releaseJson(true);
+    const sameDraft = !!preview?.draftKey && previous?.draftKey === preview.draftKey;
+    if (sameDraft) {
+      this.rememberFallbackScroll();
+    }
+    this.releaseJson(true, sameDraft);
     this.generation++;
     this.disposeEditor();
-    this.savedView = null;
+    if (!sameDraft) {
+      this.saveSourceScroll(preview?.draftKey ? { scrollTop: 0, scrollLeft: 0 } : null);
+    }
+    if (!sameDraft || previous.formatted !== preview.formatted) {
+      this.savedView = null;
+    }
     this.bodySourceText = this.preview?.formatted
       ? (this.preview.originalText ?? this.preview.text)
       : (this.preview?.text ?? "");
@@ -280,21 +333,29 @@ export class BodySourceViewer extends WebUIElement {
       }
       this.sourceSnapshot ??= jsonSnapshot(
         this.jsonDocument,
-        "body-json-" + ++modelSequence,
+        (this.snapshotId ??= "body-json-" + ++modelSequence),
         (id) => this.showJsonSource(id),
+        this.draftBodyEditable && this.preview.draftEdit && !this.preview.truncated
+          ? (id) => void this.openJsonEdit(id)
+          : undefined,
       );
       return;
     }
     this.sourceSnapshot = null;
+    this.snapshotId = null;
+    this.clearJsonEdit();
     if (this.sourceEditorLimited) {
       this.generation++;
       this.disposeEditor();
+      this.savedView = null;
       this.pendingFind = false;
       if (!this.sourceStatus.includes(largePreviewNotice)) {
         this.sourceStatus = [this.sourceStatus, largePreviewNotice].filter(Boolean).join("\n");
       }
       if (this.pendingReveal) {
         void this.revealFallbackAfterRender();
+      } else if (this.savedScroll) {
+        void this.restoreFallbackScroll();
       }
       return;
     }
@@ -336,14 +397,119 @@ export class BodySourceViewer extends WebUIElement {
           : incompleteJsonNotice(this.preview.truncated);
     }
   }
-  private releaseJson(clearCapability = false): void {
+  private releaseJson(clearCapability = false, keepSnapshotId = false): void {
     this.sourceSnapshot = null;
+    if (!keepSnapshotId) {
+      this.snapshotId = null;
+    }
+    this.clearJsonEdit();
     this.jsonDocument = null;
     this.displayDocument = null;
     this.jsonPrepared = false;
     this.effectiveFormatted = false;
     if (clearCapability) {
       this.sourceHasFields = false;
+    }
+  }
+  private async openJsonEdit(id: string): Promise<void> {
+    const preview = this.preview;
+    const document = this.jsonDocument;
+    if (!this.draftBodyEditable || !preview?.draftEdit || preview.truncated || !document) {
+      return;
+    }
+    const node = id === "$document" ? document.root : document.nodes.get(id);
+    if (!node) {
+      return;
+    }
+    const edit = { preview, node, origin: activeElement(this.ownerDocument) };
+    this.jsonEdit = edit;
+    this.jsonEditName = node.named ? `JSON value for ${node.name || '""'}` : "JSON value";
+    this.jsonEditText = document.source.slice(node.start, node.end);
+    this.jsonEditError = "";
+    if (this.jsonEditInput) {
+      this.jsonEditInput.value = this.jsonEditText;
+    }
+    const current = await renderPresentation(this, () => [this.jsonEdit]);
+    if (!this.isConnected || this.jsonEdit !== edit) {
+      return;
+    }
+    if (!current() || !this.jsonEditDialog) {
+      this.clearJsonEdit();
+      return;
+    }
+    this.jsonEditDialog.showModal();
+    this.jsonEditInput?.select();
+  }
+  async closeJsonEdit(applied = false): Promise<void> {
+    const origin = this.jsonEdit?.origin;
+    const focus = captureFocus(this);
+    this.clearJsonEdit();
+    if (applied) {
+      this.$emit("draft-json-edit-closed", origin);
+    }
+    await this.$whenRendered();
+    if (this.isConnected && !this.jsonEdit && focus() && origin instanceof HTMLElement) {
+      if (origin.getClientRects().length) {
+        origin.focus({ preventScroll: true });
+      }
+    }
+  }
+  private clearJsonEdit(): void {
+    this.jsonEdit = null;
+    this.jsonEditDialog?.close();
+    this.jsonEditName = "";
+    this.jsonEditText = "";
+    this.jsonEditError = "";
+  }
+  cancelJsonEdit(event: Event): void {
+    event.preventDefault();
+    void this.closeJsonEdit();
+  }
+  jsonEditKey(event: KeyboardEvent): void {
+    if (
+      event.key !== "Enter" ||
+      !event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey ||
+      event.metaKey ||
+      event.isComposing
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) {
+      this.jsonEditInput?.form?.requestSubmit();
+    }
+  }
+  applyJsonEdit(event: SubmitEvent): void {
+    event.preventDefault();
+    const { jsonEdit: edit, jsonDocument: document, jsonEditInput: input, preview } = this;
+    if (
+      !edit ||
+      !document ||
+      !input ||
+      !this.draftBodyEditable ||
+      edit.preview !== preview ||
+      !preview.draftEdit ||
+      preview.truncated
+    ) {
+      return;
+    }
+    try {
+      const text = replaceJsonSourceValue(document, edit.node, input.value);
+      const changed = text !== document.source;
+      if (changed) {
+        preview.draftEdit(text);
+      }
+      void this.closeJsonEdit(changed);
+    } catch (error: unknown) {
+      this.jsonEditError =
+        error instanceof JsonSourceError
+          ? error.reason === "limit"
+            ? "The edited JSON exceeds the structured preview limit. Open Edit to change the body as text."
+            : "Enter one complete JSON value. Use double quotes for strings."
+          : describeError(error);
     }
   }
   private mapDisplay(): void {
@@ -404,6 +570,7 @@ export class BodySourceViewer extends WebUIElement {
     if (!node) {
       return;
     }
+    this.saveSourceScroll(null);
     const walker = document.createTreeWalker(this.fallback, NodeFilter.SHOW_TEXT),
       range = document.createRange();
     let offset = 0,
@@ -457,9 +624,58 @@ export class BodySourceViewer extends WebUIElement {
       this.revealFallback();
     }
   }
+  private fallbackScroll(): SourceScroll {
+    return { scrollTop: this.fallback.scrollTop, scrollLeft: this.fallback.scrollLeft };
+  }
+  private saveSourceScroll(position: SourceScroll | null): void {
+    this.savedScroll?.input?.dispose();
+    this.savedScroll = position ? { position, input: null } : null;
+  }
+  private trackSavedScroll(): SavedSourceScroll | null {
+    const saved = this.savedScroll;
+    if (saved) {
+      // Monaco can defer while the fallback is focused. Keep listening until this
+      // position is consumed or replaced, including between loading attempts.
+      saved.input ??= trackScrollInput(this.fallback);
+    }
+    return saved;
+  }
+  private rememberFallbackScroll(): void {
+    if (
+      this.preview?.draftKey &&
+      !this.sourceEditorReady &&
+      (!this.savedScroll || this.savedScroll.input?.unchanged() === false) &&
+      this.fallback?.clientHeight
+    ) {
+      this.savedView = null;
+      this.saveSourceScroll(this.fallbackScroll());
+    }
+  }
+  private async restoreFallbackScroll(): Promise<void> {
+    const saved = this.trackSavedScroll();
+    const generation = this.generation;
+    await this.$whenRendered();
+    if (
+      !saved ||
+      saved !== this.savedScroll ||
+      generation !== this.generation ||
+      !this.active ||
+      !this.visible ||
+      !this.isConnected ||
+      !this.fallback.clientHeight
+    ) {
+      return;
+    }
+    if (saved.input?.unchanged()) {
+      this.fallback.scrollTop = saved.position.scrollTop;
+      this.fallback.scrollLeft = saved.position.scrollLeft;
+    }
+    this.saveSourceScroll(null);
+  }
   private async ensureEditor(): Promise<void> {
     const generation = ++this.generation;
     this.loading = true;
+    const saved = this.trackSavedScroll();
     const current = (): boolean =>
       generation === this.generation &&
       this.isConnected &&
@@ -485,7 +701,7 @@ export class BodySourceViewer extends WebUIElement {
       if (this.deferred) {
         return;
       }
-      const fallbackScroll = this.fallback.scrollTop;
+      const fallbackScroll = this.fallbackScroll();
       this.model = this.monaco.editor.createModel(
         this.bodySourceText,
         this.currentLanguage(),
@@ -534,11 +750,14 @@ export class BodySourceViewer extends WebUIElement {
         overflowWidgetsDomNode: this.overflowHost,
         theme: this.editorTheme(),
       });
-      if (this.savedView) {
+      if (saved?.input?.unchanged() === false) {
+        this.editor.setScrollPosition(fallbackScroll);
+      } else if (this.savedView) {
         this.editor.restoreViewState(this.savedView);
       } else {
-        this.editor.setScrollTop(fallbackScroll);
+        this.editor.setScrollPosition(this.savedScroll?.position ?? fallbackScroll);
       }
+      this.saveSourceScroll(null);
       if (this.pendingFind) {
         this.find();
       }
@@ -656,7 +875,9 @@ export class BodySourceViewer extends WebUIElement {
       (!(event instanceof MouseEvent) || (!!pointer && selection.containsPosition(pointer)))
         ? model.getValueInRange(selection)
         : "";
-    const source = editor.getDomNode()?.querySelector("textarea") ?? this.editorHost;
+    const editorNode = editor.getDomNode();
+    const input = editorNode?.querySelector<HTMLElement>('[role="textbox"]');
+    const source = editorNode?.querySelector("textarea") ?? this.editorHost;
     const targetPosition =
       event instanceof MouseEvent
         ? pointer
@@ -672,7 +893,14 @@ export class BodySourceViewer extends WebUIElement {
       rect = this.editorHost.getBoundingClientRect();
     this.openCopy(event, source, selected, {
       editorCurrent: () => this.editor === editor && this.model === model,
-      restoreFocus: () => editor.focus(),
+      restoreFocus: () => {
+        if (input) {
+          // Preserve the reading position even when the selected text is offscreen.
+          input.focus({ preventScroll: true });
+        } else {
+          editor.focus();
+        }
+      },
       ...(targetNode ? { semanticId: targetNode.id } : {}),
       ...(event instanceof KeyboardEvent && caret
         ? { anchor: { x: rect.left + caret.left, y: rect.top + caret.top + caret.height } }
@@ -840,6 +1068,12 @@ export class BodySourceViewer extends WebUIElement {
   private disposeEditor(): void {
     if (this.editor) {
       this.savedView = this.editor.saveViewState();
+      if (this.preview?.draftKey) {
+        this.saveSourceScroll({
+          scrollTop: this.editor.getScrollTop(),
+          scrollLeft: this.editor.getScrollLeft(),
+        });
+      }
     }
     this.editor?.dispose();
     this.editor = null;
@@ -851,6 +1085,7 @@ export class BodySourceViewer extends WebUIElement {
     this.generation++;
     this.sourceCopy?.release();
     this.disposeEditor();
+    this.saveSourceScroll(null);
     this.releaseJson();
     this.observer?.disconnect();
     this.observer = null;

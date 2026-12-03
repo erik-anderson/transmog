@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { resolve } from "node:path";
 
-export async function checkBreakpointRules(page) {
+export async function checkBreakpointRules(page, root) {
   await page.goto("https://workspace.test/");
   await page.waitForFunction(() => document.querySelector("app-shell")?.traffic?.queryLoaded);
   await page.evaluate(() => {
@@ -98,17 +99,41 @@ export async function checkBreakpointRules(page) {
         state.spentBreakpointRules = state.spentBreakpointRules.filter((id) => id !== args.id);
         return { controllerId: "desktop-test", ruleRevision: state.breakpointBook.revision + 1 };
       }
+      if (command === "stop_pausing_breakpoints") {
+        state.admissionStopAttempts = (state.admissionStopAttempts ?? 0) + 1;
+        if (state.failAdmissionChange) {
+          state.failAdmissionChange = false;
+          throw new Error("Pause setting unavailable");
+        }
+        if (state.delayAdmissionChange) {
+          state.delayAdmissionChange = false;
+          await new Promise((done) => {
+            state.releaseAdmissionChange = done;
+          });
+        }
+      }
       return invoke(command, args);
     };
   });
   await page.getByRole("button", { name: /^Filters/ }).click();
   await page.getByRole("button", { name: "Break on this filter…", exact: true }).click();
+  const workspace = page.locator("breakpoint-workspace");
+  const rulesTab = workspace.getByRole("tab", { name: /^Rules/ });
+  const pausedTab = workspace.getByRole("tab", { name: /^Paused traffic/ });
+  const admission = workspace.getByRole("checkbox", { name: "Pause new matches" });
   const controls = page.locator("breakpoint-rules");
+  const rulePanel = controls.getByRole("tabpanel", { name: /^Rules/ });
   const dialog = controls.getByRole("dialog");
   await dialog.waitFor({ state: "visible" });
+  assert.deepEqual(
+    await dialog
+      .getByLabel("Host comparison")
+      .evaluateAll((selects) => selects.map((select) => select.value)),
+    ["is", "host-subdomains"],
+  );
   await dialog.getByText("Saving a new rule enables it.", { exact: true }).waitFor();
   assert.equal(await dialog.getByLabel("Pause on").inputValue(), "response");
-  const save = dialog.getByRole("button", { name: "Save rule", exact: true });
+  const save = dialog.getByRole("button", { name: "Save changes", exact: true });
   assert.equal(await save.isDisabled(), true);
   await dialog.getByText(/at least 100/i).waitFor({ state: "visible" });
   await dialog.getByText(/status is unavailable/i).waitFor({ state: "visible" });
@@ -132,13 +157,17 @@ export async function checkBreakpointRules(page) {
       { exact: true },
     )
     .waitFor({ state: "visible" });
-  const blocked = dialog.getByRole("button", { name: "Remove Traffic condition" });
-  await blocked.first().click();
-  assert.equal(await save.isDisabled(), true, "A missing value must still block activation");
-  await blocked.first().click();
-  const root = dialog.locator(".breakpoint-condition-group").first();
-  await root.getByRole("button", { name: "Add condition", exact: true }).last().click();
-  const search = root.getByRole("searchbox", { name: "Search conditions", exact: true });
+  for (const value of [/at least 100/i, /status is unavailable/i]) {
+    const blocked = dialog.locator(".breakpoint-condition").filter({ hasText: value });
+    await blocked.locator(".breakpoint-condition-options > summary").click();
+    await blocked.getByRole("button", { name: "Remove Traffic condition" }).click();
+    if (value.source === "at least 100") {
+      assert.equal(await save.isDisabled(), true, "A missing value must still block activation");
+    }
+  }
+  const rootGroup = dialog.locator(".breakpoint-condition-group").first();
+  await rootGroup.getByRole("button", { name: "Add condition", exact: true }).last().click();
+  const search = rootGroup.getByRole("searchbox", { name: "Search conditions", exact: true });
   assert.equal(await search.evaluate((element) => element.matches(":focus")), true);
   await search.fill("response header");
   await search.press("Enter");
@@ -146,7 +175,15 @@ export async function checkBreakpointRules(page) {
   await header.getByLabel("Response header name").fill("x-diagnostic");
   await header.getByLabel("Response header comparison").selectOption("wildcard");
   await header.getByLabel("Response header value").fill("internal-*");
-  await header.getByRole("checkbox", { name: "Exclude matches" }).check();
+  const excludeHeader = header.getByRole("checkbox", {
+    name: "Exclude matches for Response header",
+  });
+  assert.equal(await excludeHeader.isVisible(), false);
+  await header.locator(".breakpoint-condition-options > summary").click();
+  await excludeHeader.check();
+  await excludeHeader.press("Escape");
+  assert.equal(await excludeHeader.isVisible(), false);
+  await header.getByText("Excluded", { exact: true }).waitFor();
   await dialog.getByLabel("Pause on").selectOption("both");
   await header
     .getByText("Choose a response stop to use this condition.")
@@ -157,7 +194,7 @@ export async function checkBreakpointRules(page) {
   await page.evaluate(() => {
     globalThis.__workspaceFixture.delayRulePreview = true;
   });
-  const preview = dialog.getByRole("button", { name: "Preview matches" });
+  const preview = dialog.getByRole("button", { name: "Preview", exact: true });
   await preview.click();
   await page.waitForFunction(() => Boolean(globalThis.__workspaceFixture.releaseRulePreview));
   await header.getByLabel("Response header value").fill("internal-final-*");
@@ -229,7 +266,13 @@ export async function checkBreakpointRules(page) {
     ],
   });
 
-  await controls.getByText("Breakpoint rules (1)", { exact: true }).click();
+  await rulePanel.waitFor({ state: "visible" });
+  await workspace.locator(".breakpoint-feedback").waitFor({ state: "hidden" });
+  assert.equal(await rulesTab.getAttribute("aria-selected"), "true");
+  assert.equal(await pausedTab.getAttribute("aria-selected"), "false");
+  await controls.getByText("Response · Next match · Headers", { exact: true }).waitFor();
+  assert.equal(await admission.count(), 1);
+  await controls.getByText("Pause settings", { exact: true }).click();
   const pauseLimit = controls.getByRole("spinbutton", { name: "Pause limit (seconds)" });
   const savePauseLimit = controls.getByRole("button", { name: "Save pause limit" });
   await pauseLimit.fill("1.0005");
@@ -264,13 +307,15 @@ export async function checkBreakpointRules(page) {
     return globalThis.__workspaceFixture.breakpointBook.timeoutMs === 1001 && !rules?.rulesBusy;
   });
   assert.equal(await savePauseLimit.isDisabled(), true);
-  await controls.getByRole("button", { name: "Disable Traffic filter", exact: true }).click();
+  const enable = controls.getByRole("switch", { name: "Enable Traffic filter", exact: true });
+  assert.equal(await enable.getAttribute("aria-checked"), "true");
+  await enable.press("Space");
   const edit = controls.getByRole("button", {
     name: "Edit breakpoint rule Traffic filter",
     exact: true,
   });
   await controls
-    .getByRole("button", { name: "Enable Traffic filter", exact: true })
+    .getByRole("switch", { name: "Enable Traffic filter", exact: true, checked: false })
     .waitFor({ state: "visible" });
   await edit.click();
   await dialog.getByLabel("Rule name").fill("Revised Traffic filter");
@@ -334,7 +379,11 @@ export async function checkBreakpointRules(page) {
   const appConditionSearch = dialog.getByRole("searchbox", { name: "Search conditions" });
   for (const term of ["app", "application", "executable"]) {
     await appConditionSearch.fill(term);
-    await dialog.getByRole("button", { name: "Local app", exact: true }).waitFor();
+    await dialog
+      .locator(".breakpoint-field-results section")
+      .filter({ has: page.getByRole("heading", { name: "Caller", exact: true }) })
+      .getByRole("button", { name: "Local app", exact: true })
+      .waitFor();
   }
   assert.equal(await dialog.getByRole("button", { name: "Running process instance" }).count(), 0);
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
@@ -370,7 +419,6 @@ export async function checkBreakpointRules(page) {
   await controls.getByRole("button", { name: "Edit breakpoint rule Fixture", exact: true }).click();
   assert.equal(await localAppValues.first().inputValue(), "Fixture");
   assert.equal(await localAppValues.last().inputValue(), "Fixture helper.exe");
-  await dialog.getByText(/local app is Fixture/u).waitFor({ state: "visible" });
   await dialog.getByRole("button", { name: "Remove rule…", exact: true }).click();
   await dialog.getByRole("button", { name: "Remove rule", exact: true }).click();
   await dialog.waitFor({ state: "hidden" });
@@ -398,7 +446,14 @@ export async function checkBreakpointRules(page) {
     .locator('a[data-view="breakpoints"][aria-current="page"]')
     .waitFor({ state: "visible" });
   const paused = page.locator('breakpoint-workspace [data-decision-id="42"]');
+  const queueBack = workspace.getByRole("button", { name: "Back to paused traffic", exact: true });
+  await paused.filter({ visible: true }).or(queueBack).first().waitFor();
+  if (await queueBack.isVisible()) {
+    await queueBack.press("Enter");
+  }
   await paused.waitFor({ state: "visible" });
+  await pausedTab.press("ArrowRight");
+  await rulePanel.waitFor({ state: "visible" });
   await revised.click();
   await dialog.getByRole("button", { name: "Remove rule…", exact: true }).click();
   await dialog.getByRole("button", { name: "Keep rule", exact: true }).click();
@@ -409,6 +464,7 @@ export async function checkBreakpointRules(page) {
   await dialog.getByRole("button", { name: "Remove rule…", exact: true }).click();
   await dialog.getByRole("button", { name: "Remove rule", exact: true }).click();
   await dialog.waitFor({ state: "hidden" });
+  await pausedTab.click();
   await paused.waitFor({ state: "visible" });
   assert.equal(
     await page.evaluate(() => globalThis.__workspaceFixture.breakpointBook.rules.length),
@@ -419,7 +475,10 @@ export async function checkBreakpointRules(page) {
     0,
   );
 
-  await controls.getByRole("button", { name: "New breakpoint rule…", exact: true }).click();
+  await rulesTab.click();
+  const newRule = rulePanel.getByRole("button", { name: "New rule", exact: true });
+  await rulePanel.getByText("Create a rule to pause matching traffic.", { exact: true }).waitFor();
+  await newRule.click();
   await dialog.getByLabel("Rule name").fill("One browser process");
   assert.equal(await page.evaluate(() => globalThis.__workspaceFixture.processCalls ?? 0), 0);
   await dialog.getByRole("button", { name: "Add condition", exact: true }).click();
@@ -446,7 +505,46 @@ export async function checkBreakpointRules(page) {
     [{ field: "process-instance", op: "is", value: "87:500" }],
   );
 
-  await controls.getByRole("button", { name: "New breakpoint rule…", exact: true }).click();
+  await newRule.click();
+  await dialog.getByLabel("Rule name").fill("Domain except OPTIONS");
+  await dialog.getByRole("button", { name: "Add condition", exact: true }).click();
+  await conditionSearch.fill("domain and subdomains");
+  await dialog.getByRole("button", { name: "Host", exact: true }).click();
+  const comparison = dialog.getByLabel("Host comparison");
+  const host = dialog.getByLabel("Host value");
+  await host.fill("example.test");
+  await comparison.selectOption({ label: "domain and subdomains" });
+  assert.equal(await host.inputValue(), "example.test");
+  const groupOptions = dialog.getByText("Group options", { exact: true });
+  await groupOptions.click();
+  await dialog.getByRole("button", { name: "Add group", exact: true }).click();
+  const nested = dialog.locator(".breakpoint-condition-group[data-nested]");
+  await nested.getByRole("button", { name: "Add condition", exact: true }).click();
+  await conditionSearch.fill("method");
+  await conditionSearch.press("Enter");
+  await nested.getByLabel("Method value").fill("OPTIONS");
+  await nested.getByText("Group options", { exact: true }).click();
+  await nested.getByRole("checkbox", { name: "Exclude matches", exact: true }).check();
+  await nested.getByText("Exclude any", { exact: true }).waitFor();
+  await save.click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.deepEqual(
+    await page.evaluate(() => globalThis.__workspaceFixture.breakpointBook.rules.at(-1).filter),
+    {
+      mode: "all",
+      conditions: [{ field: "host-subdomains", op: "is", value: "example.test" }],
+      groups: [
+        {
+          mode: "any",
+          negate: true,
+          conditions: [{ field: "method", op: "is", value: "OPTIONS" }],
+          groups: [],
+        },
+      ],
+    },
+  );
+
+  await newRule.click();
   await dialog.getByLabel("Rule name").fill("Every request");
   await dialog.getByLabel("How often").selectOption("every");
   await dialog.getByLabel("Scope").selectOption("all");
@@ -461,45 +559,162 @@ export async function checkBreakpointRules(page) {
   });
   await rearm.waitFor();
   assert.equal(await rearm.isEnabled(), true);
+  await controls.getByText("Request · Every match · Headers", { exact: true }).waitFor();
+  await controls.getByText("All traffic", { exact: true }).waitFor();
+  await page.evaluate(async () => {
+    const { breakpointBook } = globalThis.__workspaceFixture;
+    const rule = (name, condition, settings) => ({
+      id: crypto.randomUUID(),
+      name,
+      direction: "request",
+      mode: "next",
+      enabled: true,
+      capture: "head",
+      filter: { mode: "all", conditions: [condition], groups: [] },
+      ...settings,
+    });
+    breakpointBook.rules.push(
+      rule(
+        "Service unavailable response",
+        { field: "status", op: "is", value: "503" },
+        {
+          direction: "response",
+          capture: "message",
+        },
+      ),
+      rule(
+        "Checkout operation",
+        { field: "graphql-operation", op: "is", value: "SubmitCheckout" },
+        {
+          mode: "every",
+          capture: "message",
+        },
+      ),
+      rule(
+        "Test fixture for the accounts response copied from a long request URL",
+        {
+          field: "url",
+          op: "contains",
+          value: "https://services.development.example.test/api/v3/customer/accounts/checkout",
+        },
+        { enabled: false, direction: "both" },
+      ),
+    );
+    breakpointBook.revision++;
+    await document.querySelector("app-shell").breakpoints.ruleControls.refreshRules();
+  });
+  await controls.getByText("Checkout operation", { exact: true }).waitFor();
+  const viewport = page.viewportSize();
+  try {
+    for (const dimensions of [
+      { width: 1440, height: 900 },
+      { width: 800, height: 600 },
+    ]) {
+      await page.setViewportSize(dimensions);
+      assert.equal(
+        await controls
+          .locator(".breakpoint-rule-list")
+          .evaluate((list) => list.scrollWidth <= list.clientWidth),
+        true,
+      );
+      await page.screenshot({
+        path: resolve(root, `../../../target/ui-check/breakpoint-rules-${dimensions.width}.png`),
+      });
+    }
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.screenshot({
+      path: resolve(root, "../../../target/ui-check/breakpoint-rules-dark-800.png"),
+      animations: "disabled",
+    });
+    await page.emulateMedia({ colorScheme: null, forcedColors: "active" });
+    await page.screenshot({
+      path: resolve(root, "../../../target/ui-check/breakpoint-rules-forced-colors-800.png"),
+      animations: "disabled",
+    });
+    await page.emulateMedia({ forcedColors: null });
+    await controls
+      .getByRole("button", { name: "Edit breakpoint rule Domain except OPTIONS", exact: true })
+      .click();
+    assert.equal(await dialog.getByLabel("Host comparison").inputValue(), "host-subdomains");
+    assert.equal(await dialog.getByLabel("Host value").inputValue(), "example.test");
+    await dialog.getByText("Exclude any", { exact: true }).waitFor();
+    await page.screenshot({
+      path: resolve(root, "../../../target/ui-check/breakpoint-rule-editor-800.png"),
+    });
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+  } finally {
+    await page.emulateMedia({ colorScheme: null, forcedColors: null });
+    if (viewport) await page.setViewportSize(viewport);
+  }
 
-  const stop = controls.getByRole("button", { name: "Stop pausing new traffic" });
-  const resume = controls.getByRole("button", { name: "Resume pausing new traffic" });
+  await pausedTab.click();
+  await pausedTab.and(workspace.getByRole("tab", { selected: true })).waitFor();
+  await workspace.locator(".breakpoint-feedback").waitFor({ state: "hidden" });
+  assert.equal(await rulesTab.getAttribute("aria-selected"), "false");
+  assert.equal(await admission.count(), 1);
+  await page.evaluate(() => (globalThis.__workspaceFixture.failAdmissionChange = true));
+  await admission.click();
+  await workspace.getByRole("status").filter({ hasText: "Pause setting unavailable" }).waitFor();
+  assert.equal(await admission.isChecked(), true);
+  await rulesTab.click();
+  await rulePanel.getByText("Pause setting unavailable", { exact: false }).waitFor();
+  await rulePanel.getByRole("button", { name: "Refresh rules", exact: true }).click();
   await page.evaluate(async () => {
     const workspace = document.querySelector("app-shell").breakpoints;
     await workspace.refreshBreakpoints();
     const state = globalThis.__workspaceFixture;
     state.delayBreakpointStatus = true;
+    state.delayAdmissionChange = true;
     state.delayedBreakpointStatus = workspace.refreshBreakpoints();
   });
   await page.waitForFunction(() => Boolean(globalThis.__workspaceFixture.releaseBreakpointStatus));
-  await stop.click();
-  await resume.waitFor();
+  const attempts = await page.evaluate(() => globalThis.__workspaceFixture.admissionStopAttempts);
+  await admission.focus();
+  await page.keyboard.press("Space");
+  await page.waitForFunction(() => Boolean(globalThis.__workspaceFixture.releaseAdmissionChange));
+  await admission.and(workspace.locator('[aria-disabled="true"]')).waitFor();
+  assert.equal(await admission.evaluate((checkbox) => checkbox.matches(":focus")), true);
+  assert.equal(await admission.isChecked(), true);
+  await page.keyboard.press("Space");
+  assert.equal(
+    await page.evaluate(() => globalThis.__workspaceFixture.admissionStopAttempts),
+    attempts + 1,
+  );
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseAdmissionChange());
+  const stopped = workspace.getByRole("checkbox", { name: "Pause new matches", checked: false });
+  await stopped.waitFor();
+  assert.equal(await stopped.evaluate((checkbox) => checkbox.matches(":focus")), true);
   await page.evaluate(async () => {
     const state = globalThis.__workspaceFixture;
     state.releaseBreakpointStatus();
     await state.delayedBreakpointStatus;
     await document.querySelector("app-shell").breakpoints.$whenRendered();
   });
-  assert.equal(await resume.isEnabled(), true, "A stale refresh must leave Resume ready");
-  await resume.click();
-  await stop.waitFor();
+  assert.equal(await stopped.isEnabled(), true, "A stale refresh must leave the switch ready");
+  await stopped.click();
+  const accepting = workspace.getByRole("checkbox", { name: "Pause new matches", checked: true });
+  await accepting.waitFor();
   assert.equal(await page.evaluate(() => globalThis.__workspaceFixture.breakpointAccepting), true);
 
-  await stop.click();
-  await resume.waitFor();
+  await accepting.click();
+  await stopped.waitFor();
   assert.equal(await rearm.isDisabled(), true);
-  await controls.getByText("Next match used · pausing stopped", { exact: true }).waitFor();
-  await controls.getByText("Pausing stopped", { exact: true }).waitFor();
+  await controls.getByText("Matched once", { exact: true }).waitFor();
+  const everyRule = controls
+    .locator(".breakpoint-saved-rules li")
+    .filter({ hasText: "Every request" });
+  await everyRule.getByText("On", { exact: true }).waitFor();
+  await pausedTab.click();
   await paused.waitFor({ state: "visible" });
 
   await page.locator('a[data-view="traffic"]').click();
   await row.click({ button: "right" });
   await page.getByRole("button", { name: "Break on this request…", exact: true }).click();
   await dialog
-    .getByText(
-      "This rule will be saved as enabled. Choose Resume pausing new traffic after saving to pause matching traffic.",
-      { exact: true },
-    )
+    .getByText("Saving enables this rule. Turn on Pause new matches to start pausing.", {
+      exact: true,
+    })
     .waitFor();
   await dialog.getByLabel("Rule name").fill("Checkout request");
   await save.click();
@@ -507,33 +722,45 @@ export async function checkBreakpointRules(page) {
   const checkoutRule = controls.locator(".breakpoint-saved-rules li").filter({
     hasText: "Checkout request",
   });
-  await checkoutRule.getByText("Pausing stopped", { exact: true }).waitFor();
+  await checkoutRule.getByText("On", { exact: true }).waitFor();
   assert.equal(
     await page.evaluate(() => globalThis.__workspaceFixture.breakpointBook.rules.at(-1).enabled),
     true,
   );
 
-  await resume.click();
-  await controls.getByRole("button", { name: "Stop pausing new traffic" }).waitFor();
-  await checkoutRule.getByText("Enabled", { exact: true }).waitFor();
+  await stopped.click();
+  await accepting.waitFor();
+  await checkoutRule.getByText("Waiting for match", { exact: true }).waitFor();
   assert.equal(
     await rearm.isEnabled(),
     true,
     "Resuming preserves the spent rule and its rearm action",
   );
   await rearm.click();
-  await controls.locator(".breakpoint-rule-list[open]").waitFor({ state: "hidden" });
-  await controls.locator(".breakpoint-rule-list summary").click();
+  await workspace
+    .getByText("Waiting for the next match · One browser process", { exact: true })
+    .waitFor();
+  await rulesTab.click();
   await rearm.waitFor({ state: "hidden" });
 
-  await controls.getByRole("button", { name: "Disable Every request", exact: true }).click();
-  await controls.getByRole("button", { name: "Enable Every request", exact: true }).waitFor();
+  const everySwitch = everyRule.getByRole("switch", { name: "Enable Every request", exact: true });
+  await everySwitch.click();
+  await everyRule.getByText("Off", { exact: true }).waitFor();
   await page.evaluate(() => {
     const state = globalThis.__workspaceFixture;
     state.spentBreakpointRules = [state.breakpointBook.rules[0].id];
   });
   await rearm.waitFor();
+  await pausedTab.click();
+  if (!(await page.getByRole("button", { name: "Continue original", exact: true }).isVisible())) {
+    await paused.click();
+  }
   await page.getByRole("button", { name: "Continue original", exact: true }).click();
-  await page.getByText("No paused exchanges.", { exact: true }).waitFor();
+  await paused.waitFor({ state: "detached" });
+  if (await queueBack.isVisible()) {
+    await queueBack.press("Enter");
+  }
+  await workspace.getByText("No paused exchanges.", { exact: true }).waitFor();
+  await rulesTab.click();
   assert.equal(await rearm.isEnabled(), true);
 }

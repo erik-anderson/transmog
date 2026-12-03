@@ -67,7 +67,11 @@ when changing the experience.
   available separately; saved, enabled, active and paused are different states.
 - Keep edits to a paused message separate from edits to the rule that paused it.
   Show the message identity, time remaining and forwarding action together.
-  Saving a rule preserves the selected message and its draft. A new arrival or
+  Give rule management its own tab alongside paused traffic and keep the waiting
+  count visible there. Show rule scope and editable content together. A global
+  pause setting belongs above the per-rule controls. Saving a rule preserves
+  the selected message and its draft. Response-follow choices apply to both
+  original and edited requests. A new arrival or
   an expired pause must never move keyboard input to a different message.
 - Saved response sets keep one editable current collection and explicit
   named milestones. Save the whole draft without navigation or per-item save

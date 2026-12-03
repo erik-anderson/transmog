@@ -231,35 +231,41 @@ start with a request from that app in Traffic.
 2. Set **Pause on** to **Response**, choose **Next match**, and add a **Status**
    condition equal to **503**. Choose **Headers** for a quick stop or
    **Headers and body** to edit both together.
-3. Choose **Save rule**, then reproduce the problem. Open the paused response
+3. Save the rule, then reproduce the problem. Open the paused response
    in **Breakpoints**. Other apps can request the same URL without pausing.
 
 For a different starting point, choose **Break on this filter…** in Traffic
-or **New breakpoint rule…** in Breakpoints. A rule can pause the next match
+or **Rules → New rule** in Breakpoints. A rule can pause the next match
 or every match. **Local app** matches the executable across launches. Choose
 **Running process instance** to match one launch by name and process ID.
+For a site and its subdomains, add a **Host** condition and choose the domain
+comparison. **Contains** also matches text inside unrelated hostnames.
 
 A **GraphQL operation** condition matches `operationName` in the request. Use
 **Headers and body** with **Request**, or choose **Request and its response**
 with **Next match** to pause the matching request and then its response.
 
-Open **Breakpoint rules** to edit an existing rule, preview it against retained
-traffic, or change the time allowed for new pauses. The default is two minutes.
+The **Paused traffic** tab shows how many exchanges are waiting. Switch to
+**Rules** to see each rule's scope, request or response direction, frequency
+and editable content. Select its name to edit it. Each rule has its own enable
+switch. **Pause new matches** controls pausing across enabled rules.
+**Pause settings** sets the time allowed for future pauses. The default is two minutes.
 The preview counts matches and shows how many exchanges lack the information
-needed to decide. **Edit breakpoint rule** also opens the editor directly
-from a paused match. If a copied Traffic filter includes a condition that is only
+needed to decide. Selecting the matching rule beside a paused exchange also opens
+the editor. If a copied Traffic filter includes a condition that is only
 available after capture, the editor identifies it for removal or replacement.
 Saving applies to future requests. An exchange already in progress keeps its
 original rule, deadline, and message draft. After a one-time rule has matched,
-choose **Pause on next match** to arm it again.
+choose **Pause on next match** beside its name in Rules or on the exchange,
+including the response you followed from that request.
 
 If the previous pause has finished, rearming shows the paused traffic queue
 while you wait. The next match for that rule opens in the editor. If you're
 working on a live pause, **Open next match** takes you to the new match.
 You can return to an earlier draft while its exchange is still paused.
 
-Select a paused exchange by method, address and caller. The editor includes
-non-default ports in the address. **Show full URL** reveals a shortened address
+Select a paused exchange by method and path. The host and caller appear beneath
+them. The editor includes non-default ports in the address. **Show full URL** reveals a shortened address
 for inspection or copying. In a narrow window,
 **Back to paused traffic** returns to the queue. Edit readable headers as text,
 and use Hex for a value containing opaque bytes. The proxy sets request `Host`
@@ -274,11 +280,12 @@ a reply or load a saved response, review it, and choose **Send local response**.
 The client gets that reply without contacting the upstream server. The request
 marked **At breakpoint** includes any changes made before the breakpoint paused.
 
-Choose **Pause on this request’s response** and continue the request to follow
-the exchange in place. When the response pauses, Breakpoints opens it and
+Choose **Pause on this request’s response** to follow the exchange in place.
+The choice applies to sending either the original or your edited request.
+When the response pauses, Breakpoints opens it and
 keeps the request available for reference. If you scroll through the request
 while waiting, choose **Open paused response** when you're ready. For example,
-a **304 Not Modified** response has headers and no body. Compare the request's
+a **304 Not Modified** response tells the client to use its cached copy. Compare the request's
 `If-None-Match` to the response's `ETag`, then continue the response. If the
 pause queue fills before the response arrives, the proxy lets the response
 through. Breakpoints shows that outcome in the editor.
@@ -287,10 +294,18 @@ When an editable body is available, **Edit body** takes you directly to it.
 Following a response includes its body when it can be buffered and decoded.
 If the origin fails during the body transfer, Breakpoints reports that the
 exchange ended.
-For a rule that pauses on response headers alone, choose **Headers and body**
-to edit supported bodies on future matches. The editor displays decoded bytes
+For a headers-only rule, open the rule beside the body explanation and choose
+**Headers and body** to edit supported bodies on future matches. When buffering
+or decoding limited a followed response, its body note explains the reason.
+The editor displays decoded bytes
 for supported content encodings. Sending an edited body restores its encoding,
 updates framing, and removes stale representation validators and digests.
+Open **Review draft changes** in the panel or expanded editor to see the values
+you changed and the adjustments the proxy will make. In the structured view
+of an editable JSON body, select a value and choose **Edit value**.
+**Apply to draft** returns to the message for review. In the value editor,
+Ctrl+Enter applies the field and Escape cancels the edit. The rest of the
+JSON source retains its original spelling and formatting.
 Response-header rules and body-rule matching run before a body pause. Matching
 body rules can still change the response after you continue. To use a status
 that has no body, clear the body before continuing.
@@ -308,7 +323,7 @@ content. When credential redaction is enabled,
 the read-only inspector masks those header values. The live editor keeps the
 bytes needed to forward the request or response.
 
-**Stop pausing new traffic** leaves current pauses available to finish. When
+Turning off **Pause new matches** leaves current pauses available to finish. When
 continuing several exchanges, the action shows how many unedited messages it
 will send. Discarding edited drafts takes a separate action. Its confirmation
 keeps count of the selected exchanges still waiting while the dialog is open.

@@ -10,6 +10,7 @@ const output = await build({
       export * from "./paused-exchange/draft.ts";
       export * from "./paused-body-editor/body-draft.ts";
       export * from "./message-inspector/paused-source.ts";
+      export * from "./breakpoint-draft-review/review.ts";
       export * from "./breakpoint-rules/rule-model.ts";
       export * from "./breakpoint-rules/traffic-draft.ts";
     `,
@@ -25,6 +26,7 @@ const {
   newPausedMessage,
   editedAction,
   messageChanges,
+  unavailableBodyNotice,
   localResponseAction,
   newBreakpointBody,
   bodyDraftInMode,
@@ -32,10 +34,13 @@ const {
   breakpointBodyChanged,
   changeBreakpointBodyMode,
   breakpointDraftInspection,
+  breakpointJsonBody,
   breakpointSentInspection,
   submittedRequestInspection,
   copyPausedHeaders,
   inspectPausedDraft,
+  responseBodyPresentation,
+  reviewBreakpointDraft,
   breakpointFromTrafficRow,
   fieldIssue,
   initialRuleDraft,
@@ -85,6 +90,358 @@ const paused = {
   wireBodySize: 3,
   hookId: "desktop-breakpoint",
 };
+
+test("structured breakpoint edits retain UTF-16 byte order and mixed surrounding line endings", () => {
+  const original = '{\r\n  "keep":9007199254740993,\n  "edit":true\r\n}\n';
+  const replacement = original.replace("true", "null");
+  const utf16 = (text) => [0xff, 0xfe, ...Buffer.from(text, "utf16le")];
+  const after = utf16(replacement);
+  const contentType = "application/json; charset=utf-16";
+  const message = newPausedMessage(correlation, {
+    ...paused,
+    bodyHex: Buffer.from(utf16(original)).toString("hex"),
+    contentType,
+    requestHead: { ...paused.requestHead, headers: [header("Content-Type", contentType)] },
+  });
+  const source = breakpointDraftInspection(message, message.draft);
+  assert.equal(source.body.mode, "hex");
+  assert.deepEqual(breakpointBodyBytes(breakpointJsonBody(source, replacement, 1024)), after);
+  assert.throws(() => breakpointJsonBody(source, replacement, 1), /exceeds the 1-byte/);
+});
+
+test("before-send review shows changed values, masks both credentials and leaves wire size unestimated", () => {
+  const message = newPausedMessage(correlation, {
+    ...paused,
+    requestHead: {
+      ...paused.requestHead,
+      headers: [
+        header("Authorization", "private-original"),
+        header("x-token", "one"),
+        header("X-Token", "two"),
+      ],
+    },
+    bodyEncodings: ["gzip"],
+  });
+  const draft = {
+    ...message.draft,
+    method: "POST",
+    headers: {
+      ...message.draft.headers,
+      rows: [
+        { name: "Authorization", value: "private-new" },
+        { name: "x-token", value: "two" },
+        { name: "X-Token", value: "three" },
+      ],
+    },
+    body: { ...message.draft.body, text: "b\n" },
+  };
+  const options = { local: false, editedForward: true, redactSensitive: true, bodyLimit: 1024 };
+  const review = reviewBreakpointDraft(message, draft, options);
+  assert.deepEqual(review.rows, [
+    { label: "Method", before: "GET", after: "POST" },
+    {
+      label: "Authorization",
+      before: "",
+      after: "",
+      beforeNote: "[redacted]",
+      afterNote: "[redacted]",
+    },
+    { label: "x-token #1", before: "one", after: "two" },
+    { label: "X-Token #2", before: "two", after: "three" },
+  ]);
+  assert.match(review.body.label, /Decoded body.*3 bytes/);
+  assert.equal(review.body.before, "a\r\n");
+  assert.equal(review.body.after, "b\r\n");
+  assert.match(
+    review.effects.join(" "),
+    /reapplies Content-Encoding \(gzip\).*encoded length is determined/,
+  );
+  assert.match(review.effects.join(" "), /may remove validators and digests from the original/);
+  assert.doesNotMatch(JSON.stringify(review), /private-/);
+  const visible = reviewBreakpointDraft(message, draft, { ...options, redactSensitive: false });
+  assert.equal(visible.rows[1].before, "private-original");
+  assert.equal(visible.rows[1].after, "private-new");
+});
+
+test("before-send review separates authored digest values from forwarded representation metadata", () => {
+  const response = { ...correlation, phase: "response-message" };
+  const message = newPausedMessage(response, {
+    ...paused,
+    ...response,
+    requestHead: null,
+    status: 206,
+    responseHead: {
+      status: 206,
+      headers: [header("Content-Range", "bytes 0-2/10"), header("ETag", '"old"')],
+    },
+  });
+  const { original } = message;
+  const draft = {
+    ...original,
+    headers: {
+      ...original.headers,
+      rows: [...original.headers.rows, { name: "Content-Digest", value: "sha-256=:YWJj:" }],
+    },
+    body: { ...original.body, text: "b\n" },
+  };
+  const review = reviewBreakpointDraft(message, draft, {
+    local: false,
+    editedForward: true,
+    redactSensitive: false,
+    bodyLimit: 1024,
+  });
+  assert.deepEqual(review.rows, [
+    { label: "Content-Digest", before: "", after: "sha-256=:YWJj:", beforeNote: "Absent" },
+  ]);
+  assert.ok(review.effects.includes("The proxy removes Content-Digest from the outgoing message."));
+  assert.ok(
+    review.effects.includes(
+      "The proxy keeps Content-Range only if it can verify the final byte range.",
+    ),
+  );
+  assert.ok(
+    review.effects.some((effect) => /removes inherited ETag and Last-Modified/.test(effect)),
+  );
+  assert.ok(review.effects.every((effect) => !/removes .*Content-Range/.test(effect)));
+});
+
+test("local 206 fails validation before the review promises delivery", () => {
+  const message = newPausedMessage(correlation, paused);
+  const draft = { ...message.draft, local: { ...message.draft.local, status: "206" } };
+  const problem = /A local response cannot verify an HTTP 206 byte range/;
+  assert.throws(() => localResponseAction(draft.local, paused.method, 1024), problem);
+  const review = reviewBreakpointDraft(message, draft, {
+    local: true,
+    editedForward: false,
+    redactSensitive: false,
+    bodyLimit: 1024,
+  });
+  assert.match(review.effects.join(" "), problem);
+  assert.doesNotMatch(review.effects.join(" "), /client receives/);
+});
+
+test("a headers-only draft cannot introduce a 206 status and can keep an existing range", () => {
+  const response = { ...correlation, phase: "response-head" };
+  const detail = { ...paused, ...response, requestHead: null, bodyHex: null, bodySize: null };
+  const message = newPausedMessage(response, {
+    ...detail,
+    status: 200,
+    responseHead: { status: 200, headers: [] },
+  });
+  const draft = { ...message.draft, status: "206" };
+  const options = { local: false, editedForward: true, redactSensitive: false, bodyLimit: 1024 };
+  const problem = /A new HTTP 206 response needs a complete response pause/;
+  assert.throws(() => editedAction({ ...message, draft }, 1024), problem);
+  assert.match(reviewBreakpointDraft(message, draft, options).effects.join(" "), problem);
+
+  const range = header("Content-Range", "bytes 0-2/10");
+  const partial = newPausedMessage(response, {
+    ...detail,
+    status: 206,
+    responseHead: { status: 206, headers: [range] },
+  });
+  const withNote = {
+    ...partial.draft,
+    headers: {
+      ...partial.draft.headers,
+      rows: [...partial.draft.headers.rows, { name: "X-Note", value: "edited" }],
+    },
+  };
+  assert.deepEqual(editedAction({ ...partial, draft: withNote }, 1024), {
+    action: "replace-response-head",
+    head: { status: 206, headers: [range, header("X-Note", "edited")] },
+  });
+  assert.doesNotMatch(reviewBreakpointDraft(partial, withNote, options).effects.join(" "), problem);
+
+  function checkRangeEdits(headers, accepted, rejected) {
+    const message = newPausedMessage(response, {
+      ...detail,
+      status: 206,
+      responseHead: { status: 206, headers },
+    });
+    const withHeaders = (rows) => ({
+      ...message.draft,
+      headers: { ...message.draft.headers, rows },
+    });
+    for (const rows of accepted) {
+      assert.equal(
+        editedAction({ ...message, draft: withHeaders(rows) }, 1024).action,
+        "replace-response-head",
+      );
+    }
+    const rangeError = /A changed byte range needs a complete response pause/;
+    for (const rows of rejected) {
+      const draft = withHeaders(rows);
+      assert.throws(() => editedAction({ ...message, draft }, 1024), rangeError);
+      assert.match(reviewBreakpointDraft(message, draft, options).effects.join(" "), rangeError);
+    }
+  }
+
+  const singlePart = { name: "Content-Range", value: "bytes 0-2/10" };
+  const multipart = { name: "Content-Type", value: "Multipart/ByteRanges; boundary=original" };
+  checkRangeEdits(
+    [range],
+    [[{ ...singlePart, name: "content-range" }]],
+    [
+      [],
+      [{ ...singlePart, value: "bytes 3-5/10" }],
+      [singlePart, singlePart],
+      [singlePart, { name: "Connection", value: "keep-alive, CONTENT-RANGE" }],
+      [multipart],
+    ],
+  );
+  checkRangeEdits(
+    [header(multipart.name, multipart.value)],
+    [
+      [
+        multipart,
+        {
+          name: "X-Note",
+          value: "edited",
+        },
+      ],
+    ],
+    [
+      [{ ...multipart, value: "multipart/byteranges; boundary=changed" }],
+      [singlePart],
+      [multipart, singlePart],
+      [multipart, { name: "Connection", value: "content-type" }],
+    ],
+  );
+});
+
+test("before-send review reports duplicate header reordering and changes after long prefixes", () => {
+  const prefix = "setting=".repeat(200);
+  const message = newPausedMessage(correlation, {
+    ...paused,
+    requestHead: {
+      ...paused.requestHead,
+      headers: [
+        header("X-Route", "first"),
+        header("X-Route", "second"),
+        header("X-Other", prefix + "original"),
+      ],
+    },
+  });
+  const draft = {
+    ...message.draft,
+    headers: {
+      ...message.draft.headers,
+      rows: [
+        { name: "X-Route", value: "second" },
+        { name: "X-Route", value: "first" },
+        { name: "X-Other", value: prefix + "edited" },
+      ],
+    },
+  };
+  const review = reviewBreakpointDraft(message, draft, {
+    local: false,
+    editedForward: true,
+    redactSensitive: false,
+    bodyLimit: 1024,
+  });
+  assert.deepEqual(review.rows, [
+    { label: "X-Route #1", before: "first", after: "second" },
+    { label: "X-Route #2", before: "second", after: "first" },
+    {
+      label: "X-Other",
+      before: "…" + "setting=".repeat(6) + "original",
+      after: "…" + "setting=".repeat(6) + "edited",
+    },
+  ]);
+  assert.ok(review.effects.includes("Header order changed."));
+});
+
+test("before-send review distinguishes duplicate header positions and masks deleted values", () => {
+  const message = newPausedMessage(correlation, {
+    ...paused,
+    requestHead: {
+      ...paused.requestHead,
+      headers: [
+        header("X-Route", "first"),
+        header("X-Route", "keep"),
+        header("Cookie", "private-first"),
+        header("Cookie", "private-second"),
+      ],
+    },
+  });
+  const options = { local: false, editedForward: true, redactSensitive: true, bodyLimit: 1024 };
+  const reviewWithRoutes = (values) =>
+    reviewBreakpointDraft(
+      message,
+      {
+        ...message.draft,
+        headers: {
+          ...message.draft.headers,
+          rows: [
+            ...values.map((value) => ({ name: "X-Route", value })),
+            { name: "Cookie", value: "private-first" },
+          ],
+        },
+      },
+      options,
+    ).rows;
+  const removed = {
+    label: "Cookie #2",
+    before: "",
+    after: "",
+    beforeNote: "[redacted]",
+    afterNote: "Absent",
+  };
+  assert.deepEqual(reviewWithRoutes(["new", "keep"]), [
+    { label: "X-Route #1", before: "first", after: "new" },
+    removed,
+  ]);
+  assert.deepEqual(reviewWithRoutes(["keep", "new"]), [
+    { label: "X-Route #1", before: "first", after: "keep" },
+    { label: "X-Route #2", before: "keep", after: "new" },
+    removed,
+  ]);
+  assert.deepEqual(reviewWithRoutes(["first", "new", "keep"]), [
+    { label: "X-Route #2", before: "keep", after: "new" },
+    { label: "X-Route #3", before: "", after: "keep", beforeNote: "Absent" },
+    removed,
+  ]);
+});
+
+test("the review distinguishes actual header text from labels and reports a move during an edit", () => {
+  const headers = [
+    header("X-Route", "old"),
+    header("X-Absent", "Absent"),
+    header("X-Empty", ""),
+    header("X-Bytes", [0xff]),
+    header("X-Retained", "same"),
+  ];
+  const message = newPausedMessage(correlation, {
+    ...paused,
+    requestHead: { ...paused.requestHead, headers },
+  });
+  const draft = {
+    ...message.draft,
+    headers: {
+      ...message.draft.headers,
+      rows: [
+        { name: "X-Empty", value: "Empty value" },
+        { name: "X-Bytes", value: "ff" },
+        { name: "X-Retained", value: "same" },
+        { name: "X-Route", value: "new" },
+      ],
+    },
+  };
+  const review = reviewBreakpointDraft(message, draft, {
+    local: false,
+    editedForward: true,
+    redactSensitive: false,
+    bodyLimit: 1024,
+  });
+  assert.deepEqual(review.rows, [
+    { label: "X-Route", before: "old", after: "new" },
+    { label: "X-Absent", before: "Absent", after: "", afterNote: "Absent" },
+    { label: "X-Empty", before: "", after: "Empty value", beforeNote: "Empty value" },
+    { label: "X-Bytes", before: "ff", after: "ff", beforeNote: "Hex bytes" },
+  ]);
+  assert.ok(review.effects.includes("Header order changed."));
+});
 
 test("draft inspection uses edited headers and exact current body bytes", () => {
   const message = newPausedMessage(correlation, paused);
@@ -268,11 +625,22 @@ test("inspecting a bodyless response distinguishes zero bytes from a headers-onl
       );
     } else {
       assert.equal(preview.total, 0);
-      assert.equal(preview.notice, `HTTP ${status} responses have no body.`);
+      if (status === 304) {
+        assert.match(preview.notice, /^HTTP 304 responses have no body\..*reuse its cached copy/);
+      } else {
+        assert.equal(preview.notice, `HTTP ${status} responses have no body.`);
+      }
       const edited = breakpointDraftInspection(message, { ...message.draft, status: "200" });
       const editedPreview = inspectPausedDraft(edited, "auto", 262144, edited.bodyKey);
       assert.equal(editedPreview.total, 0);
-      assert.equal(editedPreview.notice, `The original HTTP ${status} response had no body.`);
+      if (status === 304) {
+        assert.match(
+          editedPreview.notice,
+          /^The original HTTP 304 response had no body\..*reuse its cached copy/,
+        );
+      } else {
+        assert.equal(editedPreview.notice, `The original HTTP ${status} response had no body.`);
+      }
     }
   }
   for (const methods of [{ method: "HEAD" }, { method: "GET", sentRequest: { method: "HEAD" } }]) {
@@ -290,6 +658,46 @@ test("inspecting a bodyless response distinguishes zero bytes from a headers-onl
     assert.equal(preview.total, 0);
     assert.match(preview.notice, /HEAD/);
   }
+});
+
+test("response body semantics use the client method for a local reply after a HEAD rewrite", () => {
+  const response = {
+    ...paused,
+    phase: "response-message",
+    method: "GET",
+    responseBodyMethod: "GET",
+    sentRequest: { method: "HEAD" },
+    status: 200,
+    responseHead: { status: 200, headers: [] },
+  };
+  assert.deepEqual(responseBodyPresentation(response, "200"), {
+    notice: "",
+    originalEmpty: false,
+    draftForbidden: false,
+  });
+  assert.match(
+    responseBodyPresentation({ ...response, responseBodyMethod: "HEAD" }, "200").notice,
+    /Responses to HEAD requests have no body/,
+  );
+});
+
+test("headers-only inspection explains when a breakpoint condition could not read the body", () => {
+  const stop = { ...correlation, phase: "request-head" };
+  const message = newPausedMessage(stop, {
+    ...paused,
+    ...stop,
+    bodyHex: null,
+    bodySize: null,
+    bodyUnavailableReason: "unreadable-body-evidence",
+    matchedRules: [{ id: "headers", name: "Request headers", revision: 1 }],
+  });
+  const notice =
+    "A breakpoint condition could not read the request body. This pause includes headers only.";
+  assert.equal(unavailableBodyNotice(message.detail), notice);
+  const source = breakpointDraftInspection(message, message.draft);
+  const preview = inspectPausedDraft(source, "auto", 262144, source.bodyKey);
+  assert.equal(preview.total, undefined);
+  assert.equal(preview.notice, notice);
 });
 
 test("headers-only inspection identifies a declared zero without treating it as draft bytes", () => {
@@ -319,6 +727,25 @@ test("headers-only inspection identifies a declared zero without treating it as 
       truncated: false,
     });
   }
+});
+
+test("body availability describes the response at the pause after an earlier status edit", () => {
+  const response = { ...correlation, phase: "response-head" };
+  const message = newPausedMessage(response, {
+    ...paused,
+    ...response,
+    status: 200,
+    requestHead: null,
+    responseHead: { status: 204, headers: [] },
+    bodyHex: null,
+    bodySize: null,
+    bodyUnavailableReason: "streaming-body",
+  });
+  const source = breakpointDraftInspection(message, message.draft);
+  assert.deepEqual(inspectPausedDraft(source, "auto", 262144, source.bodyKey), {
+    total: 0,
+    notice: "HTTP 204 responses have no body.",
+  });
 });
 
 function draftBodySource(bodyBytes, contentType) {
@@ -417,11 +844,13 @@ test("sent inspection preserves asterisk-form and redacted or unavailable fields
 
 test("the paused full URL retains explicit HTTPS ports and IPv6 authority", () => {
   assert.deepEqual(breakpointAddress({ ...paused, authority: "api.example.test:443" }), {
+    authority: "api.example.test",
     label: "GET api.example.test/checkout?a=%2f&a&b=",
     url: "https://api.example.test:443/checkout?a=%2f&a&b=",
     destination: "https://api.example.test:443",
   });
   assert.deepEqual(breakpointAddress({ ...paused, host: "::1", authority: "[::1]:443" }), {
+    authority: "[::1]",
     label: "GET [::1]/checkout?a=%2f&a&b=",
     url: "https://[::1]:443/checkout?a=%2f&a&b=",
     destination: "https://[::1]:443",
