@@ -1052,14 +1052,21 @@ async fn traffic_search_entry(
 }
 
 #[tauri::command]
-fn matching_traffic_ids(
+async fn matching_traffic_ids(
     query: SessionQueryInput,
     window: tauri::WebviewWindow,
     state: WorkspaceState,
 ) -> Result<Vec<String>, AppError> {
-    state
-        .window_application(&window)?
-        .matching_traffic_ids(&query)
+    let application = state.window_application(&window)?;
+    tauri::async_runtime::spawn_blocking(move || application.matching_traffic_ids(&query))
+        .await
+        .map_err(|_| AppError {
+            exception: None,
+            logs: Vec::new(),
+            category: transmog_app::ErrorCategory::Internal,
+            message: "Traffic matching worker failed".into(),
+            retryable: true,
+        })?
 }
 
 #[tauri::command]
@@ -2120,16 +2127,25 @@ async fn query_traffic_view(
 }
 
 #[tauri::command]
-fn traffic_view_rows(
+async fn traffic_view_rows(
     view_id: String,
     offset: usize,
     limit: usize,
     window: tauri::WebviewWindow,
     state: WorkspaceState,
 ) -> Result<Vec<SessionSummary>, AppError> {
-    state
-        .window_application(&window)?
-        .traffic_view_rows(&view_id, offset, limit)
+    let application = state.window_application(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        application.traffic_view_rows(&view_id, offset, limit)
+    })
+    .await
+    .map_err(|_| AppError {
+        exception: None,
+        logs: Vec::new(),
+        category: transmog_app::ErrorCategory::Internal,
+        message: "Traffic row worker failed".into(),
+        retryable: true,
+    })?
 }
 
 #[tauri::command]

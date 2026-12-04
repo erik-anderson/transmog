@@ -77,6 +77,7 @@ mod trace_body;
 mod trace_format;
 mod trace_har;
 mod traffic_clear;
+mod traffic_header_columns;
 pub use trace_format::{TraceFormat, detect_trace_format};
 pub use traffic_clear::TrafficClearResult;
 mod trace_save;
@@ -205,6 +206,9 @@ pub use trace_save::{TraceSaveFormat, TraceSaveOptions, TraceSaveProgress, Trace
 pub use traces::{
     PreparedTraceImport, TraceImportProgress, TraceImportRequest, TraceImportResult,
     TraceInspection, TraceMetadataView,
+};
+pub use traffic_header_columns::{
+    HeaderColumn, HeaderColumnSearch, HeaderColumnSide, TrafficHeaderCell, TrafficHeaderValue,
 };
 pub use transmog_control_model::DecisionAction as BreakpointAction;
 pub use transmog_core::client_authentication::ClientCertificatePolicy;

@@ -119,6 +119,22 @@ HTTP version. A failed connection attempt does not hide HTTP evidence from
 another attempt. Selection, focus and range anchors use stable IDs and the
 complete display order; leaving the rendered window never deselects an entry.
 
+Use **View → List columns → Add header column…** to keep a request or response
+header visible beside each request. Choose which message to read and enter the
+header name, such as `X-Request-ID`. Traffic saves up to eight header columns
+in your layout. Multiple values appear in their recorded order. Open the
+request's **Headers** to read values shortened in the list. **Empty** and
+**Redacted** identify recorded fields, while a dash means no value is available.
+
+Open a header column's menu to **Search values** or **Highlight repeated values**.
+Search matches part of a value regardless of letter case, and one header search
+can be active alongside your other Traffic filters. Clear it from its filter
+chip or the column menu. Highlighting marks identical, nonempty values shared
+by at least two requests in the filtered list, including requests outside the
+visible window. Both actions use complete recorded values and skip redacted
+fields. The column menu also lets you remove the column.
+If the list is too large to highlight repeats, narrow it with another filter.
+
 **View → List columns → Extension columns** optionally adds fixed protocol labels
 from installed extensions. Their request/response header rules run natively on
 bounded visible-row metadata, without starting extension code or reading bodies.

@@ -1,4 +1,10 @@
-import type { ColumnId, ColumnPreference, SessionSummary, WorkspacePreferences } from "./models.js";
+import type {
+  ColumnId,
+  ColumnPreference,
+  HeaderColumn,
+  SessionSummary,
+  WorkspacePreferences,
+} from "./models.js";
 import initialState from "./initial-state.json";
 
 export const columnDefinitions: ReadonlyArray<{
@@ -44,6 +50,16 @@ export const columnDefinitions: ReadonlyArray<{
 
 export function defaultWorkspace(): WorkspacePreferences {
   return structuredClone(initialState.workspace) as WorkspacePreferences;
+}
+
+export const headerColumnKey = ({ side, name }: HeaderColumn): string => `${side}:${name}`;
+
+export function headerColumnLabel({ side, name }: HeaderColumn): string {
+  return `${side === "request" ? "Request" : "Response"} · ${name}`;
+}
+
+export function validHeaderColumnName(name: string): boolean {
+  return /^[!#$%&'*+.^_`|~0-9a-z-]{1,128}$/u.test(name);
 }
 
 export function normalizeWorkspace(value: WorkspacePreferences | undefined): WorkspacePreferences {
@@ -111,7 +127,23 @@ export function normalizeWorkspace(value: WorkspacePreferences | undefined): Wor
   ) {
     return fallback;
   }
-  return { ...fallback, ...value, wrapCells: false, columns, extensionColumns };
+  const headerColumns = value.headerColumns ?? [];
+  if (
+    !Array.isArray(headerColumns) ||
+    headerColumns.length > 8 ||
+    headerColumns.some(
+      (column) =>
+        !column ||
+        typeof column.name !== "string" ||
+        !["request", "response"].includes(column.side) ||
+        Object.keys(column).some((key) => key !== "name" && key !== "side") ||
+        !validHeaderColumnName(column.name),
+    ) ||
+    new Set(headerColumns.map(headerColumnKey)).size !== headerColumns.length
+  ) {
+    return fallback;
+  }
+  return { ...fallback, ...value, wrapCells: false, columns, extensionColumns, headerColumns };
 }
 
 export function displayColumns(columns: ColumnPreference[]) {

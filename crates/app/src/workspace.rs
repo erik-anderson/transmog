@@ -132,6 +132,9 @@ pub struct WorkspacePreferences {
     /// Optional package-qualified static classification columns, with no captured values.
     #[serde(default)]
     pub extension_columns: Vec<String>,
+    /// User-chosen request or response header names. Values are never saved here.
+    #[serde(default)]
+    pub header_columns: Vec<crate::HeaderColumn>,
 }
 
 impl Default for WorkspacePreferences {
@@ -153,6 +156,7 @@ impl Default for WorkspacePreferences {
             wrap_cells: false,
             compact_rows: true,
             extension_columns: Vec::new(),
+            header_columns: Vec::new(),
             columns: [
                 (RequestNumber, 72),
                 (Method, 76),
@@ -222,6 +226,7 @@ impl WorkspacePreferences {
         let ids: std::collections::BTreeSet<_> =
             self.columns.iter().map(|column| column.id).collect();
         self.columns.len() == 18
+            && crate::traffic_header_columns::valid_columns(&self.header_columns)
             && self.extension_columns.len() <= 8
             && self
                 .extension_columns

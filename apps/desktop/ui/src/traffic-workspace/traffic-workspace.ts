@@ -57,6 +57,9 @@ import type {
   ColumnId,
   Lifecycle,
   SessionSummary,
+  HeaderColumn,
+  HeaderColumnSearch,
+  TrafficHeaderCell,
   SessionPage,
   TrafficView,
   SessionHint,
@@ -108,6 +111,9 @@ import {
   lifetimeDescription,
   cellText,
   columnDefinitions,
+  headerColumnKey,
+  headerColumnLabel,
+  validHeaderColumnName,
   defaultWorkspace,
   displayColumns,
   stateText,
@@ -194,6 +200,9 @@ type Column = ReturnType<typeof displayColumns>[number] & {
 };
 type Row = SessionSummary & {
   extensionCells: Array<{ key: string; text: string; title: string }>;
+  headerDisplayCells: Array<
+    Omit<TrafficHeaderCell, "column"> & { key: string; title: string; empty: string }
+  >;
   index: number;
   rowIndex: number;
   rowSize: string;
@@ -1055,6 +1064,7 @@ export class TrafficWorkspace extends WorkspaceElement {
         this.filters = [];
         this.filterGroups = [];
         this.fetchDestinations = [];
+        this.setHeaderSearch(null);
         const clearing = this.clearContentSearch(false),
           current = captureRenderScope(this, read);
         await clearing;
@@ -1873,6 +1883,33 @@ export class TrafficWorkspace extends WorkspaceElement {
   @observable autoresponsePending = false;
   @observable sessions: Row[] = [];
   @observable columns: Column[] = [];
+  @observable headerTableColumns: Array<HeaderColumn & { key: string; label: string }> = [];
+  @observable headerSearchLabel = "";
+  @observable headerSearchMessage = "";
+  @observable headerHighlightLimited = false;
+  @observable headerMenuLabel = "";
+  @observable headerMenuHighlighted = false;
+  @observable headerMenuHasSearch = false;
+  @observable headerMenuX = "12px";
+  @observable headerMenuY = "80px";
+  headerColumnsDialog!: HTMLDialogElement;
+  headerNameInput!: HTMLInputElement;
+  headerSideInput!: HTMLSelectElement;
+  headerMenu!: HTMLElement;
+  headerMenuInput!: HTMLInputElement;
+  private headerMenuColumn: HeaderColumn | null = null;
+  private addedHeaderKey: string | null = null;
+  private headerMenuReturn: HTMLElement | null = null;
+  private headerSearch: HeaderColumnSearch | null = null;
+  private pendingHeaderSearch: HeaderColumnSearch | null = null;
+  private headerHighlights: HeaderColumn[] = [];
+  private readonly headerMenuPlacement = new MeasuredMenu(
+    () => this.headerMenu,
+    (x, y) => {
+      this.headerMenuX = x;
+      this.headerMenuY = y;
+    },
+  );
   @observable extensionTableColumns: Array<{
     key: string;
     name: string;
@@ -2048,6 +2085,216 @@ export class TrafficWorkspace extends WorkspaceElement {
       extensionColumns: checked ? [...previous, key] : previous.filter((value) => value !== key),
     });
   }
+  private rebuildHeaderColumns(): void {
+    const columns = (this.preferences.headerColumns ?? []).map((column) => ({
+      ...column,
+      key: headerColumnKey(column),
+      label: headerColumnLabel(column),
+    }));
+    if (
+      columns.length === this.headerTableColumns.length &&
+      columns.every(({ key }, index) => key === this.headerTableColumns[index]?.key)
+    ) {
+      return;
+    }
+    this.headerTableColumns = columns;
+    const keys = new Set(columns.map(({ key }) => key));
+    if (this.headerMenuColumn && !keys.has(headerColumnKey(this.headerMenuColumn))) {
+      this.closeHeaderMenu(null);
+    }
+    this.headerHighlights = this.headerHighlights.filter((column) =>
+      keys.has(headerColumnKey(column)),
+    );
+    if (this.pendingHeaderSearch && !keys.has(headerColumnKey(this.pendingHeaderSearch.column))) {
+      this.pendingHeaderSearch = null;
+    }
+    if (!this.pendingHeaderSearch) {
+      this.headerSearchMessage = "";
+    }
+    if (this.headerSearch && !keys.has(headerColumnKey(this.headerSearch.column))) {
+      this.setHeaderSearch(null);
+    }
+    this.refreshHeaderView();
+  }
+  openHeaderColumnsDialog(): void {
+    this.closePopover(this.viewMenu, this.viewMenuButton);
+    this.headerSideInput.value = "request";
+    this.headerNameInput.value = "";
+    this.clearHeaderNameError();
+    this.headerColumnsDialog.showModal();
+  }
+  closeHeaderColumnsDialog(): void {
+    this.headerColumnsDialog.close();
+  }
+  async headerColumnsDialogClosed(): Promise<void> {
+    const key = this.addedHeaderKey;
+    this.addedHeaderKey = null;
+    if (this.headerColumnsDialog.open || this.view !== "traffic") {
+      return;
+    }
+    this.viewMenuButton.focus({ preventScroll: true });
+    if (!key) {
+      return;
+    }
+    await this.$whenRendered();
+    if (
+      this.headerColumnsDialog.open ||
+      this.view !== "traffic" ||
+      (this.getRootNode() as ShadowRoot).activeElement !== this.viewMenuButton
+    ) {
+      return;
+    }
+    const button = this.trafficTable.querySelector<HTMLButtonElement>(
+      `[data-header-key="${CSS.escape(key)}"]`,
+    );
+    button?.focus({ preventScroll: true });
+    button?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+  }
+  clearHeaderNameError(): void {
+    this.headerNameInput.setCustomValidity("");
+  }
+  addHeaderColumn(event: SubmitEvent): void {
+    event.preventDefault();
+    const columns = this.preferences.headerColumns ?? [];
+    const name = this.headerNameInput.value.trim().toLowerCase();
+    const side = this.headerSideInput.value === "response" ? "response" : "request";
+    const column = { name, side } as const;
+    const error = !validHeaderColumnName(name)
+      ? "Enter a valid HTTP header name."
+      : columns.some((entry) => headerColumnKey(entry) === headerColumnKey(column))
+        ? "This header already has a column."
+        : columns.length >= 8
+          ? "Remove a header column before adding another."
+          : "";
+    if (error) {
+      this.headerNameInput.setCustomValidity(error);
+      this.headerNameInput.reportValidity();
+      return;
+    }
+    this.addedHeaderKey = headerColumnKey(column);
+    this.patchPreferences({ headerColumns: [...columns, column] });
+    this.closeHeaderColumnsDialog();
+  }
+  openHeaderColumnMenu(key: string, event: MouseEvent): void {
+    event.preventDefault();
+    const column = (this.preferences.headerColumns ?? []).find(
+      (entry) => headerColumnKey(entry) === key,
+    );
+    if (!column) {
+      return;
+    }
+    const source = event.currentTarget as HTMLElement;
+    this.headerMenuColumn = column;
+    this.headerMenuReturn = source;
+    this.headerMenuLabel = headerColumnLabel(column);
+    this.headerMenuHighlighted = this.headerHighlights.some(
+      (entry) => headerColumnKey(entry) === key,
+    );
+    const search = this.headerSearch;
+    const value = search && headerColumnKey(search.column) === key ? search.value : null;
+    this.headerMenuHasSearch = value !== null;
+    this.headerMenuInput.value = value ?? "";
+    this.clearHeaderSearchError();
+    if (!this.headerMenu.matches(":popover-open")) {
+      this.headerMenu.showPopover({ source });
+    }
+    this.headerMenuPlacement.open(menuAnchor(event, source));
+    this.headerMenuInput.focus({ preventScroll: true });
+  }
+  editHeaderSearch(event: MouseEvent): void {
+    if (this.headerSearch) {
+      this.openHeaderColumnMenu(headerColumnKey(this.headerSearch.column), event);
+    }
+  }
+  headerMenuToggled(event: ToggleEvent): void {
+    if (event.newState === "closed" && !this.headerMenu.matches(":popover-open")) {
+      this.headerMenuPlacement.close();
+      this.headerMenuColumn = null;
+      this.headerMenuReturn = null;
+    }
+  }
+  headerMenuKey(event: KeyboardEvent): void {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      this.closeHeaderMenu();
+    }
+  }
+  private closeHeaderMenu(returnFocus = this.headerMenuReturn): void {
+    this.headerMenu.hidePopover();
+    if (returnFocus?.isConnected) {
+      returnFocus.focus({ preventScroll: true });
+    }
+  }
+  private refreshHeaderView(): void {
+    this.queryRevision++;
+    if (this.isConnected) {
+      void this.refreshSessions(undefined, true);
+    }
+  }
+  private setHeaderSearch(search: HeaderColumnSearch | null): void {
+    this.pendingHeaderSearch = null;
+    this.headerSearchMessage = "";
+    this.headerSearch = search;
+    this.headerSearchLabel = search
+      ? `${headerColumnLabel(search.column)} contains “${search.value}”`
+      : "";
+    this.refreshChips();
+  }
+  applyHeaderSearch(event: SubmitEvent): void {
+    event.preventDefault();
+    const column = this.headerMenuColumn;
+    if (!column) {
+      return;
+    }
+    const value = this.headerMenuInput.value.trim();
+    if (!value || /\p{Cc}/u.test(value)) {
+      this.headerMenuInput.setCustomValidity(
+        value ? "Enter text without tabs or control characters." : "Enter a value to search.",
+      );
+      this.headerMenuInput.reportValidity();
+      return;
+    }
+    this.pendingHeaderSearch = { column, value };
+    this.headerSearchMessage = "Searching header values…";
+    this.closeHeaderMenu();
+    this.refreshHeaderView();
+  }
+  clearHeaderSearchError(): void {
+    this.headerMenuInput.setCustomValidity("");
+  }
+  clearHeaderSearch(): void {
+    if (this.headerMenu.matches(":popover-open")) {
+      this.closeHeaderMenu(this.filterButton);
+    } else {
+      this.filterButton.focus({ preventScroll: true });
+    }
+    this.setHeaderSearch(null);
+    this.refreshHeaderView();
+  }
+  toggleHeaderHighlights(): void {
+    const column = this.headerMenuColumn;
+    if (!column) {
+      return;
+    }
+    const key = headerColumnKey(column);
+    this.headerHighlights = this.headerMenuHighlighted
+      ? this.headerHighlights.filter((entry) => headerColumnKey(entry) !== key)
+      : [...this.headerHighlights, column];
+    this.closeHeaderMenu();
+    this.refreshHeaderView();
+  }
+  removeHeaderColumn(): void {
+    if (this.headerMenuColumn) {
+      const key = headerColumnKey(this.headerMenuColumn);
+      this.closeHeaderMenu(this.viewMenuButton);
+      this.patchPreferences({
+        headerColumns: (this.preferences.headerColumns ?? []).filter(
+          (column) => headerColumnKey(column) !== key,
+        ),
+      });
+    }
+  }
   @observable settingsColumns: Array<{ id: ColumnId; label: string; visible: boolean }> = [];
   @observable selectedSessionId: string | null = null;
   @observable selectedTrafficCount = 0;
@@ -2105,7 +2352,8 @@ export class TrafficWorkspace extends WorkspaceElement {
       query.fetchDestinations.length ||
       query.filters.length ||
       query.filterGroups.length ||
-      query.extensionFilters.length;
+      query.extensionFilters.length ||
+      query.headerSearch;
     if (!this.incidentWindow && !hasFilter) {
       return null;
     }
@@ -2420,7 +2668,14 @@ export class TrafficWorkspace extends WorkspaceElement {
         const column = extensionColumnKey(group.dimension);
         return column ? [{ column, values: structuredClone(group.values) }] : [];
       }),
+      headerSearch: this.headerSearch,
       ...overrides,
+    };
+  }
+  private headerProjection(): Pick<TrafficQuery, "headerColumns" | "headerHighlights"> {
+    return {
+      headerColumns: this.preferences.headerColumns ?? [],
+      headerHighlights: this.headerHighlights,
     };
   }
   async openFilters(event: Event): Promise<void> {
@@ -4068,7 +4323,7 @@ export class TrafficWorkspace extends WorkspaceElement {
       this.fetchDestinations,
       this.pickerFields,
     );
-    this.filterCount = this.filterChips.length;
+    this.filterCount = this.filterChips.length + Number(!!this.headerSearch);
     const filtered = new Set(this.filterChips.map((chip) => chip.dimension));
     this.pickerFields = this.pickerFields.map((field) =>
       pickerFieldChoice(field, filtered.has(field.id), this.pickerDrafts.has(field.id)),
@@ -5109,6 +5364,9 @@ export class TrafficWorkspace extends WorkspaceElement {
       }
     } else {
       this.classifications.disconnect();
+      if (this.headerMenu?.matches(":popover-open")) {
+        this.closeHeaderMenu(null);
+      }
     }
   }
   preferencesChanged(): void {
@@ -5116,6 +5374,7 @@ export class TrafficWorkspace extends WorkspaceElement {
       this.classifications.invalidate();
       this.rebuildExtensionColumns();
     }
+    this.rebuildHeaderColumns();
     this.listShare = this.preferences.listSplit + "%";
     this.requestShare =
       (this.inspectorExpanded ? this.expandedRequestSplit : this.preferences.requestSplit) + "%";
@@ -5155,11 +5414,10 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.rebuildRows(this.sessions);
   }
   private updateColumnMetrics(): void {
-    this.trafficColumnCount = this.columns.length + this.extensionTableColumns.length;
+    const extra = this.extensionTableColumns.length + this.headerTableColumns.length;
+    this.trafficColumnCount = this.columns.length + extra;
     this.tableWidth =
-      this.columns.reduce((sum, column) => sum + column.width, 0) +
-      this.extensionTableColumns.length * 180 +
-      "px";
+      this.columns.reduce((sum, column) => sum + column.width, 0) + extra * 180 + "px";
   }
   private rebuildRows(rows: SessionSummary[]): void {
     this.sessions = rows.map((row) => {
@@ -5192,6 +5450,20 @@ export class TrafficWorkspace extends WorkspaceElement {
       return {
         ...row,
         paused,
+        headerDisplayCells: this.headerTableColumns.map(({ key, label }) => {
+          const cell = row.headerCells?.find(({ column }) => headerColumnKey(column) === key);
+          return {
+            key,
+            values: this.staleRows.has(row.id)
+              ? (cell?.values.map(({ text }) => ({ text, repeated: false })) ?? [])
+              : (cell?.values ?? []),
+            limited: cell?.limited ?? false,
+            empty: cell ? "—" : "…",
+            title: cell?.values.length
+              ? `${label}: ${cell.values.map(({ text }) => text).join(" · ")}`
+              : label,
+          };
+        }),
         extensionCells: loading
           ? extensionCells.map((cell) => ({ ...cell, title: "" }))
           : extensionCells,
@@ -5469,6 +5741,7 @@ export class TrafficWorkspace extends WorkspaceElement {
     const anchor = resetScroll ? null : this.virtualList.anchor(this.sessionScroller.scrollTop);
     this.releaseView(this.trafficView);
     this.trafficView = view;
+    this.headerHighlightLimited = view.headerHighlightLimited ?? false;
     this.rowRevision++;
     this.virtualList.reset(view.ids);
     for (const id of this.rowCache.keys()) {
@@ -5701,6 +5974,7 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.patchPreferences({
       columns: defaultWorkspace().columns,
       extensionColumns: [],
+      headerColumns: [],
       wrapCells: false,
       compactRows: true,
     });
@@ -6098,6 +6372,7 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.filters = [];
     this.filterGroups = [];
     this.fetchDestinations = [];
+    this.setHeaderSearch(null);
     this.queryRevision++;
     await this.refreshSessions(undefined, true);
   }
@@ -6218,7 +6493,7 @@ export class TrafficWorkspace extends WorkspaceElement {
       do {
         revision = this.queryRevision;
         view = await invoke<TrafficView>("query_traffic_view", {
-          query: this.trafficQuery({ searchResultId: result.id }),
+          query: this.trafficQuery({ ...this.headerProjection(), searchResultId: result.id }),
         });
         if (!this.isConnected || this.searchOperation !== operationId) {
           this.releaseView(view);
@@ -6776,17 +7051,32 @@ export class TrafficWorkspace extends WorkspaceElement {
     }
   }
   private async querySessions(force: boolean): Promise<void> {
-    const revision = this.queryRevision;
+    let revision = this.queryRevision;
+    let pendingSearch = this.pendingHeaderSearch;
+    const current = () =>
+      this.isConnected &&
+      revision === this.queryRevision &&
+      (!pendingSearch || this.pendingHeaderSearch === pendingSearch);
+    const retryPendingSearch = () => {
+      // Another Traffic operation may have changed the scope during this search.
+      // Reuse the same draft only while it still belongs to the latest submission.
+      if (this.isConnected && pendingSearch && this.pendingHeaderSearch === pendingSearch) {
+        this.queryAgain = true;
+      }
+    };
     try {
       this.lastQueryStarted = performance.now();
       const view = await invoke<TrafficView>("query_traffic_view", {
         query: this.trafficQuery({
+          ...this.headerProjection(),
+          headerSearch: pendingSearch ?? this.headerSearch,
           latest: this.followLatest,
           offset: Math.floor(this.viewportStart / 100) * 100,
         }),
       });
-      if (!this.isConnected || revision !== this.queryRevision) {
+      if (!current()) {
         this.releaseView(view);
+        retryPendingSearch();
         return;
       }
       let prepared: boolean;
@@ -6796,12 +7086,19 @@ export class TrafficWorkspace extends WorkspaceElement {
         this.releaseView(view);
         throw error;
       }
-      if (!this.isConnected || revision !== this.queryRevision || !prepared) {
+      if (!current() || !prepared) {
         this.releaseView(view);
-        if (this.isConnected && revision === this.queryRevision && !prepared) {
+        if (current()) {
           this.scheduleLiveRefresh();
+        } else {
+          retryPendingSearch();
         }
         return;
+      }
+      if (pendingSearch) {
+        this.setHeaderSearch(pendingSearch);
+        pendingSearch = null;
+        revision = ++this.queryRevision;
       }
       if (view.page.retainedCount > 0 || view.ids.length) {
         this.showTraceImportHelp = false;
@@ -6847,7 +7144,14 @@ export class TrafficWorkspace extends WorkspaceElement {
       this.syncTimelineSelection();
       this.scheduleTimeline();
     } catch (error: unknown) {
-      if (!this.isConnected || revision !== this.queryRevision) {
+      if (!current()) {
+        retryPendingSearch();
+        return;
+      }
+      if (pendingSearch) {
+        this.pendingHeaderSearch = null;
+        this.headerSearchMessage = "Header search could not be applied. " + describeError(error);
+        this.queryAgain = true;
         return;
       }
       this.queryError = "Traffic query failed: " + describeError(error);
@@ -7873,6 +8177,10 @@ export class TrafficWorkspace extends WorkspaceElement {
     canApply: () => boolean = () => true,
   ): Promise<boolean> {
     window.clearTimeout(this.searchTimer);
+    if (this.pendingHeaderSearch) {
+      this.pendingHeaderSearch = null;
+      this.headerSearchMessage = "";
+    }
     const focus = this.trackNavigationFocus(),
       restoreFocus = () => focus.unchanged() && canFocus();
     let inspection = this.inspectionGeneration,
@@ -7886,7 +8194,7 @@ export class TrafficWorkspace extends WorkspaceElement {
       selection === this.trafficSelectionRevision;
     try {
       const view = await invoke<TrafficView>("query_traffic_view", {
-        query: { sort: this.sort, focusId: id },
+        query: { ...this.headerProjection(), sort: this.sort, focusId: id },
       });
       if (!current()) {
         this.releaseView(view);
@@ -7912,6 +8220,7 @@ export class TrafficWorkspace extends WorkspaceElement {
       this.filters = [];
       this.filterGroups = [];
       this.fetchDestinations = [];
+      this.setHeaderSearch(null);
       this.searchText = "";
       this.liveFilter = "";
       window.clearTimeout(this.searchTimer);
@@ -9138,6 +9447,7 @@ export class TrafficWorkspace extends WorkspaceElement {
   }
   disconnectedCallback(): void {
     this.classifications.disconnect();
+    this.headerMenuPlacement.close();
     window.clearTimeout(this.facetSearchTimer);
     window.clearTimeout(this.trafficClock);
     this.trafficClock = undefined;

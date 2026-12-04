@@ -150,6 +150,12 @@ export function breakpointFromTrafficFilter(query: TrafficQuery): BreakpointRule
   if (query.searchResultId) {
     draft.filter.conditions.push(unsupported("Search contents results"));
   }
+  if (query.headerSearch) {
+    const { column } = query.headerSearch;
+    draft.filter.conditions.push(
+      unsupported(`Traffic search in ${column.side} header ${column.name}`),
+    );
+  }
   if (query.incidentWindow) {
     draft.filter.conditions.push(unsupported("Incident time window"));
   }

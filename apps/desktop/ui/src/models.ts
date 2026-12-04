@@ -44,6 +44,7 @@ export interface ClientIdentity {
 }
 
 export interface SessionSummary {
+  headerCells?: TrafficHeaderCell[];
   requestNumber: string;
   sequence: string;
   id: string;
@@ -98,6 +99,7 @@ export interface TrafficView {
   id: string;
   ids: string[];
   page: SessionPage;
+  headerHighlightLimited?: boolean;
 }
 export interface TrafficTimelineRow {
   id: string;
@@ -744,6 +746,20 @@ export interface WorkspacePreferences {
   compactRows: boolean;
   columns: ColumnPreference[];
   extensionColumns: string[];
+  headerColumns: HeaderColumn[];
+}
+export interface HeaderColumn {
+  side: "request" | "response";
+  name: string;
+}
+export interface HeaderColumnSearch {
+  column: HeaderColumn;
+  value: string;
+}
+export interface TrafficHeaderCell {
+  column: HeaderColumn;
+  values: Array<{ text: string; repeated: boolean }>;
+  limited: boolean;
 }
 export interface ExtensionTrafficColumn {
   key: string;
@@ -818,6 +834,9 @@ export interface TrafficQuery {
   filters: Array<Pick<TrafficFilter, "column" | "operator" | "value">>;
   filterGroups: TrafficFilterGroup[];
   extensionFilters: Array<{ column: string; values: TrafficFilterValue[] }>;
+  headerSearch?: HeaderColumnSearch | null;
+  headerColumns?: HeaderColumn[];
+  headerHighlights?: HeaderColumn[];
 }
 export interface TrafficFilter {
   column: ColumnId;

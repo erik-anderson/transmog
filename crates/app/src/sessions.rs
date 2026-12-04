@@ -13,6 +13,9 @@ use transmog_session::{
     SessionSnapshot, SubscriptionEvent,
 };
 
+use crate::traffic_header_columns::{
+    HeaderColumn, HeaderColumnSearch, HeaderColumnView, TrafficHeaderCell,
+};
 use crate::workspace::TrafficColumn;
 pub(crate) mod facets;
 use crate::{AppError, AutoResponseMatchView, ErrorCategory, inspector::auto_response_match};
@@ -137,6 +140,15 @@ pub struct SessionQueryInput {
     /// Header-only extension classifications, evaluated only when explicitly filtered.
     #[serde(default)]
     pub extension_filters: Vec<crate::ClassificationFilter>,
+    /// Optional literal search restricted to one request or response header.
+    #[serde(default)]
+    pub header_search: Option<HeaderColumnSearch>,
+    /// Header cells to include in bounded desktop row windows.
+    #[serde(default)]
+    pub header_columns: Vec<HeaderColumn>,
+    /// Header columns whose repeated values are highlighted in this desktop view.
+    #[serde(default)]
+    pub header_highlights: Vec<HeaderColumn>,
     /// Original client fetch destinations, combined with OR within this group.
     #[serde(default)]
     pub fetch_destinations: Vec<String>,
@@ -159,6 +171,9 @@ pub struct SessionQueryInput {
     reason = "row states describe independent observations"
 )]
 pub struct SessionSummary {
+    /// Requested bounded header values. Empty for consumers that did not ask for columns.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub header_cells: Vec<TrafficHeaderCell>,
     /// Script annotation metadata used for whole-catalog filtering, omitted from row payloads.
     #[serde(skip)]
     pub script_search: Vec<String>,
@@ -289,6 +304,9 @@ pub struct TrafficView {
     pub ids: Vec<String>,
     /// Initial bounded metadata window and catalog counters.
     pub page: SessionPage,
+    /// Repeated-value highlighting exceeded its budget. Row values remain available.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub header_highlight_limited: bool,
 }
 
 /// Compact request interval for a shared traffic timeline; contains no body data.
@@ -320,11 +338,16 @@ pub struct TrafficTimelineRow {
 #[derive(Default)]
 pub(crate) struct TrafficViews {
     next: u64,
-    views: std::collections::HashMap<String, Arc<Vec<String>>>,
+    views: std::collections::HashMap<String, Arc<TrafficViewSnapshot>>,
+}
+
+struct TrafficViewSnapshot {
+    ids: Vec<String>,
+    headers: HeaderColumnView,
 }
 
 impl TrafficViews {
-    pub(crate) fn insert(&mut self, ids: Vec<String>) -> Result<String, AppError> {
+    fn insert(&mut self, ids: Vec<String>, headers: HeaderColumnView) -> Result<String, AppError> {
         // The desktop owns a displayed view, a pending update and transient searches.
         // Explicit release keeps old snapshots alive only while they are in use.
         if self.views.len() >= 8 {
@@ -336,7 +359,8 @@ impl TrafficViews {
         }
         self.next = self.next.wrapping_add(1);
         let id = format!("traffic-{:x}", self.next);
-        self.views.insert(id.clone(), Arc::new(ids));
+        self.views
+            .insert(id.clone(), Arc::new(TrafficViewSnapshot { ids, headers }));
         Ok(id)
     }
 
@@ -344,7 +368,7 @@ impl TrafficViews {
         self.views.remove(id);
     }
 
-    pub(crate) fn ids(&self, id: &str) -> Result<Arc<Vec<String>>, AppError> {
+    fn get(&self, id: &str) -> Result<Arc<TrafficViewSnapshot>, AppError> {
         self.views.get(id).cloned().ok_or_else(|| {
             AppError::new(
                 ErrorCategory::Unavailable,
@@ -429,6 +453,7 @@ pub(crate) fn query_sessions_with_traces(
     validate_fetch_destinations(&input.fetch_destinations)?;
     if input.sort.is_some()
         || input.search.is_some()
+        || input.header_search.is_some()
         || !input.filters.is_empty()
         || !input.filter_groups.is_empty()
         || !input.fetch_destinations.is_empty()
@@ -566,6 +591,7 @@ fn summarize(snapshot: &SessionSnapshot, now: SystemTime, capturing: bool) -> Se
         .map_or(http_duration_ms, |stream| stream.duration_ms);
     let response_headers_ms = response_header_duration(snapshot);
     SessionSummary {
+        header_cells: Vec::new(),
         script_search: snapshot
             .hook_effects
             .iter()
@@ -896,6 +922,9 @@ fn ordered_rows(
         ));
     }
     validate_filter(input.search.as_deref())?;
+    if let Some(search) = &input.header_search {
+        search.validate()?;
+    }
     let groups = facets::prepare_groups(&input.filter_groups)?;
     let filters = input
         .filters
@@ -922,6 +951,9 @@ fn ordered_rows(
                 && groups.iter().all(|group| group.matches(row))
         })
         .collect();
+    if let Some(search) = &input.header_search {
+        rows = crate::traffic_header_columns::search_rows(service, search, rows)?;
+    }
     if let Some(sort) = &input.sort {
         sort_rows(&mut rows, sort);
     }
@@ -996,6 +1028,7 @@ fn request_order_only(input: &SessionQueryInput) -> bool {
         && input.method.is_none()
         && input.host.is_none()
         && input.search.as_deref().is_none_or(str::is_empty)
+        && input.header_search.is_none()
         && input.filters.is_empty()
         && input.filter_groups.is_empty()
         && input.extension_filters.is_empty()
@@ -1063,7 +1096,7 @@ pub(crate) fn traffic_view(
     traces: &crate::traces::TraceRegistry,
     matching: Option<&std::collections::HashSet<String>>,
 ) -> Result<TrafficView, AppError> {
-    let (ids, page) = if matching.is_none() && request_order_only(input) {
+    let (ids, mut page) = if matching.is_none() && request_order_only(input) {
         request_order_page(service, input, traces)?
     } else {
         let (rows, retained) = ordered_rows(service, input, traces, matching)?;
@@ -1071,11 +1104,26 @@ pub(crate) fn traffic_view(
         let page = page_from_rows(service, input, rows, retained, 100)?;
         (ids, page)
     };
+    let headers = HeaderColumnView::new(service, input, &ids)?;
+    if !input.header_columns.is_empty() {
+        for row in &mut page.sessions {
+            let exchange = crate::response_assets::parse_exchange_id(&row.id)?;
+            service
+                .catalog()
+                .with_heads(exchange, |heads| headers.project(row, &heads));
+        }
+    }
+    let header_highlight_limited = headers.highlight_limited;
     let id = views
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(ids.clone())?;
-    Ok(TrafficView { id, ids, page })
+        .insert(ids.clone(), headers)?;
+    Ok(TrafficView {
+        id,
+        ids,
+        page,
+        header_highlight_limited,
+    })
 }
 
 pub(crate) fn traffic_rows(
@@ -1093,25 +1141,28 @@ pub(crate) fn traffic_rows(
             false,
         ));
     }
-    let ids = views
+    let view = views
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .ids(id)?;
+        .get(id)?;
     let now = SystemTime::now();
     let capturing = matches!(
         service.capture().status(),
         transmog_session::CaptureStatus::Active { .. }
     );
-    Ok(ids
+    Ok(view
+        .ids
         .iter()
         .skip(offset)
         .take(limit)
         .filter_map(|id| {
             let exchange = crate::response_assets::parse_exchange_id(id).ok()?;
-            service
-                .catalog()
-                .get_metadata(exchange)
-                .map(|snapshot| summarize_with_trace(&snapshot, now, capturing, traces))
+            service.catalog().get_metadata(exchange).map(|snapshot| {
+                let mut row = summarize_with_trace(&snapshot, now, capturing, traces);
+                view.headers
+                    .project(&mut row, &transmog_session::SessionHeads::from(&snapshot));
+                row
+            })
         })
         .collect())
 }
@@ -1131,12 +1182,13 @@ pub(crate) fn traffic_timeline_rows(
             false,
         ));
     }
-    let ids = views
+    let view = views
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .ids(id)?;
+        .get(id)?;
     let now = SystemTime::now();
-    Ok(ids
+    Ok(view
+        .ids
         .iter()
         .skip(offset)
         .take(limit)
@@ -1668,7 +1720,10 @@ mod tests {
             rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
             vec![view.ids[5_000].as_str(), view.ids[5_002].as_str()]
         );
-        assert_eq!(views.lock().unwrap().ids(&view.id).unwrap().len(), 50_000);
+        assert_eq!(
+            views.lock().unwrap().get(&view.id).unwrap().ids.len(),
+            50_000
+        );
         assert!(traffic_rows(&service, &views, &view.id, 0, 513, &traces).is_err());
         views.lock().unwrap().release(&view.id);
         assert!(traffic_rows(&service, &views, &view.id, 0, 100, &traces).is_err());
@@ -1798,15 +1853,29 @@ mod tests {
     #[test]
     fn traffic_views_are_bounded_and_release_does_not_expire_other_views() {
         let mut views = TrafficViews::default();
-        let first = views.insert(vec!["first".into()]).unwrap();
-        let second = views.insert(vec!["second".into()]).unwrap();
+        let first = views
+            .insert(vec!["first".into()], HeaderColumnView::default())
+            .unwrap();
+        let second = views
+            .insert(vec!["second".into()], HeaderColumnView::default())
+            .unwrap();
         for _ in 0..6 {
-            views.insert(Vec::new()).unwrap();
+            views
+                .insert(Vec::new(), HeaderColumnView::default())
+                .unwrap();
         }
-        assert!(views.insert(Vec::new()).is_err());
+        assert!(
+            views
+                .insert(Vec::new(), HeaderColumnView::default())
+                .is_err()
+        );
         views.release(&second);
-        assert!(views.insert(Vec::new()).is_ok());
-        assert_eq!(&*views.ids(&first).unwrap(), &["first".to_owned()]);
+        assert!(
+            views
+                .insert(Vec::new(), HeaderColumnView::default())
+                .is_ok()
+        );
+        assert_eq!(views.get(&first).unwrap().ids, ["first"]);
     }
 
     #[test]

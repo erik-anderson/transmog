@@ -852,10 +852,21 @@ fn scope_label(app: &Application, scope: &ComparisonScope) -> String {
             .map_or_else(|| "Unavailable source".into(), |m| super::short(&m.name)),
         ComparisonScope::Source { trace_id: None } => "Live traffic snapshot".into(),
         ComparisonScope::Selected { .. } => "Selected request snapshot (source order)".into(),
-        ComparisonScope::Filtered { query } => super::short(&format!(
-            "Filter snapshot · {}",
-            serde_json::to_string(query).unwrap_or_else(|_| "Filter unavailable".into())
-        )),
+        ComparisonScope::Filtered { query } => {
+            if let Some(search) = &query.header_search {
+                // Scope labels are also exported into portable cases.
+                let side = match search.column.side {
+                    crate::HeaderColumnSide::Request => "Request",
+                    crate::HeaderColumnSide::Response => "Response",
+                };
+                format!("Filter snapshot · {side} header {}", search.column.name)
+            } else {
+                super::short(&format!(
+                    "Filter snapshot · {}",
+                    serde_json::to_string(query).unwrap_or_else(|_| "Filter unavailable".into())
+                ))
+            }
+        }
     }
 }
 

@@ -316,6 +316,8 @@ impl Application {
             .collect::<Vec<_>>();
         let mut base = query.clone();
         base.extension_filters.clear();
+        // The final query searches headers after classifications have narrowed the rows.
+        base.header_search = None;
         base.cursor = None;
         base.sort = None;
         base.offset = None;

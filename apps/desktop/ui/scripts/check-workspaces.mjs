@@ -73,6 +73,7 @@ import { Protocol } from "@microsoft/webui";
 import { checkHexViewer } from "./check-hex-viewer.mjs";
 import { checkTrafficPresentation } from "./check-traffic-presentation.mjs";
 import { checkTrafficClassifications } from "./check-traffic-classifications.mjs";
+import { checkTrafficHeaderColumns } from "./check-traffic-header-columns.mjs";
 import { checkTrafficPerformance } from "./check-traffic-performance.mjs";
 import { checkTrafficList } from "./check-traffic-list.mjs";
 import { checkAppSelection } from "./check-app-selection.mjs";
@@ -521,6 +522,8 @@ await page.addInitScript(
           ? (!saved.length || s) && (!picked.length || p)
           : (!saved.length && !picked.length) || s || p;
     };
+    const headerValues = (row, column) =>
+      row.headerFixture?.[`${column.side}:${column.name}`] ?? [];
     const trafficRows = (query = {}, exclude = null) => {
       const snapshot = query.searchResultId
         ? new Set(
@@ -549,6 +552,14 @@ await page.addInitScript(
                 .toLowerCase()
                 .includes(query.search.toLowerCase())),
         );
+      if (query.headerSearch) {
+        const { column, value } = query.headerSearch;
+        rows = rows.filter((row) =>
+          headerValues(row, column).some((header) =>
+            header.toLowerCase().includes(value.toLowerCase()),
+          ),
+        );
+      }
       if (query.incidentWindow) {
         const w = query.incidentWindow,
           intake = state.incidentIntakes?.[w.traceId],
@@ -3293,6 +3304,18 @@ await page.addInitScript(
             )
               throw new Error("Fixture result paging failed");
             if (state.queryError) throw new Error("Fixture query failure");
+            if (
+              state.failedHeaderSearch &&
+              args.query.headerSearch?.value === state.failedHeaderSearch
+            )
+              throw new Error("Fixture header search reached its limit");
+            if (
+              state.deferredHeaderSearch &&
+              args.query.headerSearch?.value === state.deferredHeaderSearch
+            ) {
+              state.deferredHeaderSearch = null;
+              await new Promise((resolve) => (state.releaseHeaderSearch = resolve));
+            }
             if (state.deferFocus && args.query.focusId) {
               state.deferFocus = false;
               state.focusPending = true;
@@ -3319,6 +3342,40 @@ await page.addInitScript(
             } else if (args.query.latest) {
               offset = Math.max(0, rows.length - limit);
             }
+            const headerCells = new Map();
+            const headerHighlightLimited =
+              !!args.query.headerHighlights?.length &&
+              rows.length > (state.headerHighlightLimit ?? Infinity);
+            if (command === "query_traffic_view" && args.query.headerColumns?.length) {
+              const columns = args.query.headerColumns;
+              const repeats = new Map();
+              for (const column of headerHighlightLimited
+                ? []
+                : (args.query.headerHighlights ?? [])) {
+                const counts = new Map();
+                for (const row of rows) {
+                  for (const value of new Set(headerValues(row, column).filter(Boolean))) {
+                    counts.set(value, (counts.get(value) ?? 0) + 1);
+                  }
+                }
+                repeats.set(`${column.side}:${column.name}`, counts);
+              }
+              for (const row of rows) {
+                row.headerCells = columns.map((column) => {
+                  const values = headerValues(row, column);
+                  const counts = repeats.get(`${column.side}:${column.name}`);
+                  return {
+                    column,
+                    values: values.slice(0, 4).map((value) => ({
+                      text: value || "Empty",
+                      repeated: (counts?.get(value) ?? 0) > 1,
+                    })),
+                    limited: values.length > 4,
+                  };
+                });
+                headerCells.set(row.id, row.headerCells);
+              }
+            }
             const page = {
               sessions: rows.slice(offset, offset + limit),
               focusOffset: args.query.focusId ? offset : null,
@@ -3331,8 +3388,8 @@ await page.addInitScript(
             };
             if (command === "query_sessions") return page;
             const id = "view-" + (state.viewSequence = (state.viewSequence ?? 0) + 1),
-              view = { id, ids: rows.map((row) => row.id), page };
-            (state.trafficViews ??= new Map()).set(id, view);
+              view = { id, ids: rows.map((row) => row.id), page, headerHighlightLimited };
+            (state.trafficViews ??= new Map()).set(id, { ...view, headerCells });
             state.rowMap = new Map(state.sessions.map((row) => [row.id, row]));
             return view;
           }
@@ -3348,7 +3405,11 @@ await page.addInitScript(
               .filter((id) => !dismissed.has(id))
               .map((id) => state.rowMap.get(id))
               .filter(Boolean)
-              .map((row) => ({ ...row, sequence: row.sequence ?? "0" }));
+              .map((row) => ({
+                ...row,
+                sequence: row.sequence ?? "0",
+                headerCells: snapshot.headerCells.get(row.id),
+              }));
           }
           case "traffic_timeline_rows": {
             const view = state.trafficViews?.get(args.viewId);
@@ -6419,6 +6480,14 @@ try {
     process.stdout.write(
       "Static header classifications, bounded windows, stale replies and inactive cleanup verified.\n",
     );
+    process.exit(0);
+  }
+  if (process.argv.includes("--traffic-header-columns-only")) {
+    await page.goto("https://workspace.test/");
+    await checkTrafficHeaderColumns(page, root, true);
+    assert.deepEqual(errors, []);
+    await browser.close();
+    process.stdout.write("Saved Traffic header columns, search and highlighting verified.\n");
     process.exit(0);
   }
   if (process.argv.includes("--request-controls-only")) {
@@ -12116,6 +12185,7 @@ try {
   await runBrowserCheck(checkWindowShortcuts, page, root);
   await runBrowserCheck(checkTrafficPresentation, page, root);
   await runBrowserCheck(checkTrafficClassifications, page, root);
+  await runBrowserCheck(checkTrafficHeaderColumns, page, root);
   await runBrowserCheck(checkBodyRefresh, page, root);
   await runBrowserCheck(checkBodyDecoding, page);
   await runBrowserCheck(checkXssiJson, page, root);

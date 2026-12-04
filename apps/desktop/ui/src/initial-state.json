@@ -800,6 +800,7 @@
     "wrapCells": false,
     "compactRows": true,
     "extensionColumns": [],
+    "headerColumns": [],
     "columns": [
       {
         "id": "request-number",
@@ -922,6 +923,7 @@
     "wrapCells": false,
     "compactRows": true,
     "extensionColumns": [],
+    "headerColumns": [],
     "columns": [
       {
         "id": "request-number",

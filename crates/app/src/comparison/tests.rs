@@ -320,6 +320,59 @@ fn exchange(id: &str) -> ComparisonSubject {
 }
 
 #[tokio::test]
+async fn header_search_values_stay_out_of_saved_comparison_labels() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("capture.saz");
+    saz(&path, &["fixture"]);
+    let app = app(root.path());
+    import(&app, path, "header-search").await;
+    let filter = ComparisonScope::Filtered {
+        query: Box::new(crate::SessionQueryInput {
+            header_search: Some(crate::HeaderColumnSearch {
+                column: crate::HeaderColumn {
+                    side: crate::HeaderColumnSide::Response,
+                    name: "set-cookie".into(),
+                },
+                value: "a=1".into(),
+            }),
+            ..Default::default()
+        }),
+    };
+    let comparison = app
+        .compare_captures(
+            "private-label".into(),
+            filter,
+            ComparisonScope::All,
+            PairingOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(comparison.left_count, 1);
+    assert_eq!(
+        comparison.left_label,
+        "Filter snapshot · Response header set-cookie"
+    );
+    let id = comparison.rows[0].left.as_ref().unwrap().clone();
+    let links = std::collections::BTreeMap::from([(
+        id,
+        transmog_portable::EvidenceReference {
+            artifact_sha256: "0".repeat(64),
+            source_key: "source".into(),
+            exchange_id: Some("1".into()),
+            occurrence: "0".into(),
+            boundary: "client-response".into(),
+        },
+    )]);
+    let saved = app
+        .export_case_comparisons(&[comparison.id], &links)
+        .unwrap();
+    assert_eq!(
+        saved[0].label,
+        "Filter snapshot · Response header set-cookie / All retained traffic"
+    );
+}
+
+#[tokio::test]
 #[allow(clippy::too_many_lines)] // One frozen investigation exercises correction, ordering, refresh and expiry.
 async fn imported_pairs_freeze_bytes_and_keep_repeated_occurrences_uncertain() {
     let root = tempfile::tempdir().unwrap();

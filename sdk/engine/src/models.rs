@@ -968,6 +968,8 @@ impl FromAbi for transmog_app::WorkspacePreferences {
             compact_rows: unsafe { FromAbi::read(&value.compact_rows, budget) }?,
             columns: unsafe { FromAbi::read(&value.columns, budget) }?,
             extension_columns: unsafe { FromAbi::read(&value.extension_columns, budget) }?,
+            // Product settings saves preserve the current desktop workspace layout.
+            header_columns: Vec::new(),
         })
     }
 }
@@ -1516,6 +1518,9 @@ impl FromAbi for transmog_app::SessionQueryInput {
             filters: unsafe { FromAbi::read(&value.filters, budget) }?,
             filter_groups: unsafe { FromAbi::read(&value.filter_groups, budget) }?,
             extension_filters: unsafe { FromAbi::read(&value.extension_filters, budget) }?,
+            header_search: None,
+            header_columns: Vec::new(),
+            header_highlights: Vec::new(),
             fetch_destinations: unsafe { FromAbi::read(&value.fetch_destinations, budget) }?,
             sort: unsafe { FromAbi::read(&value.sort, budget) }?,
             offset: unsafe { FromAbi::read(&value.offset, budget) }?,
