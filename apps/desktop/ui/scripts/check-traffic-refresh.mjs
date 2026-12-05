@@ -14,10 +14,7 @@ export async function checkTrafficRefresh(page, root) {
         !t.rowRequests.size &&
         t.renderFrame === undefined &&
         row &&
-        Math.abs(
-          t.virtualList.size(t.virtualList.indexes.get(row.dataset.sessionId)) -
-            row.getBoundingClientRect().height,
-        ) < 0.01 &&
+        Math.abs(t.virtualList.size - row.getBoundingClientRect().height) < 0.01 &&
         t.sessions.length &&
         t.sessions.every((row) => !row.loading)
       );

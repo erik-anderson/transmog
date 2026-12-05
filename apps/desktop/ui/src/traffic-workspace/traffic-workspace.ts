@@ -228,6 +228,7 @@ type Row = SessionSummary & {
   }>;
 };
 const NO_EXTENSION_KEYS: string[] = [];
+const ROW_OVERSCAN = 10;
 const NO_EXTENSION_CELLS: Array<{ key: string; text: string; title: string }> = [];
 type PreviewPageChoices = {
   pages: Array<{ id: string; url: string; startedAt: number; recordedReferrer: boolean }>;
@@ -2519,7 +2520,7 @@ export class TrafficWorkspace extends WorkspaceElement {
   private liveRefreshDirty = false;
   private liveRefreshRunning = false;
   private lastQueryStarted = -Infinity;
-  private rowLayout = "";
+  private rowEstimate = 0;
   private scrollGeneration = 0;
   private latestScrollTop = 0;
   @observable sort: TrafficSort = { column: "request-number", direction: "ascending" };
@@ -4587,6 +4588,7 @@ export class TrafficWorkspace extends WorkspaceElement {
         changed = this.virtualList.uniformSize(size) || changed;
       }
       if (changed) {
+        this.viewportRowsDirty = true;
         this.updateSpacers();
         const revision = this.rowRevision,
           scrollTop = this.sessionScroller.scrollTop;
@@ -5364,6 +5366,9 @@ export class TrafficWorkspace extends WorkspaceElement {
       }
     } else {
       this.classifications.disconnect();
+      if (this.extensionTableColumns.length) {
+        this.viewportRowsDirty = true;
+      }
       if (this.headerMenu?.matches(":popover-open")) {
         this.closeHeaderMenu(null);
       }
@@ -5478,7 +5483,7 @@ export class TrafficWorkspace extends WorkspaceElement {
         activeStreamLabel,
         index: this.virtualList.indexes.get(row.id) ?? 0,
         rowIndex: (this.virtualList.indexes.get(row.id) ?? 0) + 2,
-        rowSize: this.virtualList.size(this.virtualList.indexes.get(row.id) ?? 0) + "px",
+        rowSize: this.virtualList.size + "px",
         loading,
         tone: statusTone(row),
         selectionState: this.trafficSelection.ids.has(row.id) ? "true" : "false",
@@ -5523,6 +5528,7 @@ export class TrafficWorkspace extends WorkspaceElement {
     }
   }
   private cacheRows(rows: SessionSummary[]): void {
+    this.viewportRowsDirty = true;
     if (this.extensionTableColumns.length) {
       this.classifications.invalidate(rows.map((row) => row.id));
     }
@@ -5572,7 +5578,7 @@ export class TrafficWorkspace extends WorkspaceElement {
       Math.max(0, this.virtualList.total - this.virtualList.offset(this.viewportEnd)) + "px";
   }
   private scheduleViewport(): void {
-    if (!this.sessionScroller || this.renderFrame !== undefined) {
+    if (this.view !== "traffic" || !this.sessionScroller || this.renderFrame !== undefined) {
       return;
     }
     this.renderFrame = requestAnimationFrame(async () => {
@@ -5583,8 +5589,10 @@ export class TrafficWorkspace extends WorkspaceElement {
     });
   }
   private viewportRevision = 0;
+  private viewportRowsDirty = true;
+  private observedRows: Row[] | undefined;
   private async renderViewport(): Promise<void> {
-    if (!this.sessionScroller?.clientHeight || this.view !== "traffic") {
+    if (this.view !== "traffic" || !this.sessionScroller?.clientHeight) {
       return;
     }
     const revision = ++this.viewportRevision,
@@ -5595,22 +5603,14 @@ export class TrafficWorkspace extends WorkspaceElement {
       revision === this.viewportRevision &&
       rowsRevision === this.rowRevision;
     this.pauseFollowingForScroll();
-    const font = parseFloat(getComputedStyle(this.sessionScroller).fontSize) || 13;
-    const layout = [
-      this.preferences.compactRows,
-      font,
-      this.sessionScroller.clientWidth,
-      ...this.columns.map((column) => column.width),
-    ].join(":");
-    if (layout !== this.rowLayout) {
+    const rootFont = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+    const estimate = rootFont * (this.preferences.compactRows ? 2.05 : 2.6);
+    if (estimate !== this.rowEstimate) {
       const anchor = this.virtualList.anchor(this.sessionScroller.scrollTop);
-      this.rowLayout = layout;
-      const rootFont = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
-      this.virtualList.reset(
-        this.virtualList.ids,
-        rootFont * (this.preferences.compactRows ? 2.05 : 2.6),
-        true,
-      );
+      this.rowEstimate = estimate;
+      if (this.virtualList.uniformSize(estimate)) {
+        this.viewportRowsDirty = true;
+      }
       this.updateSpacers();
       const scrollTop = this.sessionScroller.scrollTop;
       await this.$whenRendered();
@@ -5624,10 +5624,16 @@ export class TrafficWorkspace extends WorkspaceElement {
     }
     this.scrollToLatest();
     const header = this.trafficTable.tHead?.getBoundingClientRect().height ?? 35;
-    const range = this.virtualList.range(
-      this.sessionScroller.scrollTop,
-      Math.max(1, this.sessionScroller.clientHeight - header),
-    );
+    const offset = this.sessionScroller.scrollTop,
+      height = Math.max(1, this.sessionScroller.clientHeight - header),
+      buffered = this.virtualList.range(offset, height, ROW_OVERSCAN / 2);
+    // Keep the mounted window until scrolling uses half of its overscan.
+    const range =
+      !this.viewportRowsDirty &&
+      buffered.start >= this.viewportStart &&
+      buffered.end <= this.viewportEnd
+        ? { start: this.viewportStart, end: this.viewportEnd }
+        : this.virtualList.range(offset, height, ROW_OVERSCAN);
     const root = this.getRootNode() as ShadowRoot,
       active = root.activeElement;
     if (active instanceof HTMLElement && active.closest("tr[data-session-id]")) {
@@ -5641,36 +5647,44 @@ export class TrafficWorkspace extends WorkspaceElement {
         }
       }
     }
-    this.viewportStart = range.start;
-    this.viewportEnd = range.end;
     const ids = this.virtualList.ids.slice(range.start, range.end);
-    const rows = ids.map(
-      (id) =>
-        this.rowCache.get(id) ??
-        ({
-          id,
-          caller: { kind: "local-unknown", processName: null, processId: null },
-          method: "…",
-          host: "",
-          path: "",
-          url: "",
-          startedAt: 0,
-          contentType: null,
-          topLevelNavigation: false,
-          fetchDestination: null,
-          protocol: "",
-          status: null,
-          durationMs: null,
-          requestBytes: 0,
-          responseBytes: 0,
-          terminal: "active",
-          loss: false,
-          capturing: false,
-          autoResponse: null,
-        } as SessionSummary),
-    );
-    this.rebuildRows(rows);
-    this.updateSpacers();
+    if (
+      this.viewportRowsDirty ||
+      this.viewportStart !== range.start ||
+      this.viewportEnd !== range.end
+    ) {
+      this.viewportRowsDirty = false;
+      this.viewportStart = range.start;
+      this.viewportEnd = range.end;
+      this.rebuildRows(
+        ids.map(
+          (id) =>
+            this.rowCache.get(id) ??
+            ({
+              id,
+              caller: { kind: "local-unknown", processName: null, processId: null },
+              method: "…",
+              host: "",
+              path: "",
+              url: "",
+              startedAt: 0,
+              contentType: null,
+              topLevelNavigation: false,
+              fetchDestination: null,
+              protocol: "",
+              status: null,
+              durationMs: null,
+              requestBytes: 0,
+              responseBytes: 0,
+              terminal: "active",
+              loss: false,
+              capturing: false,
+              autoResponse: null,
+            } as SessionSummary),
+        ),
+      );
+      this.updateSpacers();
+    }
     await this.$whenRendered();
     if (!current()) {
       return;
@@ -5679,11 +5693,14 @@ export class TrafficWorkspace extends WorkspaceElement {
     if (this.extensionTableColumns.length) {
       this.classifications.schedule(ids);
     }
-    this.rowObserver?.disconnect();
-    for (const id of ids) {
-      const element = root.getElementById("session-" + id);
-      if (element) {
-        this.rowObserver?.observe(element);
+    if (this.observedRows !== this.sessions) {
+      this.observedRows = this.sessions;
+      this.rowObserver?.disconnect();
+      for (const id of ids) {
+        const element = root.getElementById("session-" + id);
+        if (element) {
+          this.rowObserver?.observe(element);
+        }
       }
     }
     for (let offset = Math.floor(range.start / 100) * 100; offset < range.end; offset += 100) {
@@ -5792,7 +5809,7 @@ export class TrafficWorkspace extends WorkspaceElement {
       return true;
     }
     const anchor = this.virtualList.anchor(this.sessionScroller.scrollTop),
-      visible = Math.ceil(this.sessionScroller.clientHeight / this.virtualList.size(0)) + 20,
+      visible = Math.ceil(this.sessionScroller.clientHeight / this.virtualList.size) + 20,
       index = this.followLatest
         ? Math.max(0, view.ids.length - visible)
         : Math.max(0, anchor ? view.ids.indexOf(anchor.id) : 0),
@@ -5855,7 +5872,7 @@ export class TrafficWorkspace extends WorkspaceElement {
           (this.trafficTable.tHead?.getBoundingClientRect().height ?? 35),
       );
       const top = this.virtualList.offset(index),
-        bottom = top + this.virtualList.size(index);
+        bottom = top + this.virtualList.size;
       if (top < this.sessionScroller.scrollTop) {
         this.sessionScroller.scrollTop = top;
       } else if (bottom > this.sessionScroller.scrollTop + height) {
@@ -5898,7 +5915,7 @@ export class TrafficWorkspace extends WorkspaceElement {
     return null;
   }
   private measurePinnedColumns(): void {
-    if (!this.columns.length) {
+    if (this.view !== "traffic" || !this.sessionScroller?.clientHeight || !this.columns.length) {
       return;
     }
     const root = this.getRootNode() as ShadowRoot;

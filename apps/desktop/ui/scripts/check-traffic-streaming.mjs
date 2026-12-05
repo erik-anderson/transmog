@@ -213,7 +213,7 @@ export async function checkTrafficStreaming(page, root) {
         const t = document.querySelector("app-shell").traffic;
         return {
           height: row.getBoundingClientRect().height,
-          expected: t.virtualList.size(t.virtualList.indexes.get(row.dataset.sessionId)),
+          expected: t.virtualList.size,
           lineHeight: getComputedStyle(row.cells[0]).lineHeight,
           padding: getComputedStyle(row.cells[0]).padding,
         };
