@@ -704,7 +704,7 @@ export async function checkBreakpointRules(page, root) {
   const everyRule = controls
     .locator(".breakpoint-saved-rules li")
     .filter({ hasText: "Every request" });
-  await everyRule.getByText("On", { exact: true }).waitFor();
+  await everyRule.getByText("Pause new matches is off", { exact: true }).waitFor();
   await pausedTab.click();
   await paused.waitFor({ state: "visible" });
 
@@ -722,7 +722,7 @@ export async function checkBreakpointRules(page, root) {
   const checkoutRule = controls.locator(".breakpoint-saved-rules li").filter({
     hasText: "Checkout request",
   });
-  await checkoutRule.getByText("On", { exact: true }).waitFor();
+  await checkoutRule.getByText("Pause new matches is off", { exact: true }).waitFor();
   assert.equal(
     await page.evaluate(() => globalThis.__workspaceFixture.breakpointBook.rules.at(-1).enabled),
     true,
@@ -763,4 +763,240 @@ export async function checkBreakpointRules(page, root) {
   await workspace.getByText("No paused exchanges.", { exact: true }).waitFor();
   await rulesTab.click();
   assert.equal(await rearm.isEnabled(), true);
+
+  await checkFirstOpenPausing(page, true);
+  await checkFirstOpenPausing(page, false);
+  await checkRuleSaveBeatsOldStatus(page);
+  await checkRestoreWhileTrafficIsReadingStatus(page);
+}
+
+async function checkFirstOpenPausing(page, accepting) {
+  await page.goto("https://workspace.test/");
+  await page.waitForFunction(() => document.querySelector("app-shell")?.traffic?.queryLoaded);
+  await page.evaluate((accepting) => {
+    const state = globalThis.__workspaceFixture;
+    state.breakpointAccepting = accepting;
+    state.breakpointBook = {
+      revision: 5,
+      timeoutMs: 120000,
+      pauseNewMatches: accepting,
+      rules: [
+        {
+          id: "saved",
+          name: "Saved wiki rule",
+          enabled: true,
+          mode: "every",
+          direction: "response",
+          capture: "message",
+          filter: {
+            mode: "all",
+            groups: [],
+            conditions: [{ field: "host", op: "is", value: "wiki.example.test" }],
+          },
+        },
+      ],
+    };
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command === "breakpoint_status" && !state.receivedFirstPauseStatus) {
+        state.receivedFirstPauseStatus = true;
+        await new Promise((resolve) => {
+          state.finishFirstPauseStatus = resolve;
+        });
+      }
+      return invoke(command, args);
+    };
+  }, accepting);
+  await page.locator('a[data-view="breakpoints"]').click();
+  const workspace = page.locator("breakpoint-workspace");
+  await workspace.getByRole("tab", { name: /^Rules/ }).click();
+  const rule = workspace
+    .locator(".breakpoint-saved-rules li")
+    .filter({ hasText: "Saved wiki rule" });
+  await rule.getByRole("switch", { name: "Enable Saved wiki rule", checked: true }).waitFor();
+  const loading = workspace.getByRole("checkbox", { name: "Checking pause settings…" });
+  assert.equal(await loading.isDisabled(), true);
+  assert.equal(await rule.locator(".breakpoint-rule-state").textContent(), "");
+  await page.evaluate(() => globalThis.__workspaceFixture.finishFirstPauseStatus());
+  await workspace
+    .getByRole("checkbox", { name: "Pause new matches", checked: accepting })
+    .waitFor();
+  await rule
+    .getByText(accepting ? "Watching" : "Pause new matches is off", { exact: true })
+    .waitFor();
+  assert.equal(await page.evaluate(() => globalThis.__workspaceFixture.breakpointBook.revision), 5);
+  if (!accepting) {
+    await page.evaluate(async () => {
+      globalThis.__workspaceFixture.externalBreakpointController = true;
+      await document.querySelector("app-shell").breakpoints.refreshAfterStatus();
+    });
+    const occupied = workspace
+      .getByRole("status")
+      .filter({ hasText: "Another client is using breakpoints" });
+    await occupied.waitFor();
+    assert.equal(
+      await workspace.getByRole("checkbox", { name: "Pause new matches" }).isDisabled(),
+      true,
+    );
+    await page.evaluate(() => (globalThis.__workspaceFixture.externalBreakpointController = false));
+    await occupied.waitFor({ state: "hidden" });
+    await rule.getByRole("switch", { name: "Enable Saved wiki rule", checked: true }).click();
+    await rule.getByRole("switch", { name: "Enable Saved wiki rule", checked: false }).waitFor();
+    await workspace.getByRole("button", { name: "New rule", exact: true }).click();
+    const dialog = workspace.getByRole("dialog");
+    await dialog
+      .getByText("Saving enables this rule. Turn on Pause new matches to start pausing.", {
+        exact: true,
+      })
+      .waitFor();
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+  }
+}
+
+async function checkRuleSaveBeatsOldStatus(page) {
+  await page.goto("https://workspace.test/");
+  await page.waitForFunction(() => document.querySelector("app-shell")?.traffic?.queryLoaded);
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.breakpointAccepting = false;
+    state.breakpointBook = {
+      revision: 1,
+      timeoutMs: 120000,
+      rules: [
+        {
+          id: "saved",
+          name: "Saved wiki rule",
+          enabled: false,
+          mode: "every",
+          direction: "response",
+          capture: "message",
+          filter: {
+            mode: "all",
+            groups: [],
+            conditions: [{ field: "host", op: "is", value: "wiki.example.test" }],
+          },
+        },
+      ],
+    };
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      const result = await invoke(command, args);
+      if (command !== "breakpoint_status") return result;
+      if (!state.deliverOldRuleStatus || state.breakpointControllerDetached) {
+        result.enabled = false;
+        result.controllerId = null;
+      }
+      if (!state.deliverOldRuleStatus) {
+        await new Promise((done) => (state.deliverOldRuleStatus = done));
+      }
+      return result;
+    };
+  });
+  await page.locator('a[data-view="breakpoints"]').click();
+  const workspace = page.locator("breakpoint-workspace");
+  await workspace.getByRole("tab", { name: /^Rules/ }).click();
+  await page.waitForFunction(() => Boolean(globalThis.__workspaceFixture.deliverOldRuleStatus));
+  await workspace.getByRole("switch", { name: "Enable Saved wiki rule", checked: false }).click();
+  const on = workspace.getByRole("checkbox", { name: "Pause new matches", checked: true });
+  await on.waitFor();
+  await workspace.getByText("Watching", { exact: true }).waitFor();
+  await page.locator('a[data-view="traffic"]').click();
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.paused = [
+      {
+        exchangeId: "first",
+        decisionId: "after-save",
+        phase: "response-message",
+        method: "GET",
+        scheme: "https",
+        host: "wiki.example.test",
+        pathAndQuery: "/article",
+        status: 304,
+        expiresAtUnixMs: Date.now() + 60_000,
+        matchedRules: [],
+      },
+    ];
+    state.deliverOldRuleStatus();
+  });
+  const badge = page.locator('a[data-view="breakpoints"] [aria-label="1 paused requests"]');
+  await badge.waitFor();
+  await page.evaluate(async () => {
+    const state = globalThis.__workspaceFixture;
+    state.lifecycle = "running";
+    state.heldPause = state.paused.pop();
+    state.breakpointControllerDetached = true;
+    const shell = document.querySelector("app-shell");
+    shell.settings.acceptAppStatus(await window.__TAURI_INTERNALS__.invoke("app_status"));
+  });
+  await badge.waitFor({ state: "hidden" });
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.breakpointControllerDetached = false;
+    state.paused = [state.heldPause];
+  });
+  await badge.waitFor();
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.externalBreakpointController = true;
+    state.breakpointAccepting = false;
+    state.paused = [];
+  });
+  await page.locator('a[data-view="breakpoints"]').click();
+  await workspace.getByRole("tab", { name: /^Rules/ }).click();
+  await workspace.getByText("Pausing is inactive", { exact: true }).waitFor();
+  await workspace
+    .getByRole("status")
+    .filter({ hasText: "Another client is using breakpoints" })
+    .waitFor();
+  await workspace.getByRole("button", { name: "Edit breakpoint rule Saved wiki rule" }).click();
+  const dialog = workspace.getByRole("dialog");
+  await dialog.getByLabel("Rule name").fill("Wiki response rule");
+  await dialog.getByRole("button", { name: "Save changes", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+  await workspace
+    .getByRole("button", { name: "Edit breakpoint rule Wiki response rule" })
+    .waitFor();
+}
+
+async function checkRestoreWhileTrafficIsReadingStatus(page) {
+  await page.goto("https://workspace.test/");
+  await page.waitForFunction(() => document.querySelector("app-shell")?.traffic?.queryLoaded);
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      const result = await invoke(command, args);
+      if (command === "breakpoint_status" && !state.releaseBeforeRestore) {
+        result.enabled = false;
+        result.controllerId = null;
+        await new Promise((done) => (state.releaseBeforeRestore = done));
+      }
+      return result;
+    };
+    document.querySelector("app-shell").refreshBreakpointStatus();
+  });
+  await page.waitForFunction(() => Boolean(globalThis.__workspaceFixture.releaseBeforeRestore));
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.paused = [
+      {
+        exchangeId: "first",
+        decisionId: "after-restore",
+        phase: "response-message",
+        method: "GET",
+        scheme: "https",
+        host: "wiki.example.test",
+        pathAndQuery: "/article",
+        status: 304,
+        expiresAtUnixMs: Date.now() + 60_000,
+        matchedRules: [],
+      },
+    ];
+    state.emitNative("breakpoint-rules-restored");
+    state.releaseBeforeRestore();
+  });
+  await page.locator('a[data-view="breakpoints"] [aria-label="1 paused requests"]').waitFor();
+  assert.equal(await page.locator("breakpoint-workspace").count(), 0);
 }

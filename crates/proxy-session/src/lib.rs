@@ -16,7 +16,7 @@ pub use breakpoint_rules::{
     BreakpointCapture, BreakpointCondition, BreakpointDirection, BreakpointEvidence,
     BreakpointField, BreakpointFilter, BreakpointFilterMode, BreakpointMatch, BreakpointMode,
     BreakpointOperator, BreakpointRule, BreakpointRuleError, CompiledBreakpointRule,
-    breakpoint_message_skip,
+    breakpoint_can_add_response_body, breakpoint_message_skip,
 };
 pub use capture::{
     CaptureFailure, CaptureManager, CaptureServiceError, CaptureStart, CaptureStatus, SealedCapture,
@@ -29,8 +29,8 @@ pub use catalog::{
 };
 pub use control::{
     AttachedController, ControlConnectionError, ControlConnector, ControlPhase, ControlPolicy,
-    ControlStats, INTERACTIVE_CONTROL_HOOK_ID, LiveBreakpointRules, ResponseFollowStatus,
-    validate_breakpoint_action,
+    ControlStats, ControllerKind, INTERACTIVE_CONTROL_HOOK_ID, LiveBreakpointRules,
+    ResponseFollowStatus, validate_breakpoint_action,
 };
 pub use host::{HostIntegration, HostIntegrationError, HostIntegrationPlan, HostRestoreToken};
 pub use observer::{SessionObserver, session_observer_config};

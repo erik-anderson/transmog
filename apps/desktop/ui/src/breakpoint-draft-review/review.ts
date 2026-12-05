@@ -6,8 +6,10 @@ import {
 import {
   draftContentType,
   editedAction,
+  emptyResponseAtHeaders,
   localResponseAction,
   messageChanges,
+  statusAllowsNewBody,
   submittedHeaders,
   type BreakpointAction,
   type PausedMessage,
@@ -280,10 +282,13 @@ export function reviewBreakpointDraft(
   } catch (error: unknown) {
     validationError = describeError(error);
   }
+  const testResponse = action?.action === "send-test-response";
   if (validationError) {
     effects.push(validationError);
   } else if (local) {
     effects.push("The client receives this response directly.");
+  } else if (testResponse) {
+    effects.push("The proxy will send a body with this normally bodyless response.");
   } else if (!editedForward) {
     effects.push("The proxy sends the original message from this pause.");
   }
@@ -336,27 +341,56 @@ export function reviewBreakpointDraft(
       : null;
   const changedBody =
     after !== null && (local || (before !== after && !equalBodyBytes(before, after)));
+  const hasInheritedValidator = headers?.some(({ name, value }) => {
+    const normalized = name.toLowerCase();
+    return (
+      (normalized === "etag" || normalized === "last-modified") &&
+      oldHeaders.some(
+        (header) => header.name.toLowerCase() === normalized && equalBodyBytes(header.value, value),
+      )
+    );
+  });
   const body = changedBody
     ? reviewBody(before, after, detail.contentType, contentType, local)
     : null;
   if (next.body && !after) {
     effects.push("Correct the body draft to review its bytes.");
   }
-  if (action && (local || changedBody || rows.length)) {
+  if (testResponse) {
+    effects.push(
+      "The proxy removes Content-Length, Transfer-Encoding, and Trailer for this test response.",
+    );
+    if (hasInheritedValidator) {
+      effects.push("The proxy removes inherited ETag and Last-Modified values.");
+    }
+  } else if (action && (local || changedBody || rows.length)) {
     effects.push("The proxy manages Content-Length and transfer framing.");
   }
   if (action && !local && request && oldHead && rows.length) {
     effects.push("The proxy sets Host from the destination.");
   }
-  if (action && changedBody && !local) {
+  const replacesEmptyResponse =
+    emptyResponseAtHeaders(detail) &&
+    (testResponse ||
+      (action?.action === "replace-response-message" &&
+        detail.method.toUpperCase() !== "HEAD" &&
+        statusAllowsNewBody(draft.status)));
+  if (action && !local && (changedBody || replacesEmptyResponse)) {
     const codings = detail.bodyEncodings.filter((coding) => coding.toLowerCase() !== "identity");
-    if (codings.length) {
+    if (codings.length && !replacesEmptyResponse) {
       effects.push(
         `The proxy reapplies Content-Encoding (${codings.join(", ")}). The encoded length is determined when the message is prepared.`,
       );
     }
     const names = new Set(headers?.map(({ name }) => name.toLowerCase()));
     const stripped = strippedBodyHeaders.filter((name) => names.has(name.toLowerCase()));
+    if (replacesEmptyResponse) {
+      for (const name of ["Content-Encoding", ...(!testResponse ? ["Trailer"] : [])]) {
+        if (names.has(name.toLowerCase())) {
+          stripped.push(name);
+        }
+      }
+    }
     if (names.has("content-range")) {
       if (detail.phase === "response-message" && draft.status === "206") {
         effects.push("The proxy keeps Content-Range only if it can verify the final byte range.");
@@ -369,11 +403,13 @@ export function reviewBreakpointDraft(
     }
     const showsValidators =
       detail.phase === "response-message" && (names.has("etag") || names.has("last-modified"));
-    if (showsValidators) {
+    if (!testResponse && replacesEmptyResponse && hasInheritedValidator) {
+      effects.push("The proxy removes inherited ETag and Last-Modified values.");
+    } else if (!testResponse && showsValidators && !replacesEmptyResponse) {
       effects.push(
         "The proxy removes inherited ETag and Last-Modified values. It may retain replacements, depending on body processing.",
       );
-    } else if (!stripped.length) {
+    } else if (!stripped.length && !replacesEmptyResponse) {
       effects.push(
         "Body edits may remove validators and digests from the original message, including headers absent from this draft.",
       );

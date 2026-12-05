@@ -3,7 +3,7 @@
     "version": "1.12.0",
     "archiveSha256": "2c3e324da4c95177d6291d4c8730197c0d1822f8a9766814a4a44fa5ab797c9c"
   },
-  "patchSha256": "2e736f88ed51aea63ffc14a48488e66b7bb4bc12476c0208b234cd4729f21113",
+  "patchSha256": "7deacd693b6faae2c5e75f0abd767ef7554eaa9b7ae2a6944ef4c4595857ad21",
   "files": {
     ".cargo_vcs_info.json": "ce2a9a274c279810c04796e650842b1db82faac0a8da8a59a5f2cd536774f256",
     "Cargo.lock": "eccfa5f4325ec5623d82c7ef8a1b598a647a885f0048962ed1b558bf7547d023",
@@ -36,7 +36,7 @@
     "src/error.rs": "d5ebaa35a6a8464d1474023d9aa756dc9632145aeab812879f7cc35dae10b795",
     "src/ext/h1_reason_phrase.rs": "14ce65c6ab3d8f5437ccbf7296e02d7a57f25e82d6146ae4b220efe289f2ceeb",
     "src/ext/informational.rs": "1e5618061f60f55beacc7790f7b817be3dd1997ed1356668161802a6bfd73bc0",
-    "src/ext/mod.rs": "48fec45b3e27102f1683cf2791a684d36a784a29b233946d8ed450ed9f41d13a",
+    "src/ext/mod.rs": "d78eeb03da862d990d93c4887a727306eff8bd595558f7ca37ae3acfacf92f32",
     "src/ffi/body.rs": "614955cfca938025a7b471d9bc91004edfd1ff028b66553ce757b5b0ec040dce",
     "src/ffi/client.rs": "7da8af38624d2059e6a7f03eeaeeff44bb6424fb580ad41a361663c9342ce5bf",
     "src/ffi/error.rs": "dd269cd749cfe2679ba499e9dc0832469cbf4f8101157fd88d00c0fb526868d8",
@@ -54,7 +54,7 @@
     "src/proto/h1/encode.rs": "eec0acd88ff2a10b3d981417b2c6daf2aef7828a9197d1b16e632a21059bf136",
     "src/proto/h1/io.rs": "27287bec2aeb9d23fbf3440b5eea5186a1826301f7de2d855e78fcfce465c745",
     "src/proto/h1/mod.rs": "7b6c67444fe2290284b49992ccdb02896a26b4c60fc867cd9fedd954be6856fb",
-    "src/proto/h1/role.rs": "ecc0050f4a4195c5023b0489d033f7d39382e505613c3a09ba3bb1efc347e63f",
+    "src/proto/h1/role.rs": "9538a492a54302e7ca7ace7933da20eeb6dde49727cc133763e4a01b0d66572d",
     "src/proto/h2/client.rs": "56d715d09cdeddb91606dd0a9cfaa3de360ef31c07179ab9df6d24d9da0868af",
     "src/proto/h2/mod.rs": "8f10d6023aa310984b7e9450e9fe9db2dde3a5c34ad6f78c6a16210ad868258a",
     "src/proto/h2/ping.rs": "44cdfcd5ecef5fc7d5ee42e87ba4be6a1f02ba13c6bb813d0a37cb6c9162293c",

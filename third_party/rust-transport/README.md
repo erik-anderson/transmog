@@ -1,7 +1,8 @@
 # Transport dependency patches
 
 These are complete registry source archives, with small opt-in extensions for
-Chromium serialization and HTTP/3 TLS application settings. The BoringSSL
+Chromium serialization, isolated HTTP/1 response testing, and HTTP/3 TLS
+application settings. The BoringSSL
 provider remains the single pinned provider in the workspace.
 
 `sources.json` pins each registry version and the archive checksum from the

@@ -15,8 +15,9 @@ use transmog_control_transport::TransportConfig;
 use transmog_core::{SENSITIVE_HEADER_NAMES, intercept::ExchangeId};
 use transmog_session::{
     ApplicationSessionService, AttachedController, BreakpointRule, ControlConnectionError,
-    ControlPhase, ControlPolicy, ControllerMessage, DecisionEnd, LiveBreakpointRules,
-    PendingDecision, ResponseFollowStatus, ServiceStatus, validate_breakpoint_action,
+    ControlPhase, ControlPolicy, ControllerKind, ControllerMessage, DecisionEnd,
+    LiveBreakpointRules, PendingDecision, ResponseFollowStatus, ServiceStatus,
+    validate_breakpoint_action,
 };
 
 use crate::{AppError, ErrorCategory};
@@ -176,6 +177,12 @@ pub struct BreakpointDetail {
     /// Request method that governs body semantics for this response pause.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_body_method: Option<String>,
+    /// Whether this connection can deliver an explicitly authored test response body.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_test_response_body: bool,
+    /// Whether the complete response editor started from headers without a body.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub empty_response_at_headers: bool,
     /// Original value lengths by position for redacted request headers.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sent_request_redactions: Vec<(usize, Option<usize>)>,
@@ -282,6 +289,9 @@ pub struct BreakpointQueueStatus {
     pub enabled: bool,
     /// Whether new automatic pauses are armed.
     pub accepting: bool,
+    /// Whether another client currently has exclusive control of breakpoints.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub external_controller_active: bool,
     /// Bound on complete editable body bytes.
     pub body_limit: usize,
     /// Current decisions without editable payloads.
@@ -307,6 +317,36 @@ pub struct BreakpointQueueStatus {
     /// Additional header names to mask in a newly released request snapshot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub submitted_request_redacted_header_names: Option<&'static [&'static str]>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RuleAdmission {
+    Preserve,
+    Set(bool),
+    Save {
+        requested: bool,
+        first_enabled: bool,
+    },
+}
+
+enum ControllerAttachError {
+    Occupied,
+    Other(AppError),
+}
+
+impl From<AppError> for ControllerAttachError {
+    fn from(error: AppError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<ControllerAttachError> for AppError {
+    fn from(error: ControllerAttachError) -> Self {
+        match error {
+            ControllerAttachError::Occupied => attachment_conflict(),
+            ControllerAttachError::Other(error) => error,
+        }
+    }
 }
 
 struct RearmedRule {
@@ -369,7 +409,7 @@ impl BreakpointManager {
         &self,
         settings: &BreakpointSettings,
         live: Option<LiveBreakpointRules>,
-    ) -> Result<(AttachedController, String, tokio::runtime::Handle), AppError> {
+    ) -> Result<(AttachedController, String, tokio::runtime::Handle), ControllerAttachError> {
         let mut nonce = [0_u8; 16];
         getrandom::fill(&mut nonce).map_err(|_| {
             AppError::new(
@@ -418,8 +458,8 @@ impl BreakpointManager {
             connector.connect(&peer, transport, policy)
         }
         .map_err(|error| match error {
-            ControlConnectionError::AlreadyAttached => attachment_conflict(),
-            _ => AppError::new(ErrorCategory::Conflict, error.to_string(), false),
+            ControlConnectionError::AlreadyAttached => ControllerAttachError::Occupied,
+            _ => AppError::new(ErrorCategory::Conflict, error.to_string(), false).into(),
         })?;
         Ok((controller, controller_id, runtime))
     }
@@ -485,7 +525,7 @@ impl BreakpointManager {
         &self,
         rules: &[BreakpointRule],
         timeout_ms: u64,
-        arm: Option<bool>,
+        admission: RuleAdmission,
         persist: impl FnOnce() -> Result<(), AppError>,
     ) -> Result<BreakpointQueueStatus, AppError> {
         if rules.len() > 128 || !(100..=300_000).contains(&timeout_ms) {
@@ -509,12 +549,24 @@ impl BreakpointManager {
         refresh(&mut state);
         let has_active = rules.iter().any(|rule| rule.enabled);
         let accepting = has_active
-            && arm.unwrap_or_else(|| {
-                state
+            && match admission {
+                RuleAdmission::Preserve => state
                     .live
                     .as_ref()
-                    .is_none_or(LiveBreakpointRules::accepting)
-            });
+                    .is_none_or(LiveBreakpointRules::accepting),
+                RuleAdmission::Set(accepting) => accepting,
+                RuleAdmission::Save {
+                    requested,
+                    first_enabled,
+                } => {
+                    requested
+                        && (state
+                            .live
+                            .as_ref()
+                            .is_some_and(LiveBreakpointRules::accepting)
+                            || first_enabled && (!state.enabled || state.live.is_some()))
+                }
+            };
         if let Some(live) = &state.live {
             persist()?;
             live.apply(compiled, Duration::from_millis(timeout_ms), accepting);
@@ -538,7 +590,17 @@ impl BreakpointManager {
                 ..BreakpointSettings::default()
             };
             let live = LiveBreakpointRules::default();
-            let (controller, generation, runtime) = self.connect(&settings, Some(live.clone()))?;
+            let (controller, generation, runtime) =
+                match self.connect(&settings, Some(live.clone())) {
+                    Ok(attached) => attached,
+                    Err(ControllerAttachError::Occupied)
+                        if matches!(admission, RuleAdmission::Save { .. }) =>
+                    {
+                        persist()?;
+                        return Ok(self.snapshot_queue(&state, None));
+                    }
+                    Err(error) => return Err(error.into()),
+                };
             persist()?;
             live.apply(compiled, Duration::from_millis(timeout_ms), true);
             state.live = Some(live);
@@ -546,7 +608,7 @@ impl BreakpointManager {
         } else {
             persist()?;
         }
-        Ok(queue_status(&state))
+        Ok(self.snapshot_queue(&state, None))
     }
 
     pub(crate) fn stop_pausing(&self) -> BreakpointQueueStatus {
@@ -555,13 +617,13 @@ impl BreakpointManager {
         if let Some(live) = &state.live {
             live.stop();
         }
-        queue_status(&state)
+        self.snapshot_queue(&state, None)
     }
 
     pub(crate) fn rearm_rule(&self, id: &str) -> Result<BreakpointQueueStatus, AppError> {
         let mut state = self.lock();
         Self::rearm_rule_locked(&mut state, id)?;
-        Ok(queue_status(&state))
+        Ok(self.snapshot_queue(&state, None))
     }
 
     pub(crate) fn rearm_rule_with_ticket(&self, id: &str) -> Result<BreakpointRearm, AppError> {
@@ -594,18 +656,30 @@ impl BreakpointManager {
     pub(crate) fn queue_status(&self) -> BreakpointQueueStatus {
         let mut state = self.lock();
         refresh(&mut state);
-        queue_status(&state)
+        self.snapshot_queue(&state, None)
+    }
+
+    fn snapshot_queue(
+        &self,
+        state: &State,
+        requested_follow: Option<ControlExchangeId>,
+    ) -> BreakpointQueueStatus {
+        queue_status_for_follow(
+            state,
+            requested_follow,
+            self.service.controller().controller_kind(),
+        )
     }
 
     pub(crate) fn queue_status_following(&self, exchange_id: &str) -> BreakpointQueueStatus {
         let mut state = self.lock();
         refresh(&mut state);
         let Ok(id) = parse_exchange_id(exchange_id) else {
-            let mut status = queue_status(&state);
+            let mut status = self.snapshot_queue(&state, None);
             status.response_follow_available = Some(false);
             return status;
         };
-        let mut status = queue_status_for_follow(&state, Some(ControlExchangeId(id)));
+        let mut status = self.snapshot_queue(&state, Some(ControlExchangeId(id)));
         drop(state);
         let tracked = status.response_follow_available == Some(true);
         let exchange_id = format!("{id:032x}");
@@ -665,6 +739,8 @@ impl BreakpointManager {
             response_head: request.response_head.clone(),
             sent_request: context.sent_request.clone(),
             response_body_method: context.response_body_method.clone(),
+            allow_test_response_body: context.allow_test_response_body,
+            empty_response_at_headers: context.empty_response_at_headers,
             sent_request_redactions: context.sent_request_redactions.clone(),
             draft_redacted_header_names: if context.redact_draft_headers {
                 SENSITIVE_HEADER_NAMES
@@ -710,7 +786,7 @@ impl BreakpointManager {
         } else {
             reply(&mut state, correlation.decision_id, action)?;
         }
-        let mut status = queue_status(&state);
+        let mut status = self.snapshot_queue(&state, None);
         if follow.is_some() && self.service.redact_sensitive_headers() {
             status.submitted_request_redacted_header_names = Some(SENSITIVE_HEADER_NAMES);
         }
@@ -736,7 +812,7 @@ impl BreakpointManager {
             let _ = reply(&mut state, id, DecisionAction::Continue);
         }
         refresh(&mut state);
-        Ok(queue_status(&state))
+        Ok(self.snapshot_queue(&state, None))
     }
 
     pub(crate) async fn disable(&self) -> BreakpointStatus {
@@ -744,11 +820,23 @@ impl BreakpointManager {
     }
 
     pub(crate) async fn disable_owned(&self, owner: Option<&str>) -> BreakpointStatus {
+        self.disable_matching(owner, false).await
+    }
+
+    pub(crate) async fn disable_unless_live_rules(&self) {
+        self.disable_matching(None, true).await;
+    }
+
+    async fn disable_matching(
+        &self,
+        owner: Option<&str>,
+        preserve_live_rules: bool,
+    ) -> BreakpointStatus {
         let worker = {
             let mut state = self.lock();
-            if owner.is_some_and(|owner| {
-                state.live.is_some() || state.controller_id.as_deref() != Some(owner)
-            }) {
+            if ((preserve_live_rules || owner.is_some()) && state.live.is_some())
+                || owner.is_some_and(|owner| state.controller_id.as_deref() != Some(owner))
+            {
                 return status(&state);
             }
             detach(&mut state);
@@ -837,15 +925,14 @@ impl Drop for BreakpointManager {
     }
 }
 
-fn queue_status(state: &State) -> BreakpointQueueStatus {
-    queue_status_for_follow(state, None)
-}
-
 fn queue_status_for_follow(
     state: &State,
     requested_follow: Option<ControlExchangeId>,
+    connector_controller: Option<ControllerKind>,
 ) -> BreakpointQueueStatus {
-    let desktop_attached = state.enabled && state.live.is_some();
+    let desktop_attached = connector_controller == Some(ControllerKind::LiveRules)
+        && state.enabled
+        && state.live.is_some();
     let response_follows = state
         .live
         .as_ref()
@@ -853,10 +940,12 @@ fn queue_status_for_follow(
     BreakpointQueueStatus {
         controller_id: state.controller_id.clone().filter(|_| desktop_attached),
         enabled: desktop_attached,
-        accepting: state
-            .live
-            .as_ref()
-            .is_some_and(LiveBreakpointRules::accepting),
+        external_controller_active: connector_controller == Some(ControllerKind::Direct),
+        accepting: desktop_attached
+            && state
+                .live
+                .as_ref()
+                .is_some_and(LiveBreakpointRules::accepting),
         body_limit: DESKTOP_BODY_LIMIT,
         paused: state
             .pending
@@ -1294,6 +1383,38 @@ mod tests {
             application.shutdown().await.unwrap();
             assert!(!application.paused_exchanges().enabled);
         });
+    }
+
+    #[tokio::test]
+    async fn desktop_queue_and_rule_saves_report_a_connector_lease_before_manager_attachment() {
+        let app = crate::Application::new(crate::AppConfig::default()).unwrap();
+        let policy = ControlPolicy::default();
+        let mut peer = Handshake::v0(
+            app.breakpoints.build_id.to_string(),
+            policy.body_limit.get(),
+        );
+        peer.capabilities = BTreeSet::from([
+            Capability::HookEffects,
+            Capability::RequestHead,
+            Capability::ResponseHead,
+        ]);
+        let owner = app
+            .session_service()
+            .connect_controller(&peer, TransportConfig::default(), policy)
+            .unwrap();
+        assert!(app.breakpoint_queue_status().external_controller_active);
+        let rule = serde_json::from_value(serde_json::json!({
+            "id":"all","name":"All traffic","enabled":true,"mode":"every",
+            "direction":"request","capture":"head","filter":{"mode":"all"}
+        }))
+        .unwrap();
+        let (saved, admission) = app.save_breakpoint_rules(0, vec![rule], 120_000).unwrap();
+        assert_eq!(saved.revision, 1);
+        assert!(admission.external_controller_active);
+        assert!(!admission.accepting);
+        drop(owner);
+        assert!(!app.breakpoint_queue_status().external_controller_active);
+        assert!(app.set_saved_breakpoint_pausing(true).unwrap().1.accepting);
     }
 
     #[tokio::test]

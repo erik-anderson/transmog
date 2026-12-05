@@ -535,7 +535,6 @@ try {
     const before = await invoke('app_status');
     if (before.lifecycle !== 'stopped') throw new Error('breakpoint regression requires a stopped proxy');
     const saved = await invoke('breakpoint_rules');
-    const previouslyAccepting = (await invoke('breakpoint_status')).accepting;
     root.querySelector('a[data-view="breakpoints"]').click();
     await customElements.whenDefined('breakpoint-workspace');
     const waitFor = async (callback, message) => {
@@ -581,7 +580,8 @@ try {
         scope.dispatchEvent(new Event('change', { bubbles: true }));
         (await waitFor(() => [...dialog.querySelectorAll('button[type=submit]')].find(button => !button.disabled), 'All-traffic rule draft could not be saved')).click();
         await waitFor(() => !dialog.open, 'Saving the breakpoint rule did not finish');
-      } else if (!previouslyAccepting) {
+      }
+      if (!(await invoke('breakpoint_status')).accepting) {
         await toggle(true);
       }
       for (let cycle = 0; cycle < 2; cycle += 1) {
@@ -592,12 +592,14 @@ try {
       if (after.lifecycle !== 'stopped' || after.listener !== null) throw new Error('Editing breakpoint rules started the proxy');
       return { cycles: 2, lifecycle: after.lifecycle, listener: after.listener };
     } finally {
-      const current = await invoke('breakpoint_rules');
+      let current = await invoke('breakpoint_rules');
+      if (saved.pauseNewMatches === false && current.pauseNewMatches !== false) {
+        current = await invoke('stop_pausing_breakpoints');
+      } else if (saved.pauseNewMatches !== false && current.pauseNewMatches === false && current.rules.some((rule) => rule.enabled)) {
+        current = await invoke('resume_pausing_breakpoints');
+      }
       if (current.revision !== saved.revision) {
         await invoke('save_breakpoint_rules', { expectedRevision: current.revision, rules: saved.rules, timeoutMs: saved.timeoutMs });
-      }
-      if (!previouslyAccepting && (await invoke('breakpoint_status')).accepting) {
-        await invoke('stop_pausing_breakpoints');
       }
       root.querySelector('a[data-view="traffic"]').click();
     }

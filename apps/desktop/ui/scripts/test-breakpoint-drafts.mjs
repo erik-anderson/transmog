@@ -31,6 +31,7 @@ const {
   newBreakpointBody,
   bodyDraftInMode,
   breakpointBodyBytes,
+  breakpointBodyHasBytes,
   breakpointBodyChanged,
   changeBreakpointBodyMode,
   breakpointDraftInspection,
@@ -40,6 +41,7 @@ const {
   copyPausedHeaders,
   inspectPausedDraft,
   responseBodyPresentation,
+  canSendTestResponseBody,
   reviewBreakpointDraft,
   breakpointFromTrafficRow,
   fieldIssue,
@@ -218,6 +220,158 @@ test("local 206 fails validation before the review promises delivery", () => {
   });
   assert.match(review.effects.join(" "), problem);
   assert.doesNotMatch(review.effects.join(" "), /client receives/);
+});
+
+test("before-send review shows header changes when a test response keeps the captured body", () => {
+  const response = { ...correlation, phase: "response-message" };
+  const message = newPausedMessage(response, {
+    ...paused,
+    ...response,
+    requestHead: null,
+    status: 200,
+    allowTestResponseBody: true,
+    bodyEncodings: ["gzip"],
+    responseHead: {
+      status: 200,
+      headers: [
+        header("Content-Encoding", "gzip"),
+        header("Content-Length", "23"),
+        header("ETag", '"old"'),
+        header("Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT"),
+      ],
+    },
+  });
+  const draft = { ...message.original, status: "304" };
+  assert.equal(editedAction({ ...message, draft }, 1024).action, "send-test-response");
+  const review = reviewBreakpointDraft(message, draft, {
+    local: false,
+    editedForward: true,
+    redactSensitive: false,
+    bodyLimit: 1024,
+  });
+  assert.equal(review.body, null);
+  assert.match(review.effects.join(" "), /removes Content-Length, Transfer-Encoding, and Trailer/);
+  assert.match(review.effects.join(" "), /removes inherited ETag and Last-Modified/);
+  assert.doesNotMatch(review.effects.join(" "), /reapplies Content-Encoding/);
+});
+
+test("a test response treats only the exact HEAD spelling as HEAD", () => {
+  const detail = { ...paused, phase: "response-message", allowTestResponseBody: true };
+  assert.equal(canSendTestResponseBody({ ...detail, method: "HEAD" }, "200"), true);
+  assert.equal(canSendTestResponseBody({ ...detail, method: "head" }, "200"), false);
+  assert.equal(canSendTestResponseBody({ ...detail, method: "head" }, "304"), true);
+});
+
+test("a cleared text response can still send a byte order mark", () => {
+  const response = { ...correlation, phase: "response-message" };
+  const contentType = "text/plain; charset=utf-8";
+  const message = newPausedMessage(response, {
+    ...paused,
+    ...response,
+    requestHead: null,
+    status: 200,
+    allowTestResponseBody: true,
+    bodyHex: "efbbbf78",
+    bodySize: 4,
+    contentType,
+    responseHead: { status: 200, headers: [header("Content-Type", contentType)] },
+  });
+  const body = { ...message.original.body, text: "" };
+  const draft = { ...message.original, status: "304", body };
+  assert.equal(breakpointBodyHasBytes(body, contentType), true);
+  const action = editedAction({ ...message, draft }, 1024);
+  assert.equal(action.action, "send-test-response");
+  assert.deepEqual(action.body, [0xef, 0xbb, 0xbf]);
+});
+
+test("an empty HEAD response at headers cannot be changed to 206", () => {
+  const response = { ...correlation, phase: "response-message" };
+  const message = newPausedMessage(response, {
+    ...paused,
+    ...response,
+    method: "HEAD",
+    requestHead: null,
+    status: 200,
+    allowTestResponseBody: true,
+    emptyResponseAtHeaders: true,
+    bodyHex: "",
+    bodySize: 0,
+    responseHead: { status: 200, headers: [] },
+  });
+  const draft = { ...message.original, status: "206" };
+  assert.throws(
+    () => editedAction({ ...message, draft }, 1024),
+    /cannot verify an HTTP 206 byte range/,
+  );
+});
+
+test("review of a HEAD status edit preserves the representation headers", () => {
+  const response = { ...correlation, phase: "response-message" };
+  const message = newPausedMessage(response, {
+    ...paused,
+    ...response,
+    method: "HEAD",
+    requestHead: null,
+    status: 200,
+    allowTestResponseBody: true,
+    emptyResponseAtHeaders: true,
+    bodyHex: "",
+    bodySize: 0,
+    responseHead: {
+      status: 200,
+      headers: [header("Content-Encoding", "gzip"), header("ETag", '"cached"')],
+    },
+  });
+  const draft = { ...message.original, status: "202" };
+  assert.equal(editedAction({ ...message, draft }, 1024).action, "replace-response-message");
+  const review = reviewBreakpointDraft(message, draft, {
+    local: false,
+    editedForward: true,
+    redactSensitive: false,
+    bodyLimit: 1024,
+  });
+  assert.doesNotMatch(review.effects.join(" "), /removes (?:Content-Encoding|inherited ETag)/);
+});
+
+test("the test response review distinguishes an empty 200 from an originally bodyless 304", () => {
+  const response = { ...correlation, phase: "response-message" };
+  for (const status of [200, 304]) {
+    const message = newPausedMessage(response, {
+      ...paused,
+      ...response,
+      requestHead: null,
+      status,
+      allowTestResponseBody: true,
+      emptyResponseAtHeaders: status === 304,
+      bodyHex: "",
+      bodySize: 0,
+      bodyEncodings: [],
+      responseHead: { status, headers: status === 304 ? [header("Content-Encoding", "gzip")] : [] },
+    });
+    const draft = {
+      ...message.original,
+      status: "304",
+      headers: {
+        ...message.original.headers,
+        rows: [...message.original.headers.rows, { name: "ETag", value: '"new"' }],
+      },
+      body: { ...message.original.body, text: "test body" },
+    };
+    assert.equal(editedAction({ ...message, draft }, 1024).action, "send-test-response");
+    const review = reviewBreakpointDraft(message, draft, {
+      local: false,
+      editedForward: true,
+      redactSensitive: false,
+      bodyLimit: 1024,
+    });
+    assert.equal(
+      review.effects.some((effect) =>
+        /removes Content-Encoding from the outgoing message/.test(effect),
+      ),
+      status === 304,
+    );
+    assert.doesNotMatch(review.effects.join(" "), /removes (?:inherited )?ETag/);
+  }
 });
 
 test("a headers-only draft cannot introduce a 206 status and can keep an existing range", () => {

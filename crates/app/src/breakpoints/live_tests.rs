@@ -593,7 +593,7 @@ async fn editing_and_submitting_capture_their_own_header_redaction_policy() {
             at_release.then_some(names)
         );
         let response = wait_pause(&app, &path).await;
-        assert_eq!(response.phase, BreakpointPhaseInput::ResponseHead);
+        assert_eq!(response.phase, BreakpointPhaseInput::ResponseMessage);
         app.decide_desktop_breakpoint(&correlation(&app, &response), DecisionAction::Continue)
             .unwrap();
         assert!(read_response(&mut client).await.starts_with("HTTP/1.1 304"));
@@ -1153,11 +1153,42 @@ async fn a_response_head_stop_exposes_wire_headers_after_a_decoded_body_rule_mis
 }
 
 #[tokio::test]
+async fn stopping_the_proxy_immediately_keeps_the_rule_controller_and_spent_matches() {
+    let (app, listener) = start_breakpoint_proxy().await;
+    let mut once = rule("once", "request", "head");
+    once.mode = BreakpointMode::Next;
+    app.save_breakpoint_rules(0, vec![once], 30_000).unwrap();
+    let _client = get_test_exchange(listener, "/once", None, b"").await;
+    wait_pause(&app, "/once").await;
+    let active = app.breakpoint_queue_status();
+    assert_eq!(active.spent_rule_ids, ["once"]);
+    app.stop_proxy_now().await.unwrap();
+    let stopped = app.breakpoint_queue_status();
+    assert_eq!(stopped.controller_id, active.controller_id);
+    assert_eq!(stopped.spent_rule_ids, ["once"]);
+    assert!(stopped.accepting);
+    assert_eq!(stopped.paused, Vec::<PausedSummary>::new());
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stopping_the_proxy_immediately_releases_a_plain_control_attachment() {
+    let (app, _) = start_breakpoint_proxy().await;
+    assert!(
+        app.enable_breakpoints(&crate::BreakpointSettings::default())
+            .unwrap()
+            .enabled
+    );
+    app.stop_proxy_now().await.unwrap();
+    assert!(!app.paused_exchanges().enabled);
+}
+
+#[tokio::test]
 async fn a_rearm_identifies_and_resolves_only_the_new_live_match() {
     let (app, listener) = start_breakpoint_proxy().await;
     let mut next = rule("next", "request", "head");
     next.mode = BreakpointMode::Next;
-    let saved = app
+    let (saved, _) = app
         .save_breakpoint_rules(
             app.saved_breakpoint_rules().unwrap().revision,
             vec![next],
@@ -1256,7 +1287,7 @@ async fn a_bodyless_response_drops_hop_by_hop_fields_after_a_head_edit() {
     )
     .unwrap();
     let stop = wait_pause(&app, path).await;
-    assert_eq!(stop.phase, BreakpointPhaseInput::ResponseHead);
+    assert_eq!(stop.phase, BreakpointPhaseInput::ResponseMessage);
     assert_eq!(stop.exchange_id, request.exchange_id);
     let target = correlation(&app, &stop);
     assert_eq!(
@@ -1282,8 +1313,14 @@ async fn a_bodyless_response_drops_hop_by_hop_fields_after_a_head_edit() {
             value: b"visible".to_vec(),
         },
     ]);
-    app.decide_desktop_breakpoint(&target, DecisionAction::ReplaceResponseHead { head })
-        .unwrap();
+    app.decide_desktop_breakpoint(
+        &target,
+        DecisionAction::ReplaceResponseMessage {
+            head: Some(head),
+            body: None,
+        },
+    )
+    .unwrap();
 
     let response = read_response(&mut client).await;
     let (headers, body) = response.split_once("\r\n\r\n").unwrap();
@@ -1304,6 +1341,169 @@ async fn a_bodyless_response_drops_hop_by_hop_fields_after_a_head_edit() {
     })
     .await
     .expect("the controller observed the followed exchange end");
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_test_response_sends_body_bytes_and_closes_the_http1_connection() {
+    let (app, listener) = start_breakpoint_proxy().await;
+    app.apply_breakpoint_rules_after(&[rule("test", "response", "message")], 30_000, || Ok(()))
+        .unwrap();
+    for (method, path, origin_status, edited_status, original) in [
+        (
+            "GET",
+            "/test-not-modified",
+            "304 Not Modified",
+            304,
+            b"".as_slice(),
+        ),
+        (
+            "GET",
+            "/test-no-content",
+            "200 OK",
+            204,
+            b"original".as_slice(),
+        ),
+        (
+            "GET",
+            "/test-unchanged",
+            "200 OK",
+            304,
+            b"original".as_slice(),
+        ),
+        (
+            "GET",
+            "/test-reset-content",
+            "205 Reset Content",
+            205,
+            b"".as_slice(),
+        ),
+        ("HEAD", "/test-head", "200 OK", 200, b"".as_slice()),
+    ] {
+        let coding = ["gzip".to_owned()];
+        let compressed = origin_status == "200 OK" && method == "GET";
+        let unchanged_body = path == "/test-unchanged";
+        let (origin_headers, wire_body) = if compressed {
+            (
+                format!(
+                    "Content-Encoding: gzip\r\nETag: \"cached\"\r\nLast-Modified: {ORIGINAL_LAST_MODIFIED}\r\n"
+                ),
+                crate::inspector::encode_content(&coding, original.to_vec())
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            (String::new(), original.to_vec())
+        };
+        let addr = start_test_response_origin(origin_status, origin_headers, &wire_body).await;
+        let mut client = TcpStream::connect(listener).await.unwrap();
+        client.write_all(format!("{method} http://{addr}{path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let target = correlation(&app, &wait_pause(&app, path).await);
+        let detail = app.breakpoint_detail(&target).unwrap();
+        assert!(detail.allow_test_response_body);
+        if compressed {
+            assert_eq!(detail.body_hex.as_deref(), Some("6f 72 69 67 69 6e 61 6c"));
+        }
+        let mut head = detail.response_head.unwrap();
+        head.status = edited_status;
+        let edited = if unchanged_body {
+            original
+        } else {
+            b"body for client testing"
+        };
+        app.decide_desktop_breakpoint(
+            &target,
+            DecisionAction::SendTestResponse {
+                head,
+                body: edited.to_vec(),
+            },
+        )
+        .unwrap();
+        let (headers, body) = read_binary_response(&mut client).await;
+        assert!(headers.starts_with(&format!("HTTP/1.1 {edited_status} ")));
+        let headers = headers.to_ascii_lowercase();
+        assert!(headers.contains("connection: close"));
+        assert!(!headers.contains("etag:"));
+        assert!(!headers.contains("last-modified:"));
+        if !unchanged_body {
+            wait_for_response_body_edit(&app, &target).await;
+        }
+        let body = if compressed {
+            assert!(headers.contains("content-encoding: gzip"));
+            crate::inspector::decode_content(&coding, body)
+                .await
+                .unwrap()
+        } else {
+            body
+        };
+        assert_eq!(body, edited);
+    }
+    app.shutdown().await.unwrap();
+}
+
+async fn wait_for_response_body_edit(app: &Application, target: &BreakpointCorrelation) {
+    let exchange = transmog_core::intercept::ExchangeId(
+        u128::from_str_radix(&target.exchange_id, 16).unwrap(),
+    );
+    let catalog = app.session_service().catalog();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if catalog.get_metadata(exchange).is_some_and(|snapshot| {
+                !snapshot.route_attempts.is_empty()
+                    && snapshot.hook_effects.iter().any(|effect| {
+                        transmog_capture::BreakpointPreviewEffects::from_effect(effect)
+                            .breakpoint_response_body_changed
+                    })
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the exchange must retain its upstream route and authored body edit");
+}
+
+#[tokio::test]
+async fn aborting_a_bodyless_response_retains_the_committed_upstream_route() {
+    let (app, listener) = start_breakpoint_proxy().await;
+    app.apply_breakpoint_rules_after(
+        &[rule("bodyless", "response", "message")],
+        30_000,
+        || Ok(()),
+    )
+    .unwrap();
+    let origin = start_test_response_origin("304 Not Modified", String::new(), b"").await;
+    let mut client = TcpStream::connect(listener).await.unwrap();
+    client.write_all(format!("GET http://{origin}/abort304 HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let pause = wait_pause(&app, "/abort304").await;
+    assert_eq!(pause.phase, BreakpointPhaseInput::ResponseMessage);
+    app.decide_desktop_breakpoint(
+        &correlation(&app, &pause),
+        DecisionAction::Abort {
+            reason: "test abort".into(),
+        },
+    )
+    .unwrap();
+    let exchange =
+        transmog_core::intercept::ExchangeId(u128::from_str_radix(&pause.exchange_id, 16).unwrap());
+    let catalog = app.session_service().catalog();
+    let (snapshot, failure) = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(snapshot) = catalog.get_metadata(exchange)
+                && let Some(transmog_session::SessionTerminal::Failed(failure)) =
+                    snapshot.terminal.clone()
+            {
+                return (snapshot, failure);
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(failure.request_committed);
+    assert!(!failure.response_committed);
+    assert_eq!(snapshot.route_attempts.len(), 1);
     app.shutdown().await.unwrap();
 }
 
@@ -1461,7 +1661,50 @@ async fn local_response_breakpoint_sends_an_edited_body_when_client_get_was_rewr
     let (headers, body) = read_binary_response(&mut client).await;
     assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
     assert_eq!(body, b"edited local reply");
+    check_rewritten_head_origin_response(&app, listener).await;
     app.shutdown().await.unwrap();
+}
+
+async fn check_rewritten_head_origin_response(app: &Application, listener: SocketAddr) {
+    let origin = start_test_response_origin("304 Not Modified", String::new(), b"").await;
+    let mut client = TcpStream::connect(listener).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "GET http://{origin}/origin HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let request = correlation(app, &wait_pause(app, "/origin").await);
+    assert_eq!(
+        app.breakpoint_detail(&request)
+            .unwrap()
+            .request_head
+            .unwrap()
+            .method,
+        "HEAD"
+    );
+    app.decide_desktop_breakpoint(&request, DecisionAction::Continue)
+        .unwrap();
+    let response = correlation(app, &wait_pause(app, "/origin").await);
+    assert_eq!(response.phase, BreakpointPhaseInput::ResponseMessage);
+    let detail = app.breakpoint_detail(&response).unwrap();
+    assert_eq!(detail.response_body_method.as_deref(), Some("GET"));
+    let mut head = detail.response_head.unwrap();
+    head.status = 200;
+    app.decide_desktop_breakpoint(
+        &response,
+        DecisionAction::ReplaceResponseMessage {
+            head: Some(head),
+            body: Some(b"edited upstream reply".to_vec()),
+        },
+    )
+    .unwrap();
+    let (headers, body) = read_binary_response(&mut client).await;
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    assert_eq!(body, b"edited upstream reply");
 }
 
 async fn start_breakpoint_proxy() -> (Application, SocketAddr) {

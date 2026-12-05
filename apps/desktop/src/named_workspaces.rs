@@ -1294,6 +1294,7 @@ pub(super) async fn open_workspace(
     if !state.named.focused(target.label()) {
         return Err("That workbench is closing. Try again after it closes.".into());
     }
+    super::breakpoint_rules::restore_workbench_rules(&target, &application);
     if switch_here && target.label() != origin.label() {
         let outgoing = state.window_application(&origin).ok();
         if let Some(outgoing) = &outgoing {

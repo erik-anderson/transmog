@@ -138,6 +138,12 @@ pub struct BreakpointContext {
     /// Request method that governs body semantics for this response pause.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_body_method: Option<String>,
+    /// The downstream transport can isolate an intentionally body-bearing test response.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_test_response_body: bool,
+    /// The breakpoint opened a complete editor at the response headers because no body arrived.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub empty_response_at_headers: bool,
     /// Read-only head observed at the upstream boundary for a response pause.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_request: Option<RequestHead>,
@@ -370,6 +376,13 @@ pub enum DecisionAction {
         /// Replacement decoded body, if edited.
         body: Option<Vec<u8>>,
     },
+    /// Send authored bytes for a normally bodyless response on a supported test connection.
+    SendTestResponse {
+        /// The response head to send.
+        head: ResponseHead,
+        /// Authored decoded body bytes.
+        body: Vec<u8>,
+    },
     /// Send a local response before contacting the upstream.
     RespondLocally {
         /// Bounded final response head.
@@ -422,7 +435,9 @@ impl DecisionAction {
     /// Replacement body carried by this action, when supplied.
     pub fn body_edit(&self) -> Option<&[u8]> {
         match self {
-            Self::ReplaceBody { body } | Self::RespondLocally { body, .. } => Some(body),
+            Self::ReplaceBody { body }
+            | Self::RespondLocally { body, .. }
+            | Self::SendTestResponse { body, .. } => Some(body),
             Self::ReplaceRequestMessage { body, .. }
             | Self::ReplaceRequestMessageAndPauseResponse { body, .. }
             | Self::ReplaceResponseMessage { body, .. } => body.as_deref(),

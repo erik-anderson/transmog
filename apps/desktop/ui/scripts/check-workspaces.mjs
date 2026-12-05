@@ -5313,9 +5313,10 @@ await page.addInitScript(
             };
           case "breakpoint_status":
             return {
-              controllerId: "desktop-test",
-              enabled: true,
-              accepting: state.breakpointAccepting ?? true,
+              controllerId: state.externalBreakpointController ? null : "desktop-test",
+              enabled: state.externalBreakpointController !== true,
+              accepting: !state.externalBreakpointController && (state.breakpointAccepting ?? true),
+              externalControllerActive: state.externalBreakpointController === true,
               paused: structuredClone(state.paused),
               outcomes: structuredClone(state.breakpointOutcomes ?? []),
               skips: [],
@@ -5375,15 +5376,27 @@ await page.addInitScript(
               contentType: "application/octet-stream",
             };
           }
-          case "save_breakpoint_rules":
+          case "save_breakpoint_rules": {
             if (args.expectedRevision !== state.breakpointBook.revision)
               throw new Error("Rules changed");
+            const hadEnabledRule = state.breakpointBook.rules.some((rule) => rule.enabled);
             state.breakpointBook = {
+              ...state.breakpointBook,
               revision: args.expectedRevision + 1,
               rules: structuredClone(args.rules),
               timeoutMs: args.timeoutMs,
             };
-            return structuredClone(state.breakpointBook);
+            state.breakpointAccepting =
+              !state.externalBreakpointController &&
+              state.breakpointBook.pauseNewMatches !== false &&
+              (!hadEnabledRule || (state.breakpointAccepting ?? true)) &&
+              state.breakpointBook.rules.some((rule) => rule.enabled);
+            return {
+              ...structuredClone(state.breakpointBook),
+              accepting: state.breakpointAccepting,
+              externalControllerActive: state.externalBreakpointController === true,
+            };
+          }
           case "preview_breakpoint_rule":
             return {
               matched: 1,
@@ -5391,9 +5404,26 @@ await page.addInitScript(
               examples: [{ method: "POST", url: "https://api.example.test/checkout" }],
             };
           case "stop_pausing_breakpoints":
-          case "resume_pausing_breakpoints":
+          case "resume_pausing_breakpoints": {
+            if (command === "resume_pausing_breakpoints" && state.externalBreakpointController) {
+              throw new Error("Another client is using breakpoints.");
+            }
             state.breakpointAccepting = command === "resume_pausing_breakpoints";
-            return window.__TAURI_INTERNALS__.invoke("breakpoint_status");
+            const book = state.breakpointBook ?? { revision: 0, rules: [], timeoutMs: 120000 };
+            const pauseNewMatches = state.breakpointAccepting ? undefined : false;
+            if (book.pauseNewMatches !== pauseNewMatches) {
+              state.breakpointBook = {
+                ...book,
+                revision: book.revision + 1,
+                pauseNewMatches,
+              };
+            }
+            return {
+              ...structuredClone(state.breakpointBook ?? book),
+              accepting: state.breakpointAccepting,
+              externalControllerActive: state.externalBreakpointController === true,
+            };
+          }
           case "decide_desktop_breakpoint":
           case "continue_breakpoints": {
             const correlations = args.correlations ?? [args.correlation];

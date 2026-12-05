@@ -167,6 +167,7 @@ export class AppShell extends WebUIElement {
   private systemProxyRead = 0;
   private workspaceRoutingListener?: UnlistenFn;
   private workspaceRetentionListener?: UnlistenFn;
+  private breakpointRestoreListener?: UnlistenFn;
   private namedRows: NamedWorkspace[] = [];
   private namedCurrent: string | null = null;
   private workspaceQuery = "";
@@ -1396,6 +1397,7 @@ export class AppShell extends WebUIElement {
   breakpoints?: BreakpointWorkspace;
   private breakpointPoll: number | undefined;
   private breakpointReading = false;
+  private breakpointRefreshPending = false;
   onBreakpointState(event: CustomEvent<{ count: number; paused: BreakpointPauseSummary[] }>): void {
     window.clearTimeout(this.breakpointPoll);
     this.updateBreakpointState(event.detail.paused, event.detail.count);
@@ -1404,14 +1406,20 @@ export class AppShell extends WebUIElement {
     this.pausedCount = count;
     this.traffic.updatePausedTraffic([...new Set(paused.map((item) => item.exchangeId))]);
   }
+  private refreshBreakpointStatus(): void {
+    if (this.breakpoints) {
+      void this.breakpoints.refreshAfterStatus();
+    } else {
+      void this.refreshBreakpointsBeforeMount();
+    }
+  }
   private async refreshBreakpointsBeforeMount(): Promise<void> {
     window.clearTimeout(this.breakpointPoll);
-    if (
-      this.viewerMode ||
-      this.breakpointReading ||
-      this.loadedWorkspaces.breakpoints ||
-      !this.traffic
-    ) {
+    if (this.viewerMode || this.loadedWorkspaces.breakpoints || !this.traffic) {
+      return;
+    }
+    if (this.breakpointReading) {
+      this.breakpointRefreshPending = true;
       return;
     }
     let attached = false;
@@ -1426,7 +1434,11 @@ export class AppShell extends WebUIElement {
       // A background status failure keeps the last confirmed pause state.
     } finally {
       this.breakpointReading = false;
-      if (
+      const refreshPending = this.breakpointRefreshPending;
+      this.breakpointRefreshPending = false;
+      if (this.isConnected && !this.loadedWorkspaces.breakpoints && refreshPending) {
+        void this.refreshBreakpointsBeforeMount();
+      } else if (
         this.isConnected &&
         !this.loadedWorkspaces.breakpoints &&
         (attached || this.lifecycleKind === "running")
@@ -1716,7 +1728,20 @@ export class AppShell extends WebUIElement {
         });
     } else {
       void this.refreshAutoresponses();
-      void this.refreshBreakpointsBeforeMount();
+      void listenInWindow("breakpoint-rules-restored", () => this.refreshBreakpointStatus())
+        .then((unlisten) => {
+          if (!this.isConnected) {
+            unlisten();
+            return;
+          }
+          this.breakpointRestoreListener = unlisten;
+          this.refreshBreakpointStatus();
+        })
+        .catch(() => {
+          if (this.isConnected) {
+            this.refreshBreakpointStatus();
+          }
+        });
     }
   }
   async openMainWindow(): Promise<void> {
@@ -1860,7 +1885,7 @@ export class AppShell extends WebUIElement {
       status.lifecycle === "draining" ? status.summary : lifecycleLabel(status.lifecycle);
     this.lifecycleKind = status.lifecycle;
     if (previous !== this.lifecycleKind) {
-      void this.refreshBreakpointsBeforeMount();
+      this.refreshBreakpointStatus();
     }
     this.listener = status.listener ? proxyClientAddress(status.listener) : "Not listening";
     this.listenerOnAllInterfaces = listensOnAllInterfaces(status.listener);
@@ -2575,6 +2600,7 @@ export class AppShell extends WebUIElement {
     window.clearTimeout(this.breakpointPoll);
     this.workspaceRoutingListener?.();
     this.workspaceRetentionListener?.();
+    this.breakpointRestoreListener?.();
     this.debuggerListener?.();
     this.debuggerPauseListener?.();
     this.debuggerAccessListener?.();

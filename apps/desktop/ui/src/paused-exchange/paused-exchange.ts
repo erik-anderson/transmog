@@ -26,7 +26,10 @@ import type {
   PausedExchange,
   ResponseAsset,
 } from "../models.js";
-import type { BreakpointBodyDraft } from "../paused-body-editor/body-draft.js";
+import {
+  breakpointBodyHasBytes,
+  type BreakpointBodyDraft,
+} from "../paused-body-editor/body-draft.js";
 import type {
   BreakpointBodyExpansion,
   PausedBodyEditor,
@@ -37,13 +40,16 @@ import { describeError } from "../utilities.js";
 import { WorkspaceElement } from "../workspace-element.js";
 import { breakpointAddress } from "./address.js";
 import {
+  canSendTestResponseBody,
   draftContentType,
   editedAction,
+  emptyResponseAtHeaders,
   localDraftChanged,
   localResponseAction,
   localResponseFromAsset,
   messageChanges,
   responseBodyPresentation,
+  statusAllowsNewBody,
   unavailableBodyNotice,
   validateRequestHost,
   type BreakpointAction,
@@ -109,6 +115,8 @@ export class PausedExchangeElement extends WorkspaceElement {
   @observable pausedBodylessNotice = "";
   @observable pausedBodyRuleChoices: BreakpointMatchReason[] = [];
   @observable pausedBodyEditorHidden = false;
+  @observable pausedBodyAction = "";
+  private pausedBodyNeedsStatus = false;
   @observable pausedCanFollow = false;
   @observable pausedFollow = false;
   @observable pausedChanged = false;
@@ -193,9 +201,7 @@ export class PausedExchangeElement extends WorkspaceElement {
         ? Boolean(detail.requestHead)
         : Boolean(detail.responseHead);
     this.pausedHasBody = detail.bodyHex !== null;
-    const hasBody =
-      this.pausedHasBody &&
-      !responseBodyPresentation(detail, message.original.status).originalEmpty;
+    const hasBody = this.pausedHasBody;
     const scope = this.pausedHasHead
       ? hasBody
         ? "headers and body"
@@ -300,7 +306,7 @@ export class PausedExchangeElement extends WorkspaceElement {
   pausedBodySection?: HTMLElement;
 
   async editBody(): Promise<void> {
-    if (!this.canEdit() || this.pausedBodyEditorHidden || !this.pausedHasBody) {
+    if (!this.canEdit() || !this.pausedHasBody) {
       return;
     }
     this.pausedInspect = false;
@@ -308,8 +314,15 @@ export class PausedExchangeElement extends WorkspaceElement {
       this.message,
       this.pausedInspect,
       this.pausedSide,
+      this.pausedBodyNeedsStatus,
     ]);
-    if (current() && this.canEdit() && this.pausedBodySection?.getClientRects().length) {
+    if (!current() || !this.canEdit()) {
+      return;
+    }
+    if (this.pausedBodyNeedsStatus) {
+      this.pausedStatusInput?.focus();
+      this.pausedStatusInput?.select();
+    } else if (this.pausedBodySection?.getClientRects().length) {
       this.pausedBodySection.scrollIntoView({ block: "start", inline: "nearest" });
       this.pausedBodyEditor?.focusEditor();
     }
@@ -404,13 +417,13 @@ export class PausedExchangeElement extends WorkspaceElement {
     this.pausedMethod = draft.method;
     this.pausedPath = draft.path;
     this.pausedStatus = draft.status;
-    this.updateBodyless();
     this.pausedFollow = draft.pauseResponse;
     this.pausedHeaders = { ...draft.headers };
     this.pausedBody = draft.body ? { ...draft.body } : null;
     this.pausedBodyType = this.pausedHasHead
       ? draftContentType(draft.headers)
       : (this.message?.detail.contentType ?? "");
+    this.updateBodyless();
     this.loadLocalDraft(draft.local);
     if (this.pausedMethodInput) {
       this.pausedMethodInput.value = draft.method;
@@ -449,10 +462,30 @@ export class PausedExchangeElement extends WorkspaceElement {
       return;
     }
     const evidence = responseBodyPresentation(detail, this.pausedStatus);
-    const empty = !body?.viewBytes.length && !body?.text.length;
+    const empty = !breakpointBodyHasBytes(body ?? null, this.pausedBodyType);
     const availability = evidence.originalEmpty ? "" : unavailableBodyNotice(detail);
-    this.pausedBodylessNotice = [evidence.notice, availability].filter(Boolean).join(" ");
-    this.pausedBodyEditorHidden = !expanded && empty && evidence.draftForbidden;
+    const testBody = canSendTestResponseBody(detail, this.pausedStatus);
+    const emptyResponse = emptyResponseAtHeaders(detail);
+    const testNotice = testBody
+      ? "For testing, you can send a body with this response anyway."
+      : emptyResponse && evidence.draftForbidden && !detail.allowTestResponseBody
+        ? "Test bodies need a local HTTP/2 request or a fresh local HTTP/1 connection with Connection: close."
+        : "";
+    this.pausedBodylessNotice = [evidence.notice, testNotice, availability]
+      .filter(Boolean)
+      .join(" ");
+    const addBody = emptyResponse && empty;
+    this.pausedBodyNeedsStatus = addBody && !testBody && !statusAllowsNewBody(this.pausedStatus);
+    this.pausedBodyEditorHidden =
+      !expanded && empty && !testBody && (evidence.draftForbidden || this.pausedBodyNeedsStatus);
+    if (this.pausedBodyNeedsStatus) {
+      this.pausedBodyAction = "Change status to add a body";
+    } else if (!this.pausedHasBody || this.pausedBodyEditorHidden) {
+      this.pausedBodyAction = "";
+    } else {
+      this.pausedBodyAction =
+        empty && testBody ? "Add test body" : addBody ? "Add body" : "Edit body";
+    }
     this.pausedBodyRuleChoices =
       !evidence.originalEmpty &&
       !detail.bodyUnavailableReason &&
@@ -506,8 +539,13 @@ export class PausedExchangeElement extends WorkspaceElement {
     this.pauseLocalDirty = localDraftChanged(this.draft.local, this.message.original.local);
     const follow = this.pausedCanFollow && this.draft.pauseResponse;
     this.pausedDirty = this.pausedChanged || follow || this.pauseLocalDirty;
+    const testResponse =
+      canSendTestResponseBody(this.message.detail, this.draft.status) &&
+      breakpointBodyHasBytes(this.draft.body, this.pausedBodyType);
     this.pausedPrimaryLabel = this.pausedChanged
-      ? `Send edited ${this.pausedDirection.toLowerCase()}`
+      ? testResponse
+        ? "Send test response"
+        : `Send edited ${this.pausedDirection.toLowerCase()}`
       : "";
     if (this.pausedChanged) {
       this.pausedOriginalLabel = "Send original";
@@ -600,14 +638,25 @@ export class PausedExchangeElement extends WorkspaceElement {
     );
   }
 
-  bodyChanged(local: boolean, event: CustomEvent<BreakpointBodyDraft>): void {
+  async bodyChanged(local: boolean, event: CustomEvent<BreakpointBodyDraft>): Promise<void> {
     if (!this.draft || !this.canEdit()) {
       return;
     }
+    const restoreFocus =
+      !local && this.pausedBodyEditor?.matches(":focus-within") ? captureFocus(this) : null;
     const body = event.detail;
     this.changeDraft(
       local ? { ...this.draft, local: { ...this.draft.local, body } } : { ...this.draft, body },
     );
+    if (restoreFocus && this.pausedBodyEditorHidden) {
+      const current = await renderPresentation(this, () => [
+        this.message,
+        this.pausedBodyEditorHidden,
+      ]);
+      if (current() && restoreFocus()) {
+        this.focusEditor();
+      }
+    }
   }
 
   followChanged(event: Event): void {

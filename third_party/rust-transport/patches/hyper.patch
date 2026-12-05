@@ -23,7 +23,20 @@
  use std::collections::HashMap;
  #[cfg(feature = "http2")]
  use std::fmt;
-@@ -157,15 +157,22 @@
+@@ -53,6 +53,12 @@
+ mod h1_reason_phrase;
+ #[cfg(any(feature = "http1", feature = "ffi"))]
+ pub use h1_reason_phrase::ReasonPhrase;
++
++/// Keeps an intentionally authored test body on an HTTP/1 server response that
++/// normally has no body. Honored only for terminal responses with `Connection: close`.
++#[cfg(all(feature = "http1", feature = "server"))]
++#[derive(Clone, Copy, Debug)]
++pub struct TerminalResponseTestBody;
+ 
+ #[cfg(all(feature = "http1", feature = "client"))]
+ mod informational;
+@@ -157,15 +163,22 @@
  ///
  /// [`preserve_header_case`]: /client/struct.Client.html#method.preserve_header_case
  #[cfg(all(any(feature = "client", feature = "server"), feature = "http1"))]
@@ -49,7 +62,7 @@
          &'hdr self,
          name: &HeaderName,
      ) -> impl Iterator<Item = impl AsRef<[u8]> + 'hdr> + 'hdr {
-@@ -180,7 +187,8 @@
+@@ -180,7 +193,8 @@
      }
  
      #[cfg(any(feature = "client", feature = "server"))]
@@ -59,7 +72,7 @@
          Self(HeaderMap::default())
      }
  
-@@ -198,10 +206,10 @@
+@@ -198,10 +212,10 @@
      }
  }
  
@@ -73,7 +86,7 @@
      /// Stores how many entries a Headername maps to. This is used
      /// for accounting.
      num_entries: HashMap<HeaderName, usize>,
-@@ -213,15 +221,17 @@
+@@ -213,15 +227,17 @@
      entry_order: Vec<(HeaderName, usize)>,
  }
  
@@ -93,7 +106,7 @@
      pub(crate) fn insert(&mut self, name: HeaderName) {
          if !self.num_entries.contains_key(&name) {
              let idx = 0;
-@@ -233,7 +243,8 @@
+@@ -233,7 +249,8 @@
          // header name encountered
      }
  
@@ -103,7 +116,7 @@
      where
          N: IntoHeaderName + Into<HeaderName> + Clone,
      {
-@@ -252,12 +263,8 @@
+@@ -252,12 +269,8 @@
          self.entry_order.push((name, idx));
      }
  
@@ -158,7 +171,71 @@
          if let Some(header_order) = header_order {
              extensions.insert(header_order);
          }
-@@ -1123,8 +1120,10 @@
+@@ -467,6 +464,9 @@
+ 
+         let orig_headers;
+         let extensions = std::mem::take(&mut msg.head.extensions);
++        if let Some(test) = extensions.get::<crate::ext::TerminalResponseTestBody>() {
++            msg.head.extensions.insert(*test);
++        }
+         let orig_headers = match extensions.get::<HeaderCaseMap>() {
+             None if msg.title_case_headers => {
+                 orig_headers = HeaderCaseMap::default();
+@@ -684,6 +684,31 @@
+         let mut is_name_written = false;
+         let mut must_write_chunked = false;
+         let mut prev_con_len = None;
++        let terminal_test_body = msg
++            .head
++            .extensions
++            .get::<crate::ext::TerminalResponseTestBody>()
++            .is_some()
++            && msg.req_method.as_ref() != Some(&Method::CONNECT)
++            && !msg.head.subject.is_informational()
++            && (msg.req_method.as_ref() == Some(&Method::HEAD)
++                || matches!(
++                    msg.head.subject,
++                    StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
++                ))
++            && msg
++                .head
++                .headers
++                .get_all(header::CONNECTION)
++                .iter()
++                .any(headers::connection_close)
++            && ![
++                header::CONTENT_LENGTH,
++                header::TRANSFER_ENCODING,
++                header::TRAILER,
++            ]
++            .iter()
++            .any(|name| msg.head.headers.contains_key(name));
+ 
+         macro_rules! handle_is_name_written {
+             () => {{
+@@ -925,7 +950,10 @@
+ 
+         handle_is_name_written!();
+ 
+-        if !wrote_len {
++        if terminal_test_body {
++            is_last = true;
++            encoder = Encoder::close_delimited();
++        } else if !wrote_len {
+             encoder = match msg.body {
+                 Some(BodyLength::Unknown) => {
+                     if msg.head.version == Version::HTTP_10
+@@ -971,7 +999,8 @@
+             };
+         }
+ 
+-        if !Server::can_have_body(msg.req_method.as_ref(), msg.head.subject) {
++        if !terminal_test_body && !Server::can_have_body(msg.req_method.as_ref(), msg.head.subject)
++        {
+             trace!(
+                 "server body forced to 0; method={:?}, status={:?}",
+                 msg.req_method,
+@@ -1123,8 +1152,10 @@
                  None
              };
  
@@ -170,7 +247,7 @@
                  Some(OriginalHeaderOrder::default())
              } else {
                  None
-@@ -1153,8 +1152,6 @@
+@@ -1153,8 +1184,6 @@
                  if let Some(header_case_map) = &mut header_case_map {
                      header_case_map.append(&name, slice.slice(header.name.0..header.name.1));
                  }
@@ -179,7 +256,7 @@
                  if let Some(header_order) = &mut header_order {
                      header_order.append(&name);
                  }
-@@ -1167,8 +1164,6 @@
+@@ -1167,8 +1196,6 @@
              if let Some(header_case_map) = header_case_map {
                  extensions.insert(header_case_map);
              }
@@ -188,7 +265,7 @@
              if let Some(header_order) = header_order {
                  extensions.insert(header_order);
              }
-@@ -1243,7 +1238,15 @@
+@@ -1243,7 +1270,15 @@
          }
          extend(dst, b"\r\n");
  
@@ -205,7 +282,7 @@
              write_headers_original_case(
                  &msg.head.headers,
                  orig_headers,
-@@ -1636,6 +1639,37 @@
+@@ -1636,6 +1671,37 @@
  }
  
  #[cold]

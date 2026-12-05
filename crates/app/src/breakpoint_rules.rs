@@ -22,12 +22,13 @@ use transmog_core::{
 pub use transmog_session::BreakpointRule;
 use transmog_session::{
     BreakpointCapture, BreakpointDirection, BreakpointEvidence, BreakpointMatch, BreakpointMode,
-    CompiledBreakpointRule, SessionSnapshot, SessionTerminal, breakpoint_message_skip,
+    CompiledBreakpointRule, SessionSnapshot, SessionTerminal, breakpoint_can_add_response_body,
+    breakpoint_message_skip,
 };
 
 use crate::{
-    AppError, Application, ErrorCategory,
-    breakpoints::DESKTOP_BODY_LIMIT,
+    AppError, Application, BreakpointQueueStatus, ErrorCategory,
+    breakpoints::{DESKTOP_BODY_LIMIT, RuleAdmission},
     traces::{RequestHeadGaps, recorded_socket_ip},
 };
 
@@ -53,6 +54,27 @@ pub struct BreakpointRuleBook {
     pub rules: Vec<BreakpointRule>,
     /// Editing deadline for new decisions.
     pub timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pause_new_matches: Option<bool>,
+}
+
+/// Current desktop admission delivered with a completed rule change.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleAdmissionState {
+    /// Whether the workspace is pausing new matches.
+    pub accepting: bool,
+    /// Whether another client has exclusive breakpoint control.
+    pub external_controller_active: bool,
+}
+
+impl From<BreakpointQueueStatus> for RuleAdmissionState {
+    fn from(queue: BreakpointQueueStatus) -> Self {
+        Self {
+            accepting: queue.accepting,
+            external_controller_active: queue.external_controller_active,
+        }
+    }
 }
 
 impl Default for BreakpointRuleBook {
@@ -61,6 +83,7 @@ impl Default for BreakpointRuleBook {
             revision: 0,
             rules: Vec::new(),
             timeout_ms: 120_000,
+            pause_new_matches: None,
         }
     }
 }
@@ -78,6 +101,16 @@ fn unavailable() -> AppError {
 }
 
 impl BreakpointRuleBook {
+    fn accepting(&self) -> bool {
+        self.pause_new_matches.unwrap_or(true) && self.rules.iter().any(|rule| rule.enabled)
+    }
+
+    fn next_revision(&self) -> Result<u64, AppError> {
+        self.revision
+            .checked_add(1)
+            .ok_or_else(|| invalid("Breakpoint rule revision exhausted."))
+    }
+
     fn validate(&self) -> Result<(), AppError> {
         if self.rules.len() > MAX_RULES || !(1_000..=300_000).contains(&self.timeout_ms) {
             return Err(invalid(
@@ -131,7 +164,14 @@ impl BreakpointRuleBook {
                 .write(true)
                 .open(path.with_extension("lock"))
                 .map_err(|_| unavailable())?;
-            lock.lock().map_err(|_| unavailable())?;
+            lock.try_lock().map_err(|error| match error {
+                std::fs::TryLockError::WouldBlock => AppError::new(
+                    ErrorCategory::Conflict,
+                    "Breakpoint rules are being saved by another editor. Try again shortly.",
+                    true,
+                ),
+                std::fs::TryLockError::Error(_) => unavailable(),
+            })?;
             Self::read(path)?.check_revision(expected_revision)?;
             let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|_| unavailable())?;
             staged
@@ -248,9 +288,6 @@ async fn preview_message(
     {
         return Unknown;
     }
-    if evidence.response.is_some() && evidence.request.method.eq_ignore_ascii_case("HEAD") {
-        return Unknown;
-    }
     let headers = evidence
         .response
         .map_or(&evidence.request.headers, |head| &head.headers);
@@ -263,6 +300,22 @@ async fn preview_message(
     } else {
         evidence.request
     };
+    let test_head = evidence.request.method == "HEAD"
+        && preview_can_send_test_response(snapshot, evidence.request);
+    if evidence.response.is_some_and(|head| {
+        breakpoint_can_add_response_body(evidence.request, head)
+            || test_head && (200..=599).contains(&head.status) && head.status != 206
+    }) {
+        return compiled.matches(&BreakpointEvidence {
+            body: Some(&[]),
+            body_size_known: true,
+            body_headers: Some(headers),
+            ..evidence
+        });
+    }
+    if evidence.response.is_some() && evidence.request.method.eq_ignore_ascii_case("HEAD") {
+        return Unknown;
+    }
     let request_wire_size = if evidence.response.is_none() {
         snapshot.metadata.client_body_length
     } else {
@@ -312,6 +365,43 @@ async fn preview_message(
             return head_match;
         }
     }
+    preview_retained_message(app, snapshot, boundary, compiled, evidence).await
+}
+
+fn preview_can_send_test_response(
+    snapshot: &SessionSnapshot,
+    request: &transmog_core::RequestHead,
+) -> bool {
+    if snapshot.imported
+        || !snapshot.metadata.client_addr.ip().is_loopback()
+        || snapshot.metadata.websocket_requested
+    {
+        return false;
+    }
+    match snapshot.metadata.ingress_version {
+        HttpLegVersion::Http2 => true,
+        HttpLegVersion::Http1 => {
+            snapshot
+                .performance
+                .transports
+                .iter()
+                .any(|item| item.leg == "client" && !item.shared)
+                && transmog_runtime::client_requested_http1_close(
+                    request.headers.values("connection"),
+                )
+        }
+        HttpLegVersion::Http3 => false,
+    }
+}
+
+async fn preview_retained_message(
+    app: &Application,
+    snapshot: &SessionSnapshot,
+    boundary: ExchangeBoundary,
+    compiled: &CompiledBreakpointRule,
+    evidence: BreakpointEvidence<'_>,
+) -> BreakpointMatch {
+    use BreakpointMatch::Unknown;
     let Some(body) = retained_body(app, snapshot.exchange_id, boundary).await else {
         return Unknown;
     };
@@ -755,44 +845,76 @@ impl Application {
         expected_revision: u64,
         rules: Vec<BreakpointRule>,
         timeout_ms: u64,
-    ) -> Result<BreakpointRuleBook, AppError> {
+    ) -> Result<(BreakpointRuleBook, RuleAdmissionState), AppError> {
         let mut guard = self.breakpoint_rules.lock()?;
         let current = &*guard;
         current.check_revision(expected_revision)?;
         let next = BreakpointRuleBook {
-            revision: current
-                .revision
-                .checked_add(1)
-                .ok_or_else(|| invalid("Breakpoint rule revision exhausted."))?,
+            revision: current.next_revision()?,
             rules,
             timeout_ms,
+            pause_new_matches: current.pause_new_matches,
         };
         next.validate()?;
         let path = self.breakpoint_rules.path.as_deref().map(PathBuf::as_path);
         let persist = || next.persist(path, expected_revision);
-        let first_enabled =
-            !current.rules.iter().any(|r| r.enabled) && next.rules.iter().any(|r| r.enabled);
-        let arm = if first_enabled {
-            Some(true)
-        } else if self.breakpoint_queue_status().enabled {
-            None
-        } else {
-            Some(false)
-        };
-        self.set_breakpoint_rules_after(&next.rules, timeout_ms, arm, persist)?;
+        let status = self.breakpoints.set_rules_after(
+            &next.rules,
+            timeout_ms,
+            RuleAdmission::Save {
+                requested: next.accepting(),
+                first_enabled: !current.rules.iter().any(|rule| rule.enabled),
+            },
+            persist,
+        )?;
         *guard = next.clone();
-        Ok(next)
+        Ok((next, status.into()))
     }
 
-    /// Applies the current saved configuration after an explicit resume.
+    /// Restores the workspace's saved pausing mode inside the desktop runtime.
     /// # Errors
-    /// Reports an empty selection, unavailable storage, or controller conflict.
-    pub fn resume_saved_breakpoint_rules(&self) -> Result<crate::BreakpointQueueStatus, AppError> {
+    /// Reports unavailable storage or controller conflicts.
+    pub fn restore_saved_breakpoint_rules(&self) -> Result<(), AppError> {
         let book = self.breakpoint_rules.lock()?;
-        if !book.rules.iter().any(|r| r.enabled) {
+        if book.accepting() && !self.breakpoint_queue_status().enabled {
+            self.set_breakpoint_rules_after(&book.rules, book.timeout_ms, Some(true), || Ok(()))?;
+        }
+        Ok(())
+    }
+
+    /// Saves whether the desktop should pause new matches and applies that mode.
+    /// Existing pauses and one-time claims keep their live state.
+    /// # Errors
+    /// Reports an empty selection when starting, unavailable storage, or controller conflicts.
+    pub fn set_saved_breakpoint_pausing(
+        &self,
+        accepting: bool,
+    ) -> Result<(BreakpointRuleBook, RuleAdmissionState), AppError> {
+        let mut book = self.breakpoint_rules.lock()?;
+        if accepting && !book.rules.iter().any(|r| r.enabled) {
             return Err(invalid("Enable a breakpoint rule first."));
         }
-        self.set_breakpoint_rules_after(&book.rules, book.timeout_ms, Some(true), || Ok(()))
+        let path = self.breakpoint_rules.path.as_deref().map(PathBuf::as_path);
+        let pause_new_matches = (!accepting).then_some(false);
+        let update = if book.pause_new_matches == pause_new_matches {
+            None
+        } else {
+            Some(BreakpointRuleBook {
+                revision: book.next_revision()?,
+                pause_new_matches,
+                ..book.clone()
+            })
+        };
+        let status =
+            self.set_breakpoint_rules_after(&book.rules, book.timeout_ms, Some(accepting), || {
+                update
+                    .as_ref()
+                    .map_or(Ok(()), |next| next.persist(path, book.revision))
+            })?;
+        if let Some(update) = update {
+            *book = update;
+        }
+        Ok((book.clone(), status.into()))
     }
 
     /// Allows an explicitly selected one-time rule to match again.

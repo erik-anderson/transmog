@@ -69,8 +69,9 @@ when changing the experience.
   Show the message identity, time remaining and forwarding action together.
   Give rule management its own tab alongside paused traffic and keep the waiting
   count visible there. Show rule scope and editable content together. A global
-  pause setting belongs above the per-rule controls. Saving a rule preserves
-  the selected message and its draft. Response-follow choices apply to both
+  pause setting belongs above the per-rule controls. Restore it with saved rules
+  and wait for live status before showing whether pausing is active. Saving a rule
+  preserves the selected message and its draft. Response-follow choices apply to both
   original and edited requests. A new arrival or
   an expired pause must never move keyboard input to a different message.
 - Saved response sets keep one editable current collection and explicit

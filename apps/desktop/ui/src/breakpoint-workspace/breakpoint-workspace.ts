@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import "../breakpoint-rules/breakpoint-rules.js";
 import "../paused-exchange/paused-exchange.js";
 import type {
+  BreakpointRuleAdmission,
   BreakpointRuleSummary,
   BreakpointRuleRearm,
   BreakpointRulesElement,
@@ -150,9 +151,12 @@ function shortDeadline(expiresAt: number, now: number): string {
 export class BreakpointWorkspace extends WorkspaceElement {
   @attr view = "traffic";
   @attr theme = "system";
+  @attr({ mode: "boolean" }) proxyRunning = false;
   @observable pausedExchanges: PausedRow[] = [];
   @observable breakpointText = "No paused exchanges.";
   @observable breakpointAccepting = false;
+  @observable breakpointAdmissionKnown = false;
+  @observable breakpointControllerOccupied = false;
   @observable breakpointSpentRuleIds: string[] = [];
   @observable breakpointSkips: SkippedRow[] = [];
   @observable breakpointBodyLimit = 4 * 1024 * 1024;
@@ -168,6 +172,7 @@ export class BreakpointWorkspace extends WorkspaceElement {
   @observable pausedTabIndex = "0";
   @observable rulesTabIndex = "-1";
   @observable admissionStopped = false;
+  @observable admissionDisabled = true;
   @observable admissionUnavailable = true;
   @observable breakpointRuleSummary: BreakpointRuleSummary = {
     count: 0,
@@ -269,7 +274,9 @@ export class BreakpointWorkspace extends WorkspaceElement {
     if (
       this.isConnected &&
       (this.view === "breakpoints" ||
+        this.proxyRunning ||
         this.attached ||
+        this.breakpointControllerOccupied ||
         this.pending.size ||
         this.breakpointError ||
         this.follow)
@@ -342,7 +349,9 @@ export class BreakpointWorkspace extends WorkspaceElement {
     this.attached = status.enabled;
     if (admissionRevision === this.admissionRevision) {
       this.breakpointAccepting = status.accepting;
+      this.breakpointControllerOccupied = status.externalControllerActive === true;
       this.breakpointSpentRuleIds = status.spentRuleIds;
+      this.breakpointAdmissionKnown = true;
     }
     this.breakpointBodyLimit = status.bodyLimit;
     this.breakpointSkips = status.skips
@@ -664,12 +673,19 @@ export class BreakpointWorkspace extends WorkspaceElement {
     return task;
   }
 
-  onRulesChanged(event: CustomEvent<boolean | undefined>): void {
-    if (typeof event.detail === "boolean") {
-      this.admissionRevision++;
-      this.breakpointAccepting = event.detail;
+  async refreshAfterStatus(): Promise<void> {
+    await this.refreshTask;
+    if (this.isConnected) {
+      await this.refreshBreakpoints();
     }
-    void this.refreshBreakpoints();
+  }
+
+  onRulesChanged(event: CustomEvent<BreakpointRuleAdmission>): void {
+    this.admissionRevision++;
+    this.breakpointAccepting = event.detail.accepting;
+    this.breakpointControllerOccupied = event.detail.externalControllerActive;
+    this.breakpointAdmissionKnown = true;
+    void this.refreshAfterStatus();
   }
 
   onRuleSummary(event: CustomEvent<BreakpointRuleSummary>): void {
@@ -682,10 +698,26 @@ export class BreakpointWorkspace extends WorkspaceElement {
     this.updateAdmissionState();
   }
 
+  breakpointAdmissionKnownChanged(): void {
+    this.updateAdmissionState();
+  }
+
+  breakpointControllerOccupiedChanged(): void {
+    this.updateAdmissionState();
+  }
+
   private updateAdmissionState(): void {
     const rules = this.breakpointRuleSummary;
-    this.admissionStopped = !this.breakpointAccepting && !!rules?.hasEnabled;
-    this.admissionUnavailable = !!rules?.busy || (!this.breakpointAccepting && !rules?.hasEnabled);
+    this.admissionStopped =
+      this.breakpointAdmissionKnown &&
+      !this.breakpointControllerOccupied &&
+      !this.breakpointAccepting &&
+      !!rules?.hasEnabled;
+    this.admissionDisabled =
+      !this.breakpointAdmissionKnown ||
+      this.breakpointControllerOccupied ||
+      (!this.breakpointAccepting && !rules?.hasEnabled);
+    this.admissionUnavailable = this.admissionDisabled || !!rules?.busy;
   }
 
   togglePausing(event: Event): void {
@@ -1547,7 +1579,9 @@ export class BreakpointWorkspace extends WorkspaceElement {
     const continueResponse =
       this.selectedFollowedResponse &&
       correlation.phase.startsWith("response-") &&
-      (action.action === "continue" || action.action.startsWith("replace-response-"));
+      (action.action === "continue" ||
+        action.action === "send-test-response" ||
+        action.action.startsWith("replace-response-"));
     void this.sendDecision(
       "decide_desktop_breakpoint",
       { correlation, action },

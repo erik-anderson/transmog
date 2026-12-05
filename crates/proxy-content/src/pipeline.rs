@@ -502,7 +502,11 @@ impl ContentBodyPipeline {
                         transmog_core::intercept::BufferedHead::Response(response)
                             if response.status == 206 && !multipart_byte_ranges(&response.headers)
                     );
-                    plan.headers_after_message_edit(head.headers(), partial_response)
+                    plan.headers_after_message_edit(
+                        head.headers(),
+                        ContentLength::Streaming,
+                        partial_response,
+                    )
                 }
                 Some(plan) => plan.headers_for_output(head.headers(), ContentLength::Streaming),
                 None => head.headers().clone(),

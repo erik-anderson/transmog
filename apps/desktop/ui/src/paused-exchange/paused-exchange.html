@@ -28,13 +28,13 @@
           <if condition="pausedLocalOpen"><span>Local reply</span></if>
           <if condition="releasedRequest"><span>Submitted</span></if>
           <if condition="!releasedRequest && !pausedLocalOpen">
-            <if condition="pausedHasBody && !pausedBodyEditorHidden && !expired">
-              <button type="button" class="secondary compact-button" @click="{editBody()}" aria-controls="paused-message-body" ?disabled="{{busy}}">Edit body</button>
+            <if condition="pausedBodyAction && !expired">
+              <button type="button" class="secondary compact-button" @click="{editBody()}" aria-controls="paused-message-fields" ?disabled="{{busy}}">{{pausedBodyAction}}</button>
             </if>
             <button type="button" class="secondary compact-button" @click="{togglePausedInspection()}" aria-controls="paused-current-inspection" aria-expanded="{{pausedInspect}}"><if condition="pausedInspect">Edit</if><if condition="!pausedInspect">Inspect</if></button>
           </if>
         </header>
-        <div class="paused-fields" w-ref="{pausedFields}" ?hidden="{{pausedInspect || releasedRequest}}">
+        <div id="paused-message-fields" class="paused-fields" w-ref="{pausedFields}" ?hidden="{{pausedInspect || releasedRequest}}">
           <if condition="!pausedLocalOpen && !releasedRequest">
             <if condition="pausedCanFollow">
               <div class="paused-request-line">

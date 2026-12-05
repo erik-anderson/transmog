@@ -564,6 +564,7 @@ pub async fn test_scenario(
                 head,
                 replacement_body,
                 local_response,
+                ..
             } => {
                 if let Some(body) = replacement_body {
                     response_input = frames(body);

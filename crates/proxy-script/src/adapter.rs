@@ -527,7 +527,11 @@ impl ExchangeInterceptor for ScriptInterceptor {
                     response: ScriptResponseSource::Inline(response),
                 } => {
                     self.local.store(true, Ordering::Release);
-                    ResponseHeadAction::Respond(inline(response, event.head.source_version))
+                    ResponseHeadAction::Respond {
+                        response: inline(response, event.head.source_version),
+                        body_edit: None,
+                        preserve_origin: false,
+                    }
                 }
                 ScriptAction::Abort { reason } => {
                     ResponseHeadAction::Abort(HookAbort::Policy(reason))

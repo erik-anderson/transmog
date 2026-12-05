@@ -1,8 +1,68 @@
 use super::WorkspaceState;
+use tauri::Emitter as _;
 use transmog_app::{
-    AppError, BreakpointQueueStatus, BreakpointRearm,
-    breakpoint_rules::{BreakpointPreview, BreakpointRule, BreakpointRuleBook},
+    AppError, Application, BreakpointRearm, DiagnosticLevel, ErrorCategory,
+    breakpoint_rules::{BreakpointPreview, BreakpointRule, BreakpointRuleBook, RuleAdmissionState},
 };
+
+pub(super) fn restore_rules(application: &Application) {
+    if let Err(error) = application.restore_saved_breakpoint_rules() {
+        application.record_diagnostic(
+            DiagnosticLevel::Warning,
+            "breakpoints",
+            "restore-failed",
+            &error.message,
+        );
+    }
+}
+
+pub(super) fn restore_workbench_rules(window: &tauri::WebviewWindow, application: &Application) {
+    restore_rules(application);
+    let _ = window.emit_to(window.label(), "breakpoint-rules-restored", ());
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct RuleUpdate {
+    #[serde(flatten)]
+    configuration: BreakpointRuleBook,
+    #[serde(flatten)]
+    admission: RuleAdmissionState,
+}
+
+impl From<(BreakpointRuleBook, RuleAdmissionState)> for RuleUpdate {
+    fn from((configuration, admission): (BreakpointRuleBook, RuleAdmissionState)) -> Self {
+        Self {
+            configuration,
+            admission,
+        }
+    }
+}
+
+pub(super) async fn run_command<T: Send + 'static>(
+    command: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, AppError> {
+    tauri::async_runtime::spawn_blocking(command)
+        .await
+        .map_err(|_| AppError {
+            category: ErrorCategory::Unavailable,
+            message: "The breakpoint operation could not complete.".into(),
+            retryable: true,
+            exception: None,
+            logs: Vec::new(),
+        })
+}
+
+async fn change_pausing(state: WorkspaceState, enabled: bool) -> Result<RuleUpdate, AppError> {
+    let _lifecycle = state.certificate_operation.lock().await;
+    state.require_open_workbench()?;
+    let application = state.application.clone();
+    run_command(move || {
+        application
+            .set_saved_breakpoint_pausing(enabled)
+            .map(RuleUpdate::from)
+    })
+    .await?
+}
 
 #[derive(serde::Serialize)]
 pub(super) struct BreakpointProcessInstance {
@@ -46,32 +106,42 @@ pub(super) async fn breakpoint_saved_response(
 }
 
 #[tauri::command]
-pub(super) fn breakpoint_rules(state: WorkspaceState) -> Result<BreakpointRuleBook, AppError> {
-    state.application.saved_breakpoint_rules()
+pub(super) async fn breakpoint_rules(
+    state: WorkspaceState,
+) -> Result<BreakpointRuleBook, AppError> {
+    run_command(move || state.application.saved_breakpoint_rules()).await?
 }
 
 #[tauri::command]
-#[allow(clippy::unused_async)] // The interactive controller must be attached inside the runtime.
 pub(super) async fn save_breakpoint_rules(
     expected_revision: u64,
     rules: Vec<BreakpointRule>,
     timeout_ms: u64,
     state: WorkspaceState,
-) -> Result<BreakpointRuleBook, AppError> {
-    state
-        .application
-        .save_breakpoint_rules(expected_revision, rules, timeout_ms)
+) -> Result<RuleUpdate, AppError> {
+    let _lifecycle = state.certificate_operation.lock().await;
+    state.require_open_workbench()?;
+    let application = state.application.clone();
+    run_command(move || {
+        application
+            .save_breakpoint_rules(expected_revision, rules, timeout_ms)
+            .map(RuleUpdate::from)
+    })
+    .await?
 }
 
 #[tauri::command]
-pub(super) fn rearm_breakpoint_rule(
+pub(super) async fn rearm_breakpoint_rule(
     id: String,
     expected_revision: u64,
     state: WorkspaceState,
 ) -> Result<BreakpointRearm, AppError> {
-    state
-        .application
-        .rearm_saved_desktop_breakpoint_rule(&id, expected_revision)
+    run_command(move || {
+        state
+            .application
+            .rearm_saved_desktop_breakpoint_rule(&id, expected_revision)
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -83,9 +153,15 @@ pub(super) async fn preview_breakpoint_rule(
 }
 
 #[tauri::command]
-#[allow(clippy::unused_async)] // A stopped controller can be attached by Resume.
 pub(super) async fn resume_pausing_breakpoints(
     state: WorkspaceState,
-) -> Result<BreakpointQueueStatus, AppError> {
-    state.application.resume_saved_breakpoint_rules()
+) -> Result<RuleUpdate, AppError> {
+    change_pausing(state, true).await
+}
+
+#[tauri::command]
+pub(super) async fn stop_pausing_breakpoints(
+    state: WorkspaceState,
+) -> Result<RuleUpdate, AppError> {
+    change_pausing(state, false).await
 }

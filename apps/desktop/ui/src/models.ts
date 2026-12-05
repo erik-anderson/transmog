@@ -348,6 +348,8 @@ export interface BreakpointResponseHead {
   headers: BreakpointHeader[];
 }
 export interface PausedExchange extends BreakpointPauseSummary {
+  allowTestResponseBody?: boolean;
+  emptyResponseAtHeaders?: boolean;
   requestHead: BreakpointRequestHead | null;
   responseHead: BreakpointResponseHead | null;
   sentRequest?: BreakpointRequestHead | null;
@@ -399,6 +401,7 @@ export interface BreakpointStatus {
   controllerId: string | null;
   enabled: boolean;
   accepting: boolean;
+  externalControllerActive?: boolean;
   paused: BreakpointPauseSummary[];
   outcomes: BreakpointOutcome[];
   skips: BreakpointSkip[];

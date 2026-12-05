@@ -71,13 +71,22 @@ async fn saved_rules_keep_revision_and_activation_after_failed_or_stopped_edits(
     };
     let app = Application::new(config()).unwrap();
     let original = rule(&serde_json::json!([{"field":"path","op":"is","value":"/checkout"}]));
-    let applied = app
+    let (applied, accepting) = app
         .save_breakpoint_rules(0, vec![original.clone()], 120_000)
         .unwrap();
+    assert!(accepting.accepting);
     assert!(app.breakpoint_queue_status().accepting);
     assert!(app.save_breakpoint_rules(0, Vec::new(), 120_000).is_err());
     assert!(app.save_breakpoint_rules(1, Vec::new(), 0).is_err());
     let lock = prefix.with_extension("breakpoints.lock");
+    {
+        let held = File::options().read(true).write(true).open(&lock).unwrap();
+        held.try_lock().unwrap();
+        let error = app.set_saved_breakpoint_pausing(false).unwrap_err();
+        assert_eq!(error.category, ErrorCategory::Conflict);
+        assert!(error.retryable);
+        assert!(app.breakpoint_queue_status().accepting);
+    }
     fs::remove_file(&lock).unwrap();
     fs::create_dir(&lock).unwrap();
     assert!(app.save_breakpoint_rules(1, Vec::new(), 120_000).is_err());
@@ -85,18 +94,87 @@ async fn saved_rules_keep_revision_and_activation_after_failed_or_stopped_edits(
     assert_eq!(app.saved_breakpoint_rules().unwrap().revision, 1);
     fs::remove_dir(&lock).unwrap();
     assert_eq!(app.saved_breakpoint_rules().unwrap().rules, applied.rules);
-    assert!(!app.stop_pausing_breakpoints().accepting);
-    let mut narrow = original;
-    narrow.name = "New checkout".into();
-    let current = app.save_breakpoint_rules(1, vec![narrow], 90_000).unwrap();
+    let (stopped, accepting) = app.set_saved_breakpoint_pausing(false).unwrap();
+    assert!(!accepting.accepting);
+    let mut edited = original;
+    edited.name = "New checkout".into();
+    edited.enabled = false;
+    let (disabled, accepting) = app
+        .save_breakpoint_rules(stopped.revision, vec![edited.clone()], 90_000)
+        .unwrap();
+    assert!(!accepting.accepting);
+    edited.enabled = true;
+    let (current, accepting) = app
+        .save_breakpoint_rules(disabled.revision, vec![edited], 90_000)
+        .unwrap();
+    assert!(!accepting.accepting);
     assert!(!app.breakpoint_queue_status().accepting);
     let reopened = Application::new(config()).unwrap();
+    reopened.restore_saved_breakpoint_rules().unwrap();
     assert_eq!(
         reopened.saved_breakpoint_rules().unwrap().rules,
         current.rules
     );
     assert!(!reopened.breakpoint_queue_status().enabled);
-    assert!(reopened.resume_saved_breakpoint_rules().unwrap().accepting);
+    assert!(
+        reopened
+            .set_saved_breakpoint_pausing(true)
+            .unwrap()
+            .1
+            .accepting
+    );
+    let resumed = Application::new(config()).unwrap();
+    resumed.restore_saved_breakpoint_rules().unwrap();
+    let active = resumed.breakpoint_queue_status();
+    assert!(active.accepting);
+    resumed.restore_saved_breakpoint_rules().unwrap();
+    assert_eq!(
+        resumed.breakpoint_queue_status().controller_id,
+        active.controller_id
+    );
+    resumed.shutdown().await.unwrap();
+    assert!(!resumed.breakpoint_queue_status().enabled);
+    resumed.restore_saved_breakpoint_rules().unwrap();
+    assert!(resumed.breakpoint_queue_status().accepting);
+}
+
+#[tokio::test]
+async fn rules_can_be_saved_while_another_controller_owns_breakpoints() {
+    let app = Application::new(AppConfig::default()).unwrap();
+    let mut rule = rule(&serde_json::json!([]));
+    let (first, _) = app
+        .save_breakpoint_rules(0, vec![rule.clone()], 120_000)
+        .unwrap();
+    app.disable_breakpoints().await;
+    let external = app
+        .enable_breakpoints(&crate::BreakpointSettings::default())
+        .unwrap();
+    rule.name = "Updated rule".into();
+    let (saved, accepting) = app
+        .save_breakpoint_rules(first.revision, vec![rule.clone()], 90_000)
+        .unwrap();
+    assert!(!accepting.accepting);
+    assert!(accepting.external_controller_active);
+    assert_eq!(saved.rules, [rule]);
+    assert!(app.breakpoint_queue_status().external_controller_active);
+    assert!(app.set_saved_breakpoint_pausing(true).is_err());
+    assert_eq!(app.paused_exchanges().controller_id, external.controller_id);
+    app.disable_breakpoints().await;
+    let (saved, accepting) = app
+        .save_breakpoint_rules(saved.revision, saved.rules, 80_000)
+        .unwrap();
+    assert!(!accepting.accepting);
+    assert!(!accepting.external_controller_active);
+    assert!(app.set_saved_breakpoint_pausing(true).unwrap().1.accepting);
+    app.stop_pausing_breakpoints();
+    let (saved, accepting) = app
+        .save_breakpoint_rules(saved.revision, saved.rules, 70_000)
+        .unwrap();
+    assert!(!accepting.accepting);
+    assert_eq!(
+        app.saved_breakpoint_rules().unwrap().revision,
+        saved.revision
+    );
 }
 
 async fn origin_reply(request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
@@ -106,6 +184,19 @@ async fn origin_reply(request: Request<Incoming>) -> Result<Response<Full<Bytes>
     });
     let coded = request.headers().contains_key("content-encoding");
     let body = request.into_body().collect().await.unwrap().to_bytes();
+    if marker == "bodyless-origin" {
+        let mut response = Response::builder().status(status);
+        if status == 304 {
+            response = response
+                .header("content-encoding", "gzip")
+                .header("content-type", "text/plain")
+                .header("content-length", "42")
+                .header("etag", "\"cached\"")
+                .header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT")
+                .header("content-digest", "sha-256=:b2xk:");
+        }
+        return Ok(response.body(Full::new(Bytes::new())).unwrap());
+    }
     if marker == "preview-chunked" {
         return Ok(Response::builder()
             .header("transfer-encoding", "chunked")
@@ -203,6 +294,119 @@ async fn wait_for_pause(app: &Application, phase: BreakpointPhaseInput) -> Break
             app.breakpoint_queue_status()
         )
     })
+}
+
+#[tokio::test]
+async fn reopened_rules_pause_bodyless_responses_and_forward_new_bytes() {
+    let folder = tempfile::tempdir().unwrap();
+    let prefix = folder.path().join("workspace");
+    let config = || AppConfig {
+        script_workspace_path: Some(prefix.clone()),
+        ..AppConfig::default()
+    };
+    let saved = Application::new(config()).unwrap();
+    let mut selected = rule(&serde_json::json!([
+        {"field":"path","op":"is","value":"/checkout"}
+    ]));
+    selected.direction = BreakpointDirection::Response;
+    saved
+        .save_breakpoint_rules(0, vec![selected.clone()], 120_000)
+        .unwrap();
+    drop(saved);
+
+    // Books written before the pausing preference was saved already contain
+    // the user's enabled selections.
+    let path = prefix.with_extension("breakpoints.json");
+    let mut book: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    book.as_object_mut().unwrap().remove("pauseNewMatches");
+    fs::write(path, serde_json::to_vec(&book).unwrap()).unwrap();
+
+    let app = Application::new(config()).unwrap();
+    app.restore_saved_breakpoint_rules().unwrap();
+    assert!(app.breakpoint_queue_status().accepting);
+    assert!(app.status().listener.is_none());
+    let (origin, server) = echo_origin().await;
+    let proxy = start_proxy(&app).await;
+    for (status, edit) in [(304, false), (304, true), (204, true), (205, true)] {
+        let mut sender = client(&proxy).await;
+        let mut request = post(origin, Bytes::new());
+        request
+            .headers_mut()
+            .insert("x-checkout", "bodyless-origin".parse().unwrap());
+        request
+            .headers_mut()
+            .insert("x-status", http::HeaderValue::from(status));
+        let forwarding = tokio::spawn(async move { sender.send_request(request).await });
+        let paused = wait_for_pause(&app, BreakpointPhaseInput::ResponseMessage).await;
+        let detail = app.breakpoint_detail(&paused).unwrap();
+        assert!(detail.empty_response_at_headers);
+        assert_eq!(detail.body_size, Some(0));
+        assert_eq!(detail.wire_body_size, Some(0));
+        assert_eq!(detail.body_encodings, Vec::<String>::new());
+        let mut head = detail.response_head.unwrap();
+        assert_eq!(head.status, status);
+        if edit {
+            let body = Some(b"new representation".to_vec());
+            assert!(!detail.allow_test_response_body);
+            assert!(
+                app.decide_desktop_breakpoint(
+                    &paused,
+                    BreakpointAction::ReplaceResponseMessage {
+                        head: None,
+                        body: body.clone(),
+                    }
+                )
+                .is_err()
+            );
+            head.status = 200;
+            app.decide_desktop_breakpoint(
+                &paused,
+                BreakpointAction::ReplaceResponseMessage {
+                    head: Some(head),
+                    body,
+                },
+            )
+            .unwrap();
+        } else {
+            app.decide_desktop_breakpoint(&paused, BreakpointAction::Continue)
+                .unwrap();
+        }
+        let reply = tokio::time::timeout(Duration::from_secs(5), forwarding)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        check_bodyless_response_reply(reply, status, edit).await;
+    }
+    app.shutdown().await.unwrap();
+    server.abort();
+}
+
+async fn check_bodyless_response_reply(
+    reply: Response<Incoming>,
+    original_status: u16,
+    edited: bool,
+) {
+    let (head, body) = reply.into_parts();
+    let body = body.collect().await.unwrap().to_bytes();
+    if edited {
+        assert_eq!(head.status, 200);
+        assert_eq!(head.headers["content-length"], "18");
+        for field in [
+            "content-encoding",
+            "etag",
+            "last-modified",
+            "content-digest",
+        ] {
+            assert!(!head.headers.contains_key(field), "{field}");
+        }
+        assert_eq!(body, "new representation");
+    } else {
+        assert_eq!(head.status, original_status);
+        assert_eq!(head.headers["content-encoding"], "gzip");
+        assert_eq!(head.headers["etag"], "\"cached\"");
+        assert_eq!(body, Bytes::new());
+    }
 }
 
 #[tokio::test]
@@ -689,6 +893,34 @@ async fn preview_distinguishes_known_empty_http2_requests_from_unknown_streams()
     snapshot.terminal = None;
     let (incomplete, _) = preview_snapshot(&app, &snapshot, &selected, &compiled, None).await;
     assert_eq!(incomplete, BreakpointMatch::Unknown);
+
+    let mut head_snapshot = catalog.get_metadata(metadata.exchange_id).unwrap();
+    let request_head = &mut head_snapshot.request_heads[0].head;
+    request_head.method = "HEAD".into();
+    request_head
+        .headers
+        .push(transmog_core::HeaderField::try_new("Connection", "close").unwrap());
+    let mut response_rule = selected.clone();
+    response_rule.direction = BreakpointDirection::Response;
+    let response_filter = response_rule.compile().unwrap();
+    let result =
+        preview_snapshot(&app, &head_snapshot, &response_rule, &response_filter, None).await;
+    assert_eq!(result.0, BreakpointMatch::Match);
+    Arc::make_mut(&mut head_snapshot.metadata).ingress_version = HttpLegVersion::Http1;
+    let result =
+        preview_snapshot(&app, &head_snapshot, &response_rule, &response_filter, None).await;
+    assert_eq!(result.0, BreakpointMatch::Unknown);
+    head_snapshot
+        .performance
+        .transports
+        .push(transmog_core::performance::TransportObservation {
+            leg: "client".into(),
+            shared: false,
+            ..Default::default()
+        });
+    let result =
+        preview_snapshot(&app, &head_snapshot, &response_rule, &response_filter, None).await;
+    assert_eq!(result.0, BreakpointMatch::Match);
 
     for (name, format) in [
         ("roundtrip.tmcap", Native),

@@ -145,6 +145,15 @@ pub struct ControlConnector {
     inner: Arc<ConnectorInner>,
 }
 
+/// The kind of controller currently holding the exclusive breakpoint lease.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ControllerKind {
+    /// A direct client without desktop rules.
+    Direct,
+    /// The desktop's saved rule controller.
+    LiveRules,
+}
+
 impl ControlConnector {
     /// Creates a same-build connector with an opaque nonempty build identity.
     ///
@@ -247,6 +256,17 @@ impl ControlConnector {
             events_published: self.inner.published.load(Ordering::Relaxed),
             events_dropped: self.inner.dropped.load(Ordering::Relaxed),
         }
+    }
+
+    /// Identifies the current lease holder, including during controller teardown.
+    pub fn controller_kind(&self) -> Option<ControllerKind> {
+        self.lock_state().attachment.as_ref().map(|attachment| {
+            if attachment.live.is_some() {
+                ControllerKind::LiveRules
+            } else {
+                ControllerKind::Direct
+            }
+        })
     }
 
     /// Creates a dynamic interceptor factory for registration under

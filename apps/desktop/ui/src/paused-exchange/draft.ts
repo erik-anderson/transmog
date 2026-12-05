@@ -76,6 +76,7 @@ export type BreakpointAction =
       body?: number[];
     }
   | { action: "replace-response-message"; head?: BreakpointResponseHead; body?: number[] }
+  | { action: "send-test-response"; head: BreakpointResponseHead; body: number[] }
   | { action: "respond-locally"; head: BreakpointResponseHead; body: number[] };
 
 function displayHeader(header: BreakpointHeader): HeaderField {
@@ -295,6 +296,24 @@ function responseWithoutBody(status: number): boolean {
   return (status >= 100 && status < 200) || status === 204 || status === 205 || status === 304;
 }
 
+export function emptyResponseAtHeaders(detail: PausedExchange): boolean {
+  return detail.emptyResponseAtHeaders === true;
+}
+
+export function statusAllowsNewBody(status: string): boolean {
+  return /^[2-5]\d\d$/.test(status) && status !== "206" && !responseWithoutBody(Number(status));
+}
+
+export function canSendTestResponseBody(detail: PausedExchange, status: string): boolean {
+  return (
+    Boolean(detail.allowTestResponseBody) &&
+    detail.phase === "response-message" &&
+    /^[2-5]\d\d$/.test(status) &&
+    status !== "206" &&
+    (detail.method === "HEAD" || responseWithoutBody(Number(status)))
+  );
+}
+
 export function responseBodyPresentation(
   detail: PausedExchange,
   draftStatus: string,
@@ -303,9 +322,12 @@ export function responseBodyPresentation(
     return { notice: "", originalEmpty: false, draftForbidden: false };
   }
   const responseMethod = detail.responseBodyMethod?.toUpperCase();
-  const headResponse = responseMethod
-    ? responseMethod === "HEAD"
-    : detail.method.toUpperCase() === "HEAD" || detail.sentRequest?.method.toUpperCase() === "HEAD";
+  const headResponse = detail.emptyResponseAtHeaders
+    ? detail.method === "HEAD"
+    : responseMethod
+      ? responseMethod === "HEAD"
+      : detail.method.toUpperCase() === "HEAD" ||
+        detail.sentRequest?.method.toUpperCase() === "HEAD";
   if (headResponse) {
     return {
       notice: "Responses to HEAD requests have no body.",
@@ -315,10 +337,11 @@ export function responseBodyPresentation(
   }
   const originalStatus = detail.responseHead?.status ?? detail.status;
   const status = detail.responseHead ? draftStatus : String(originalStatus ?? "");
-  const originalEmpty = originalStatus != null && responseWithoutBody(originalStatus);
+  const bodylessStatus = originalStatus != null && responseWithoutBody(originalStatus);
+  const originalEmpty = bodylessStatus || emptyResponseAtHeaders(detail);
   const draftForbidden = /^\d{3}$/.test(status) && responseWithoutBody(Number(status));
   let notice = "";
-  if (originalEmpty) {
+  if (bodylessStatus) {
     notice =
       status === String(originalStatus)
         ? `HTTP ${originalStatus} responses have no body.`
@@ -326,6 +349,8 @@ export function responseBodyPresentation(
     if (originalStatus === 304) {
       notice += " With a 304, the client can reuse its cached copy.";
     }
+  } else if (originalEmpty) {
+    notice = "No response body was received.";
   } else if (draftForbidden) {
     notice = `The draft uses HTTP ${status}, a status with no response body.`;
   }
@@ -518,7 +543,25 @@ export function editedAction(message: PausedMessage, limit: number): BreakpointA
       draft.status === original.status ? responseHead.status : statusCode(draft.status);
     const head = headers ? { status, headers } : undefined;
     if (combined && draft.body) {
-      checkBodyless(status, body ?? original.body?.viewBytes ?? []);
+      if (status === 206 && emptyResponseAtHeaders(detail)) {
+        throw new Error(
+          "Choose a different status. This pause cannot verify an HTTP 206 byte range.",
+        );
+      }
+      const outgoingBody = body ?? original.body?.viewBytes ?? [];
+      if (outgoingBody.length && canSendTestResponseBody(detail, String(status))) {
+        return {
+          action: "send-test-response",
+          head: head ?? responseHead,
+          body: body ?? bodyForSending(draft.body, limit, contentType),
+        };
+      }
+      if (outgoingBody.length && detail.method.toUpperCase() === "HEAD") {
+        throw new Error(
+          "Clear the response body or select a status that supports a HEAD test response.",
+        );
+      }
+      checkBodyless(status, outgoingBody);
       return {
         action: "replace-response-message",
         ...(head ? { head } : {}),

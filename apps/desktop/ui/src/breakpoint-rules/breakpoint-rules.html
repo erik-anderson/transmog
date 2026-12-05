@@ -54,8 +54,8 @@
             <label>Edit<select @change="{updateDraft('capture',e)}"><option value="head" ?selected="{{draft.capture == 'head'}}">Headers</option><option value="message" ?selected="{{draft.capture == 'message'}}">Headers and body</option></select></label>
             <if condition="!editing">
               <p class="breakpoint-rule-new-note">
-                <if condition="hasEnabledRules && !accepting">Saving enables this rule. Turn on Pause new matches to start pausing.</if>
-                <if condition="!hasEnabledRules || accepting">Saving a new rule enables it.</if>
+                <if condition="savingWhilePausingOff">Saving enables this rule. Turn on Pause new matches to start pausing.</if>
+                <if condition="!savingWhilePausingOff">Saving a new rule enables it.</if>
               </p>
             </if>
           </fieldset>

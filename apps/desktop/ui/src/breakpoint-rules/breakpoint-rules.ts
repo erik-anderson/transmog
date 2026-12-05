@@ -1,7 +1,7 @@
 import { observable, WebUIElement } from "@microsoft/webui-framework";
 import { invoke } from "@tauri-apps/api/core";
 import { captureFocus, capturePresentationIntent, captureRenderScope } from "../rendering.js";
-import type { BreakpointRearm, BreakpointStatus } from "../models.js";
+import type { BreakpointRearm } from "../models.js";
 import { describeError } from "../utilities.js";
 import {
   conditionsOf,
@@ -92,7 +92,12 @@ function groupIssue(group: EditorGroup): string {
   );
 }
 
-function rowStatus(rule: BreakpointRule, accepting: boolean, spent: boolean): string {
+function rowStatus(
+  rule: BreakpointRule,
+  accepting: boolean,
+  spent: boolean,
+  savedOff: boolean,
+): string {
   if (!rule.enabled) {
     return "Off";
   }
@@ -100,7 +105,7 @@ function rowStatus(rule: BreakpointRule, accepting: boolean, spent: boolean): st
     return "Matched once";
   }
   if (!accepting) {
-    return "On";
+    return savedOff ? "Pause new matches is off" : "Pausing is inactive";
   }
   return rule.mode === "next" ? "Waiting for match" : "Watching";
 }
@@ -133,9 +138,17 @@ export interface BreakpointRuleSummary {
   error: string;
 }
 
+export interface BreakpointRuleAdmission {
+  accepting: boolean;
+  externalControllerActive: boolean;
+}
+
+type BreakpointRuleUpdate = BreakpointRuleConfiguration & BreakpointRuleAdmission;
+
 export class BreakpointRulesElement extends WebUIElement {
   @observable rulesVisible = false;
   @observable accepting = false;
+  @observable admissionKnown = false;
   @observable spentRuleIds: string[] = [];
   @observable ruleRows: (BreakpointRule & {
     scope: string;
@@ -146,7 +159,7 @@ export class BreakpointRulesElement extends WebUIElement {
   @observable configuration: BreakpointRuleConfiguration | null = null;
   @observable rulesError = "";
   @observable rulesBusy = false;
-  @observable hasEnabledRules = false;
+  @observable savingWhilePausingOff = false;
   @observable timeoutSeconds = "";
   @observable timeoutDirty = false;
   @observable draft: EditorDraft | null = null;
@@ -193,6 +206,9 @@ export class BreakpointRulesElement extends WebUIElement {
   acceptingChanged(): void {
     this.updateRows();
   }
+  admissionKnownChanged(): void {
+    this.updateRows();
+  }
   spentRuleIdsChanged(): void {
     this.updateRows();
   }
@@ -221,19 +237,20 @@ export class BreakpointRulesElement extends WebUIElement {
 
   private updateRows(): void {
     const rules = this.configuration?.rules ?? [];
+    const savedOff = this.configuration?.pauseNewMatches === false;
     this.ruleRows = rules.map((rule) => {
       const spent = rule.mode === "next" && (this.spentRuleIds?.includes(rule.id) ?? false);
       const frequency = rule.mode === "next" ? "Next match" : "Every match";
       const message = rule.capture === "head" ? "Headers" : "Headers and body";
       return {
         ...rule,
-        status: rowStatus(rule, this.accepting, spent),
+        status: this.admissionKnown ? rowStatus(rule, this.accepting, spent, savedOff) : "",
         scope: ruleScope(rule.filter),
         pause: `${directions[rule.direction]} · ${frequency} · ${message}`,
         spent,
       };
     });
-    this.hasEnabledRules = rules.some((rule) => rule.enabled);
+    this.savingWhilePausingOff = savedOff;
   }
 
   private acceptConfiguration(
@@ -284,14 +301,12 @@ export class BreakpointRulesElement extends WebUIElement {
     const intent = ++this.presentation;
     const timeoutEdit = this.timeoutEdit;
     try {
-      const result = await invoke<BreakpointRuleConfiguration | BreakpointStatus>(command, payload);
+      const result = await invoke<BreakpointRuleUpdate>(command, payload);
       if (!this.isConnected || intent !== this.presentation) {
         return false;
       }
-      if ("revision" in result) {
-        this.acceptConfiguration(result, timeoutEdit, savedTimeout);
-      }
-      this.$emit("breakpoint-rules-changed", "accepting" in result ? result.accepting : undefined);
+      this.acceptConfiguration(result, timeoutEdit, savedTimeout);
+      this.$emit("breakpoint-rules-changed", result);
       return true;
     } catch (error: unknown) {
       if (this.isConnected && intent === this.presentation) {
@@ -964,7 +979,7 @@ export class BreakpointRulesElement extends WebUIElement {
       }
       this.configurationRead++;
       const timeoutEdit = this.timeoutEdit;
-      const result = await invoke<BreakpointRuleConfiguration>("save_breakpoint_rules", {
+      const result = await invoke<BreakpointRuleUpdate>("save_breakpoint_rules", {
         expectedRevision: configuration.revision,
         rules: rule
           ? session.saved
@@ -975,7 +990,7 @@ export class BreakpointRulesElement extends WebUIElement {
       });
       if (current()) {
         this.acceptConfiguration(result, timeoutEdit);
-        this.$emit("breakpoint-rules-changed");
+        this.$emit("breakpoint-rules-changed", result);
         this.finish(session, Boolean(rule));
       }
     } catch (error: unknown) {

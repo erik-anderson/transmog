@@ -131,10 +131,11 @@ impl ContentPlan {
         self.repair_output(decoded_head, length, &[])
     }
 
-    /// Preserves a newly authored entity tag or identity byte range from the only message editor.
-    pub(crate) fn headers_after_message_edit(
+    /// Preserves a newly authored entity tag or identity byte range after stale values are removed.
+    pub fn headers_after_message_edit(
         &self,
         edited_head: &HeaderBlock,
+        length: ContentLength,
         partial_response: bool,
     ) -> HeaderBlock {
         let preserve: &[&str] = if partial_response && self.original.is_empty() {
@@ -142,7 +143,7 @@ impl ContentPlan {
         } else {
             &["etag"]
         };
-        self.repair_output(edited_head, ContentLength::Streaming, preserve)
+        self.repair_output(edited_head, length, preserve)
     }
 
     fn repair_output(

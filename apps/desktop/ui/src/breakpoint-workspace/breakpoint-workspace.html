@@ -7,18 +7,19 @@
           <button type="button" id="breakpoint-paused-tab" role="tab" aria-controls="breakpoint-paused-panel" aria-selected="{{pausedTabSelected}}" tabindex="{{pausedTabIndex}}" w-ref="{pausedTab}" @click="{chooseTab(false)}">Paused traffic <span>{{pausedExchanges.length}}</span></button>
           <button type="button" id="breakpoint-rules-tab" role="tab" aria-controls="breakpoint-rules-panel" aria-selected="{{rulesTabSelected}}" tabindex="{{rulesTabIndex}}" w-ref="{rulesTab}" @click="{chooseTab(true)}">Rules <span>{{breakpointRuleSummary.count}}</span></button>
         </nav>
-        <label class="breakpoint-admission"><input type="checkbox" ?checked="{{breakpointAccepting}}" ?disabled="{{!breakpointAccepting && !breakpointRuleSummary.hasEnabled}}" aria-disabled="{{admissionUnavailable}}" @change="{togglePausing(e)}"> Pause new matches</label>
+        <label class="breakpoint-admission"><input type="checkbox" ?checked="{{breakpointAccepting}}" ?disabled="{{admissionDisabled}}" aria-disabled="{{admissionUnavailable}}" @change="{togglePausing(e)}"> <if condition="breakpointAdmissionKnown">Pause new matches</if><if condition="!breakpointAdmissionKnown">Checking pause settings…</if></label>
       </header>
       <div class="breakpoint-feedback">
         <p class="field-error" role="status" ?hidden="{{!breakpointError}}">{{breakpointError}}</p>
         <p class="breakpoint-admission-status" ?hidden="{{!admissionStopped}}">New matches will pass through. <if condition="pausedExchanges.length">Current pauses can still be finished.</if></p>
+        <p class="breakpoint-admission-status" role="status" ?hidden="{{!breakpointControllerOccupied}}">Another client is using breakpoints. <if condition="breakpointRuleSummary.hasEnabled">You can turn on Pause new matches when it releases control.</if></p>
         <div class="field-error" role="status" ?hidden="{{showingRules || !breakpointRuleSummary.error}}">{{breakpointRuleSummary.error}} <button type="button" class="secondary compact-button" @click="{refreshRules()}">Refresh rules</button></div>
         <div class="breakpoint-follow-status" ?hidden="{{!followStatus && !nextMatchLabel}}">
           <p id="breakpoint-follow-notice" class="breakpoint-follow-notice" role="status" w-ref="{followNotice}" tabindex="-1" ?hidden="{{!followStatus}}"><span>{{followStatus}}</span><if condition="nextMatchRequest"><span class="breakpoint-follow-request" title="{{nextMatchRequest}}"> · {{nextMatchRequest}}</span></if></p>
           <button type="button" class="secondary compact-button" aria-describedby="breakpoint-follow-notice" w-ref="{followOpenButton}" ?hidden="{{!nextMatchLabel}}" @click="{openFollowMatch()}">{{nextMatchLabel}}</button>
         </div>
       </div>
-      <breakpoint-rules w-ref="{ruleControls}" ?data-active="{{showingRules}}" :rulesVisible="{{showingRules}}" :accepting="{{breakpointAccepting}}" :spentRuleIds="{{breakpointSpentRuleIds}}" :rulePauseContext="{{rulePauseContext}}" @breakpoint-rule-summary="{onRuleSummary(e)}" @breakpoint-rules-changed="{onRulesChanged(e)}" @breakpoint-rearm="{onRuleRearm(e)}"></breakpoint-rules>
+      <breakpoint-rules w-ref="{ruleControls}" ?data-active="{{showingRules}}" :rulesVisible="{{showingRules}}" :accepting="{{breakpointAccepting}}" :admissionKnown="{{breakpointAdmissionKnown}}" :spentRuleIds="{{breakpointSpentRuleIds}}" :rulePauseContext="{{rulePauseContext}}" @breakpoint-rule-summary="{onRuleSummary(e)}" @breakpoint-rules-changed="{onRulesChanged(e)}" @breakpoint-rearm="{onRuleRearm(e)}"></breakpoint-rules>
       <div class="breakpoint-manager" id="breakpoint-paused-panel" role="tabpanel" aria-labelledby="breakpoint-paused-tab" w-ref="{breakpointManager}" ?data-detail="{{detailsOpen}}" ?hidden="{{showingRules}}">
         <section class="paused-queue" aria-labelledby="paused-queue-heading" w-ref="{pausedQueue}" tabindex="-1" @focusin="{followPaneFocus(false)}">
           <header class="paused-queue-header">

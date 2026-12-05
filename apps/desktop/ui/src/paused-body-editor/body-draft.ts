@@ -96,6 +96,25 @@ export function breakpointBodyBytes(
       );
 }
 
+export function breakpointBodyHasBytes(
+  draft: BreakpointBodyDraft | null,
+  contentType: string | null,
+): boolean {
+  if (!draft) {
+    return false;
+  }
+  if (draft.text === draft.viewText) {
+    return draft.viewBytes.length > 0;
+  }
+  if (draft.mode === "hex") {
+    return /\S/.test(draft.text);
+  }
+  return (
+    draft.text.length > 0 ||
+    Boolean(bodyEditEncoding(draft.encoding, contentType)?.endsWith("-bom"))
+  );
+}
+
 export function changeBreakpointBodyMode(
   draft: BreakpointBodyDraft,
   mode: BodyMode,

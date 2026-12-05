@@ -27,7 +27,7 @@ pub use provider::{
 pub use proxy::{
     ExchangeEvidence, PreparedNetworkProfile, ProxyComponents, ProxyConfig, ProxyControl,
     ProxyRuntimeError, ProxyServer, RouteAttemptEvidence, WebSocketSessionEvidence,
-    WebSocketSessionOutcome,
+    WebSocketSessionOutcome, client_requested_http1_close,
 };
 pub use transmog_client_identity::{
     ClientIdentityResolver, SystemClientIdentityResolver, current_process_identity,
@@ -50,6 +50,52 @@ pub struct ClientHttpVersion(
 
 /// The upstream response body was known to be empty when its head arrived.
 pub struct UpstreamResponseEndedAtHeaders;
+
+/// The local downstream transport supports deliberately body-bearing test responses.
+pub struct BreakpointTestResponseAllowed;
+
+/// A breakpoint explicitly selected test delivery for this response status.
+pub struct BreakpointTestResponse {
+    status: u16,
+    inherited_validators: transmog_core::HeaderBlock,
+}
+
+impl BreakpointTestResponse {
+    /// Tracks the validators that belonged to the original response.
+    pub fn new(status: u16, original_headers: &transmog_core::HeaderBlock) -> Self {
+        let inherited_validators = transmog_core::HeaderBlock::from_fields(
+            original_headers
+                .iter()
+                .filter(|header| header.name_eq("etag") || header.name_eq("last-modified"))
+                .cloned()
+                .collect(),
+        );
+        Self {
+            status,
+            inherited_validators,
+        }
+    }
+
+    fn remove_inherited_validators(&self, headers: &mut transmog_core::HeaderBlock) {
+        if self.inherited_validators.iter().next().is_some() {
+            *headers = transmog_core::HeaderBlock::from_fields(
+                headers
+                    .iter()
+                    .filter(|field| {
+                        !["etag", "last-modified"].iter().any(|name| {
+                            field.name_eq(name)
+                                && self
+                                    .inherited_validators
+                                    .values(name)
+                                    .any(|value| value == field.value())
+                        })
+                    })
+                    .cloned()
+                    .collect(),
+            );
+        }
+    }
+}
 
 /// Application policy for masking retained HTTP credential headers.
 #[derive(Debug)]

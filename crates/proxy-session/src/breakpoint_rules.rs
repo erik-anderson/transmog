@@ -302,6 +302,9 @@ pub fn breakpoint_message_skip(
     observed_wire_size: Option<u64>,
     limit: NonZeroUsize,
 ) -> Option<BreakpointSkipKind> {
+    if response.is_some_and(|head| breakpoint_can_add_response_body(request, head)) {
+        return None;
+    }
     if is_event_stream(headers)
         || request.method.eq_ignore_ascii_case("CONNECT")
         || response.is_none() && is_websocket_upgrade_candidate(headers)
@@ -325,6 +328,13 @@ pub fn breakpoint_message_skip(
         return Some(BreakpointSkipKind::BodyTooLarge);
     }
     None
+}
+
+/// Whether an empty final response can be edited as a complete message at its head.
+pub fn breakpoint_can_add_response_body(request: &RequestHead, response: &ResponseHead) -> bool {
+    matches!(response.status, 204 | 205 | 304)
+        && !request.method.eq_ignore_ascii_case("HEAD")
+        && !request.method.eq_ignore_ascii_case("CONNECT")
 }
 
 fn breakpoint_content_length(headers: &HeaderBlock) -> Option<u64> {

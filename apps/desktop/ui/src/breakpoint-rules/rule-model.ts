@@ -61,6 +61,7 @@ export interface BreakpointRuleConfiguration {
   revision: number;
   rules: BreakpointRule[];
   timeoutMs: number;
+  pauseNewMatches?: boolean;
 }
 
 export interface BreakpointRulePreview {

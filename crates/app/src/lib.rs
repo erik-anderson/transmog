@@ -1857,6 +1857,20 @@ impl Application {
     pub async fn shutdown(&self) -> Result<(), AppError> {
         self.cancel_composer_requests();
         self.breakpoints.disable().await;
+        self.stop_proxy_immediately().await
+    }
+
+    /// Stops the listener and recording immediately, keeping the saved breakpoint controller.
+    ///
+    /// # Errors
+    /// Returns a retryable safe error when sealing or host restoration fails.
+    pub async fn stop_proxy_now(&self) -> Result<(), AppError> {
+        self.cancel_composer_requests();
+        self.breakpoints.disable_unless_live_rules().await;
+        self.stop_proxy_immediately().await
+    }
+
+    async fn stop_proxy_immediately(&self) -> Result<(), AppError> {
         let result = self.service.stop_now().await.map_err(AppError::from);
         self.diagnostics.record(
             if result.is_ok() {
@@ -3152,8 +3166,15 @@ impl Application {
         arm: Option<bool>,
         persist: impl FnOnce() -> Result<(), AppError>,
     ) -> Result<BreakpointQueueStatus, AppError> {
-        self.breakpoints
-            .set_rules_after(rules, timeout_ms, arm, persist)
+        self.breakpoints.set_rules_after(
+            rules,
+            timeout_ms,
+            arm.map_or(
+                breakpoints::RuleAdmission::Preserve,
+                breakpoints::RuleAdmission::Set,
+            ),
+            persist,
+        )
     }
 
     /// Rearms an enabled one-shot rule for its next matching exchange.

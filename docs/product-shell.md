@@ -249,6 +249,8 @@ The **Paused traffic** tab shows how many exchanges are waiting. Switch to
 **Rules** to see each rule's scope, request or response direction, frequency
 and editable content. Select its name to edit it. Each rule has its own enable
 switch. **Pause new matches** controls pausing across enabled rules.
+The workspace remembers this setting when you reopen it. Starting the proxy
+still takes a separate action.
 **Pause settings** sets the time allowed for future pauses. The default is two minutes.
 The preview counts matches and shows how many exchanges lack the information
 needed to decide. Selecting the matching rule beside a paused exchange also opens
@@ -286,8 +288,15 @@ When the response pauses, Breakpoints opens it and
 keeps the request available for reference. If you scroll through the request
 while waiting, choose **Open paused response** when you're ready. For example,
 a **304 Not Modified** response tells the client to use its cached copy. Compare the request's
-`If-None-Match` to the response's `ETag`, then continue the response. If the
-pause queue fills before the response arrives, the proxy lets the response
+`If-None-Match` to the response's `ETag`, then continue the response. To send a
+new body, edit **Status** to a value such as 200, then choose **Add body**.
+**Change status to add a body** takes you to **Status** when it is shown.
+This also works for 204 and 205 responses. The proxy
+sends the new body without the original response's encoding and cache validators.
+To test a client with a body and a status such as 304, choose **Add test body**
+and **Send test response**. This is available for local HTTP/2 clients and for
+a local HTTP/1 request that opens a fresh connection and asks to close it.
+If the pause queue fills before the response arrives, the proxy lets the response
 through. Breakpoints shows that outcome in the editor.
 
 When an editable body is available, **Edit body** takes you directly to it.
@@ -307,8 +316,8 @@ of an editable JSON body, select a value and choose **Edit value**.
 Ctrl+Enter applies the field and Escape cancels the edit. The rest of the
 JSON source retains its original spelling and formatting.
 Response-header rules and body-rule matching run before a body pause. Matching
-body rules can still change the response after you continue. To use a status
-that has no body, clear the body before continuing.
+body rules can still change the response after you continue. For a standard
+bodyless response, clear the body before continuing.
 
 The editor uses Traffic's request and response panes. When both fit you can
 read the request alongside the response you are authoring. In a compact

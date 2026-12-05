@@ -464,6 +464,9 @@ impl Http1Transaction for Server {
 
         let orig_headers;
         let extensions = std::mem::take(&mut msg.head.extensions);
+        if let Some(test) = extensions.get::<crate::ext::TerminalResponseTestBody>() {
+            msg.head.extensions.insert(*test);
+        }
         let orig_headers = match extensions.get::<HeaderCaseMap>() {
             None if msg.title_case_headers => {
                 orig_headers = HeaderCaseMap::default();
@@ -681,6 +684,31 @@ impl Server {
         let mut is_name_written = false;
         let mut must_write_chunked = false;
         let mut prev_con_len = None;
+        let terminal_test_body = msg
+            .head
+            .extensions
+            .get::<crate::ext::TerminalResponseTestBody>()
+            .is_some()
+            && msg.req_method.as_ref() != Some(&Method::CONNECT)
+            && !msg.head.subject.is_informational()
+            && (msg.req_method.as_ref() == Some(&Method::HEAD)
+                || matches!(
+                    msg.head.subject,
+                    StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
+                ))
+            && msg
+                .head
+                .headers
+                .get_all(header::CONNECTION)
+                .iter()
+                .any(headers::connection_close)
+            && ![
+                header::CONTENT_LENGTH,
+                header::TRANSFER_ENCODING,
+                header::TRAILER,
+            ]
+            .iter()
+            .any(|name| msg.head.headers.contains_key(name));
 
         macro_rules! handle_is_name_written {
             () => {{
@@ -922,7 +950,10 @@ impl Server {
 
         handle_is_name_written!();
 
-        if !wrote_len {
+        if terminal_test_body {
+            is_last = true;
+            encoder = Encoder::close_delimited();
+        } else if !wrote_len {
             encoder = match msg.body {
                 Some(BodyLength::Unknown) => {
                     if msg.head.version == Version::HTTP_10
@@ -968,7 +999,8 @@ impl Server {
             };
         }
 
-        if !Server::can_have_body(msg.req_method.as_ref(), msg.head.subject) {
+        if !terminal_test_body && !Server::can_have_body(msg.req_method.as_ref(), msg.head.subject)
+        {
             trace!(
                 "server body forced to 0; method={:?}, status={:?}",
                 msg.req_method,

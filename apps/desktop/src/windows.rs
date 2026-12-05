@@ -277,7 +277,7 @@ async fn install_update(
         let _lifecycle = state.certificate_operation.lock().await;
         for application in state.named.applications() {
             application
-                .shutdown()
+                .stop_proxy_now()
                 .await
                 .map_err(|error| error.to_string())?;
         }
@@ -1491,13 +1491,17 @@ async fn prepare_update_handoff(
     let _workspace_operation = state.named.opening.lock().await;
     agents.shutdown().await.map_err(|error| error.to_string())?;
     let _lifecycle = state.certificate_operation.lock().await;
-    for application in state.named.applications() {
+    let applications = state.named.applications();
+    for application in &applications {
         application
-            .shutdown()
+            .stop_proxy_now()
             .await
             .map_err(|error| error.to_string())?;
     }
     state.named.flush_retained_traffic(None).await?;
+    for application in applications {
+        application.disable_breakpoints().await;
+    }
     Ok(state.with_proxy_recovery(state.application.status()))
 }
 
@@ -1511,6 +1515,7 @@ async fn stop_application(state: WorkspaceState) -> Result<AppStatus, AppError> 
 async fn resume_application(state: WorkspaceState) -> Result<AppStatus, AppError> {
     let _operation = state.certificate_operation.lock().await;
     state.require_open_workbench()?;
+    breakpoint_rules::restore_rules(&state.application);
     let status = state.application.resume_proxy().await?;
     Ok(state.with_proxy_recovery(status))
 }
@@ -1568,6 +1573,7 @@ async fn start_proxy(
     state
         .require_open_workbench()
         .map_err(|error| error.message)?;
+    breakpoint_rules::restore_rules(&state.application);
     start_proxy_locked(request, &state).await
 }
 
@@ -1589,6 +1595,7 @@ async fn start_https_tunnels(
                 .to_owned(),
         );
     }
+    breakpoint_rules::restore_rules(&state.application);
     start_proxy_locked_with_mode(request, &state, true).await
 }
 
@@ -2819,46 +2826,48 @@ async fn enable_breakpoints(
 }
 
 #[tauri::command]
-fn breakpoint_status(
+async fn breakpoint_status(
     follow_exchange_id: Option<String>,
     state: WorkspaceState,
-) -> BreakpointQueueStatus {
-    follow_exchange_id.as_deref().map_or_else(
-        || state.application.breakpoint_queue_status(),
-        |id| state.application.breakpoint_queue_status_following(id),
-    )
+) -> Result<BreakpointQueueStatus, AppError> {
+    breakpoint_rules::run_command(move || {
+        follow_exchange_id.as_deref().map_or_else(
+            || state.application.breakpoint_queue_status(),
+            |id| state.application.breakpoint_queue_status_following(id),
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-fn breakpoint_detail(
+async fn breakpoint_detail(
     correlation: BreakpointCorrelation,
     state: WorkspaceState,
 ) -> Result<BreakpointDetail, AppError> {
-    state.application.breakpoint_detail(&correlation)
+    breakpoint_rules::run_command(move || state.application.breakpoint_detail(&correlation)).await?
 }
 
 #[tauri::command]
-fn decide_desktop_breakpoint(
+async fn decide_desktop_breakpoint(
     correlation: BreakpointCorrelation,
     action: BreakpointAction,
     state: WorkspaceState,
 ) -> Result<BreakpointQueueStatus, AppError> {
-    state
-        .application
-        .decide_desktop_breakpoint(&correlation, action)
+    breakpoint_rules::run_command(move || {
+        state
+            .application
+            .decide_desktop_breakpoint(&correlation, action)
+    })
+    .await?
 }
 
 #[tauri::command]
-fn continue_breakpoints(
+async fn continue_breakpoints(
     correlations: Vec<BreakpointCorrelation>,
     state: WorkspaceState,
 ) -> Result<BreakpointQueueStatus, AppError> {
-    state.application.continue_breakpoints(&correlations)
-}
-
-#[tauri::command]
-fn stop_pausing_breakpoints(state: WorkspaceState) -> BreakpointQueueStatus {
-    state.application.stop_pausing_breakpoints()
+    breakpoint_rules::run_command(move || state.application.continue_breakpoints(&correlations))
+        .await?
 }
 
 #[tauri::command]
@@ -2967,6 +2976,7 @@ async fn start_capture(
     })?;
     let path = request.path.clone();
     let result = state.application.start_capture(request).await?;
+    breakpoint_rules::restore_rules(&state.application);
     if let Err(error) = start_proxy_locked(proxy_request, &state).await {
         let _ = state.application.stop_capture().await;
         return Err(AppError {
@@ -2986,7 +2996,8 @@ async fn start_capture(
 #[tauri::command]
 async fn stop_capture(state: WorkspaceState) -> Result<CaptureReadModel, AppError> {
     let _certificate_operation = state.certificate_operation.lock().await;
-    state.application.shutdown().await?;
+    state.require_open_workbench()?;
+    state.application.stop_proxy_now().await?;
     Ok(state.application.capture_status())
 }
 
@@ -3604,7 +3615,7 @@ pub fn run() {
                 breakpoint_detail,
                 decide_desktop_breakpoint,
                 continue_breakpoints,
-                stop_pausing_breakpoints,
+                breakpoint_rules::stop_pausing_breakpoints,
                 decide_breakpoint,
                 disable_breakpoints,
                 execute_composer,
@@ -3806,7 +3817,7 @@ pub fn run() {
                     let applications = if last_workbench { state.named.applications() } else {vec![application.clone()]};
                     let mut stopped = agents_closed;
                     for owned in &applications {
-                        stopped &= owned.shutdown().await.is_ok();
+                        stopped &= owned.stop_proxy_now().await.is_ok();
                     }
                     let transient = if stopped {
                         match state.named.flush_retained_traffic((!last_workbench).then_some(window.label())).await {
@@ -3848,6 +3859,9 @@ pub fn run() {
                             }
                         }
                         if stopped && window.destroy().is_ok() {
+                            for owned in &applications {
+                                owned.disable_breakpoints().await;
+                            }
                             for owned in transient {
                                 if let Err(error) = owned.discard_traffic() {
                                     owned.record_diagnostic(
@@ -4129,6 +4143,9 @@ fn create_main_window(
         let _ = window.destroy();
     })?;
     state.named.focused(label);
+    tauri::async_runtime::block_on(async {
+        breakpoint_rules::restore_workbench_rules(&window, &application);
+    });
     Ok(())
 }
 

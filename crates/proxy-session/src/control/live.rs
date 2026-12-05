@@ -11,7 +11,9 @@ use transmog_runtime::BreakpointSentRequest;
 
 use bytes::Bytes;
 use http::{Method, uri::PathAndQuery};
-use transmog_content::{ContentCodingStack, ContentLimits};
+use transmog_content::{
+    ContentCodingStack, ContentLength, ContentLimits, ContentOutput, ContentPlan,
+};
 use transmog_control_model::{
     BreakpointContext, BreakpointInput, BreakpointPhase, BreakpointReason, BreakpointRequest,
     BreakpointSkipKind, ControlExchangeId, DecisionAction, EventKind,
@@ -22,8 +24,9 @@ use transmog_control_transport::{
     ControlProducer, DecisionValidator, RequestCancellation, TransportError,
 };
 use transmog_core::{
-    BodySemantics, CanonicalResponse, ClientIdentity, HeaderBlock, HttpLegVersion, MessageKind,
-    RequestHead, ResponseHead, TranslationOptions, body_semantics, connection_nominations,
+    BodyFrame, BodySemantics, CanonicalResponse, ClientIdentity, HeaderBlock, HttpLegVersion,
+    MessageKind, RequestHead, ResponseHead, TranslationOptions, body_semantics,
+    connection_nominations,
     intercept::{
         BodyEditReport, BodyHookError, BodyPlan, BoxBodyFuture, BufferedBody, BufferedBodyHandler,
         BufferedHead, ExchangeMetadata, HookAbort, HookContext, RequestBodyAction,
@@ -39,7 +42,8 @@ use super::{
 };
 use crate::breakpoint_rules::{
     BreakpointCapture, BreakpointDirection, BreakpointEvidence, BreakpointMatch, BreakpointMode,
-    BreakpointRule, CompiledBreakpointRule, breakpoint_message_skip,
+    BreakpointRule, CompiledBreakpointRule, breakpoint_can_add_response_body,
+    breakpoint_message_skip,
 };
 
 #[derive(Debug)]
@@ -328,6 +332,23 @@ impl ExchangeRules {
             request
         }
     }
+
+    fn editable_empty_response(
+        &self,
+        request: &RequestHead,
+        head: &ResponseHead,
+        context: &HookContext,
+    ) -> bool {
+        let received = self.original_request.as_deref().unwrap_or(request);
+        breakpoint_can_add_response_body(received, head)
+            || (200..=599).contains(&head.status)
+                && head.status != 206
+                && received.method == "HEAD"
+                && context
+                    .extensions()
+                    .get::<transmog_runtime::BreakpointTestResponseAllowed>()
+                    .is_some()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -502,41 +523,30 @@ impl LiveExchange {
     }
 
     pub(super) async fn response_head(&self, event: ResponseHeadEvent) -> ResponseHeadAction {
-        let follow = {
+        let (follow, editable_empty) = {
             let mut state = self.lock();
             state.local_response = event.local_response;
-            state.pause_response
+            (
+                state.pause_response,
+                state.editable_empty_response(&event.request_head, &event.head, &event.context),
+            )
         };
         let stop = self.plan(
             &event.request_head,
             Some(&event.head),
             &event.context,
             event.local_body_length,
-            true,
+            false,
         );
-        let body_unavailable_reason = stop.body_unavailable_reason.or_else(|| {
-            if !follow {
-                return None;
-            }
-            self.message_skip(
-                &event.request_head,
-                Some(&event.head),
-                &event.context,
-                event.local_body_length,
-            )
-            .or_else(|| {
-                (!response_coding_supported(&event.head.headers))
-                    .then_some(BreakpointSkipKind::UnsupportedBody)
-            })
-        });
-        if !stop.message_rules.is_empty() || follow && body_unavailable_reason.is_none() {
+        if follow || !stop.message_rules.is_empty() {
             self.lock().deferred_response = Some(DeferredResponseStop {
                 wire_head: event.head,
                 plan: stop,
+                editable_empty,
             });
             return ResponseHeadAction::Continue;
         }
-        if !follow && stop.head_rules.is_empty() {
+        if stop.head_rules.is_empty() {
             event.context.extensions().remove::<BreakpointSentRequest>();
             return ResponseHeadAction::Continue;
         }
@@ -546,9 +556,76 @@ impl LiveExchange {
             &event.head,
             &event.context,
             &stop.head_rules,
-            body_unavailable_reason,
+            None,
         )
         .await
+    }
+
+    async fn pause_empty_response(
+        &self,
+        event: &ResponseHeadEvent,
+        wire_head: &ResponseHead,
+        plan: StopPlan,
+    ) -> ResponseHeadAction {
+        let head = &event.head;
+        let request = &event.request_head;
+        let head_request = self
+            .lock()
+            .original_request
+            .as_deref()
+            .unwrap_or(request)
+            .method
+            .eq_ignore_ascii_case("HEAD");
+        let mut stop = self.select(
+            request,
+            Some(wire_head),
+            Some((&[], &head.headers)),
+            plan.head_rules.iter().chain(&plan.message_rules),
+        );
+        let editable = stop.forced
+            || stop
+                .rules
+                .iter()
+                .any(|rule| rule.authored.capture == BreakpointCapture::Message);
+        if editable {
+            stop.body_unavailable_reason = None;
+            stop.empty_response_at_headers = true;
+        }
+        let (phase, body) = if editable {
+            (BreakpointPhase::ResponseMessage, Some([].as_slice()))
+        } else {
+            (BreakpointPhase::ResponseHead, None)
+        };
+        let input = self.input(phase, None, Some(head), body);
+        let action = self
+            .pause(input, request, Some(head), None, &event.context, stop)
+            .await;
+        let edited = match action {
+            Ok(DecisionAction::Continue) => return ResponseHeadAction::Continue,
+            Ok(DecisionAction::ReplaceResponseHead { head: replacement }) => {
+                response_from_control(replacement, head).map(ResponseHeadAction::Replace)
+            }
+            Ok(DecisionAction::ReplaceResponseMessage {
+                head: replacement,
+                body,
+            }) => replace_empty_response(head, replacement, body.unwrap_or_default(), head_request),
+            Ok(DecisionAction::SendTestResponse {
+                head: replacement,
+                body,
+            }) => {
+                event
+                    .context
+                    .extensions()
+                    .insert(transmog_runtime::BreakpointTestResponse::new(
+                        replacement.status,
+                        &head.headers,
+                    ));
+                replace_empty_response(head, Some(replacement), body, head_request)
+            }
+            Ok(DecisionAction::Abort { reason }) | Err(reason) => Err(reason),
+            Ok(_) => return ResponseHeadAction::Abort(invalid_action()),
+        };
+        edited.unwrap_or_else(|reason| ResponseHeadAction::Abort(HookAbort::Policy(reason)))
     }
 
     pub(super) fn needs_response_head_finalization(&self) -> bool {
@@ -559,7 +636,17 @@ impl LiveExchange {
         &self,
         event: ResponseHeadEvent,
     ) -> ResponseHeadAction {
-        self.lock().local_response = event.local_response;
+        let editable_empty = {
+            let mut state = self.lock();
+            state.local_response = event.local_response;
+            state.editable_empty_response(&event.request_head, &event.head, &event.context)
+                || (state
+                    .deferred_response
+                    .as_ref()
+                    .is_some_and(|stop| stop.editable_empty)
+                    && (200..=599).contains(&event.head.status)
+                    && event.local_body_length.unwrap_or(0) == 0)
+        };
         let reason = self.message_skip(
             &event.request_head,
             Some(&event.head),
@@ -569,7 +656,8 @@ impl LiveExchange {
         let supported_coding = response_coding_supported(&event.head.headers);
         let deferred = {
             let mut state = self.lock();
-            if reason.is_none()
+            if !editable_empty
+                && reason.is_none()
                 && state
                     .deferred_response
                     .as_ref()
@@ -582,6 +670,11 @@ impl LiveExchange {
         let Some(deferred) = deferred else {
             return ResponseHeadAction::Continue;
         };
+        if editable_empty {
+            return self
+                .pause_empty_response(&event, &deferred.wire_head, deferred.plan)
+                .await;
+        }
         if let Some(reason) = reason {
             self.skip(
                 BreakpointPhase::ResponseMessage,
@@ -742,7 +835,7 @@ impl LiveExchange {
             }
         }
         drop(state);
-        let body_unavailable_reason = (!message_rules.is_empty())
+        let body_unavailable_reason = (response.is_none() && !message_rules.is_empty())
             .then(|| self.message_skip(request, response, context, local_body_length))
             .flatten();
         if let Some(reason) = body_unavailable_reason {
@@ -787,6 +880,11 @@ impl LiveExchange {
         } else {
             request
         };
+        if response
+            .is_some_and(|response| state.editable_empty_response(request, response, context))
+        {
+            return None;
+        }
         breakpoint_message_skip(body_request, response, headers, wire_size, self.limit)
     }
 
@@ -851,6 +949,7 @@ impl LiveExchange {
             new_claims: Vec::new(),
             forced: response.is_some() && state.pause_response,
             can_edit_response_range: false,
+            empty_response_at_headers: false,
             body_unavailable_reason: None,
         };
         let mut unreadable = Vec::new();
@@ -920,6 +1019,19 @@ impl LiveExchange {
             input.body.as_ref().map(Vec::len),
             stop.rules.iter().map(|rule| rule.reason()).collect(),
         );
+        if input.phase == BreakpointPhase::ResponseMessage {
+            break_context.allow_test_response_body = context
+                .extensions()
+                .get::<transmog_runtime::BreakpointTestResponseAllowed>()
+                .is_some();
+            if stop.empty_response_at_headers {
+                // Representation headers on a contentless response describe other bytes.
+                break_context.empty_response_at_headers = true;
+                break_context.response_body_method = Some(break_context.method.clone());
+                break_context.body_encodings.clear();
+                break_context.wire_body_size = Some(0);
+            }
+        }
         break_context.body_unavailable_reason = stop.body_unavailable_reason;
         if let Some(snapshot) = sent_request
             && let Some(sent) = snapshot.head()
@@ -1022,6 +1134,8 @@ impl LiveExchange {
             port: target.port,
             effective_method: Some(request.method.clone()),
             response_body_method,
+            allow_test_response_body: false,
+            empty_response_at_headers: false,
             sent_request: None,
             sent_request_redactions: Vec::new(),
             redact_draft_headers: self.connector.inner.redact_sensitive.enabled(),
@@ -1069,6 +1183,7 @@ impl LiveExchange {
 struct DeferredResponseStop {
     wire_head: ResponseHead,
     plan: StopPlan,
+    editable_empty: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1083,6 +1198,7 @@ struct MatchedStop {
     new_claims: Vec<Arc<LiveRule>>,
     forced: bool,
     can_edit_response_range: bool,
+    empty_response_at_headers: bool,
     body_unavailable_reason: Option<BreakpointSkipKind>,
 }
 
@@ -1205,7 +1321,7 @@ impl BufferedBodyHandler for LiveBodyHandler {
                             Ok(head.with_head(BufferedHead::Response(edited)))
                         }
                         ResponseHeadAction::Abort(reason) => Err(BodyHookError::Abort(reason)),
-                        ResponseHeadAction::Respond(_) => {
+                        ResponseHeadAction::Respond { .. } => {
                             Err(BodyHookError::Abort(invalid_action()))
                         }
                     }
@@ -1257,52 +1373,47 @@ impl BufferedBodyHandler for LiveBodyHandler {
                         head.map(BufferedHead::Request),
                         replacement,
                         uses_wire_head,
+                        body.trailers(),
                     )
                 }
                 DecisionAction::ReplaceResponseMessage {
                     head,
                     body: replacement,
                 } => {
-                    let current = match &self.wire_head {
-                        BufferedHead::Response(head) if uses_wire_head => Some(head),
-                        _ => response,
-                    }
-                    .ok_or_else(|| BodyHookError::Abort(invalid_action()))?;
-                    let changed_length = replacement
-                        .as_deref()
-                        .filter(|bytes| *bytes != body.data().as_ref())
-                        .map(<[u8]>::len);
-                    let head = head
-                        .map(|head| response_from_control(head, current))
-                        .transpose()
-                        .map_err(aborted)?;
-                    let head = if changed_length.is_some() {
-                        // A body-only edit inherits the head used to validate the decision.
-                        let mut edited = head.unwrap_or_else(|| current.clone());
-                        edited.headers =
-                            without_inherited_validators(&edited.headers, &current.headers);
-                        Some(edited)
-                    } else {
-                        head
-                    };
-                    if let Some(length) = changed_length {
-                        self.report = Some(BodyEditReport {
-                            outcome: "applied".into(),
-                            matches: None,
-                            replacements: 1,
-                            before_bytes: Some(body.data().len()),
-                            after_bytes: Some(length),
-                            before_sha256: None,
-                            after_sha256: None,
-                        });
-                    }
-                    edit_body(
+                    let (edited, report) = self.replace_buffered_response(
                         &body,
-                        self.live.limit,
-                        head.map(BufferedHead::Response),
+                        response,
+                        head,
                         replacement,
                         uses_wire_head,
-                    )
+                        false,
+                    )?;
+                    if report.is_some() {
+                        self.report = report;
+                    }
+                    Ok(edited)
+                }
+                DecisionAction::SendTestResponse {
+                    head,
+                    body: replacement,
+                } => {
+                    let test_response = transmog_runtime::BreakpointTestResponse::new(
+                        head.status,
+                        self.wire_head.headers(),
+                    );
+                    let (edited, report) = self.replace_buffered_response(
+                        &body,
+                        response,
+                        Some(head),
+                        Some(replacement),
+                        uses_wire_head,
+                        true,
+                    )?;
+                    if report.is_some() {
+                        self.report = report;
+                    }
+                    self.context.extensions().insert(test_response);
+                    Ok(edited)
                 }
                 DecisionAction::RespondLocally {
                     head,
@@ -1322,6 +1433,52 @@ impl BufferedBodyHandler for LiveBodyHandler {
 }
 
 impl LiveBodyHandler {
+    fn response_for_edit<'a>(
+        &'a self,
+        response: Option<&'a ResponseHead>,
+        uses_wire_head: bool,
+    ) -> Result<&'a ResponseHead, BodyHookError> {
+        match &self.wire_head {
+            BufferedHead::Response(head) if uses_wire_head => Some(head),
+            _ => response,
+        }
+        .ok_or_else(|| BodyHookError::Abort(invalid_action()))
+    }
+
+    fn replace_buffered_response(
+        &self,
+        body: &BufferedBody,
+        response: Option<&ResponseHead>,
+        head: Option<ControlResponseHead>,
+        replacement: Option<Vec<u8>>,
+        uses_wire_head: bool,
+        test_response: bool,
+    ) -> Result<(BufferedBody, Option<BodyEditReport>), BodyHookError> {
+        let current = self.response_for_edit(response, uses_wire_head)?;
+        let changed_length = replacement
+            .as_deref()
+            .filter(|bytes| *bytes != body.data().as_ref())
+            .map(<[u8]>::len);
+        let mut head = head
+            .map(|head| response_from_control(head, current))
+            .transpose()
+            .map_err(aborted)?;
+        if test_response || changed_length.is_some() {
+            let edited = head.get_or_insert_with(|| current.clone());
+            edited.headers = without_inherited_validators(&edited.headers, &current.headers);
+        }
+        let report = changed_length.map(|length| body_edit_report(body.data().len(), length));
+        let edited = edit_body(
+            body,
+            self.live.limit,
+            head.map(BufferedHead::Response),
+            replacement,
+            uses_wire_head,
+            if test_response { None } else { body.trailers() },
+        )?;
+        Ok((edited, report))
+    }
+
     async fn pause_buffered(
         &self,
         body: &BufferedBody,
@@ -1427,9 +1584,10 @@ fn edit_body(
     head: Option<BufferedHead>,
     replacement: Option<Vec<u8>>,
     wire_head_edit: bool,
+    trailers: Option<&HeaderBlock>,
 ) -> Result<BufferedBody, BodyHookError> {
     let data = replacement.map_or_else(|| body.data().clone(), Bytes::from);
-    let edited = BufferedBody::try_new(limit.get(), data, body.trailers().cloned())?;
+    let edited = BufferedBody::try_new(limit.get(), data, trailers.cloned())?;
     let wire_head_edit = wire_head_edit && head.is_some();
     Ok(match head.or_else(|| body.head().cloned()) {
         Some(head) if wire_head_edit => edited.with_wire_head(head),
@@ -1450,6 +1608,66 @@ fn without_inherited_validators(edited: &HeaderBlock, original: &HeaderBlock) ->
             .cloned()
             .collect(),
     )
+}
+
+fn body_edit_report(before: usize, after: usize) -> BodyEditReport {
+    BodyEditReport {
+        outcome: "applied".into(),
+        matches: None,
+        replacements: 1,
+        before_bytes: Some(before),
+        after_bytes: Some(after),
+        before_sha256: None,
+        after_sha256: None,
+    }
+}
+
+fn replace_empty_response(
+    original: &ResponseHead,
+    replacement: Option<ControlResponseHead>,
+    body: Vec<u8>,
+    head_request: bool,
+) -> Result<ResponseHeadAction, String> {
+    let mut head = replacement
+        .map(|head| response_from_control(head, original))
+        .transpose()?
+        .unwrap_or_else(|| original.clone());
+    if body.is_empty()
+        && (head_request || body_semantics("GET", head.status) == BodySemantics::Forbidden)
+    {
+        return Ok(ResponseHeadAction::Replace(head));
+    }
+
+    // A 304 can describe a cached representation, including its original
+    // coding and length. Newly authored bytes have neither of those properties.
+    head.headers = without_inherited_validators(&head.headers, &original.headers);
+    for name in ["content-encoding", "transfer-encoding", "trailer"] {
+        head.headers.remove_all(name);
+    }
+    let content = ContentPlan::for_body_pipeline(
+        &head.headers,
+        ContentOutput::Identity,
+        ContentLimits::default(),
+        true,
+    )
+    .map_err(|error| error.to_string())?;
+    head.headers = content.headers_after_message_edit(
+        &head.headers,
+        ContentLength::Known(body.len() as u64),
+        false,
+    );
+    let body_edit = (!body.is_empty()).then(|| body_edit_report(0, body.len()));
+    Ok(ResponseHeadAction::Respond {
+        response: CanonicalResponse {
+            head,
+            body: (!body.is_empty())
+                .then(|| BodyFrame::Data(Bytes::from(body)))
+                .into_iter()
+                .collect(),
+        },
+        body_edit,
+        preserve_origin: true,
+    })
 }
 
 fn aborted(reason: String) -> BodyHookError {
@@ -1605,6 +1823,29 @@ fn validate_response_edit(
     validate_headers(&head.headers, &original.headers, MessageKind::Response)
 }
 
+fn validate_test_response(
+    request: &BreakpointRequest,
+    head: &ControlResponseHead,
+    body: &[u8],
+) -> Result<(), String> {
+    if !request.context.allow_test_response_body {
+        return Err("This connection cannot isolate a test response body".into());
+    }
+    validate_status(head.status)?;
+    if body.is_empty()
+        || head.status == 206
+        || (request.context.method != "HEAD" && !matches!(head.status, 204 | 205 | 304))
+    {
+        return Err("A test response needs a body and a normally bodyless final response".into());
+    }
+    let original = request
+        .response_head
+        .as_ref()
+        .ok_or("Response head is unavailable")?;
+    validate_managed_headers(&original.headers, &head.headers)?;
+    validate_headers(&head.headers, &original.headers, MessageKind::Response)
+}
+
 fn response_header_values<'a>(
     head: &'a ControlResponseHead,
     name: &'a str,
@@ -1750,10 +1991,7 @@ fn validate_action_with_range(
             Phase::RequestMessage,
             DecisionAction::ReplaceRequestMessage { head: None, .. }
             | DecisionAction::ReplaceRequestMessageAndPauseResponse { head: None, .. },
-        )
-        | (Phase::ResponseMessage, DecisionAction::ReplaceResponseMessage { head: None, .. }) => {
-            Ok(())
-        }
+        ) => Ok(()),
         (
             Phase::RequestHead,
             DecisionAction::ReplaceRequestHead { head }
@@ -1774,21 +2012,36 @@ fn validate_action_with_range(
                 .as_ref()
                 .ok_or("Request head is unavailable")?,
         ),
-        (Phase::ResponseHead, DecisionAction::ReplaceResponseHead { head })
-        | (
-            Phase::ResponseMessage,
-            DecisionAction::ReplaceResponseMessage {
-                head: Some(head), ..
-            },
-        ) => validate_response_edit(
-            head,
-            request
+        (Phase::ResponseHead, DecisionAction::ReplaceResponseHead { head }) => {
+            validate_response_edit(
+                head,
+                request
+                    .response_head
+                    .as_ref()
+                    .ok_or("Response head is unavailable")?,
+                action.body_edit().or(request.body.as_deref()),
+                &request.context.method,
+            )
+        }
+        (Phase::ResponseMessage, DecisionAction::ReplaceResponseMessage { head, body }) => {
+            let original = request
                 .response_head
                 .as_ref()
-                .ok_or("Response head is unavailable")?,
-            action.body_edit().or(request.body.as_deref()),
-            &request.context.method,
-        ),
+                .ok_or("Response head is unavailable")?;
+            validate_response_edit(
+                head.as_ref().unwrap_or(original),
+                original,
+                body.as_deref().or(request.body.as_deref()),
+                request
+                    .context
+                    .response_body_method
+                    .as_deref()
+                    .unwrap_or(&request.context.method),
+            )
+        }
+        (Phase::ResponseMessage, DecisionAction::SendTestResponse { head, body }) => {
+            return validate_test_response(request, head, body);
+        }
         (
             Phase::RequestHead | Phase::RequestMessage,
             DecisionAction::RespondLocally { head, body },
@@ -1940,6 +2193,172 @@ mod tests {
             event.head.method = self.0.into();
             Box::pin(async move { RequestHeadAction::Replace(event.head) })
         }
+    }
+
+    #[derive(Clone, Copy)]
+    struct RewriteResponseStatus(u16);
+
+    impl InterceptorFactory for RewriteResponseStatus {
+        fn create(
+            &self,
+            _: &ExchangeMetadata,
+        ) -> Result<Arc<dyn ExchangeInterceptor>, HookInitError> {
+            Ok(Arc::new(*self))
+        }
+    }
+
+    impl ExchangeInterceptor for RewriteResponseStatus {
+        fn on_response_head(
+            &self,
+            mut event: ResponseHeadEvent,
+        ) -> BoxHookFuture<'_, ResponseHeadAction> {
+            event.head.status = self.0;
+            Box::pin(async move { ResponseHeadAction::Replace(event.head) })
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_rule_pauses_at_the_final_head_when_a_script_makes_it_bodyless() {
+        check_deferred_empty_response(200, 304, ("GET", "GET")).await;
+    }
+
+    #[tokio::test]
+    async fn deferred_rule_pauses_at_the_final_head_when_a_script_gives_a_304_another_status() {
+        check_deferred_empty_response(304, 200, ("GET", "GET")).await;
+    }
+
+    #[tokio::test]
+    async fn authoring_an_empty_response_uses_the_received_method_when_the_request_was_rewritten() {
+        check_deferred_empty_response(304, 304, ("GET", "HEAD")).await;
+        check_deferred_empty_response(200, 200, ("HEAD", "GET")).await;
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Exercise the full request and response hook chain with a real decision."
+    )]
+    async fn check_deferred_empty_response(
+        original_status: u16,
+        rewritten_status: u16,
+        (received_method, sent_method): (&'static str, &'static str),
+    ) {
+        let (connector, mut controller, _) = attach(
+            serde_json::json!([
+                {"id":"response","name":"Successful response","enabled":true,"mode":"every",
+                 "direction":"response","capture":"message",
+                 "filter":{"mode":"all","conditions":[{"field":"status","op":"is","value":original_status.to_string()}]}}
+            ]),
+            NonZeroUsize::MIN,
+        );
+        let factory = InterceptorChainFactory::new(
+            vec![
+                InterceptorRegistration::named(
+                    "rewrite-method",
+                    "Rewrite method",
+                    Arc::new(RewriteMethod(sent_method)),
+                    InterceptorRequirement::Required,
+                ),
+                InterceptorRegistration::named(
+                    "rewrite-status",
+                    "Rewrite status",
+                    Arc::new(RewriteResponseStatus(rewritten_status)),
+                    InterceptorRequirement::Required,
+                ),
+                InterceptorRegistration::named(
+                    INTERACTIVE_CONTROL_HOOK_ID,
+                    "Interactive controller",
+                    connector.interceptor_factory(),
+                    InterceptorRequirement::Required,
+                ),
+            ],
+            HookLimits::default(),
+        );
+        let (mut request, metadata) = bounded_request();
+        request.method = received_method.into();
+        let mut chain = factory.create_exchange(metadata).unwrap();
+        if received_method == "HEAD" {
+            chain
+                .context()
+                .extensions()
+                .insert(transmog_runtime::BreakpointTestResponseAllowed);
+        }
+        let RequestHeadOutcome::Continue { head: request, .. } =
+            chain.request_head(request).await.unwrap()
+        else {
+            panic!("the response rule must allow the request to continue");
+        };
+        let original =
+            CanonicalResponse::local(original_status, HeaderBlock::new(), Bytes::new()).head;
+        let (outcome, ()) = tokio::join!(
+            chain.response_head(&request, original, None, false),
+            async {
+                let pending =
+                    tokio::time::timeout(Duration::from_secs(2), controller.recv_decision())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let pause = pending.request();
+                assert_eq!(pause.phase, BreakpointPhase::ResponseMessage);
+                assert_eq!(pause.body.as_deref(), Some([].as_slice()));
+                assert_eq!(pause.context.status, Some(rewritten_status));
+                assert!(pause.context.empty_response_at_headers);
+                assert_eq!(pause.context.wire_body_size, Some(0));
+                assert_eq!(
+                    pause.context.response_body_method.as_deref(),
+                    Some(received_method)
+                );
+                let mut head = pause.response_head.clone().unwrap();
+                head.status = 200;
+                head.headers.push(ControlHeaderField {
+                    name: "ETag".into(),
+                    value: b"\"new\"".to_vec(),
+                });
+                let body = b"replacement".to_vec();
+                let action = if received_method == "HEAD" {
+                    DecisionAction::SendTestResponse { head, body }
+                } else {
+                    DecisionAction::ReplaceResponseMessage {
+                        head: Some(head),
+                        body: Some(body),
+                    }
+                };
+                pending
+                    .reply(DecisionCommand {
+                        exchange_id: pause.exchange_id,
+                        decision_id: pause.decision_id,
+                        action,
+                    })
+                    .unwrap();
+            },
+        );
+        let ResponseHeadOutcome::Continue {
+            head,
+            replacement_body,
+            body_replaced,
+            local_response,
+        } = outcome.unwrap()
+        else {
+            panic!("the edited response must continue");
+        };
+        assert!(body_replaced);
+        assert!(!local_response);
+        assert_eq!(head.status, 200);
+        assert_eq!(
+            head.headers.values("etag").next(),
+            Some(b"\"new\"".as_slice())
+        );
+        assert_eq!(
+            replacement_body.unwrap(),
+            [BodyFrame::Data(Bytes::from_static(b"replacement"))]
+        );
+        assert!(chain.hook_effects().iter().any(|effect| {
+            effect.interceptor.id.as_str() == INTERACTIVE_CONTROL_HOOK_ID
+                && effect.changed
+                && matches!(
+                    effect.action,
+                    transmog_core::intercept::HookEffectAction::ReplaceResponseHead(_)
+                )
+        }));
     }
 
     #[tokio::test]

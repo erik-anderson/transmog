@@ -1,6 +1,8 @@
 use crate::{CanonicalResponse, LocalStreamingResponse, RequestHead, ResponseHead, Target};
 
-use super::{BodyPlan, BodyPlanSelection, BodyRepresentation, HookAbort, HookContext};
+use super::{
+    BodyEditReport, BodyPlan, BodyPlanSelection, BodyRepresentation, HookAbort, HookContext,
+};
 
 /// Typed request-head callback input.
 #[derive(Clone, Debug)]
@@ -31,7 +33,7 @@ pub struct ResponseHeadEvent {
     pub head: ResponseHead,
     /// Whether the response was generated locally.
     pub local_response: bool,
-    /// Exact body length for a local response that has already been buffered.
+    /// Exact body length when the response is already buffered.
     pub local_body_length: Option<u64>,
 }
 
@@ -97,8 +99,15 @@ pub enum ResponseHeadAction {
     Continue,
     /// Continue with a replacement response head.
     Replace(ResponseHead),
-    /// Replace the uncommitted response with a bounded local response.
-    Respond(CanonicalResponse),
+    /// Replace the uncommitted response with a bounded response.
+    Respond {
+        /// Prepared response and body bytes.
+        response: CanonicalResponse,
+        /// Optional attribution when the hook edits the response body at the head boundary.
+        body_edit: Option<BodyEditReport>,
+        /// Keeps the current response origin for later hook filtering.
+        preserve_origin: bool,
+    },
     /// Abort before downstream commitment.
     Abort(HookAbort),
 }
@@ -108,7 +117,9 @@ impl std::fmt::Debug for ResponseHeadAction {
         match self {
             Self::Continue => formatter.write_str("Continue"),
             Self::Replace(head) => formatter.debug_tuple("Replace").field(head).finish(),
-            Self::Respond(response) => formatter.debug_tuple("Respond").field(response).finish(),
+            Self::Respond { response, .. } => {
+                formatter.debug_tuple("Respond").field(response).finish()
+            }
             Self::Abort(reason) => formatter.debug_tuple("Abort").field(reason).finish(),
         }
     }

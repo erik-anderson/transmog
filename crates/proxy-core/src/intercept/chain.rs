@@ -397,6 +397,8 @@ pub enum ResponseHeadOutcome {
         head: ResponseHead,
         /// Replacement body supplied by a response hook, when any.
         replacement_body: Option<Vec<BodyFrame>>,
+        /// Whether a response-head hook supplied a new body, including an empty one.
+        body_replaced: bool,
         /// Whether the current response was generated locally.
         local_response: bool,
     },
@@ -714,6 +716,7 @@ impl ExchangeChain {
         mut local_response: bool,
     ) -> Result<ResponseHeadOutcome, ChainExecutionError> {
         let entered = self.interceptors[..self.entered].iter().rev();
+        let mut body_replaced = false;
         let mut local_body_length = if local_response {
             replacement_body
                 .as_deref()
@@ -756,27 +759,37 @@ impl ExchangeChain {
             match action {
                 ResponseHeadAction::Continue => {}
                 ResponseHeadAction::Replace(replacement) => {
-                    let changes = response_changes(&head, &replacement);
-                    let did_change = !changes.is_empty();
-                    self.context.audit().record(
-                        entry.identity.clone(),
-                        HookPhase::ResponseHead,
-                        HookEffectAction::ReplaceResponseHead(changes),
-                        did_change,
-                    );
+                    self.record_response_head_changes(entry, &head, &replacement);
                     head = replacement;
                 }
-                ResponseHeadAction::Respond(response) => {
-                    self.context.audit().record(
-                        entry.identity.clone(),
-                        HookPhase::ResponseHead,
-                        response_summary(&response),
-                        true,
-                    );
+                ResponseHeadAction::Respond {
+                    response,
+                    body_edit,
+                    preserve_origin,
+                } => {
+                    if preserve_origin {
+                        self.record_response_head_changes(entry, &head, &response.head);
+                    } else {
+                        self.context.audit().record(
+                            entry.identity.clone(),
+                            HookPhase::ResponseHead,
+                            response_summary(&response),
+                            true,
+                        );
+                    }
+                    if let Some(report) = body_edit {
+                        self.context.audit().record(
+                            entry.identity.clone(),
+                            HookPhase::ResponseBody,
+                            HookEffectAction::BodyEdit(report),
+                            true,
+                        );
+                    }
                     head = response.head;
                     local_body_length = Some(BodyFrame::total_data_length(&response.body));
                     replacement_body = Some(response.body);
-                    local_response = true;
+                    body_replaced = true;
+                    local_response |= !preserve_origin;
                 }
                 ResponseHeadAction::Abort(reason) => {
                     self.context.audit().record(
@@ -792,8 +805,25 @@ impl ExchangeChain {
         Ok(ResponseHeadOutcome::Continue {
             head,
             replacement_body,
+            body_replaced,
             local_response,
         })
+    }
+
+    fn record_response_head_changes(
+        &self,
+        entry: &ChainEntry,
+        previous: &ResponseHead,
+        replacement: &ResponseHead,
+    ) {
+        let changes = response_changes(previous, replacement);
+        let did_change = !changes.is_empty();
+        self.context.audit().record(
+            entry.identity.clone(),
+            HookPhase::ResponseHead,
+            HookEffectAction::ReplaceResponseHead(changes),
+            did_change,
+        );
     }
 
     /// Selects response body plans in reverse entered order.

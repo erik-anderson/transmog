@@ -64,6 +64,8 @@ async function setup(
     responseBodyUnavailableReason,
     responseBodyMethod,
     responseBodyText = "",
+    codedEmptyResponse = false,
+    allowTestResponseBody = false,
     extraRequestHeaders = 0,
   } = {},
 ) {
@@ -83,6 +85,8 @@ async function setup(
       responseBodyUnavailableReason,
       responseBodyMethod,
       responseBodyText,
+      codedEmptyResponse,
+      allowTestResponseBody,
       extraRequestHeaders,
     }) => {
       const state = globalThis.__workspaceFixture;
@@ -185,6 +189,12 @@ async function setup(
             result.requestHead.headers = sourceHeaders;
           } else {
             result.responseHead.headers = [header("etag", "server-tag")];
+            if (codedEmptyResponse) {
+              result.responseHead.headers.push(
+                header("content-encoding", "gzip"),
+                header("content-length", "42"),
+              );
+            }
             const edit = state.breakpointDecisions.find(
               (d) => d.correlation.exchangeId === result.exchangeId,
             );
@@ -235,6 +245,11 @@ async function setup(
             result.bodyUnavailableReason = responseBodyUnavailableReason;
             result.responseBodyMethod = responseBodyMethod;
           }
+          if (result.phase === "response-message") {
+            result.allowTestResponseBody = allowTestResponseBody;
+            result.emptyResponseAtHeaders =
+              [204, 205, 304].includes(result.status) || responseBodyMethod === "HEAD";
+          }
           if (state.delayBreakpointDetail === args.correlation.decisionId) {
             await new Promise((release) => {
               state.releaseBreakpointDetail = release;
@@ -278,6 +293,8 @@ async function setup(
       responseBodyUnavailableReason,
       responseBodyMethod,
       responseBodyText,
+      codedEmptyResponse,
+      allowTestResponseBody,
       extraRequestHeaders,
     },
   );
@@ -1816,7 +1833,7 @@ async function followResponse(page, root, immediate, acknowledgment) {
   const status = editor.getByRole("textbox", { name: "Status", exact: true });
   await status.waitFor();
   assert.equal(await status.inputValue(), "304");
-  await editor.getByText(/Response headers only · HTTP 304/).waitFor();
+  await editor.getByText(/Response headers and body · HTTP 304/).waitFor();
   await editor
     .getByText(/304.*no (response )?body/i)
     .filter({ visible: true })
@@ -2505,8 +2522,78 @@ async function editedBodylessResponse(page, responseStatus) {
     .waitFor();
 }
 
+async function addBodyToFollowedResponse(page, responseStatus, root, test = false) {
+  const workspace = await setup(page, {
+    immediate: true,
+    responseStatus,
+    codedEmptyResponse: responseStatus === 304,
+    allowTestResponseBody: test,
+  });
+  const editor = workspace.locator("paused-exchange");
+  await press(
+    page,
+    editor.getByRole("checkbox", { name: /Pause on this request.s response/ }),
+    "Space",
+  );
+  await press(page, editor.getByRole("button", { name: /Continue and pause response/ }));
+  const start = editor.getByRole("button", {
+    name: test ? "Add test body" : "Change status to add a body",
+    exact: true,
+  });
+  await start.waitFor();
+  if (root) {
+    await page.screenshot({
+      path: resolve(root, "../../../target/ui-check/breakpoint-add-body-304.png"),
+    });
+  }
+  await press(page, start);
+  const status = editor.getByRole("textbox", { name: "Status", exact: true });
+  assert.equal(await status.inputValue(), String(responseStatus));
+  if (!test) {
+    assert.equal(await status.evaluate((input) => input.matches(":focus")), true);
+    await page.keyboard.type("200");
+    await press(page, editor.getByRole("button", { name: "Add body", exact: true }));
+  }
+  const body = editor.locator("paused-body-editor");
+  await body.locator(".monaco-editor-host[data-editor-ready]").waitFor();
+  await page.waitForFunction(() => {
+    let focused = document.activeElement;
+    while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
+    return focused?.getAttribute("aria-label")?.startsWith("Body text");
+  });
+  await page.keyboard.type("Replacement text");
+  if (test) {
+    await arrive(page, pause(4, { exchangeId: 4, path: "/still-waiting" }));
+  }
+  await press(
+    page,
+    editor.getByRole("button", {
+      name: test ? "Send test response" : "Send edited response",
+      exact: true,
+    }),
+    "Control+Enter",
+  );
+  await page.waitForFunction(() => globalThis.__workspaceFixture.breakpointDecisions.length === 2);
+  const { action } = await page.evaluate(
+    () => globalThis.__workspaceFixture.breakpointDecisions[1],
+  );
+  assert.equal(action.action, test ? "send-test-response" : "replace-response-message");
+  assert.equal(action.head.status, test ? responseStatus : 200);
+  assert.equal(new TextDecoder().decode(Uint8Array.from(action.body)), "Replacement text");
+  if (test) {
+    await workspace.locator(".paused-queue:focus").waitFor();
+    await workspace.getByRole("row", { name: /still-waiting/ }).waitFor();
+  }
+}
+
 async function expandedBodylessDraft(page, action, responseBodyText, root) {
-  const workspace = await setup(page, { immediate: true, responseStatus: 200, responseBodyText });
+  const test = action === "test";
+  const workspace = await setup(page, {
+    immediate: true,
+    responseStatus: 200,
+    responseBodyText,
+    allowTestResponseBody: test,
+  });
   const editor = workspace.locator("paused-exchange");
   await press(
     page,
@@ -2538,6 +2625,18 @@ async function expandedBodylessDraft(page, action, responseBodyText, root) {
   await tabTo(page, status);
   await page.keyboard.press("Control+a");
   await page.keyboard.type("204");
+  if (action === "inline") {
+    await press(page, editBody);
+    await page.keyboard.press("Control+a");
+    await page.keyboard.press("Backspace");
+    await page.waitForFunction(() => {
+      let focused = document.activeElement;
+      while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
+      return focused?.closest(".paused-status") != null;
+    });
+    await body.waitFor({ state: "hidden" });
+    return;
+  }
   await press(page, body.getByRole("button", { name: "Expand editor", exact: true }));
 
   const modal = body.locator("dialog:modal");
@@ -2545,6 +2644,23 @@ async function expandedBodylessDraft(page, action, responseBodyText, root) {
   await body.evaluate((element) => element.focusEditor());
   await page.keyboard.press("Control+a");
   await page.keyboard.press("Backspace");
+  if (test) {
+    const send = body.getByRole("button", { name: /^Send test response/ });
+    await send.waitFor();
+    await press(page, modal.getByRole("button", { name: "Return to panel", exact: true }));
+    await editor.getByRole("button", { name: /^Send test response/ }).waitFor();
+    await press(page, body.getByRole("button", { name: "Expand editor", exact: true }));
+    await press(page, send, "Control+Enter");
+    await page.waitForFunction(
+      () => globalThis.__workspaceFixture.breakpointDecisions.length === 2,
+    );
+    const { action } = await page.evaluate(
+      () => globalThis.__workspaceFixture.breakpointDecisions[1],
+    );
+    assert.equal(action.action, "send-test-response");
+    assert.deepEqual(action.body, [0xef, 0xbb, 0xbf]);
+    return;
+  }
   await press(page, body.getByRole("button", { name: "Hex", exact: true }));
   assert.equal(await modal.isVisible(), true, "The empty draft keeps its expanded editor");
 
@@ -2954,9 +3070,14 @@ export async function checkBreakpointFollowing(page, root) {
     });
     await editedBodylessResponse(page, 304);
     await editedBodylessResponse(page, 101);
+    await addBodyToFollowedResponse(page, 304, root);
+    await addBodyToFollowedResponse(page, 205);
+    await addBodyToFollowedResponse(page, 304, null, true);
     await expandedBodylessDraft(page, "restore", "abc", root);
     await expandedBodylessDraft(page, "escape", "");
     await expandedBodylessDraft(page, "send", "abc");
+    await expandedBodylessDraft(page, "inline", "abc");
+    await expandedBodylessDraft(page, "test", "\ufeffabc");
     await expandedFollow(page, "response");
     await expandedFollow(page, "ended");
     await expandedFollow(page, "waiting");
