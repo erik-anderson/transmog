@@ -9,6 +9,10 @@ export class VirtualList {
     this.ids = ids;
     // Live views often keep the same order or append requests at the end.
     if (ids.length >= previous.length && previous.every((id, index) => ids[index] === id)) {
+      // Share the decoded IDs with the existing index instead of retaining both copies.
+      for (let index = 0; index < previous.length; index++) {
+        ids[index] = previous[index]!;
+      }
       for (let index = previous.length; index < ids.length; index++) {
         this.indexes.set(ids[index]!, index);
       }

@@ -122,6 +122,13 @@ export async function checkBreakpointDraftInspection(page, root) {
         const fallback = await sourceFallback.elementHandle();
         assert.equal(await fallback.evaluate((pre) => pre.scrollTop), 0);
         await sourceFallback.focus();
+        await fallback.evaluate((pre) => {
+          const fixture = globalThis.__workspaceFixture;
+          fixture.draftSourceScrollEnded = false;
+          pre.addEventListener("scrollend", () => (fixture.draftSourceScrollEnded = true), {
+            once: true,
+          });
+        });
         await sourceFallback.press("PageDown");
         await page.waitForFunction((pre) => pre.scrollTop > 0, fallback);
         releaseMonaco.resolve();
@@ -129,6 +136,8 @@ export async function checkBreakpointDraftInspection(page, root) {
           (viewer) => viewer.deferred && !viewer.loading,
           await sourceViewer.elementHandle(),
         );
+        // Chromium can ignore End during the final frame of the PageDown animation.
+        await page.waitForFunction(() => globalThis.__workspaceFixture.draftSourceScrollEnded);
         const before = await fallback.evaluate((pre) => pre.scrollTop);
         await sourceFallback.press("End");
         await page.waitForFunction(

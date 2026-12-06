@@ -85,6 +85,19 @@ async function checkTrafficSwitching(page) {
 
 async function checkTrafficReturn(page, output) {
   const row = page.locator("#session-performance-50001");
+  const checkVisibleRow = async () => {
+    await row.waitFor();
+    assert.ok(
+      await row.evaluate((element) => {
+        const bounds = element.getBoundingClientRect();
+        const table = element.closest("table");
+        const header = table.tHead.getBoundingClientRect();
+        const viewport = table.parentElement.getBoundingClientRect();
+        return bounds.bottom > header.bottom && bounds.top < viewport.bottom;
+      }),
+      "The selected request is outside the visible list",
+    );
+  };
   await row.click();
   await page.waitForFunction(
     () => document.querySelector("app-shell").traffic.selectedDetail?.id === "performance-50001",
@@ -98,6 +111,7 @@ async function checkTrafficReturn(page, output) {
   });
   await page.locator('[data-view="traffic"]').press("Enter");
   await row.getByText("/updated-while-away/50001", { exact: true }).waitFor();
+  await checkVisibleRow();
   assert.equal(await row.getAttribute("aria-selected"), "true");
   assert.equal(
     await page.evaluate(() => document.querySelector("app-shell").traffic.selectedDetail?.id),
@@ -107,7 +121,7 @@ async function checkTrafficReturn(page, output) {
   const viewport = page.viewportSize();
   try {
     await page.setViewportSize({ width: 800, height: 600 });
-    await row.waitFor();
+    await checkVisibleRow();
     assert.equal(await row.getAttribute("aria-selected"), "true");
     if (output) await page.screenshot({ path: output.replace(/\.json$/i, "") + "-compact.png" });
   } finally {
@@ -119,6 +133,8 @@ async function measureWarmScrolling(page) {
   return page.evaluate(async () => {
     const traffic = document.querySelector("app-shell").traffic;
     const scroller = traffic.sessionScroller;
+    const table = traffic.trafficTable;
+    const root = table.getRootNode();
     const top = scroller.scrollTop;
     const stats = [];
     let publishes = 0;
@@ -134,6 +150,14 @@ async function measureWarmScrolling(page) {
         if (pass > 0) {
           stats.push(performance.now() - start);
           publishes += Number(traffic.sessions !== previous);
+        }
+        const height = scroller.clientHeight - table.tHead.getBoundingClientRect().height;
+        const visible = traffic.virtualList.range(scroller.scrollTop, height, 0);
+        for (const boundary of [visible.start, visible.end - 1]) {
+          const row = root.getElementById("session-" + traffic.virtualList.ids[boundary]);
+          if (!row || row.dataset.loading === "true") {
+            throw new Error("Warm scrolling left a visible request unloaded at index " + boundary);
+          }
         }
       }
       await new Promise(requestAnimationFrame);
@@ -151,6 +175,45 @@ async function measureWarmScrolling(page) {
       },
     };
   });
+}
+
+async function checkWarmScrollInput(page) {
+  await page.locator("traffic-workspace .table-wrap").hover();
+  const { top, distance } = await page.evaluate(() => {
+    const traffic = document.querySelector("app-shell").traffic;
+    return {
+      top: traffic.sessionScroller.scrollTop,
+      distance: Math.round(traffic.virtualList.size * 30),
+    };
+  });
+  const waitForVisibleRows = (offset) =>
+    page.waitForFunction((offset) => {
+      const traffic = document.querySelector("app-shell").traffic;
+      const scroller = traffic.sessionScroller;
+      if (Math.abs(scroller.scrollTop - offset) > 1) return false;
+      const table = traffic.trafficTable;
+      const header = table.tHead.getBoundingClientRect();
+      const viewport = scroller.getBoundingClientRect();
+      const range = traffic.virtualList.range(
+        scroller.scrollTop,
+        scroller.clientHeight - header.height,
+        0,
+      );
+      return [range.start, range.end - 1].every((index) => {
+        const row = table.getRootNode().getElementById("session-" + traffic.virtualList.ids[index]);
+        const bounds = row?.getBoundingClientRect();
+        return (
+          bounds &&
+          row.dataset.loading !== "true" &&
+          bounds.bottom >= header.bottom - 1 &&
+          bounds.top <= viewport.bottom + 1
+        );
+      });
+    }, offset);
+  await page.mouse.wheel(0, distance);
+  await waitForVisibleRows(top + distance);
+  await page.mouse.wheel(0, -distance);
+  await waitForVisibleRows(top);
 }
 
 export async function checkTrafficPerformance(page, output) {
@@ -237,7 +300,7 @@ export async function checkTrafficPerformance(page, output) {
         render = [];
       for (let sample = 0; sample < 35; sample++) {
         const start = performance.now();
-        for (let i = 0; i < 30; i++) t.renderViewport();
+        for (let i = 0; i < 30; i++) await t.renderViewport();
         if (sample >= 5) render.push((performance.now() - start) / 30);
         await new Promise((resolve) => setTimeout(resolve, 0));
       }
@@ -382,7 +445,17 @@ export async function checkTrafficPerformance(page, output) {
   );
   assert.equal(report.switching.queries, 0, "Warm navigation requeried the full capture");
   assert.equal(report.switching.rowReads, 0, "Warm navigation reread cached traffic rows");
+  assert.equal(
+    report.switching.away.rebuilds + report.switching.back.rebuilds,
+    0,
+    "Warm navigation rebuilt cached traffic rows",
+  );
   report.warmScrolling = await measureWarmScrolling(page);
+  assert.ok(
+    report.warmScrolling.publishes <= report.warmScrolling.steps / 3,
+    "Warm scrolling rebuilt traffic rows too often",
+  );
+  await checkWarmScrollInput(page);
   await checkTrafficReturn(page, output);
   if (output) await writeFile(output, JSON.stringify(report, null, 2) + "\n");
   process.stdout.write(JSON.stringify(report) + "\n");

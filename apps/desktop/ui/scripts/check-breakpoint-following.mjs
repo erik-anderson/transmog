@@ -91,10 +91,6 @@ async function setup(
     }) => {
       const state = globalThis.__workspaceFixture;
       state.lifecycle = "running";
-      if (acknowledgment) {
-        request.expiresAtUnixMs = Date.now() + 8000;
-        state.requestDeadline = request.expiresAtUnixMs;
-      }
       state.paused = [request];
       state.breakpointOutcomes = [];
       state.breakpointDecisions = [];
@@ -306,6 +302,22 @@ async function setup(
 
 async function arrive(page, ...items) {
   await page.evaluate((items) => globalThis.__workspaceFixture.paused.push(...items), items);
+}
+
+async function expireRequestBeforeReceipt(page) {
+  await page.evaluate(() => {
+    const workspace = document.querySelector("app-shell").breakpoints;
+    if (!workspace.selectedPause || !workspace.selectedDeadline || !workspace.decisionBusy) {
+      throw new Error("The held decision must have a pending request deadline");
+    }
+    // Shorten the UI's deadline after the fixture holds the receipt.
+    workspace.selectedPause.expiresAtUnixMs = Date.now() + 100;
+    workspace.scheduleExpiry();
+  });
+  await page.waitForFunction(() => {
+    const workspace = document.querySelector("app-shell").breakpoints;
+    return !workspace.selectedDeadline && workspace.decisionBusy && !workspace.selectedExpired;
+  });
 }
 
 async function checkBreakpointHeaderConverter(
@@ -1794,11 +1806,8 @@ async function followResponse(page, root, immediate, acknowledgment) {
       .filter({ visible: true })
       .first()
       .waitFor();
-    await page.waitForFunction(
-      () =>
-        globalThis.__workspaceFixture.releaseDecisionAcknowledgment &&
-        Date.now() > globalThis.__workspaceFixture.requestDeadline + 100,
-    );
+    await page.waitForFunction(() => globalThis.__workspaceFixture.releaseDecisionAcknowledgment);
+    await expireRequestBeforeReceipt(page);
     assert.equal(
       await workspace
         .getByText(/Time ran out|closed when time ran out/i)
@@ -3001,9 +3010,7 @@ async function rejectedAfterDeadline(page, moveFocus) {
   await page.waitForFunction(() => globalThis.__workspaceFixture.releaseDecisionAcknowledgment);
   if (moveFocus) await tabTo(page, fullUrl);
 
-  await page.waitForFunction(
-    () => Date.now() > globalThis.__workspaceFixture.requestDeadline + 100,
-  );
+  await expireRequestBeforeReceipt(page);
   const pending = workspace.getByText("Waiting for the decision…", { exact: true });
   await pending.waitFor();
   const outcome = editor

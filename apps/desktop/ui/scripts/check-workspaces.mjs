@@ -2533,11 +2533,17 @@ await page.addInitScript(
               await new Promise((resolve) => (state.releaseMarker = resolve));
             }
             return { id: "marker-fixture", unixMillis: 1800000000000 };
-          case "trace_metadata_list":
+          case "trace_metadata_list": {
             if (state.workspaceImportMetadataError && state.traces?.length) {
               throw new Error("The saved trace inventory is temporarily unavailable.");
             }
-            return structuredClone(state.traces ?? []);
+            const rows = structuredClone(state.traces ?? []);
+            if (state.deferTraceMetadata) {
+              state.deferTraceMetadata = false;
+              await new Promise((resolve) => (state.releaseTraceMetadata = resolve));
+            }
+            return rows;
+          }
           case "cancel_trace_import":
             state.importCanceled = true;
             if (state.netlogArchiveOperation === args.operationId) {
@@ -3391,6 +3397,10 @@ await page.addInitScript(
               view = { id, ids: rows.map((row) => row.id), page, headerHighlightLimited };
             (state.trafficViews ??= new Map()).set(id, { ...view, headerCells });
             state.rowMap = new Map(state.sessions.map((row) => [row.id, row]));
+            if (state.deferTrafficViewReply) {
+              state.deferTrafficViewReply = false;
+              await new Promise((resolve) => (state.releaseTrafficViewReply = resolve));
+            }
             return view;
           }
           case "release_traffic_view":

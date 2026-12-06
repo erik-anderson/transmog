@@ -7,6 +7,7 @@ export async function checkTrafficTimeline(page, root) {
   await page.waitForFunction(() => document.querySelector("app-shell").traffic.queryLoaded);
   const saved = await page.evaluate(() => ({
     rows: globalThis.__workspaceFixture.sessions,
+    traces: globalThis.__workspaceFixture.traces,
     preferences: document.querySelector("app-shell").traffic.preferences,
     baseline: document.querySelector("app-shell").traffic.comparisonBaseline,
     baselineLabel: document.querySelector("app-shell").traffic.comparisonBaselineLabel,
@@ -27,6 +28,44 @@ export async function checkTrafficTimeline(page, root) {
   };
   try {
     const search = traffic.getByLabel("Filter or search traffic", { exact: true });
+    const waitForMatchCount = (count) =>
+      page.waitForFunction((count) => {
+        const t = document.querySelector("app-shell").traffic;
+        return !t.queryPending && t.totalMatched === count;
+      }, count);
+    const cachedRows = () => timeline.evaluate((el) => [el.entries.length, el.matching.length]);
+    const holdTimelineRefresh = async (holdMetadata = false) => {
+      await page.evaluate((holdMetadata) => {
+        const fixture = globalThis.__workspaceFixture;
+        if (holdMetadata) {
+          fixture.releaseTraceMetadata = null;
+          fixture.deferTraceMetadata = true;
+        } else {
+          fixture.deferTimeline = true;
+        }
+        void document.querySelector("app-shell").traffic.refreshTimeline();
+      }, holdMetadata);
+      await page.waitForFunction((holdMetadata) => {
+        const fixture = globalThis.__workspaceFixture;
+        return holdMetadata ? fixture.releaseTraceMetadata : fixture.timelinePending;
+      }, holdMetadata);
+    };
+    const releaseTimeline = async (heldMetadata = false) => {
+      await page.evaluate((heldMetadata) => {
+        const fixture = globalThis.__workspaceFixture;
+        if (heldMetadata) fixture.releaseTraceMetadata();
+        else fixture.releaseTimeline();
+      }, heldMetadata);
+      await page.waitForFunction(
+        () => !document.querySelector("app-shell").traffic.timelinePending,
+      );
+    };
+    const currentCapture = () =>
+      page.evaluate(() => document.querySelector("app-shell").traffic.traceMetadataRows[0]?.id);
+    const leaveTraffic = async () => {
+      await page.locator('[data-view="composer"]').click();
+      await page.locator("#composer").waitFor();
+    };
     await search.fill("example");
     await search.press("Control+a");
     await search.press("Backspace");
@@ -87,6 +126,191 @@ export async function checkTrafficTimeline(page, root) {
       true,
       "Turning Timeline off lost toggle focus",
     );
+
+    await page.evaluate(() => (globalThis.__workspaceFixture.deferTimeline = true));
+    await toggle.click();
+    await page.waitForFunction(() => globalThis.__workspaceFixture.timelinePending);
+    assert.equal(
+      await timeline.locator("#timeline-tl-slow").isVisible(),
+      true,
+      "Reopening the same Timeline must show cached rows while the refresh is pending",
+    );
+    await toggle.click();
+    await page.evaluate(() => {
+      const fixture = globalThis.__workspaceFixture;
+      fixture.deferRefresh = true;
+      fixture.deferRefreshSkip = 0;
+      fixture.refreshPending = false;
+    });
+    await search.fill("fast");
+    await page.waitForFunction(() => globalThis.__workspaceFixture.refreshPending);
+    assert.deepEqual(await cachedRows(), [0, 0], "A pending query kept hidden Timeline rows");
+    await page.evaluate(() => {
+      const fixture = globalThis.__workspaceFixture;
+      fixture.refreshPending = false;
+      fixture.releaseRefresh();
+    });
+    await waitForMatchCount(1);
+    assert.deepEqual(await cachedRows(), [0, 0], "A changed query kept hidden Timeline rows");
+    await releaseTimeline();
+    assert.deepEqual(await cachedRows(), [0, 0], "An older refresh restored stale Timeline rows");
+    await show(true);
+    await timeline.locator("#timeline-tl-fast").waitFor({ state: "visible" });
+    assert.equal(await timeline.locator("#timeline-tl-slow").count(), 0);
+
+    await holdTimelineRefresh();
+    await search.fill("");
+    await waitForMatchCount(6);
+    await show(false);
+    assert.deepEqual(await cachedRows(), [0, 0], "Hiding Timeline kept stale rows");
+    await releaseTimeline();
+    assert.deepEqual(await cachedRows(), [0, 0], "A refresh repopulated the hidden Timeline");
+    await show(true);
+
+    await holdTimelineRefresh(true);
+    await page.evaluate(async () => {
+      const t = document.querySelector("app-shell").traffic;
+      globalThis.__workspaceFixture.traces = [
+        {
+          id: "tl-new-trace",
+          name: "New Timeline capture",
+          format: "HAR",
+          path: "timeline.har",
+          sessions: 1,
+          importedAt: 1,
+          context: {},
+          notes: [],
+        },
+      ];
+      await t.showTraceMetadata();
+      t.closeMetadata();
+    });
+    await releaseTimeline(true);
+    assert.equal(await currentCapture(), "tl-new-trace", "Timeline replaced newer capture details");
+
+    await page.evaluate((traces) => (globalThis.__workspaceFixture.traces = traces), saved.traces);
+    await holdTimelineRefresh(true);
+    await leaveTraffic();
+    await releaseTimeline(true);
+    assert.equal(
+      await currentCapture(),
+      "tl-new-trace",
+      "Timeline published after leaving Traffic",
+    );
+    assert.deepEqual(
+      await cachedRows(),
+      [6, 6],
+      "Leaving Traffic discarded a valid Timeline cache",
+    );
+    await page.locator('[data-view="traffic"]').click();
+    await show(true);
+
+    for (const hideBeforeEviction of [false, true]) {
+      await holdTimelineRefresh(true);
+      if (hideBeforeEviction) await leaveTraffic();
+      const priorRows = await page.evaluate(async () => {
+        const fixture = globalThis.__workspaceFixture;
+        const t = document.querySelector("app-shell").traffic;
+        const rows = fixture.sessions;
+        fixture.sessions = [{ ...rows[0], id: "tl-new-arrival" }];
+        await t.refreshSessions(undefined, true);
+        return rows;
+      });
+      await waitForMatchCount(1);
+      if (!hideBeforeEviction) await leaveTraffic();
+      assert.deepEqual(await cachedRows(), [0, 0], "Timeline retained an entirely evicted capture");
+      await page.locator('[data-view="traffic"]').click();
+      await page.waitForFunction(
+        () => document.querySelector("app-shell").traffic.view === "traffic",
+      );
+      await page.evaluate(() => document.querySelector("app-shell").traffic.$whenRendered());
+      assert.equal(
+        await traffic.locator(".timeline-surface").getAttribute("aria-busy"),
+        "true",
+        "Returning to Traffic showed Timeline as idle during a queued refresh",
+      );
+      await page.evaluate(() => {
+        const fixture = globalThis.__workspaceFixture;
+        fixture.deferTimeline = true;
+        fixture.releaseTraceMetadata();
+      });
+      await page.waitForFunction(() => {
+        const fixture = globalThis.__workspaceFixture;
+        return fixture.timelinePending && !fixture.deferTimeline;
+      });
+      assert.deepEqual(await cachedRows(), [0, 0], "Returning to Traffic republished evicted rows");
+      await releaseTimeline();
+      await timeline.locator("#timeline-tl-new-arrival").waitFor({ state: "visible" });
+      await page.evaluate(async (rows) => {
+        const t = document.querySelector("app-shell").traffic;
+        globalThis.__workspaceFixture.sessions = rows;
+        await t.refreshSessions(undefined, true);
+        await t.refreshTimeline();
+      }, priorRows);
+    }
+
+    await page.evaluate(() => {
+      globalThis.__workspaceFixture.deferTrafficViewReply = true;
+      void document.querySelector("app-shell").traffic.refreshSessions(undefined, true);
+    });
+    await page.waitForFunction(() => globalThis.__workspaceFixture.releaseTrafficViewReply);
+    const newerTimeline = await page.evaluate(async () => {
+      const t = document.querySelector("app-shell").traffic;
+      const fixture = globalThis.__workspaceFixture;
+      const rows = fixture.sessions;
+      fixture.sessions = [{ ...rows[0], id: "tl-new-arrival" }];
+      try {
+        await t.refreshTimeline();
+        fixture.releaseTrafficViewReply();
+        await t.queryPending;
+        await t.setTimeline(false, false);
+        return {
+          listContainsNewRow: t.virtualList.indexes.has("tl-new-arrival"),
+          timelineIds: t.timelineEntries.map(({ id }) => id),
+        };
+      } finally {
+        fixture.releaseTrafficViewReply();
+        fixture.sessions = rows;
+        await t.refreshSessions(undefined, true);
+      }
+    });
+    assert.deepEqual(
+      newerTimeline,
+      { listContainsNewRow: false, timelineIds: ["tl-new-arrival"] },
+      "An earlier List snapshot discarded newer Timeline rows",
+    );
+
+    const emptyListRefresh = await page.evaluate(async () => {
+      const t = document.querySelector("app-shell").traffic;
+      const fixture = globalThis.__workspaceFixture;
+      const rows = fixture.sessions;
+      try {
+        fixture.sessions = [];
+        await t.refreshSessions(undefined, true);
+        const indexes = t.virtualList.indexes;
+        fixture.sessions = [{ ...rows[0], id: "tl-short-lived" }];
+        await t.setTimeline(true, false);
+        await t.timelinePending;
+        await t.setTimeline(false, false);
+        const wasCached = t.timelineEntries.length;
+        fixture.sessions = [];
+        await t.refreshSessions(undefined, true);
+        return {
+          wasCached,
+          reusedIndexes: t.virtualList.indexes === indexes,
+          remaining: t.timelineEntries.length,
+        };
+      } finally {
+        fixture.sessions = rows;
+        await t.refreshSessions(undefined, true);
+      }
+    });
+    assert.deepEqual(
+      emptyListRefresh,
+      { wasCached: 1, reusedIndexes: true, remaining: 0 },
+      "A newer empty List kept an obsolete Timeline row",
+    );
+
     await show(true);
     await timeline.locator(".timeline-overview > svg").focus();
     const helpButton = timeline.getByRole("button", { name: "Timeline help", exact: true });
@@ -929,8 +1153,16 @@ export async function checkTrafficTimeline(page, root) {
       s.timelineFailure = false;
       s.deferTimeline = false;
       s.releaseTimeline?.();
+      s.deferRefresh = false;
+      s.refreshPending = false;
+      s.releaseRefresh?.();
+      s.deferTrafficViewReply = false;
+      s.releaseTrafficViewReply?.();
+      s.deferTraceMetadata = false;
+      s.releaseTraceMetadata?.();
       t.setTimeline(false);
       s.sessions = saved.rows;
+      s.traces = saved.traces;
       t.preferences = saved.preferences;
       t.comparisonBaseline = saved.baseline;
       t.comparisonBaselineLabel = saved.baselineLabel;

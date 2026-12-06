@@ -741,6 +741,8 @@ export class TrafficWorkspace extends WorkspaceElement {
   private timelinePending: Promise<void> | null = null;
   private timelineAgain = false;
   private timelineRevision = -1;
+  private timelineListRequest = 0;
+  private timelineListMatch = "";
   private syncTimelineSelection(): void {
     const ids = this.incidentWindow ? [] : [...this.trafficSelection.ids];
     if (
@@ -774,10 +776,7 @@ export class TrafficWorkspace extends WorkspaceElement {
         this.querySelector<HTMLElement>(".timeline-overview svg")?.focus({ preventScroll: true });
       }
     } else {
-      this.timelineGeneration++;
-      this.timelineBusy = false;
-      window.clearTimeout(this.timelineTimer);
-      this.timelineTimer = undefined;
+      this.pauseTimeline();
       await this.$whenRendered();
       if (!this.isConnected || this.view !== "traffic" || this.timelineMode !== enabled) {
         return;
@@ -788,8 +787,41 @@ export class TrafficWorkspace extends WorkspaceElement {
       }
     }
   }
+  private showingTimeline(): boolean {
+    return this.timelineMode && this.view === "traffic";
+  }
+  private pauseTimeline(): void {
+    this.timelineGeneration++;
+    this.timelineAgain = false;
+    this.timelineBusy = false;
+    window.clearTimeout(this.timelineTimer);
+    this.timelineTimer = undefined;
+    this.discardStaleTimeline();
+    this.discardEvictedTimeline();
+  }
+  private discardStaleTimeline(): void {
+    if (this.timelineRevision !== this.queryRevision && this.timelineEntries.length) {
+      this.timelineEntries = [];
+    }
+  }
+  private discardEvictedTimeline(): void {
+    if (
+      !this.timelineEntries.length ||
+      this.timelineListRequest >= this.appliedListRequest ||
+      this.virtualList.indexes.has(this.timelineListMatch)
+    ) {
+      return;
+    }
+    const retained = this.timelineEntries.find(({ id }) => this.virtualList.indexes.has(id));
+    if (retained) {
+      this.timelineListMatch = retained.id;
+    } else {
+      // Retention can replace all cached requests without changing the query.
+      this.timelineEntries = [];
+    }
+  }
   private scheduleTimeline(): void {
-    if (!this.timelineMode || this.view !== "traffic" || this.timelineTimer !== undefined) {
+    if (!this.showingTimeline() || this.timelineTimer !== undefined) {
       return;
     }
     this.timelineTimer = window.setTimeout(() => {
@@ -798,31 +830,32 @@ export class TrafficWorkspace extends WorkspaceElement {
     }, 500);
   }
   async refreshTimeline(): Promise<void> {
-    if (!this.timelineMode || !this.isConnected) {
+    if (!this.showingTimeline() || !this.isConnected) {
       return;
     }
     this.timelineAgain = true;
     if (this.timelinePending) {
+      this.timelineBusy = true;
       return this.timelinePending;
     }
     this.timelinePending = (async () => {
-      while (this.timelineAgain && this.timelineMode && this.isConnected) {
+      while (this.timelineAgain && this.showingTimeline() && this.isConnected) {
         this.timelineAgain = false;
         const generation = this.timelineGeneration,
           revision = this.queryRevision;
         const current = () =>
           this.isConnected &&
-          this.timelineMode &&
+          this.showingTimeline() &&
           generation === this.timelineGeneration &&
           revision === this.queryRevision;
-        if (this.timelineRevision !== revision) {
-          this.timelineEntries = [];
-        }
+        this.discardStaleTimeline();
         this.timelineBusy = true;
         this.timelineError = "";
         let view: TrafficView | null = null;
         try {
           view = await invoke<TrafficView>("query_traffic_view", { query: this.trafficQuery() });
+          // Only a List request started after this snapshot can prove these IDs were evicted.
+          const listRequestAtSnapshot = this.listRequest;
           const rows: TrafficTimelineRow[] = [];
           for (let offset = 0; offset < view.ids.length && current(); offset += 2048) {
             rows.push(
@@ -836,13 +869,19 @@ export class TrafficWorkspace extends WorkspaceElement {
           if (!current()) {
             continue;
           }
-          this.traceMetadataRows = await invoke<TraceMetadata[]>("trace_metadata_list");
+          const previousSources = this.traceMetadataRows;
+          const sources = await invoke<TraceMetadata[]>("trace_metadata_list");
           if (!current()) {
             continue;
+          }
+          if (this.traceMetadataRows === previousSources) {
+            this.traceMetadataRows = sources;
           }
           this.timelineEntries = rows;
           this.syncTimelineSelection();
           this.timelineRevision = revision;
+          this.timelineListRequest = listRequestAtSnapshot;
+          this.timelineListMatch = rows[0]?.id ?? "";
         } catch (error: unknown) {
           if (current()) {
             this.timelineError = "Timeline could not be loaded: " + describeError(error);
@@ -854,12 +893,13 @@ export class TrafficWorkspace extends WorkspaceElement {
           }
         }
       }
-    })();
-    try {
-      await this.timelinePending;
-    } finally {
+    })().finally(() => {
       this.timelinePending = null;
-    }
+      if (this.timelineAgain) {
+        return this.refreshTimeline();
+      }
+    });
+    return this.timelinePending;
   }
   async inspectTimeline(event: CustomEvent<string>): Promise<void> {
     event.stopPropagation();
@@ -4534,7 +4574,18 @@ export class TrafficWorkspace extends WorkspaceElement {
   private forceUpdate = false;
   private inspectionGeneration = 0;
   private inspectionSummaryId = "";
-  private queryRevision = 0;
+  private listRequest = 0;
+  private appliedListRequest = 0;
+  private queryRevisionValue = 0;
+  private get queryRevision(): number {
+    return this.queryRevisionValue;
+  }
+  private set queryRevision(revision: number) {
+    this.queryRevisionValue = revision;
+    if (!this.showingTimeline()) {
+      this.discardStaleTimeline();
+    }
+  }
   private resize: {
     id: ColumnId;
     startX: number;
@@ -5366,6 +5417,7 @@ export class TrafficWorkspace extends WorkspaceElement {
       }
     } else {
       this.classifications.disconnect();
+      this.pauseTimeline();
       if (this.extensionTableColumns.length) {
         this.viewportRowsDirty = true;
       }
@@ -5752,15 +5804,19 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.rowRequests.set(key, request);
     return request;
   }
-  private async applyView(view: TrafficView, resetScroll = false): Promise<void> {
+  private async applyView(view: TrafficView, resetScroll = false, listRequest = 0): Promise<void> {
     const scrollTop = this.sessionScroller.scrollTop,
       navigation = this.scrollGeneration;
     const anchor = resetScroll ? null : this.virtualList.anchor(this.sessionScroller.scrollTop);
     this.releaseView(this.trafficView);
     this.trafficView = view;
+    this.appliedListRequest = listRequest;
     this.headerHighlightLimited = view.headerHighlightLimited ?? false;
     this.rowRevision++;
     this.virtualList.reset(view.ids);
+    if (!this.showingTimeline()) {
+      this.discardEvictedTimeline();
+    }
     for (const id of this.rowCache.keys()) {
       if (!this.virtualList.indexes.has(id)) {
         this.rowCache.delete(id);
@@ -7082,6 +7138,7 @@ export class TrafficWorkspace extends WorkspaceElement {
       }
     };
     try {
+      const listRequest = ++this.listRequest;
       this.lastQueryStarted = performance.now();
       const view = await invoke<TrafficView>("query_traffic_view", {
         query: this.trafficQuery({
@@ -7126,7 +7183,7 @@ export class TrafficWorkspace extends WorkspaceElement {
         this.matchRevision = revision;
       }
       this.pauseFollowingForScroll();
-      await this.applyView(view, this.followLatest);
+      await this.applyView(view, this.followLatest, listRequest);
       if (!this.isConnected || revision !== this.queryRevision) {
         return;
       }
