@@ -366,6 +366,7 @@ await page.addInitScript(
             boundary: "client-request",
             method: row.method,
             target: row.url,
+            requestTarget: state.asteriskRequestId === id ? "*" : undefined,
             status: null,
             protocol: "HTTP/1.1",
             headers: fullHeaders.slice(0, 512),

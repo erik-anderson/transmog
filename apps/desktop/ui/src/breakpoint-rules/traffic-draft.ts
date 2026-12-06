@@ -189,9 +189,11 @@ export function breakpointFromTrafficRow(row: SessionSummary, app: boolean): Bre
           method && method !== "—"
             ? { field: "method", op: "is", value: method }
             : unsupported("The request method is unavailable"),
-          row.url && row.url !== "Unavailable"
-            ? { field: "url", op: "is", value: row.url }
-            : unsupported("The request URL is unavailable"),
+          row.path === "*"
+            ? unsupported("This request uses an asterisk target and has no URL path.")
+            : row.url && row.url !== "Unavailable"
+              ? { field: "url", op: "is", value: row.url }
+              : unsupported("The request URL is unavailable"),
         ];
   }
   return draft;

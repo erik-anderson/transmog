@@ -396,9 +396,11 @@ export class HeaderRules extends WorkspaceElement {
             ?.method ?? "GET"));
     this.hrEnabled = rule?.enabled ?? false;
     this.hrPlacement = "keep";
+    const request = this.selection?.detail.requests.find(
+      (head) => head.boundary === "client-request",
+    );
     const target =
-      this.selection?.detail.requests.find((head) => head.boundary === "client-request")?.target ??
-      "https://example.test/";
+      request?.requestTarget === "*" ? "" : (request?.target ?? "https://example.test/");
     this.hrCondition = rule ? (rule.matcher.url ?? null) : { kind: "exact", value: target };
     const transform = rule?.response.textTransform;
     this.hrFind = transform?.find ?? "original";

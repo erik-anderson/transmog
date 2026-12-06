@@ -75,6 +75,8 @@ only if it saves at least 2% and 64 bytes; inputs smaller than 256 bytes stay ra
 Request/response headers, shared connection definitions and other metadata use
 this same zstd policy on batches, exploiting repeated header names and values
 across client/upstream records and exchanges. Metadata never inherits a body's adaptive bypass.
+Large header lists can use Base64 when byte arrays exceed the native metadata
+record budget. The capture retains the original bytes and redaction lengths.
 
 Body sharing is scoped to opposite boundaries of the same exchange and direction,
 at matching captured offsets. A bounded table retains 65,536 exact-match

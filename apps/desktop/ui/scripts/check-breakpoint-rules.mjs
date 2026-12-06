@@ -66,7 +66,10 @@ export async function checkBreakpointRules(page, root) {
         return {
           matched: 2,
           unavailable: 1,
-          examples: [{ method: "POST", url: "https://www.example.test/checkout" }],
+          examples: [
+            { method: "POST", url: "https://www.example.test/checkout" },
+            { method: "OPTIONS", requestTarget: "*", url: "https://www.example.test/" },
+          ],
         };
       }
       if (command === "save_breakpoint_rules" && state.failRuleSave) {
@@ -202,6 +205,7 @@ export async function checkBreakpointRules(page, root) {
   await dialog
     .getByText("2 matching retained exchanges · 1 could not be evaluated")
     .waitFor({ state: "visible" });
+  await dialog.getByText("OPTIONS * · https://www.example.test/", { exact: true }).waitFor();
   await page.evaluate(() => globalThis.__workspaceFixture.releaseRulePreview());
   await page.waitForFunction(() => globalThis.__workspaceFixture.rulePreviewCalls.length === 2);
   assert.equal(await dialog.getByText(/stale\.test/).count(), 0);

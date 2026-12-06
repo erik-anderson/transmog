@@ -2280,7 +2280,8 @@ impl Application {
 
     /// Reads complete text request-head fields without reading body content.
     /// # Errors
-    /// Returns an unavailable boundary, an evicted entry, or non-text header bytes.
+    /// Returns an unavailable boundary, an evicted entry, an unsupported replay
+    /// target, or non-text header bytes.
     pub fn captured_request_head(
         &self,
         id: &str,
@@ -2313,6 +2314,7 @@ impl Application {
                     false,
                 )
             })?;
+        request_actions::validate_replay_target(&head.head)?;
         let mut omitted_headers = Vec::new();
         let headers = head
             .head
@@ -2597,6 +2599,23 @@ impl Application {
                 detail.original_request_number_provenance = Some(number.provenance);
             }
             detail.saved_evidence = entry.timings;
+            if let Some(source) = entry.saz_source {
+                detail.saz_blind_connect = source.blind_connect;
+                if !source.metrics_only {
+                    detail.saz_pipe_reuse = Some(
+                        [
+                            ("client", source.client_pipe_reused),
+                            ("upstream", source.server_pipe_reused),
+                        ]
+                        .into_iter()
+                        .filter_map(|(leg, value)| Some((leg.to_owned(), value?)))
+                        .collect(),
+                    );
+                }
+                for (name, value) in source.metrics {
+                    detail.saved_evidence.entry(name).or_insert(value);
+                }
+            }
             detail.diagnostics.extend(entry.diagnostics);
             if !entry.protocol_known || native {
                 for head in detail
@@ -2780,6 +2799,7 @@ impl Application {
     }
 
     /// Copies complete original headers for the selected message stage.
+    /// Non-UTF-8 bytes in imported headers appear as hexadecimal escapes.
     ///
     /// # Errors
     /// Returns unavailable evidence or non-text header values.
@@ -2791,6 +2811,7 @@ impl Application {
     }
 
     /// Copies full request and response heads separated by two blank lines.
+    /// Non-UTF-8 bytes in saved headers appear as hexadecimal escapes.
     ///
     /// # Errors
     /// Returns invalid selection or non-text header errors.
@@ -2798,7 +2819,7 @@ impl Application {
         if let Some(entry) = self.traces.entry(id)
             && let Some(headers) = entry.raw_headers
         {
-            return Ok(headers);
+            return headers.into_display();
         }
         request_actions::copy_all_headers(&self.service, id)
     }

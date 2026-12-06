@@ -749,6 +749,11 @@ export class ScriptEditor extends WorkspaceElement {
     if (!request) {
       return;
     }
+    if (request.requestTarget === "*") {
+      this.scriptText = "Choose a Traffic request with a URL path for the script sandbox.";
+      this.statusKind = "error";
+      return;
+    }
     this.scriptTestUrl.value = request.target ?? "";
     this.scriptTestMethod.value = request.method ?? "GET";
     const rendered = this.scriptTestHeaders.replaceValue(

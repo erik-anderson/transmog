@@ -187,7 +187,7 @@ fn invalid(message: &str) -> AppError {
 
 fn intake_traffic_reason(
     snapshot: &SessionSnapshot,
-    has_request: bool,
+    request: Option<&transmog_core::RequestHead>,
     status: Option<u16>,
     body: Option<StoredBodyMetadata>,
 ) -> Option<String> {
@@ -204,7 +204,10 @@ fn intake_traffic_reason(
         _ if status.is_some_and(|status| !(200..=599).contains(&status)) => {
             "This response status cannot be replayed as a saved response."
         }
-        _ if !has_request => "The original client request is unavailable.",
+        _ if request.is_none() => "The original client request is unavailable.",
+        _ if request.is_some_and(|head| head.target.path == "*") => {
+            crate::request_actions::ASTERISK_RULE_UNAVAILABLE
+        }
         _ if status.is_none() => "The client-visible response has not completed.",
         _ => match body {
             None => "The client-visible response body metadata is unavailable.",
@@ -488,7 +491,12 @@ impl Application {
             }),
             status,
             retained_bytes: body.as_ref().map_or(0, |body| body.retained_bytes),
-            unavailable_reason: intake_traffic_reason(&snapshot, request.is_some(), status, body),
+            unavailable_reason: intake_traffic_reason(
+                &snapshot,
+                request.map(|request| &request.head),
+                status,
+                body,
+            ),
         }
     }
 
@@ -503,13 +511,16 @@ impl Application {
         let mut sources = Vec::with_capacity(ids.len());
         let mut leases = Vec::with_capacity(ids.len());
         for id in ids {
-            leases.push(self.prepare_response_file(id, "client-response")?);
             let detail = self.session_detail(id)?;
             let request = detail
                 .requests
                 .iter()
                 .find(|head| head.boundary == "client-request")
                 .ok_or_else(|| invalid("The captured request is unavailable."))?;
+            if request.request_target.as_deref() == Some("*") {
+                return Err(invalid(crate::request_actions::ASTERISK_RULE_UNAVAILABLE));
+            }
+            leases.push(self.prepare_response_file(id, "client-response")?);
             let method = request
                 .method
                 .clone()

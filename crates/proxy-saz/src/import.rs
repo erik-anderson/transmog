@@ -3,12 +3,20 @@ use std::{
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
 };
 
-use http::Uri;
-use quick_xml::{Reader, events::Event};
-use transmog_core::{HeaderBlock, HeaderField, HttpLegVersion, RequestHead, ResponseHead, Target};
+use http::{Uri, uri::Authority};
+use quick_xml::{
+    Reader, XmlVersion,
+    events::{BytesStart, Event},
+};
+use transmog_core::{
+    HeaderBlock, HeaderField, HttpLegVersion, PublicCertificate, RequestHead, ResponseHead, Target,
+};
 use zip::{CompressionMethod, ZipArchive};
 
 use crate::SazError;
+
+pub(crate) const MAX_CAPTURED_HEADER_FIELDS: usize = 1024;
+const MAX_CONVENTIONAL_FRAMING_BYTES: usize = "Content-Length: 18446744073709551615\r\n".len();
 
 /// Finite bounds for an untrusted session archive.
 #[derive(Clone, Copy, Debug)]
@@ -71,6 +79,8 @@ pub struct ArchiveMessage {
     pub start_line: String,
     /// Ordered, duplicate-preserving header fields.
     pub headers: HeaderBlock,
+    /// Recorded HTTP/2 or HTTP/3 control fields, separate from ordinary headers.
+    pub pseudo_headers: BTreeMap<String, String>,
     /// Complete original head, including its terminal empty line.
     pub raw_head: Vec<u8>,
     /// Lazy original body reference.
@@ -88,33 +98,172 @@ impl ArchiveMessage {
             return Err(SazError::InvalidArchive);
         }
         let protocol = protocol(parts[2])?;
-        let address = if parts[1].starts_with("http://") || parts[1].starts_with("https://") {
-            parts[1].to_owned()
-        } else if parts[0] == "CONNECT" {
-            format!("https://{}/", parts[1])
+        let target = if self.pseudo_headers.is_empty() {
+            self.classic_target(parts[0], parts[1], metadata)?
         } else {
-            let hosts = self.headers.values("host").collect::<Vec<_>>();
-            if hosts.len() != 1 || !parts[1].starts_with('/') {
-                return Err(SazError::InvalidArchive);
-            }
-            let host = std::str::from_utf8(hosts[0]).map_err(|_| SazError::InvalidArchive)?;
-            if !metadata.scheme_recorded {
-                return Err(SazError::InvalidArchive);
-            }
-            let scheme = if metadata.bit_flags & 1 != 0 {
-                "https"
-            } else {
-                "http"
-            };
-            format!("{scheme}://{host}{}", parts[1])
+            self.modern_target(parts[0], parts[1], metadata)?
         };
-        let target = parse_target(&address)?;
+        let mut headers = self.headers.clone();
+        if metadata.flag(crate::metadata::GENERATED_HOST, 4) == Some("true") {
+            if !self.valid_generated_host(parts[0], parts[1], parts[2], &target) {
+                return Err(SazError::InvalidArchive);
+            }
+            headers.remove_all("host");
+        }
         Ok(RequestHead {
             method: parts[0].into(),
             target,
-            headers: self.headers.clone(),
+            headers,
             source_version: protocol,
         })
+    }
+
+    fn valid_generated_host(
+        &self,
+        method: &str,
+        wire_target: &str,
+        version: &str,
+        target: &Target,
+    ) -> bool {
+        let asterisk = method == "OPTIONS" && wire_target == "*";
+        let valid_version = version == "HTTP/1.1" || asterisk && version == "HTTP/1.0";
+        let projected = asterisk
+            || if method == "CONNECT" {
+                wire_target
+                    .parse::<Authority>()
+                    .is_ok_and(|authority| authority.port_u16().is_some())
+            } else {
+                wire_target.starts_with("http://") || wire_target.starts_with("https://")
+            };
+        valid_version
+            && projected
+            && self
+                .raw_head
+                .split(|&byte| byte == b'\n')
+                .nth(1)
+                .is_some_and(|line| {
+                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                    line.get(..6)
+                        .is_some_and(|name| name.eq_ignore_ascii_case(b"Host: "))
+                        && line.get(6..) == Some(target.authority.as_bytes())
+                })
+    }
+
+    fn classic_target(
+        &self,
+        method: &str,
+        request_target: &str,
+        metadata: &ArchiveMetadata,
+    ) -> Result<Target, SazError> {
+        let address =
+            if request_target.starts_with("http://") || request_target.starts_with("https://") {
+                request_target.to_owned()
+            } else if method == "CONNECT" {
+                format!("https://{request_target}/")
+            } else {
+                let hosts = self.headers.values("host").collect::<Vec<_>>();
+                let asterisk = method == "OPTIONS" && request_target == "*";
+                if hosts.len() != 1 || !(request_target.starts_with('/') || asterisk) {
+                    return Err(SazError::InvalidArchive);
+                }
+                let host = std::str::from_utf8(hosts[0]).map_err(|_| SazError::InvalidArchive)?;
+                let scheme = metadata.recorded_scheme().ok_or(SazError::InvalidArchive)?;
+                if asterisk {
+                    let target = asterisk_target(scheme, host)?;
+                    if let Some(authority) =
+                        metadata.flag(crate::metadata::ASTERISK_AUTHORITY, MAX_XML_ATTRIBUTE_BYTES)
+                        && let Ok(original) = asterisk_target(scheme, authority)
+                        && same_host(&target.host, &original.host)
+                        && target.port == original.port
+                    {
+                        return Ok(original);
+                    }
+                    return Ok(target);
+                }
+                format!("{scheme}://{host}{request_target}")
+            };
+        parse_target(&address)
+    }
+
+    fn modern_target(
+        &self,
+        method: &str,
+        request_target: &str,
+        metadata: &ArchiveMetadata,
+    ) -> Result<Target, SazError> {
+        let pseudo = |name| self.pseudo_headers.get(name).map(String::as_str);
+        if pseudo(":method").is_some_and(|value| value != method)
+            || request_target.contains('#')
+            || pseudo(":path").is_some_and(|value| value.contains('#'))
+            || (request_target == "*" && pseudo(":path").is_some_and(|value| value != "*"))
+        {
+            return Err(SazError::InvalidArchive);
+        }
+        let recorded = if request_target.starts_with('/') || request_target == "*" {
+            None
+        } else {
+            Some(self.classic_target(method, request_target, &ArchiveMetadata::default())?)
+        };
+        let scheme = pseudo(":scheme")
+            .or_else(|| recorded.as_ref().map(|target| target.scheme.as_str()))
+            .or_else(|| metadata.recorded_scheme())
+            .filter(|scheme| matches!(*scheme, "http" | "https"))
+            .ok_or(SazError::InvalidArchive)?;
+        let mut hosts = self.headers.values("host");
+        let host = hosts
+            .next()
+            .map(|value| std::str::from_utf8(value).map_err(|_| SazError::InvalidArchive))
+            .transpose()?;
+        if hosts.next().is_some() {
+            return Err(SazError::InvalidArchive);
+        }
+        let authority = pseudo(":authority")
+            .or_else(|| recorded.as_ref().map(|target| target.authority.as_str()))
+            .or(host)
+            .ok_or(SazError::InvalidArchive)?;
+        let authority = authority
+            .parse::<Authority>()
+            .map_err(|_| SazError::InvalidArchive)?;
+        let port = modern_authority_port(&authority, scheme)?;
+        let target = if let Some(path) =
+            pseudo(":path").or_else(|| (request_target == "*").then_some("*"))
+        {
+            if path == "*" && method == "OPTIONS" {
+                asterisk_target(scheme, authority.as_str())?
+            } else if !path.starts_with('/') || method == "CONNECT" {
+                return Err(SazError::InvalidArchive);
+            } else {
+                parse_target(&format!("{scheme}://{authority}{path}"))?
+            }
+        } else if let Some(recorded) = &recorded {
+            let mut target = parse_target(&format!("{scheme}://{authority}/"))?;
+            target.path.clone_from(&recorded.path);
+            target.query.clone_from(&recorded.query);
+            target
+        } else {
+            parse_target(&format!("{scheme}://{authority}{request_target}"))?
+        };
+        if let Some(recorded) = &recorded {
+            let recorded_authority = recorded
+                .authority
+                .parse::<Authority>()
+                .map_err(|_| SazError::InvalidArchive)?;
+            if recorded.scheme != target.scheme
+                || !same_host(&recorded.host, &target.host)
+                || modern_authority_port(&recorded_authority, &recorded.scheme)? != port
+            {
+                return Err(SazError::InvalidArchive);
+            }
+        }
+        if host.is_some_and(|host| {
+            host.parse::<Authority>().ok().is_none_or(|authority| {
+                !same_host(authority.host().trim_matches(['[', ']']), &target.host)
+                    || modern_authority_port(&authority, &target.scheme).ok() != Some(port)
+            })
+        }) {
+            return Err(SazError::InvalidArchive);
+        }
+        Ok(target)
     }
 
     /// Converts an HTTP response head without losing its original start line.
@@ -129,6 +278,13 @@ impl ArchiveMessage {
             .and_then(|status| status.parse::<u16>().ok())
             .filter(|status| (100..=999).contains(status))
             .ok_or(SazError::InvalidArchive)?;
+        if self
+            .pseudo_headers
+            .get(":status")
+            .is_some_and(|value| value.len() != 3 || value.parse::<u16>().ok() != Some(status))
+        {
+            return Err(SazError::InvalidArchive);
+        }
         Ok(ResponseHead {
             status,
             headers: self.headers.clone(),
@@ -150,11 +306,109 @@ pub struct ArchiveMetadata {
     pub timers: BTreeMap<String, String>,
     /// Newer `SessionMetrics` attributes and scalar element values.
     pub metrics: BTreeMap<String, String>,
+    /// An optional metric scalar exceeded its per-value limit.
+    pub metrics_truncated: bool,
     /// Recorded CONNECT traffic totals, separate from diagnostic text lengths.
     pub tunnel_info: BTreeMap<String, String>,
+    /// Fiddler's recorded client and server socket reuse fields.
+    pub pipe_info: BTreeMap<String, String>,
+    /// Server certificate chain summaries, in the order supplied by Fiddler.
+    pub certificate_chain: Vec<PublicCertificate>,
+    /// Policy result reported by Fiddler independently of Transmog's verifier.
+    pub certificate_policy_errors: Option<String>,
 }
 
 impl ArchiveMetadata {
+    fn recorded_scheme(&self) -> Option<&'static str> {
+        self.scheme_recorded.then_some(if self.bit_flags & 1 != 0 {
+            "https"
+        } else {
+            "http"
+        })
+    }
+
+    /// Returns the source pipe's explicit reuse state, when recorded.
+    #[must_use]
+    pub fn pipe_reuse(&self, leg: &str) -> Option<bool> {
+        let key = match leg {
+            "client" => "CltReuse",
+            "upstream" => "Reused",
+            _ => return None,
+        };
+        let value = self.pipe_info.get(key)?;
+        if value.eq_ignore_ascii_case("true") {
+            Some(true)
+        } else if value.eq_ignore_ascii_case("false") {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// Reports a CONNECT explicitly marked as blind in the source archive.
+    #[must_use]
+    pub fn blind_tunnel(&self) -> bool {
+        self.bit_flags & 0x3000 == 0x1000
+    }
+
+    /// Reports a CONNECT explicitly marked as decrypting in the source archive.
+    #[must_use]
+    pub fn decrypting_tunnel(&self) -> bool {
+        self.bit_flags & 0x3000 == 0x2000
+    }
+
+    fn index_bytes(&self) -> usize {
+        let map_bytes = |fields: &BTreeMap<String, String>| {
+            fields
+                .iter()
+                .map(|(key, value)| key.len() + value.len())
+                .sum::<usize>()
+        };
+        map_bytes(&self.flags)
+            + map_bytes(&self.timers)
+            + map_bytes(&self.metrics)
+            + map_bytes(&self.tunnel_info)
+            + map_bytes(&self.pipe_info)
+            + self
+                .certificate_policy_errors
+                .as_ref()
+                .map_or(0, String::len)
+            + self
+                .certificate_chain
+                .iter()
+                .map(|certificate| {
+                    certificate.sha256.len() + map_bytes(&certificate.recorded_fields)
+                })
+                .sum::<usize>()
+    }
+
+    /// Returns the source CONNECT session number when Fiddler records a reference.
+    #[must_use]
+    pub fn fiddler_connect_session(&self) -> Option<u64> {
+        self.flag(crate::ORIGINAL_FIDDLER_CONNECT_FLAG, 20)
+            .or_else(|| self.flag("reused-connect-session-id", 20))?
+            .parse()
+            .ok()
+    }
+
+    /// Returns the CONNECT reference in the numbering of this archive.
+    #[must_use]
+    pub fn archive_connect_session(&self) -> Option<u64> {
+        self.flag("reused-connect-session-id", 20)?.parse().ok()
+    }
+
+    /// Returns a case-insensitively unique flag within its caller's length limit.
+    #[must_use]
+    pub fn flag(&self, name: &str, limit: usize) -> Option<&str> {
+        let mut values = self
+            .flags
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str());
+        let value = values.next()?;
+        (value.len() <= limit && values.all(|other| other == value)).then_some(value)
+    }
+
     /// Reads the recorded name and PID from the conventional process flag.
     /// Missing or malformed values do not imply a process on the current host.
     pub fn client_identity(&self) -> Option<transmog_core::ClientIdentity> {
@@ -188,6 +442,8 @@ pub struct ArchiveSession {
     pub metadata: ArchiveMetadata,
     /// Bounded namespaced Transmog evidence, if provided by an extended exporter.
     pub evidence: Option<crate::SessionEvidence>,
+    /// Serialized evidence bytes plus any certificate fields restored from XML.
+    pub evidence_bytes: usize,
 }
 
 /// An actionable per-session issue without captured credentials or bodies.
@@ -440,7 +696,8 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
                 return Err(SazError::Canceled);
             }
             let source_id = id.to_string();
-            let evidence = parts
+            let before_evidence = index_bytes;
+            let mut evidence = parts
                 .evidence
                 .map(|index| {
                     let bytes = self.read_metadata(index)?;
@@ -466,6 +723,7 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
             if index_bytes > self.limits.max_index_bytes {
                 return Err(SazError::ImportLimitExceeded);
             }
+            let encoded_evidence_bytes = index_bytes - before_evidence;
             let metadata = parts
                 .metadata
                 .map(|index| {
@@ -483,36 +741,35 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
                 );
                 ArchiveMetadata::default()
             };
-            index_bytes = index_bytes.saturating_add(
-                metadata
-                    .flags
-                    .iter()
-                    .chain(metadata.timers.iter())
-                    .chain(metadata.metrics.iter())
-                    .chain(metadata.tunnel_info.iter())
-                    .map(|(key, value)| key.len() + value.len())
-                    .sum::<usize>(),
-            );
+            let certificate_bytes = if let Some(evidence) = &mut evidence
+                && !metadata.certificate_chain.is_empty()
+            {
+                evidence.recover_conventional_certificate_properties(&metadata.certificate_chain)
+            } else {
+                0
+            };
+            index_bytes = index_bytes.saturating_add(certificate_bytes);
             let request = self.message_or_issue(
                 parts.request,
                 &metadata,
                 true,
-                false,
+                None,
                 &source_id,
                 &mut result,
             );
-            let head_response = request
+            let request_method = request
                 .as_ref()
-                .is_some_and(|message| message.start_line.starts_with("HEAD "));
+                .and_then(|message| message.start_line.split_ascii_whitespace().next());
             let response = self.message_or_issue(
                 parts.response,
                 &metadata,
                 false,
-                head_response,
+                request_method,
                 &source_id,
                 &mut result,
             );
             if request.is_some() || response.is_some() {
+                index_bytes = index_bytes.saturating_add(metadata.index_bytes());
                 // Parsed fields duplicate head strings; budget both copies.
                 index_bytes = index_bytes.saturating_add(
                     request
@@ -530,6 +787,7 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
                     response,
                     metadata,
                     evidence,
+                    evidence_bytes: encoded_evidence_bytes.saturating_add(certificate_bytes),
                 });
             }
             progress(members + position + 1, members + count);
@@ -602,7 +860,7 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
         index: Option<usize>,
         metadata: &ArchiveMetadata,
         request: bool,
-        head_response: bool,
+        request_method: Option<&str>,
         source_id: &str,
         result: &mut SazIndex,
     ) -> Option<ArchiveMessage> {
@@ -619,7 +877,7 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
             return None;
         };
         let message = self
-            .read_message(index, metadata, request, head_response)
+            .read_message(index, metadata, request, request_method)
             .and_then(|message| {
                 if request {
                     message.request_head(metadata)?;
@@ -649,73 +907,418 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
         index: usize,
         metadata: &ArchiveMetadata,
         request: bool,
-        head_response: bool,
+        request_method: Option<&str>,
     ) -> Result<ArchiveMessage, SazError> {
-        let bound = self.limits.max_head_bytes;
+        let captured_bound = self.limits.max_head_bytes;
         let member = self.member(index)?;
         let size = member.size();
-        let mut reader = BufReader::new(member.take(bound as u64 + 1));
-        let mut bytes = Vec::new();
-        loop {
-            let before = bytes.len();
-            if reader.read_until(b'\n', &mut bytes)? == 0 || bytes.len() > bound {
-                return Err(SazError::InvalidArchive);
-            }
-            if matches!(&bytes[before..], b"\r\n" | b"\n") {
-                break;
-            }
-        }
-        let line_end = bytes
+        read_archive_message(
+            member,
+            size,
+            index,
+            captured_bound,
+            metadata,
+            request,
+            request_method,
+        )
+    }
+}
+
+fn read_archive_message(
+    member: impl Read,
+    size: u64,
+    index: usize,
+    captured_bound: usize,
+    metadata: &ArchiveMetadata,
+    request: bool,
+    request_method: Option<&str>,
+) -> Result<ArchiveMessage, SazError> {
+    let size_policy = HeadSizePolicy::new(metadata, captured_bound, request);
+    let (bytes, line, fields_start) = read_wire_head(member, size_policy.wire_bound())?;
+    let version = if request {
+        line.split_ascii_whitespace().last()
+    } else {
+        line.split_ascii_whitespace().next()
+    };
+    let fields = &bytes[fields_start..];
+    let (pseudo_headers, fields) = if matches!(
+        version.map(protocol),
+        Some(Ok(HttpLegVersion::Http2 | HttpLegVersion::Http3))
+    ) {
+        split_pseudo_headers(fields, request)?
+    } else {
+        (BTreeMap::new(), fields)
+    };
+    let regular_fields = fields;
+    let mut raw_headers = vec![httparse::EMPTY_HEADER; size_policy.wire_field_bound()];
+    let httparse::Status::Complete((_, fields)) =
+        httparse::parse_headers(fields, &mut raw_headers).map_err(|_| SazError::InvalidArchive)?
+    else {
+        return Err(SazError::InvalidArchive);
+    };
+    size_policy.check(&bytes, &line, version, fields, regular_fields)?;
+    let headers = HeaderBlock::from_fields(
+        fields
             .iter()
-            .position(|byte| *byte == b'\n')
-            .ok_or(SazError::InvalidArchive)?;
-        let line = std::str::from_utf8(&bytes[..line_end])
-            .map_err(|_| SazError::InvalidArchive)?
-            .trim_end_matches('\r')
-            .to_owned();
-        let mut raw_headers = vec![httparse::EMPTY_HEADER; 1024];
-        let httparse::Status::Complete((_, fields)) =
-            httparse::parse_headers(&bytes[line_end + 1..], &mut raw_headers)
-                .map_err(|_| SazError::InvalidArchive)?
+            .map(|field| {
+                HeaderField::try_new(field.name.as_bytes(), field.value)
+                    .map_err(|_| SazError::InvalidArchive)
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    );
+    let offset = bytes.len() as u64;
+    let wire_bytes = size.checked_sub(offset).ok_or(SazError::InvalidArchive)?;
+    // An empty HEAD or successful CONNECT response has no HTTP entity.
+    // Preserve the recorded headers even if they describe another length.
+    let empty_without_entity = wire_bytes == 0
+        && request_method.is_some_and(|method| {
+            line.split_ascii_whitespace()
+                .nth(1)
+                .and_then(|status| status.parse().ok())
+                .is_some_and(|status| super::response_has_no_entity(method, status))
+        });
+    let chunked = !empty_without_entity && chunked(&headers)?;
+    let dropped = body_explicitly_dropped(metadata, request)
+        || !empty_without_entity
+            && declared_body_mismatch(&headers, wire_bytes, chunked, &line, request);
+    Ok(ArchiveMessage {
+        start_line: line,
+        headers,
+        pseudo_headers,
+        raw_head: bytes,
+        body: ArchiveBody {
+            member: index,
+            offset,
+            wire_bytes,
+            chunked,
+            dropped,
+        },
+    })
+}
+
+struct HeadSizePolicy<'a> {
+    captured_bound: usize,
+    request: bool,
+    generated_host: bool,
+    projected_protocol: Option<&'a str>,
+    conventional_format: bool,
+}
+
+impl<'a> HeadSizePolicy<'a> {
+    fn new(metadata: &'a ArchiveMetadata, captured_bound: usize, request: bool) -> Self {
+        let protocol_flag = if request {
+            "x-transmog-original-request-protocol"
+        } else {
+            "x-transmog-original-response-protocol"
+        };
+        let projected_protocol = metadata.flag(protocol_flag, 8).filter(|version| {
+            matches!(
+                protocol(version),
+                Ok(HttpLegVersion::Http2 | HttpLegVersion::Http3)
+            )
+        });
+        Self {
+            captured_bound,
+            request,
+            generated_host: request
+                && metadata.flag(crate::metadata::GENERATED_HOST, 4) == Some("true"),
+            projected_protocol,
+            conventional_format: projected_protocol.is_some()
+                || matches!(
+                    metadata.flag("x-transmog-terminal", 9),
+                    Some("active" | "completed" | "failed")
+                ),
+        }
+    }
+
+    fn wire_bound(&self) -> usize {
+        // The conventional format can repeat the authority in the absolute target
+        // and Host line. Measure the repeated bytes after parsing the head.
+        let may_repeat_authority =
+            self.generated_host || (self.request && self.conventional_format);
+        self.captured_bound
+            .saturating_add(if may_repeat_authority {
+                self.captured_bound
+            } else {
+                0
+            })
+            .saturating_add(if self.conventional_format {
+                2 * MAX_CAPTURED_HEADER_FIELDS + 5 + MAX_CONVENTIONAL_FRAMING_BYTES
+            } else {
+                0
+            })
+    }
+
+    fn wire_field_bound(&self) -> usize {
+        MAX_CAPTURED_HEADER_FIELDS
+            + usize::from(self.generated_host)
+            + usize::from(self.conventional_format)
+    }
+
+    fn check(
+        &self,
+        bytes: &[u8],
+        line: &str,
+        version: Option<&str>,
+        fields: &[httparse::Header<'_>],
+        regular_fields: &[u8],
+    ) -> Result<(), SazError> {
+        let host_overhead = if self.generated_host {
+            generated_host_overhead(
+                fields,
+                regular_fields,
+                line.split_ascii_whitespace().nth(1) == Some("*"),
+            )?
+        } else {
+            0
+        };
+        let base_size = bytes.len().saturating_sub(host_overhead);
+        let captured_fields = fields
+            .len()
+            .saturating_sub(usize::from(self.generated_host));
+        if base_size <= self.captured_bound && captured_fields <= MAX_CAPTURED_HEADER_FIELDS {
+            return Ok(());
+        }
+        let Some(version @ ("HTTP/1.0" | "HTTP/1.1")) =
+            version.filter(|_| self.conventional_format)
         else {
             return Err(SazError::InvalidArchive);
         };
-        let headers = HeaderBlock::from_fields(
-            fields
-                .iter()
-                .map(|field| {
-                    HeaderField::try_new(field.name.as_bytes(), field.value)
-                        .map_err(|_| SazError::InvalidArchive)
-                })
-                .collect::<Result<Vec<_>, _>>()?,
+        let framing_overhead = conventional_framing_overhead(fields);
+        if captured_fields.saturating_sub(usize::from(framing_overhead > 0))
+            > MAX_CAPTURED_HEADER_FIELDS
+        {
+            return Err(SazError::InvalidArchive);
+        }
+        let target_overhead = if self.request {
+            conventional_absolute_target_overhead(line, fields, self.generated_host)
+        } else {
+            0
+        };
+        let formatting_overhead = conventional_head_overhead(
+            bytes,
+            version,
+            self.projected_protocol,
+            self.generated_host,
         );
-        let chunked = chunked(&headers)?;
-        let offset = bytes.len() as u64;
-        let wire_bytes = size.checked_sub(offset).ok_or(SazError::InvalidArchive)?;
-        let dropped = metadata.bit_flags & if request { 1_048_576 } else { 131_072 } != 0
-            || metadata
-                .flags
-                .get(if request {
-                    "log-drop-request-body"
-                } else {
-                    "log-drop-response-body"
-                })
-                .is_some_and(|value| !value.eq_ignore_ascii_case("false"))
-            || (!head_response || wire_bytes != 0)
-                && declared_body_mismatch(&headers, wire_bytes, chunked, &line, request);
-        Ok(ArchiveMessage {
-            start_line: line,
-            headers,
-            raw_head: bytes,
-            body: ArchiveBody {
-                member: index,
-                offset,
-                wire_bytes,
-                chunked,
-                dropped,
-            },
-        })
+        if base_size.saturating_sub(formatting_overhead + target_overhead + framing_overhead)
+            > self.captured_bound
+        {
+            return Err(SazError::InvalidArchive);
+        }
+        Ok(())
     }
+}
+
+pub(crate) fn check_rendered_response_head(
+    response: &[u8],
+    metadata: &str,
+    method: &str,
+) -> Result<(), SazError> {
+    let bound = SazImportLimits::default().max_head_bytes;
+    let prefix = &response[..response.len().min(bound)];
+    let byte_limit =
+        response.len() > bound && !prefix.windows(4).any(|window| window == b"\r\n\r\n");
+    let field_limit = prefix
+        .split(|&byte| byte == b'\n')
+        .skip(1)
+        .take_while(|line| !line.is_empty() && *line != b"\r")
+        .nth(MAX_CAPTURED_HEADER_FIELDS)
+        .is_some();
+    if byte_limit || field_limit {
+        let metadata = parse_metadata(metadata.as_bytes())?;
+        read_archive_message(
+            response,
+            response.len() as u64,
+            0,
+            bound,
+            &metadata,
+            false,
+            Some(method),
+        )?
+        .response_head()?;
+    }
+    Ok(())
+}
+
+fn body_explicitly_dropped(metadata: &ArchiveMetadata, request: bool) -> bool {
+    let (bit, flag) = if request {
+        (1_048_576, "log-drop-request-body")
+    } else {
+        (131_072, "log-drop-response-body")
+    };
+    metadata.bit_flags & bit != 0
+        || metadata
+            .flags
+            .get(flag)
+            .is_some_and(|value| !value.eq_ignore_ascii_case("false"))
+}
+
+fn read_wire_head(member: impl Read, bound: usize) -> Result<(Vec<u8>, String, usize), SazError> {
+    let mut reader = BufReader::new(member.take((bound as u64).saturating_add(1)));
+    let mut bytes = Vec::new();
+    loop {
+        let before = bytes.len();
+        if reader.read_until(b'\n', &mut bytes)? == 0 || bytes.len() > bound {
+            return Err(SazError::InvalidArchive);
+        }
+        if matches!(&bytes[before..], b"\r\n" | b"\n") {
+            break;
+        }
+    }
+    let line_end = bytes
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .ok_or(SazError::InvalidArchive)?;
+    let line = std::str::from_utf8(&bytes[..line_end])
+        .map_err(|_| SazError::InvalidArchive)?
+        .trim_end_matches('\r')
+        .to_owned();
+    Ok((bytes, line, line_end + 1))
+}
+
+fn conventional_head_overhead(
+    bytes: &[u8],
+    wire_protocol: &str,
+    original_protocol: Option<&str>,
+    generated_host: bool,
+) -> usize {
+    // The conventional projection adds a CR to each LF-only line. The Host
+    // allowance already includes the separator and ending of that field.
+    let newlines = bytes.windows(2).filter(|pair| *pair == b"\r\n").count();
+    let header_separators = bytes
+        .split(|&byte| byte == b'\n')
+        .skip(1 + usize::from(generated_host))
+        .filter(|line| {
+            line.splitn(2, |&byte| byte == b':')
+                .nth(1)
+                .is_some_and(|value| value.starts_with(b" "))
+        })
+        .count();
+    let response_separator = bytes.starts_with(wire_protocol.as_bytes())
+        && bytes
+            .split(|&byte| byte == b'\n')
+            .next()
+            .is_some_and(|line| line.split(|&byte| byte == b' ').nth(2).is_some());
+    let protocol_growth = original_protocol.map_or(0, |original| {
+        wire_protocol.len().saturating_sub(original.len())
+    });
+    newlines.saturating_sub(usize::from(generated_host))
+        + protocol_growth
+        + header_separators
+        + usize::from(response_separator)
+}
+
+fn conventional_absolute_target_overhead(
+    line: &str,
+    fields: &[httparse::Header<'_>],
+    generated_host: bool,
+) -> usize {
+    let Some((scheme, rest)) = line
+        .split_ascii_whitespace()
+        .nth(1)
+        .and_then(|target| target.split_once("://"))
+    else {
+        return 0;
+    };
+    let Some((authority, path)) = rest.split_once('/') else {
+        return 0;
+    };
+    if !matches!(scheme, "http" | "https") {
+        return 0;
+    }
+    // A saved absolute target can gain a slash if its original path was empty.
+    let root_slash = usize::from(path.is_empty() || path.starts_with('?'));
+    if generated_host {
+        return root_slash;
+    }
+    let mut hosts = fields
+        .iter()
+        .filter(|field| field.name.eq_ignore_ascii_case("host"));
+    if hosts
+        .next()
+        .is_some_and(|host| host.value.eq_ignore_ascii_case(authority.as_bytes()))
+        && hosts.next().is_none()
+    {
+        scheme.len() + "://".len() + authority.len() + root_slash
+    } else {
+        root_slash
+    }
+}
+
+fn conventional_framing_overhead(fields: &[httparse::Header<'_>]) -> usize {
+    fields
+        .iter()
+        .find(|field| {
+            (field.name.eq_ignore_ascii_case("content-length")
+                && field.value.len() <= 20
+                && field.value.iter().all(u8::is_ascii_digit)
+                && std::str::from_utf8(field.value).is_ok_and(|value| value.parse::<u64>().is_ok()))
+                || (field.name.eq_ignore_ascii_case("transfer-encoding")
+                    && field.value == b"chunked")
+        })
+        .map_or(0, |field| {
+            // The space and CR are already credited by conventional_head_overhead.
+            field.name.len() + field.value.len() + 2
+        })
+}
+
+fn generated_host_overhead(
+    fields: &[httparse::Header<'_>],
+    raw_fields: &[u8],
+    asterisk: bool,
+) -> Result<usize, SazError> {
+    let (host, rest) = fields.split_first().ok_or(SazError::InvalidArchive)?;
+    if !host.name.eq_ignore_ascii_case("host")
+        || rest
+            .iter()
+            .any(|field| field.name.eq_ignore_ascii_case("host"))
+    {
+        return Err(SazError::InvalidArchive);
+    }
+    let host_bytes = raw_fields
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .ok_or(SazError::InvalidArchive)?
+        + 1;
+    // In asterisk form the field value contains the only wire authority.
+    Ok(if asterisk {
+        host_bytes.saturating_sub(host.value.len())
+    } else {
+        host_bytes
+    })
+}
+
+fn split_pseudo_headers(
+    mut fields: &[u8],
+    request: bool,
+) -> Result<(BTreeMap<String, String>, &[u8]), SazError> {
+    let allowed: &[&str] = if request {
+        &[":method", ":scheme", ":authority", ":path"]
+    } else {
+        &[":status"]
+    };
+    let mut pseudo = BTreeMap::new();
+    while fields.starts_with(b":") {
+        let end = fields
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .ok_or(SazError::InvalidArchive)?;
+        let line = &fields[..end];
+        fields = &fields[end + 1..];
+        let line = std::str::from_utf8(line.strip_suffix(b"\r").unwrap_or(line))
+            .map_err(|_| SazError::InvalidArchive)?;
+        let end = line[1..].find(':').ok_or(SazError::InvalidArchive)? + 1;
+        let (name, value) = (&line[..end], line[end + 1..].trim_matches([' ', '\t']));
+        if !allowed.contains(&name)
+            || value.is_empty()
+            || value.bytes().any(|byte| byte.is_ascii_control())
+            || pseudo.insert(name.into(), value.into()).is_some()
+        {
+            return Err(SazError::InvalidArchive);
+        }
+    }
+    Ok((pseudo, fields))
 }
 
 fn safe_name(name: &str) -> Result<String, SazError> {
@@ -860,6 +1463,81 @@ fn parse_target(value: &str) -> Result<Target, SazError> {
     })
 }
 
+// Native records reserve a fragment suffix. Fragments do not appear in HTTP
+// request targets, so no actual absolute-form SAZ authority is reinterpreted.
+pub(crate) fn saved_asterisk_target<'a>(
+    method: &str,
+    value: &'a str,
+) -> Option<(&'a str, &'a str)> {
+    if method != "OPTIONS" {
+        return None;
+    }
+    let (scheme, authority) = value
+        .strip_suffix(transmog_capture::ASTERISK_TARGET_SUFFIX)?
+        .split_once("://")?;
+    let parsed = authority.parse::<Authority>().ok()?;
+    (matches!(scheme, "http" | "https") && authority_port(&parsed, scheme).is_ok())
+        .then_some((scheme, authority))
+}
+
+/// Recovers a tagged native asterisk target or a legacy request target whose
+/// authority agrees with the separately recorded exchange-start authority.
+#[must_use]
+pub fn recorded_asterisk_target(
+    method: &str,
+    value: &str,
+    legacy_authority: Option<&str>,
+) -> Option<Target> {
+    let (scheme, authority) = saved_asterisk_target(method, value).or_else(|| {
+        let (scheme, authority) = value.strip_suffix('*')?.split_once("://")?;
+        (method == "OPTIONS"
+            && matches!(scheme, "http" | "https")
+            && legacy_authority == Some(authority))
+        .then_some((scheme, authority))
+    })?;
+    asterisk_target(scheme, authority).ok()
+}
+
+fn asterisk_target(scheme: &str, authority: &str) -> Result<Target, SazError> {
+    let parsed = authority
+        .parse::<Authority>()
+        .map_err(|_| SazError::InvalidArchive)?;
+    authority_port(&parsed, scheme)?;
+    let mut target = parse_target(&format!("{scheme}://{authority}/"))?;
+    target.path = "*".into();
+    Ok(target)
+}
+
+fn authority_port(authority: &Authority, scheme: &str) -> Result<u16, SazError> {
+    let host = authority.host();
+    if host.trim_matches(['[', ']']).is_empty() || authority.as_str().contains('@') {
+        return Err(SazError::InvalidArchive);
+    }
+    if authority.as_str() == host {
+        Ok(if scheme == "https" { 443 } else { 80 })
+    } else {
+        authority.port_u16().ok_or(SazError::InvalidArchive)
+    }
+}
+
+fn modern_authority_port(authority: &Authority, scheme: &str) -> Result<u16, SazError> {
+    let port = authority_port(authority, scheme)?;
+    if port == 0 {
+        Err(SazError::InvalidArchive)
+    } else {
+        Ok(port)
+    }
+}
+
+fn same_host(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+        || left
+            .parse::<std::net::Ipv6Addr>()
+            .ok()
+            .zip(right.parse::<std::net::Ipv6Addr>().ok())
+            .is_some_and(|(left, right)| left == right)
+}
+
 fn issue(result: &mut SazIndex, source_id: &str, message: &'static str) {
     if result.issues.len() < 256 {
         result.issues.push(SazIssue {
@@ -871,14 +1549,20 @@ fn issue(result: &mut SazIndex, source_id: &str, message: &'static str) {
     }
 }
 
+struct MetadataElement {
+    name: String,
+    in_metrics: bool,
+    metric: Option<String>,
+}
+
 fn parse_metadata(bytes: &[u8]) -> Result<ArchiveMetadata, SazError> {
     let mut reader = Reader::from_reader(bytes);
-    reader.config_mut().trim_text(true);
     let mut result = ArchiveMetadata::default();
-    let mut stack: Vec<String> = Vec::new();
+    let mut stack: Vec<MetadataElement> = Vec::new();
     let mut count = 0_usize;
-    let mut version = quick_xml::XmlVersion::default();
+    let mut version = XmlVersion::default();
     let mut projected = false;
+    let mut certificate = BTreeMap::new();
     loop {
         match reader.read_event().map_err(|_| SazError::InvalidArchive)? {
             event @ (Event::Start(_) | Event::Empty(_)) => {
@@ -892,45 +1576,53 @@ fn parse_metadata(bytes: &[u8]) -> Result<ArchiveMetadata, SazError> {
                     return Err(SazError::ImportLimitExceeded);
                 }
                 let name = element.name().as_ref().to_owned();
-                let mut attributes = BTreeMap::new();
-                for attribute in element.attributes() {
-                    let attribute = attribute.map_err(|_| SazError::InvalidArchive)?;
-                    let key = attribute.key.as_ref().to_owned();
-                    let value = attribute
-                        .normalized_value(version)
-                        .map_err(|_| SazError::InvalidArchive)?
-                        .into_owned();
-                    if key.len() > 255 || attributes.len() > 256 {
-                        return Err(SazError::ImportLimitExceeded);
-                    }
-                    attributes.insert(key, value);
-                }
+                let mut attributes = metadata_attributes(&element, version)?;
                 restore_metadata_attributes(
                     &name,
                     &mut attributes,
                     stack.is_empty(),
                     &mut projected,
                 )?;
-                apply_metadata_attributes(&mut result, &name, attributes)?;
+                if name == "CertificateInfo" && in_certificate(&stack) {
+                    record_certificate_field(&mut certificate, attributes);
+                } else {
+                    apply_metadata_attributes(&mut result, &name, attributes)?;
+                }
                 if !empty {
-                    stack.push(name);
+                    let in_metrics = stack
+                        .last()
+                        .is_some_and(|parent| parent.name == "SessionMetrics" || parent.in_metrics);
+                    stack.push(MetadataElement {
+                        name,
+                        in_metrics,
+                        metric: in_metrics.then(String::new),
+                    });
                 }
             }
             Event::End(_) => {
-                stack.pop().ok_or(SazError::InvalidArchive)?;
-            }
-            Event::Text(value) if stack.iter().any(|name| name == "SessionMetrics") => {
-                let value = value.xml10_content();
-                if value.len() > 16 * 1024 {
-                    return Err(SazError::ImportLimitExceeded);
-                }
-                if let Some(name) = stack.last() {
-                    let metric = result.metrics.entry(name.clone()).or_default();
-                    if metric.len().saturating_add(value.len()) > 16 * 1024 {
-                        return Err(SazError::ImportLimitExceeded);
+                if in_certificate(&stack) {
+                    let fields = std::mem::take(&mut certificate);
+                    if result.certificate_chain.len() < 32
+                        && let Some(summary) = certificate_summary(fields)
+                    {
+                        result.certificate_chain.push(summary);
                     }
-                    metric.push_str(&value);
                 }
+                let element = stack.pop().ok_or(SazError::InvalidArchive)?;
+                if let Some(value) = element.metric {
+                    let value = value.trim_matches([' ', '\t', '\r', '\n']);
+                    if !value.is_empty() {
+                        result.metrics.insert(element.name, value.to_owned());
+                    }
+                }
+            }
+            Event::Text(value) => {
+                result.metrics_truncated |=
+                    append_metric(&mut stack, || value.xml_content(version));
+            }
+            Event::CData(value) => {
+                result.metrics_truncated |=
+                    append_metric(&mut stack, || value.xml_content(version));
             }
             Event::DocType(_) => return Err(SazError::InvalidArchive),
             Event::Decl(declaration) => {
@@ -949,15 +1641,7 @@ fn parse_metadata(bytes: &[u8]) -> Result<ArchiveMetadata, SazError> {
                         .ok_or(SazError::InvalidArchive)?
                         .to_owned()
                 };
-                if stack.iter().any(|name| name == "SessionMetrics")
-                    && let Some(name) = stack.last()
-                {
-                    let metric = result.metrics.entry(name.clone()).or_default();
-                    if metric.len().saturating_add(value.len()) > 16 * 1024 {
-                        return Err(SazError::ImportLimitExceeded);
-                    }
-                    metric.push_str(&value);
-                }
+                result.metrics_truncated |= append_metric(&mut stack, || value.into());
             }
             Event::Eof => break,
             _ => {}
@@ -969,7 +1653,85 @@ fn parse_metadata(bytes: &[u8]) -> Result<ArchiveMetadata, SazError> {
     Ok(result)
 }
 
+fn metadata_attributes(
+    element: &BytesStart<'_>,
+    version: XmlVersion,
+) -> Result<BTreeMap<String, String>, SazError> {
+    let mut attributes = BTreeMap::new();
+    for attribute in element.attributes() {
+        let attribute = attribute.map_err(|_| SazError::InvalidArchive)?;
+        let key = attribute.key.as_ref();
+        if key.len() > 255 || attributes.len() >= MAX_XML_METADATA_ATTRIBUTES {
+            return Err(SazError::ImportLimitExceeded);
+        }
+        let value = attribute
+            .normalized_value(version)
+            .map_err(|_| SazError::InvalidArchive)?
+            .into_owned();
+        attributes.insert(key.to_owned(), value);
+    }
+    Ok(attributes)
+}
+
+fn append_metric<'a>(
+    stack: &mut [MetadataElement],
+    value: impl FnOnce() -> std::borrow::Cow<'a, str>,
+) -> bool {
+    let Some(element) = stack.last_mut() else {
+        return false;
+    };
+    let Some(metric) = &mut element.metric else {
+        return false;
+    };
+    let value = value();
+    if metric.len().saturating_add(value.len()) > MAX_XML_ATTRIBUTE_BYTES {
+        element.metric = None;
+        return true;
+    }
+    metric.push_str(&value);
+    false
+}
+
+fn in_certificate(stack: &[MetadataElement]) -> bool {
+    stack.iter().map(|element| element.name.as_str()).eq([
+        "Session",
+        "CertificateChainInfo",
+        "Certificate",
+    ])
+}
+
+fn record_certificate_field(
+    fields: &mut BTreeMap<String, String>,
+    mut attributes: BTreeMap<String, String>,
+) {
+    if let (Some(key), Some(value)) = (attributes.remove("Key"), attributes.remove("Value"))
+        && !key.is_empty()
+        && key.len() <= 64
+        && value.len() <= 4096
+    {
+        let key = key.to_ascii_lowercase();
+        let allowance = 16 + usize::from(fields.contains_key("sha256thumbprint"));
+        if key == "sha256thumbprint" || fields.len() < allowance {
+            fields.entry(key).or_insert(value);
+        }
+    }
+}
+
+fn certificate_summary(mut recorded_fields: BTreeMap<String, String>) -> Option<PublicCertificate> {
+    let sha256 = recorded_fields
+        .remove("sha256thumbprint")?
+        .to_ascii_lowercase();
+    let certificate = PublicCertificate {
+        sha256,
+        recorded_fields,
+        ..Default::default()
+    };
+    certificate.valid().then_some(certificate)
+}
+
 pub(crate) const MAX_XML_ATTRIBUTE_BYTES: usize = 16 * 1024;
+// Earlier readers accepted 257 attributes. Both reader and writer use that limit.
+pub(crate) const MAX_XML_METADATA_ATTRIBUTES: usize = 257;
 
 fn validate_metadata_attribute_sizes(
     name: &str,
@@ -1029,6 +1791,9 @@ fn apply_metadata_attributes(
 ) -> Result<(), SazError> {
     match name {
         "Session" => {
+            result.certificate_policy_errors = attributes
+                .remove("ServerCertificatePolicyErrors")
+                .filter(|value| !value.is_empty() && value.len() <= 512);
             if let Some(value) = attributes.get("BitFlags") {
                 result.bit_flags = u64::from_str_radix(
                     value
@@ -1043,6 +1808,7 @@ fn apply_metadata_attributes(
         }
         "SessionTimers" => result.timers.extend(attributes),
         "TunnelInfo" => result.tunnel_info.extend(attributes),
+        "PipeInfo" => result.pipe_info.extend(attributes),
         "SessionFlag" => {
             let key = attributes.remove("N").ok_or(SazError::InvalidArchive)?;
             let value = attributes.remove("V").ok_or(SazError::InvalidArchive)?;
@@ -1248,6 +2014,390 @@ mod tests {
         let mut archive = SazArchive::open(Cursor::new(bytes), SazImportLimits::default()).unwrap();
         let result = archive.index(|_, _| {}, || false).unwrap();
         (archive, result)
+    }
+
+    #[test]
+    fn multiplexed_requests_reject_unusable_control_fields() {
+        for request in [
+            "GET https://example.invalid/item HTTP/2\r\n:authority: example.invalid:65536\r\n\r\n",
+            "GET /item HTTP/2\r\n:scheme: http://other.invalid/\r\n:authority: example.invalid\r\n\r\n",
+            "GET https://example.invalid/item HTTP/2\r\n:authority: example.invalid\r\nHost: example.invalid:0\r\n\r\n",
+            "GET https://example.invalid/item HTTP/2\r\n:authority: :443\r\n\r\n",
+            "GET https://example.invalid/item HTTP/2\r\n:path: /item#red\r\n\r\n",
+            "CONNECT https://example.invalid/socket HTTP/2\r\n:protocol: websocket\r\n:path: /socket\r\n\r\n",
+        ] {
+            let (_, result) = index(zip(
+                &[
+                    ("raw/1_c.txt", request.as_bytes()),
+                    ("raw/1_s.txt", b"HTTP/2 204\r\n\r\n"),
+                ],
+                CompressionMethod::Stored,
+            ));
+            assert!(result.sessions[0].request.is_none());
+            assert_eq!(result.issues[0].message, "Request head could not be parsed");
+        }
+        let (_, result) = index(zip(
+            &[
+                (
+                    "raw/1_c.txt",
+                    b"GET https://example.invalid/item%23red HTTP/2\r\n:path: /item%23red\r\n\r\n",
+                ),
+                ("raw/1_s.txt", b"HTTP/2 204\r\n\r\n"),
+            ],
+            CompressionMethod::Stored,
+        ));
+        assert_eq!(
+            result.sessions[0]
+                .request
+                .as_ref()
+                .unwrap()
+                .request_head(&ArchiveMetadata::default())
+                .unwrap()
+                .target
+                .path,
+            "/item%23red"
+        );
+    }
+
+    #[test]
+    fn metric_scalars_preserve_internal_spacing_and_override_attributes() {
+        let metadata = parse_metadata(
+            br#"<Session><SessionMetrics Marker="attribute" Blank="kept">
+                <Marker>  left &amp; right <![CDATA[<tag>]]>&#160;  </Marker>
+                <Blank>   </Blank>
+            </SessionMetrics></Session>"#,
+        )
+        .unwrap();
+        assert_eq!(metadata.metrics.len(), 2);
+        assert_eq!(metadata.metrics["Marker"], "left & right <tag>\u{a0}");
+        assert_eq!(metadata.metrics["Blank"], "kept");
+    }
+
+    #[test]
+    fn an_oversized_metric_scalar_keeps_the_request_and_other_metadata() {
+        let scalar = "x".repeat(MAX_XML_ATTRIBUTE_BYTES);
+        let metadata = format!(
+            r#"<Session BitFlags="1"><SessionMetrics><Oversized>{scalar}<![CDATA[x]]>ignored</Oversized><Fixture>7</Fixture></SessionMetrics></Session>"#
+        );
+        let (_, result) = index(zip(
+            &[
+                (
+                    "raw/1_c.txt",
+                    b"GET /item HTTP/1.1\r\nHost: metrics.example.test\r\n\r\n",
+                ),
+                ("raw/1_s.txt", b"HTTP/1.1 204\r\n\r\n"),
+                ("raw/1_m.xml", metadata.as_bytes()),
+            ],
+            CompressionMethod::Deflated,
+        ));
+        assert_eq!(result.issues.len(), 0);
+        let session = &result.sessions[0];
+        assert_eq!(
+            session
+                .request
+                .as_ref()
+                .unwrap()
+                .request_head(&session.metadata)
+                .unwrap()
+                .target
+                .scheme,
+            "https"
+        );
+        assert!(session.metadata.metrics_truncated);
+        assert!(!session.metadata.metrics.contains_key("Oversized"));
+        assert_eq!(session.metadata.metrics["Fixture"], "7");
+    }
+
+    #[test]
+    fn previously_accepted_timer_attribute_count_preserves_recorded_scheme() {
+        use std::fmt::Write as _;
+
+        let mut xml = String::from(r#"<Session BitFlags="1"><SessionTimers"#);
+        for index in 0..MAX_XML_METADATA_ATTRIBUTES {
+            write!(xml, " Optional{index}=\"1\"").unwrap();
+        }
+        xml.push_str("/></Session>");
+        let (_, result) = index(zip(
+            &[
+                (
+                    "raw/1_c.txt",
+                    b"GET /path HTTP/1.1\r\nHost: fixture.example.test\r\n\r\n",
+                ),
+                ("raw/1_s.txt", b"HTTP/1.1 204 No Content\r\n\r\n"),
+                ("raw/1_m.xml", xml.as_bytes()),
+            ],
+            CompressionMethod::Stored,
+        ));
+        assert_eq!(result.issues.len(), 0);
+        let session = &result.sessions[0];
+        let head = session
+            .request
+            .as_ref()
+            .unwrap()
+            .request_head(&session.metadata)
+            .unwrap();
+        assert_eq!(head.target.scheme, "https");
+    }
+
+    #[test]
+    fn certificate_digest_is_retained_after_optional_properties_fill_the_limit() {
+        use std::fmt::Write as _;
+
+        let mut xml = String::from(
+            r#"<Session><CertificateChainInfo><Certificate><CertificateInfo Key="Subject" Value="CN=Fixture"/>"#,
+        );
+        for n in 0..17 {
+            write!(
+                xml,
+                r#"<CertificateInfo Key="Property{n}" Value="synthetic"/>"#
+            )
+            .unwrap();
+        }
+        let sha256 = "ab".repeat(32);
+        write!(
+            xml,
+            r#"<CertificateInfo Key="SHA256Thumbprint" Value="{sha256}"/></Certificate></CertificateChainInfo></Session>"#,
+        )
+        .unwrap();
+        let metadata = parse_metadata(xml.as_bytes()).unwrap();
+        assert_eq!(metadata.certificate_chain.len(), 1);
+        let certificate = &metadata.certificate_chain[0];
+        assert_eq!(certificate.sha256, sha256);
+        assert_eq!(certificate.recorded_fields.len(), 16);
+        assert_eq!(certificate.recorded_fields["subject"], "CN=Fixture");
+    }
+
+    #[test]
+    fn conventional_projection_budgets_an_http2_response_without_a_reason() {
+        let max_head_bytes = 64;
+        let original_prefix = "HTTP/2 200\nx-label: ";
+        let value = "a".repeat(max_head_bytes - original_prefix.len() - 2);
+        let original = format!("{original_prefix}{value}\n\n");
+        let projected = format!("HTTP/1.1 200 \r\nx-label: {value}\r\n\r\n");
+        for (response, metadata) in [
+            (original, b"<Session/>".as_slice()),
+            (
+                projected,
+                br#"<Session><SessionFlags><SessionFlag N="x-transmog-original-response-protocol" V="HTTP/2"/></SessionFlags></Session>"#.as_slice(),
+            ),
+        ] {
+            let archive = zip(
+                &[
+                    ("raw/1_c.txt", b"GET https://edge.test/ HTTP/2\n:authority: edge.test\n\n"),
+                    ("raw/1_s.txt", response.as_bytes()),
+                    ("raw/1_m.xml", metadata),
+                ],
+                CompressionMethod::Stored,
+            );
+            let mut archive = SazArchive::open(
+                Cursor::new(archive),
+                SazImportLimits { max_head_bytes, ..SazImportLimits::default() },
+            ).unwrap();
+            let result = archive.index(|_, _| {}, || false).unwrap();
+            assert_eq!(result.issues.len(), 0);
+            assert_eq!(result.sessions[0].response.as_ref().unwrap().response_head().unwrap().status, 200);
+        }
+    }
+
+    #[test]
+    fn relative_http2_without_a_scheme_field_uses_recorded_saz_scheme() {
+        let (_, result) = index(zip(
+            &[
+                (
+                    "raw/1_c.txt",
+                    b"GET /item HTTP/2\r\n:authority: fixture.example.test\r\n\r\n",
+                ),
+                ("raw/1_s.txt", b"HTTP/2 204\r\n\r\n"),
+                ("raw/1_m.xml", br#"<Session BitFlags="1"/>"#),
+            ],
+            CompressionMethod::Stored,
+        ));
+        assert_eq!(result.issues.len(), 0);
+        let session = &result.sessions[0];
+        let head = session
+            .request
+            .as_ref()
+            .unwrap()
+            .request_head(&session.metadata)
+            .unwrap();
+        assert_eq!(head.target.scheme, "https");
+        assert_eq!(head.target.authority, "fixture.example.test");
+        assert_eq!(head.target.path, "/item");
+    }
+
+    #[test]
+    fn modern_authorities_compare_ipv6_addresses_without_rewriting_spelling() {
+        let (_, result) = index(zip(
+            &[("raw/1_c.txt", b"GET https://[2001:db8::1]/item HTTP/2\r\n:authority: [2001:0db8:0:0:0:0:0:1]\r\nHost: [2001:db8::1]:443\r\n\r\n"),
+              ("raw/1_s.txt", b"HTTP/2 204\r\n\r\n")],
+            CompressionMethod::Stored,
+        ));
+        assert_eq!(result.issues.len(), 0);
+        let head = result.sessions[0]
+            .request
+            .as_ref()
+            .unwrap()
+            .request_head(&ArchiveMetadata::default())
+            .unwrap();
+        assert_eq!(head.target.authority, "[2001:0db8:0:0:0:0:0:1]");
+    }
+
+    #[test]
+    fn legacy_saved_target_keeps_recorded_port_zero() {
+        let (_, result) = index(zip(
+            &[
+                (
+                    "raw/1_c.txt",
+                    b"GET http://example.invalid:0/item HTTP/1.1\r\n\r\n",
+                ),
+                ("raw/1_s.txt", b"HTTP/1.1 502 Bad Gateway\r\n\r\n"),
+            ],
+            CompressionMethod::Stored,
+        ));
+        assert_eq!(result.issues.len(), 0);
+        let head = result.sessions[0]
+            .request
+            .as_ref()
+            .unwrap()
+            .request_head(&ArchiveMetadata::default())
+            .unwrap();
+        assert_eq!(head.target.port, 0);
+    }
+
+    #[test]
+    fn an_absolute_options_authority_with_a_star_stays_absolute() {
+        let (_, result) = index(zip(
+            &[
+                (
+                    "raw/1_c.txt",
+                    b"OPTIONS http://example.invalid* HTTP/1.1\r\n\r\n",
+                ),
+                ("raw/1_s.txt", b"HTTP/1.1 204\r\n\r\n"),
+            ],
+            CompressionMethod::Stored,
+        ));
+        assert_eq!(result.issues.len(), 0);
+        let head = result.sessions[0]
+            .request
+            .as_ref()
+            .unwrap()
+            .request_head(&ArchiveMetadata::default())
+            .unwrap();
+        assert_eq!(head.target.authority, "example.invalid*");
+        assert_eq!(head.target.path, "/");
+    }
+
+    #[test]
+    fn a_generated_host_leaves_room_for_the_full_captured_head() {
+        let start = "GET http://example.invalid/item HTTP/1.1\r\n";
+        let fields = "x-test: value\r\n".repeat(1024);
+        let request = format!("{start}Host: example.invalid\r\n{fields}\r\n");
+        let data = zip(
+            &[
+                ("raw/1_c.txt", request.as_bytes()),
+                ("raw/1_s.txt", b"HTTP/1.1 204\r\n\r\n"),
+                (
+                    "raw/1_m.xml",
+                    br#"<Session><SessionFlags>
+                   <SessionFlag N="x-transmog-generated-request-host" V="true"/>
+                   </SessionFlags></Session>"#,
+                ),
+            ],
+            CompressionMethod::Stored,
+        );
+        let limits = SazImportLimits {
+            max_head_bytes: start.len() + fields.len() + 2,
+            ..Default::default()
+        };
+        let mut archive = SazArchive::open(Cursor::new(data), limits).unwrap();
+        let result = archive.index(|_, _| {}, || false).unwrap();
+        assert_eq!(result.issues.len(), 0);
+        let session = &result.sessions[0];
+        let head = session
+            .request
+            .as_ref()
+            .unwrap()
+            .request_head(&session.metadata)
+            .unwrap();
+        assert_eq!(head.headers.fields().len(), 1024);
+    }
+
+    #[test]
+    fn a_generated_host_marker_cannot_hide_a_disagreeing_host() {
+        for (target, host) in [
+            ("http://example.invalid/item", "other.invalid"),
+            ("http://example.invalid/item", " example.invalid"),
+            ("/item", "example.invalid"),
+        ] {
+            let request = format!("GET {target} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            let (_, result) = index(zip(
+                &[
+                    ("raw/1_c.txt", request.as_bytes()),
+                    ("raw/1_s.txt", b"HTTP/1.1 204\r\n\r\n"),
+                    (
+                        "raw/1_m.xml",
+                        br#"<Session BitFlags="0"><SessionFlags>
+                       <SessionFlag N="x-transmog-generated-request-host" V="true"/>
+                       </SessionFlags></Session>"#,
+                    ),
+                ],
+                CompressionMethod::Stored,
+            ));
+            assert!(result.sessions[0].request.is_none());
+            assert_eq!(result.issues[0].message, "Request head could not be parsed");
+        }
+    }
+
+    #[test]
+    fn an_asterisk_request_charges_its_only_wire_authority_to_the_head_limit() {
+        let data = zip(
+            &[
+                (
+                    "raw/1_c.txt",
+                    b"OPTIONS * HTTP/1.1\r\nHost: asterisk.example.invalid\r\n\r\n",
+                ),
+                ("raw/1_s.txt", b"HTTP/1.1 204\r\n\r\n"),
+                (
+                    "raw/1_m.xml",
+                    br#"<Session BitFlags="1"><SessionFlags>
+                   <SessionFlag N="x-transmog-generated-request-host" V="true"/>
+                   </SessionFlags></Session>"#,
+                ),
+            ],
+            CompressionMethod::Stored,
+        );
+        let limits = SazImportLimits {
+            max_head_bytes: 31,
+            ..Default::default()
+        };
+        let mut archive = SazArchive::open(Cursor::new(data), limits).unwrap();
+        let result = archive.index(|_, _| {}, || false).unwrap();
+        assert!(result.sessions[0].request.is_none());
+        assert_eq!(result.issues[0].message, "Request head could not be parsed");
+    }
+
+    #[test]
+    fn discarded_xml_does_not_consume_the_retained_index_budget() {
+        let metadata = format!("<Session><!--{}--></Session>", "comment".repeat(128));
+        let data = zip(
+            &[
+                (
+                    "raw/1_c.txt",
+                    b"GET http://example.invalid/item HTTP/1.1\r\n\r\n",
+                ),
+                ("raw/1_s.txt", b"HTTP/1.1 204\r\n\r\n"),
+                ("raw/1_m.xml", metadata.as_bytes()),
+            ],
+            CompressionMethod::Stored,
+        );
+        let limits = SazImportLimits {
+            max_index_bytes: 512,
+            ..Default::default()
+        };
+        let mut archive = SazArchive::open(Cursor::new(data), limits).unwrap();
+        let result = archive.index(|_, _| {}, || false).unwrap();
+        assert_eq!(result.sessions.len(), 1);
+        assert_eq!(result.issues.len(), 0);
     }
 
     #[test]

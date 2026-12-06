@@ -106,6 +106,41 @@ fn distinguished_name(name: &X509NameRef) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
+fn certificate_summary(certificate: &PublicCertificate, view: &mut CertificateView) {
+    const FIELDS: [(&str, &str); 14] = [
+        ("subject", "Subject"),
+        ("friendlyname", "Friendly name"),
+        ("issuer", "Issuer"),
+        ("notbefore", "Valid from"),
+        ("notafter", "Valid until"),
+        ("serialnumber", "Serial number"),
+        ("publickeysignaturealgorithm", "Signature algorithm"),
+        ("publickeyalgorithm", "Public key algorithm"),
+        ("publickeysize", "Public key size"),
+        ("publickeyexponent", "Public key exponent"),
+        ("publickeymodulus", "Public key modulus"),
+        ("thumbprint", "SHA-1"),
+        ("version", "Version"),
+        ("extensions", "Extensions"),
+    ];
+    if let Some(subject) = certificate.recorded_fields.get("subject") {
+        view.subject = context::display_text(subject);
+    }
+    view.fields
+        .extend(FIELDS.into_iter().filter_map(|(key, label)| {
+            certificate
+                .recorded_fields
+                .get(key)
+                .map(|value| field(label, value))
+        }));
+    view.unavailable = if certificate.recorded_fields.is_empty() {
+        "This capture contains a fingerprint without the public certificate bytes."
+    } else {
+        "This capture contains certificate properties. Public certificate bytes are unavailable."
+    }
+    .into();
+}
+
 fn certificate_view(certificate: &PublicCertificate) -> CertificateView {
     let mut view = CertificateView {
         sha256: certificate.sha256.clone(),
@@ -116,8 +151,7 @@ fn certificate_view(certificate: &PublicCertificate) -> CertificateView {
         unavailable: String::new(),
     };
     if certificate.der.is_empty() {
-        view.unavailable =
-            "This capture contains a fingerprint without the public certificate bytes.".into();
+        certificate_summary(certificate, &mut view);
         return view;
     }
     let Ok(parsed) = X509::from_der(&certificate.der) else {
@@ -215,14 +249,19 @@ impl Application {
             if let Some(peer) = &transport.peer {
                 fields.push(field("Peer", peer));
             }
+            let (recorded_title, local_title) = if transport.leg == "client" {
+                ("Recorded client connection", "Client → Transmog")
+            } else {
+                ("Recorded server connection", "Transmog → server")
+            };
             let mut connection = CertificateConnection {
                 id: format!("{}:{}", transport.leg, transport.connection_id),
                 title: if from_netlog {
                     "Browser → server"
-                } else if transport.leg == "client" {
-                    "Client → Transmog"
+                } else if detail.saz_pipe_reuse.is_some() {
+                    recorded_title
                 } else {
-                    "Transmog → server"
+                    local_title
                 }
                 .into(),
                 fields,
@@ -242,12 +281,7 @@ impl Application {
                 } else if tls.details.keys().any(|key| {
                     key.starts_with("HAR ") || key.to_ascii_lowercase().starts_with("https-")
                 }) {
-                    connection.title = if transport.leg == "client" {
-                        "Recorded client connection"
-                    } else {
-                        "Recorded server connection"
-                    }
-                    .into();
+                    connection.title = recorded_title.into();
                 }
                 if !tls.valid() {
                     return Err(AppError::new(
@@ -347,9 +381,11 @@ impl Application {
                         certificates
                             .entry(certificate.sha256.clone())
                             .and_modify(|view: &mut CertificateView| {
-                                if view.der_base64.is_empty() && !certificate.der.is_empty() {
+                                if view.der_base64.is_empty() {
                                     let complete = certificate_view(certificate);
-                                    if !complete.der_base64.is_empty() {
+                                    if !complete.der_base64.is_empty()
+                                        || complete.fields.len() > view.fields.len()
+                                    {
                                         *view = complete;
                                     }
                                 }
@@ -473,6 +509,7 @@ mod tests {
                 PublicCertificate {
                     sha256,
                     der: der.into(),
+                    ..Default::default()
                 }
             })
             .collect::<Vec<_>>();

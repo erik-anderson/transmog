@@ -1,6 +1,6 @@
 import { responseEvidence } from "./response-evidence.js";
 import type { SessionDetail } from "./models.js";
-import { isOpaqueConnectTransport } from "./connection-evidence.js";
+import { opaqueConnectTransport } from "./connection-evidence.js";
 export interface TimingRow {
   id: string;
   label: string;
@@ -224,6 +224,7 @@ export function timingView(detail: SessionDetail): {
         offset: milliseconds(p.offsetMicros),
       };
     });
+  const opaqueTransport = opaqueConnectTransport(detail);
   const views = transports.map((t) => {
     const fields: TimingRow[] = [];
     const add = (label: string, value: string, note = "") => {
@@ -231,7 +232,7 @@ export function timingView(detail: SessionDetail): {
         fields.push({ id: label, label, value, note });
       }
     };
-    const opaque = isOpaqueConnectTransport(t);
+    const opaque = t === opaqueTransport;
     const setup = t.setupTimings ?? [],
       quic =
         Boolean(t.quic) ||
@@ -405,17 +406,22 @@ export function timingView(detail: SessionDetail): {
         fields,
       };
     }
+    const reused = "Reused / shared connection";
+    let reuse = t.shared ? reused : "First observed exchange on connection";
+    if (detail.sazPipeReuse) {
+      const recorded = detail.sazPipeReuse[t.leg];
+      reuse =
+        recorded === undefined ? "Reuse not recorded" : recorded ? reused : "Connection not reused";
+    }
     return {
       id: t.leg + ":" + t.connectionId,
       title: t.leg === "client" ? "Client ↔ proxy" : "Proxy ↔ upstream",
-      summary:
-        (t.shared ? "Reused / shared connection" : "First observed exchange on connection") +
-        " · " +
-        outcome +
-        " · sample at " +
-        milliseconds(t.sampledOffsetMicros) +
-        " · " +
+      summary: [
+        reuse,
+        outcome,
+        ...(detail.sazPipeReuse ? [] : ["sample at " + milliseconds(t.sampledOffsetMicros)]),
         t.connectionId,
+      ].join(" · "),
       fields,
     };
   });
@@ -430,13 +436,11 @@ export function timingView(detail: SessionDetail): {
     : "This capture has no measured proxy timeline. Original imported timers, when present, are shown below.";
   const request = detail.requests[0],
     response = detail.responses[0];
+  const target =
+    request?.requestTarget === "*" ? `* · ${request.target ?? ""}` : (request?.target ?? "");
   const snapshotRows = responseEvidence(detail);
   const report = [
-    (request?.method ?? "Request") +
-      " " +
-      (request?.target ?? "") +
-      " → " +
-      (response?.status ?? "No response"),
+    (request?.method ?? "Request") + " " + target + " → " + (response?.status ?? "No response"),
     ...(detail.traceId ? ["Source trace: " + detail.traceId] : []),
     "Entry: " + (detail.originalId ?? detail.id),
     ...(snapshotRows.length

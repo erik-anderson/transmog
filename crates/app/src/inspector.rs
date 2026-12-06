@@ -127,8 +127,11 @@ pub struct HeadView {
     pub boundary: String,
     /// Request method, when this is a request.
     pub method: Option<String>,
-    /// Normalized request target, when this is a request.
+    /// Request URL, when this is a request.
     pub target: Option<String>,
+    /// Asterisk form of the request target, when recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_target: Option<String>,
     /// Response status, when this is a response.
     pub status: Option<u16>,
     /// Source protocol.
@@ -444,18 +447,22 @@ pub(crate) fn copy_message_headers_from_snapshot(
                     false,
                 )
             })?;
-            let value = if field.is_redacted() {
-                "[redacted]"
+            let mut line = format!("{name}: ");
+            if field.is_redacted() {
+                line.push_str("[redacted]");
+            } else if snapshot.imported {
+                crate::request_actions::append_escaped_header_bytes(&mut line, field.value());
             } else {
-                std::str::from_utf8(field.value()).map_err(|_| {
+                let value = std::str::from_utf8(field.value()).map_err(|_| {
                     AppError::new(
                         ErrorCategory::Unavailable,
                         "A header value cannot be represented as clipboard text",
                         false,
                     )
-                })?
-            };
-            Ok(format!("{name}: {value}"))
+                })?;
+                line.push_str(value);
+            }
+            Ok(line)
         })
         .collect::<Result<Vec<_>, AppError>>()
         .map(|lines| lines.join("\r\n"))
@@ -486,6 +493,12 @@ pub struct SessionDetail {
     pub original_id: Option<String>,
     /// Original saved timing and transport fields, without invented values.
     pub saved_evidence: std::collections::BTreeMap<String, String>,
+    /// Pipe reuse observed in a SAZ source. Unlisted legs have no recorded value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saz_pipe_reuse: Option<std::collections::BTreeMap<String, bool>>,
+    /// Whether the source explicitly recorded an opaque or decrypting CONNECT.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saz_blind_connect: Option<bool>,
     /// Remote client IP, omitted for loopback clients.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_ip: Option<String>,
@@ -753,20 +766,9 @@ pub(crate) fn detail_from_snapshot(
             boundary: boundary(observed.boundary),
             method: Some(display_text(observed.head.method.as_bytes())),
             target: Some(display_text(
-                format!(
-                    "{}://{}{}{}",
-                    observed.head.target.scheme,
-                    observed.head.target.authority,
-                    observed.head.target.path,
-                    observed
-                        .head
-                        .target
-                        .query
-                        .as_ref()
-                        .map_or_else(String::new, |query| format!("?{query}"))
-                )
-                .as_bytes(),
+                crate::request_actions::url(&observed.head).as_bytes(),
             )),
+            request_target: (observed.head.target.path == "*").then(|| "*".into()),
             status: None,
             protocol: if observed.boundary == ExchangeBoundary::ClientRequest
                 && crate::composer_response::is_prepared_request(snapshot)
@@ -790,6 +792,7 @@ pub(crate) fn detail_from_snapshot(
             boundary: boundary(observed.boundary),
             method: None,
             target: None,
+            request_target: None,
             status: Some(observed.head.status),
             protocol: message_protocol(
                 &snapshot.performance,
@@ -891,6 +894,8 @@ pub(crate) fn detail_from_snapshot(
         original_request_number_provenance: None,
         original_id: None,
         saved_evidence: std::collections::BTreeMap::new(),
+        saz_pipe_reuse: None,
+        saz_blind_connect: None,
         source_ip: {
             let ip = snapshot.metadata.client_addr.ip();
             let ip = match ip {

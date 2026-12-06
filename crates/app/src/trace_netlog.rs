@@ -89,6 +89,7 @@ fn certificate_chain(
             chain.push(PublicCertificate {
                 sha256: digest,
                 der,
+                ..Default::default()
             });
         }
     }
@@ -841,7 +842,7 @@ pub(super) fn import(
                 &mut result,
                 &serde_json::json!({"request":request.headers,"response":response.as_ref().map(|r| &r.headers),"timings":timings}),
             )?;
-            result.entries.insert(exchange_id, TraceEntry { marker_anchor: None, trace_id: trace_id.into(), original_id, original_number: None, raw_headers: None, timings, protocol_known: !request_protocol.is_empty(), target_known: true, request_head_gaps, request_body_utf8: false, response_body_utf8: false, saz_response_flattened: false, request_ended_before_breakpoints: false, breakpoint_effects: transmog_capture::BreakpointPreviewEffects::default(), client_ip: None, diagnostics: vec![if complete { "Response body recovered from Chromium's complete filtered-byte events. Request body bytes are unavailable." } else { "Complete HTTP body bytes are unavailable; socket bytes are not reconstructed as HTTP bodies." }.into()] });
+            result.entries.insert(exchange_id, TraceEntry { marker_anchor: None, trace_id: trace_id.into(), original_id, original_number: None, saz_source: None, raw_headers: None, timings, protocol_known: !request_protocol.is_empty(), target_known: true, request_head_gaps, request_body_utf8: false, response_body_utf8: false, saz_response_flattened: false, request_ended_before_breakpoints: false, breakpoint_effects: transmog_capture::BreakpointPreviewEffects::default(), client_ip: None, diagnostics: vec![if complete { "Response body recovered from Chromium's complete filtered-byte events. Request body bytes are unavailable." } else { "Complete HTTP body bytes are unavailable; socket bytes are not reconstructed as HTTP bodies." }.into()] });
             result.sessions.push(snapshot);
             progress(position as u64, sources.len() as u64);
         }

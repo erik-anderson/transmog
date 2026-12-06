@@ -410,6 +410,14 @@ fn har(
         let resp = &entry["response"];
         let request_headers = headers(&req["headers"])?;
         let mut request = native_request(string(req, "method"), string(req, "url"), vec![])?;
+        if transmog_har
+            && req["_transmogRequestTarget"].as_str() == Some("*")
+            && request.method == "OPTIONS"
+            && request.target.path == "/"
+            && request.target.query.is_none()
+        {
+            request.target.path = "*".into();
+        }
         request.headers = request_headers;
         request.source_version = version(string(req, "httpVersion"));
         let status = resp["status"]
@@ -674,6 +682,33 @@ fn har(
             body,
             observed,
         )?;
+        let mut saz_source = entry
+            .get("_transmogSazPipeReuse")
+            .filter(|reuse| transmog_har && reuse.is_object())
+            .and_then(|reuse| serde_json::from_value::<super::SazSource>(reuse.clone()).ok())
+            .map(|source| source.pipe_reuse_only());
+        if transmog_har
+            && string(req, "method") == "CONNECT"
+            && let Some(blind) = entry["_transmogSazBlindConnect"].as_bool()
+        {
+            saz_source
+                .get_or_insert_with(Default::default)
+                .blind_connect = Some(blind);
+        }
+        if saz_source.is_some()
+            && request.method == "CONNECT"
+            && status == 502
+            && snapshot.performance.transports.iter().any(|transport| {
+                transport.leg == "upstream"
+                    && transport.outcome == transmog_core::performance::TransportOutcome::DnsFailed
+            })
+        {
+            snapshot.terminal = Some(super::saved_failure(
+                snapshot.metadata.clone(),
+                Some("Route"),
+                Some("A DNS lookup failure was recorded while establishing the CONNECT tunnel."),
+            ));
+        }
         result.entries.insert(
             format!("{:032x}", id.0),
             TraceEntry {
@@ -681,6 +716,7 @@ fn har(
                 trace_id: trace_id.into(),
                 original_id: (position + 1).to_string(),
                 original_number: None,
+                saz_source,
                 raw_headers: None,
                 timings,
                 protocol_known: !string(req, "httpVersion").is_empty(),

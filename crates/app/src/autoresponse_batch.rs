@@ -75,7 +75,6 @@ impl Application {
                     false,
                 ));
             }
-            leases.push(self.prepare_response_file(id, "client-response")?);
             let detail = self.session_detail(id)?;
             let request = detail
                 .requests
@@ -88,6 +87,14 @@ impl Application {
                         false,
                     )
                 })?;
+            if request.request_target.as_deref() == Some("*") {
+                return Err(AppError::new(
+                    ErrorCategory::InvalidInput,
+                    crate::request_actions::ASTERISK_RULE_UNAVAILABLE,
+                    false,
+                ));
+            }
+            leases.push(self.prepare_response_file(id, "client-response")?);
             let method = request.method.clone().ok_or_else(|| {
                 AppError::new(
                     ErrorCategory::Unavailable,

@@ -86,6 +86,7 @@ fn negotiated<'a>(
 }
 
 const POLICY_DETAILS: &[&str] = &[
+    transmog_saz::FIDDLER_CERTIFICATE_POLICY,
     "Certificate verifier",
     "Public trust program",
     "Certificate Transparency",

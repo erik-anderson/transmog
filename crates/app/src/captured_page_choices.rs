@@ -74,17 +74,7 @@ impl Application {
                     .request_heads
                     .iter()
                     .find(|h| h.boundary == ExchangeBoundary::ClientRequest)?;
-                let target = &request.head.target;
-                let url = format!(
-                    "{}://{}{}{}",
-                    target.scheme,
-                    target.authority,
-                    target.path,
-                    target
-                        .query
-                        .as_ref()
-                        .map_or_else(String::new, |q| format!("?{q}"))
-                );
+                let url = crate::captured_page::captured_page_url(&request.head.target)?;
                 Some(CapturedPageChoice {
                     id,
                     recorded_referrer: referrer.is_some_and(|v| v == url),

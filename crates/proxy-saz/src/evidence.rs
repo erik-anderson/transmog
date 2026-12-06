@@ -1,6 +1,6 @@
 //! Bounded namespaced evidence accompanying normalized SAZ message members.
-use serde::{Deserialize, Serialize};
-use transmog_capture::{BreakpointPreviewEffects, CapturedHeader};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
+use transmog_capture::{BreakpointPreviewEffects, CapturedHeader, SavedHeaderFields};
 use transmog_core::{
     HeaderBlock, HeaderField, HttpLegVersion, ResponseHead, performance::PerformanceEvidence,
 };
@@ -9,6 +9,7 @@ pub(crate) const CLIENT_BODY_LENGTH_FLAG: &str = "x-transmog-client-request-body
 pub(crate) const HEAD_ENDED_RESPONSE_FLAG: &str = "x-transmog-head-ended-upstream-response";
 pub(crate) const UPSTREAM_RESPONSE_FLAG: &str = "x-transmog-upstream-response-head";
 pub(crate) const BREAKPOINT_PREVIEW_EFFECTS_FLAG: &str = "x-transmog-breakpoint-preview-effects-v1";
+const MAX_EXTENDED_HEADER_FIELDS: usize = 16_384;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -122,8 +123,10 @@ pub struct SessionEvidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<FailureEvidence>,
     /// Original request and response fields, including redacted presence/sizes.
+    #[serde(default, deserialize_with = "read_header_list")]
     pub request_headers: Option<Vec<CapturedHeader>>,
     /// Original response fields before normalized SAZ framing.
+    #[serde(default, deserialize_with = "read_header_list")]
     pub response_headers: Option<Vec<CapturedHeader>>,
     /// Original request trailers.
     #[serde(default)]
@@ -131,6 +134,41 @@ pub struct SessionEvidence {
     /// Original response trailers.
     #[serde(default)]
     pub response_trailers: Vec<CapturedHeader>,
+}
+
+fn read_header_list<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<CapturedHeader>>, D::Error> {
+    let limit = crate::SazImportLimits::default().max_metadata_bytes;
+    Option::<SavedHeaderFields>::deserialize(deserializer)?
+        .map(|fields| fields.into_decoded(limit).map_err(D::Error::custom))
+        .transpose()
+}
+
+fn serialize_evidence(
+    evidence: &mut SessionEvidence,
+    compact: bool,
+) -> Result<Vec<u8>, crate::SazError> {
+    if !compact {
+        return Ok(serde_json::to_vec(evidence)?);
+    }
+    let request = evidence.request_headers.take();
+    let response = evidence.response_headers.take();
+    let bytes = (|| {
+        let mut json = serde_json::to_value(&*evidence)?;
+        let limit = crate::SazImportLimits::default().max_metadata_bytes;
+        for (key, fields) in [("requestHeaders", &request), ("responseHeaders", &response)] {
+            if let Some(fields) = fields {
+                let compact = SavedHeaderFields::compact(fields, limit)
+                    .map_err(|_| crate::SazError::MetadataLimitExceeded)?;
+                json[key] = serde_json::to_value(compact)?;
+            }
+        }
+        Ok(serde_json::to_vec(&json)?)
+    })();
+    evidence.request_headers = request;
+    evidence.response_headers = response;
+    bytes
 }
 
 /// Captured failure category and operator-facing description.
@@ -143,6 +181,62 @@ pub struct FailureEvidence {
     pub message: String,
 }
 impl SessionEvidence {
+    pub(crate) fn has_recorded_saz_source(&self) -> bool {
+        self.provenance
+            .as_ref()
+            .and_then(|entry| entry.pointer("/source/sazSource"))
+            .is_some_and(|source| {
+                source.is_object() && source["metricsOnly"].as_bool() != Some(true)
+            })
+    }
+
+    pub(crate) fn recorded_blind_connect(&self) -> Option<bool> {
+        self.provenance
+            .as_ref()?
+            .pointer("/source/sazSource/blindConnect")?
+            .as_bool()
+    }
+
+    fn upstream_certificate_chain_mut(
+        &mut self,
+    ) -> Option<&mut [transmog_core::PublicCertificate]> {
+        self.performance
+            .transports
+            .iter_mut()
+            .rev()
+            .find(|transport| transport.leg == "upstream")?
+            .tls
+            .as_mut()
+            .map(|tls| tls.server_chain.as_mut_slice())
+    }
+
+    pub(crate) fn recover_conventional_certificate_properties(
+        &mut self,
+        summaries: &[transmog_core::PublicCertificate],
+    ) -> usize {
+        let mut bytes = 0;
+        if let Some(chain) = self.upstream_certificate_chain_mut()
+            && chain.len() == summaries.len()
+            && chain.iter().zip(summaries).all(|(certificate, summary)| {
+                certificate.sha256.eq_ignore_ascii_case(&summary.sha256)
+            })
+        {
+            for (certificate, summary) in chain.iter_mut().zip(summaries) {
+                if certificate.recorded_fields.is_empty() {
+                    certificate
+                        .recorded_fields
+                        .clone_from(&summary.recorded_fields);
+                    bytes += certificate
+                        .recorded_fields
+                        .iter()
+                        .map(|(key, value)| key.len() + value.len())
+                        .sum::<usize>();
+                }
+            }
+        }
+        bytes
+    }
+
     pub(crate) fn valid(&self) -> bool {
         self.schema == 1
             && self.request_order.as_ref().is_none_or(|value| {
@@ -170,7 +264,7 @@ impl SessionEvidence {
                 .chain(self.request_headers.iter())
                 .chain(self.response_headers.iter())
                 .all(|fields| {
-                    fields.len() <= 16384
+                    fields.len() <= MAX_EXTENDED_HEADER_FIELDS
                         && fields.iter().all(|field| match &field.value {
                             Some(value) => transmog_core::HeaderField::try_new(
                                 field.name.clone(),
@@ -252,6 +346,7 @@ pub(crate) fn write_session<W: std::io::Write + std::io::Seek>(
     id: usize,
     options: zip::write::FileOptions<'_, '_, ()>,
     remaining: usize,
+    certificate_summaries_written: bool,
 ) -> Result<usize, crate::SazError> {
     if remaining == 0 {
         return Err(crate::SazError::EntryLimitExceeded);
@@ -269,8 +364,63 @@ pub(crate) fn write_session<W: std::io::Write + std::io::Seek>(
     if !session.evidence.valid() {
         return Err(crate::SazError::InvalidArchive);
     }
-    let bytes = serde_json::to_vec(&session.evidence)?;
-    if bytes.len() > 4 * 1024 * 1024 {
+    let limit = crate::SazImportLimits::default().max_metadata_bytes;
+    let mut compact = false;
+    let mut bytes = serialize_evidence(&mut session.evidence, compact)?;
+    if bytes.len() > limit {
+        let compact_bytes = serialize_evidence(&mut session.evidence, true)?;
+        if compact_bytes.len() < bytes.len() {
+            bytes = compact_bytes;
+            compact = true;
+        }
+    }
+    if bytes.len() > limit
+        && certificate_summaries_written
+        && let Some(chain) = session.evidence.upstream_certificate_chain_mut()
+        && chain.iter().all(|certificate| certificate.der.is_empty())
+    {
+        for certificate in chain {
+            certificate.recorded_fields.clear();
+        }
+        bytes = serialize_evidence(&mut session.evidence, compact)?;
+    }
+    // Prefer structured headers and recorded timing over duplicate source
+    // heads and optional metrics when the source fits only without them.
+    for (path, replacement, note) in [
+        (
+            "/rawHeaders",
+            serde_json::Value::Null,
+            "Original SAZ header text exceeded the extended evidence limit. Message headers remain available.",
+        ),
+        (
+            "/sazSource/metrics",
+            serde_json::Value::Object(serde_json::Map::new()),
+            "Some original SAZ metrics exceeded the extended evidence limit.",
+        ),
+    ] {
+        if bytes.len() <= limit {
+            break;
+        }
+        if let Some(source) = session
+            .evidence
+            .provenance
+            .as_mut()
+            .and_then(|entry| entry.get_mut("source"))
+            && let Some(optional) = source.pointer_mut(path)
+            && *optional != replacement
+        {
+            *optional = replacement;
+            if let Some(notes) = source
+                .get_mut("diagnostics")
+                .and_then(serde_json::Value::as_array_mut)
+                .filter(|notes| notes.len() < 64)
+            {
+                notes.push(note.into());
+            }
+            bytes = serialize_evidence(&mut session.evidence, compact)?;
+        }
+    }
+    if bytes.len() > limit {
         return Err(crate::SazError::MetadataLimitExceeded);
     }
     crate::write_member(
@@ -280,4 +430,69 @@ pub(crate) fn write_session<W: std::io::Write + std::io::Seek>(
         options,
     )?;
     Ok(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conventional_certificate_recovery_matches_the_digest_across_hex_casing() {
+        use transmog_core::{PublicCertificate, TlsEvidence, performance::TransportObservation};
+
+        let mut evidence = SessionEvidence::default();
+        evidence.performance.transports.push(TransportObservation {
+            leg: "upstream".into(),
+            tls: Some(TlsEvidence {
+                server_chain: vec![PublicCertificate {
+                    sha256: "A1".repeat(32),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let mut summary = PublicCertificate {
+            sha256: "b1".repeat(32),
+            recorded_fields: [("fixture".into(), "synthetic".into())].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            evidence.recover_conventional_certificate_properties(std::slice::from_ref(&summary)),
+            0
+        );
+        summary.sha256 = "a1".repeat(32);
+        assert_eq!(
+            evidence.recover_conventional_certificate_properties(std::slice::from_ref(&summary)),
+            16
+        );
+        let chain = evidence.upstream_certificate_chain_mut().unwrap();
+        assert_eq!(chain[0].recorded_fields, summary.recorded_fields);
+    }
+
+    #[test]
+    fn both_header_encodings_preserve_redactions_and_field_order() {
+        let mut evidence = SessionEvidence {
+            schema: 1,
+            request_headers: Some(vec![
+                CapturedHeader {
+                    name: b"x-fixture".to_vec(),
+                    value: Some(vec![0xe9]),
+                    original_value_bytes: None,
+                },
+                CapturedHeader {
+                    name: b"x-fixture".to_vec(),
+                    value: None,
+                    original_value_bytes: Some(7),
+                },
+            ]),
+            ..SessionEvidence::default()
+        };
+        for compact in [false, true] {
+            let json = serialize_evidence(&mut evidence, compact).unwrap();
+            let reopened: SessionEvidence = serde_json::from_slice(&json).unwrap();
+            assert!(reopened.valid());
+            assert_eq!(reopened.request_headers, evidence.request_headers);
+        }
+    }
 }

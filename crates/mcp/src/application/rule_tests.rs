@@ -140,6 +140,13 @@ impl AgentApplication {
     ) -> Result<(HeaderRuleTestInput, Vec<Permission>), Error> {
         let mut required = Vec::new();
         let detail = self.entry(grant, &json!({"instanceId":self.instance_id,"id":id}), "id")?;
+        if detail.requests.iter().any(|request| {
+            request.boundary == request_boundary && request.request_target.as_deref() == Some("*")
+        }) {
+            return Err(invalid(
+                "Choose a captured request with a URL path for the rule test.",
+            ));
+        }
         let (method, url) = self
             .application
             .message_request(id, request_boundary)

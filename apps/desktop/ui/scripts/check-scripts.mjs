@@ -393,6 +393,27 @@ export function onFailed() { return pass(); }
     "Newer sandbox body",
     "Completing a request-header render must preserve newer sandbox body input",
   );
+  const currentInput = await scripts.evaluate((editor) => {
+    const request = editor.selection.detail.requests.find(
+      (head) => head.boundary === "client-request",
+    );
+    request.method = "OPTIONS";
+    request.target = "https://asterisk.example.test/";
+    request.requestTarget = "*";
+    return [editor.scriptTestUrl.value, editor.scriptTestMethod.value, editor.scriptTestBody.value];
+  });
+  await scripts.getByRole("button", { name: "Use selected Traffic request", exact: true }).click();
+  await scripts
+    .getByText("Choose a Traffic request with a URL path for the script sandbox.")
+    .waitFor();
+  assert.deepEqual(
+    await scripts.evaluate((editor) => [
+      editor.scriptTestUrl.value,
+      editor.scriptTestMethod.value,
+      editor.scriptTestBody.value,
+    ]),
+    currentInput,
+  );
   await scripts.evaluate((editor) => {
     const before = globalThis.__scriptInputBeforeHeaderReload;
     editor.selection = before.selection;

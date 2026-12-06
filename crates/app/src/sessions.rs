@@ -607,16 +607,7 @@ fn summarize(snapshot: &SessionSnapshot, now: SystemTime, capturing: bool) -> Se
         top_level_navigation,
         fetch_destination,
         trace_id: None,
-        url: format!(
-            "{}://{}{}{}",
-            target.scheme,
-            target.authority,
-            target.path,
-            target
-                .query
-                .as_ref()
-                .map_or_else(String::new, |query| format!("?{query}"))
-        ),
+        url: crate::request_actions::target_url(target),
         started_at: u64::try_from(
             snapshot
                 .metadata
@@ -635,6 +626,7 @@ fn summarize(snapshot: &SessionSnapshot, now: SystemTime, capturing: bool) -> Se
         opaque_connect: is_opaque_connect(
             snapshot,
             client_request.is_some_and(|head| head.method == "CONNECT"),
+            None,
         ),
         host: target.host.clone(),
         path: target.query.as_ref().map_or_else(
@@ -666,7 +658,11 @@ fn summarize(snapshot: &SessionSnapshot, now: SystemTime, capturing: bool) -> Se
     }
 }
 
-pub(crate) fn is_opaque_connect(snapshot: &SessionSnapshot, client_connect: bool) -> bool {
+pub(crate) fn is_opaque_connect(
+    snapshot: &SessionSnapshot,
+    client_connect: bool,
+    recorded_blind: Option<bool>,
+) -> bool {
     if !client_connect {
         return false;
     }
@@ -682,12 +678,19 @@ pub(crate) fn is_opaque_connect(snapshot: &SessionSnapshot, client_connect: bool
     // Imported traces can retain the tunnel's transport without a route policy.
     snapshot.imported
         && !snapshot.metadata.websocket_requested
-        && !snapshot.performance.transports.iter().any(|transport| {
-            transport.leg == "client"
-                && (transport.tls_version.is_some() || transport.tls.is_some())
+        && recorded_blind.unwrap_or_else(|| {
+            !snapshot.performance.transports.iter().any(|transport| {
+                transport.leg == "client"
+                    && (transport.tls_version.is_some() || transport.tls.is_some())
+            })
         })
         && snapshot.performance.transports.iter().any(|transport| {
             transport.leg == "upstream"
+                && matches!(
+                    transport.outcome,
+                    transmog_core::performance::TransportOutcome::Connected
+                        | transmog_core::performance::TransportOutcome::Unavailable
+                )
                 && transport
                     .tunnel_destination
                     .as_ref()
@@ -879,6 +882,17 @@ pub(crate) fn summarize_with_trace(
 ) -> SessionSummary {
     let mut row = summarize(snapshot, now, capturing);
     if let Some(entry) = traces.entry(&row.id) {
+        if let Some(blind) = entry
+            .saz_source
+            .as_ref()
+            .and_then(|source| source.blind_connect)
+        {
+            row.opaque_connect = is_opaque_connect(
+                snapshot,
+                row.client_method.as_deref() == Some("CONNECT"),
+                Some(blind),
+            );
+        }
         row.trace_id = Some(entry.trace_id);
         if !entry.protocol_known {
             row.protocol = "Unavailable".into();
@@ -1416,6 +1430,7 @@ fn matches_search(row: &SessionSummary, search: &str, include_script_annotations
     ]
     .iter()
     .any(|value| value.to_lowercase().contains(search))
+        || (row.path == "*" && "options *".contains(search))
         || include_script_annotations
             && row
                 .script_search

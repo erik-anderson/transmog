@@ -16,19 +16,13 @@ use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 fn metadata_text(snapshot: &SessionSnapshot) -> String {
     let target = snapshot.metadata.original_target.as_target();
-    let mut url = format!(
-        "{}://{}{}{}",
-        target.scheme,
-        target.authority,
-        target.path,
-        target
-            .query
-            .as_ref()
-            .map_or_else(String::new, |query| format!("?{query}")),
-    );
+    let mut url = crate::request_actions::target_url(target);
     if let Some(alias) = crate::sessions::url_without_default_port(&url) {
         url.push('\n');
         url.push_str(&alias);
+    }
+    if target.path == "*" {
+        url.push_str("\nOPTIONS *");
     }
     format!(
         "{url}\n{:?}\n{}\n{}",

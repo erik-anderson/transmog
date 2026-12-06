@@ -125,7 +125,7 @@
       </action-submenu>
       <button type="button" ?hidden="{{viewerMode}}" @click="{addSelectedToResponseSet(true)}" @pointerenter="{prefetchResponseSetIntake()}" @focus="{prefetchResponseSetIntake()}" ?disabled="{{reuseDisabled}}" title="{{reuseTitle}}">Add to response set…</button>
       <if condition="windowsCommands"><action-submenu label="Preview">
-        <button type="button" @click="{showCapturedPage()}" ?disabled="{{!selectedDetail || !previewPageAvailable || previewPageBusy}}">Preview page…</button><p ?hidden="{{previewPageAvailable}}">Select a complete retained HTML response.</p>
+        <button type="button" @click="{showCapturedPage()}" ?disabled="{{!selectedDetail || !previewPageAvailable || previewPageBusy}}">Preview page…</button><p ?hidden="{{previewPageAvailable}}">Select a complete HTML response to a request with a URL path.</p>
         <button type="button" ?hidden="{{!previewSceneAvailable}}" @click="{showRelatedPreview('captured')}">Captured baseline…</button>
         <button type="button" ?hidden="{{viewerMode || !previewSceneAvailable}}" @click="{showRelatedPreview('modified')}">With saved changes…</button>
         <button type="button" ?hidden="{{!previewReportAvailable}}" @click="{showPreviewReport()}">Last preview diagnostics…</button>
@@ -159,7 +159,7 @@
       </action-submenu>
 
       <if condition="windowsCommands"><action-submenu label="Preview">
-        <button type="button" @click="{showCapturedPage()}" ?disabled="{{!selectedDetail || !previewPageAvailable || previewPageBusy}}">Preview page…</button><p ?hidden="{{previewPageAvailable}}">Select a complete retained HTML response.</p>
+        <button type="button" @click="{showCapturedPage()}" ?disabled="{{!selectedDetail || !previewPageAvailable || previewPageBusy}}">Preview page…</button><p ?hidden="{{previewPageAvailable}}">Select a complete HTML response to a request with a URL path.</p>
         <button type="button" ?hidden="{{!previewSceneAvailable}}" @click="{showRelatedPreview('captured')}">Captured baseline…</button>
         <button type="button" ?hidden="{{viewerMode || !previewSceneAvailable}}" @click="{showRelatedPreview('modified')}">With saved changes…</button>
         <button type="button" ?hidden="{{!previewReportAvailable}}" @click="{showPreviewReport()}">Last preview diagnostics…</button>

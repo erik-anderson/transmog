@@ -145,7 +145,7 @@
           <if condition="dialogPrompt == 'none'">
             <div class="breakpoint-rule-preview">
               <span role="status">{{previewStatus}}</span>
-              <if condition="preview.examples.length"><ul aria-label="Matching retained exchanges"><for each="example in preview.examples"><li>{{example.method}} {{example.url}}</li></for></ul></if>
+              <if condition="preview.examples.length"><ul aria-label="Matching retained exchanges"><for each="example in preview.examples"><li>{{example.method}} <if condition="example.requestTarget">{{example.requestTarget}} · </if>{{example.url}}</li></for></ul></if>
             </div>
             <p id="breakpoint-save-help"><if condition="draftIssue">{{draftIssue}}</if><if condition="!draftIssue">Applies to requests that arrive after you save.</if></p>
             <div class="breakpoint-rule-actions">

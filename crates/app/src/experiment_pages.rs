@@ -90,7 +90,7 @@ impl Application {
             .request_heads
             .iter()
             .find(|head| head.boundary == ExchangeBoundary::ClientRequest)?;
-        let target = &request.head.target;
+        let url = crate::captured_page::captured_page_url(&request.head.target)?;
         let trace_id = self.traces.source_id(id);
         let source = trace_id
             .as_ref()
@@ -101,16 +101,7 @@ impl Application {
             entry_id: id.into(),
             request_number: snapshot.request_number.to_string(),
             trace_id,
-            url: format!(
-                "{}://{}{}{}",
-                target.scheme,
-                target.authority,
-                target.path,
-                target
-                    .query
-                    .as_ref()
-                    .map_or_else(String::new, |query| format!("?{query}"))
-            ),
+            url,
             method: request.head.method.as_str().into(),
             started_at: crate::captured_page::millis(snapshot.metadata.started_at),
             source,

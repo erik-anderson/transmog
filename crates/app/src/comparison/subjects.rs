@@ -193,8 +193,13 @@ pub(super) async fn acquire(
                         .map(|h| Message {
                             boundary: request_boundary.clone(),
                             first: if request_line_available(&h.head) {
+                                let target_marker = if h.head.target.path == "*" {
+                                    "* · "
+                                } else {
+                                    ""
+                                };
                                 format!(
-                                    "{} {}",
+                                    "{} {target_marker}{}",
                                     h.head.method,
                                     crate::request_actions::url(&h.head)
                                 )

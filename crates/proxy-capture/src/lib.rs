@@ -9,9 +9,12 @@ pub mod artifact;
 pub mod compression;
 mod connections;
 mod container;
+mod header_encoding;
 mod stream_ids;
 pub mod support;
+pub use connections::connection_context_index_bytes;
 pub use container::{CaptureReader, CaptureWriter, read_indexed_frame_with_codec};
+pub use header_encoding::SavedHeaderFields;
 mod circular;
 pub use circular::CircularCapture;
 mod encoding;
@@ -711,6 +714,7 @@ struct RequestHeadPayload {
     boundary: String,
     method: String,
     target: String,
+    #[serde(deserialize_with = "header_encoding::read_native_fields")]
     headers: Vec<CapturedHeader>,
 }
 
@@ -718,6 +722,7 @@ struct RequestHeadPayload {
 struct ResponseHeadPayload {
     boundary: String,
     status: u16,
+    #[serde(deserialize_with = "header_encoding::read_native_fields")]
     headers: Vec<CapturedHeader>,
 }
 
@@ -732,6 +737,7 @@ struct BodyPayload {
 #[derive(Deserialize, Serialize)]
 struct TrailersPayload {
     boundary: String,
+    #[serde(deserialize_with = "header_encoding::read_native_fields")]
     headers: Vec<CapturedHeader>,
 }
 
@@ -1754,7 +1760,7 @@ pub fn record_from_observer(
             CaptureRecordKind::RequestHead {
                 boundary: *boundary,
                 method: head.method.clone(),
-                target: display_target(&head.target),
+                target: recorded_request_target(&head.target),
                 headers: request_headers(&head.headers),
             }
         }
@@ -1890,7 +1896,17 @@ fn captured_headers(headers: &HeaderBlock, redacted: &BTreeSet<String>) -> Vec<C
         .collect()
 }
 
-fn display_target(target: &transmog_core::Target) -> String {
+/// Native record suffix distinguishing an asterisk target from a URI authority.
+pub const ASTERISK_TARGET_SUFFIX: &str = "/#transmog-asterisk-target";
+
+/// Serializes a request target for a native capture record.
+pub fn recorded_request_target(target: &transmog_core::Target) -> String {
+    if target.path == "*" && target.query.is_none() {
+        return format!(
+            "{}://{}{ASTERISK_TARGET_SUFFIX}",
+            target.scheme, target.authority
+        );
+    }
     let mut value = format!("{}://{}{}", target.scheme, target.authority, target.path);
     if let Some(query) = &target.query {
         value.push('?');

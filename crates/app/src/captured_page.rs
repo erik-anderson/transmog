@@ -463,6 +463,13 @@ pub(crate) async fn build(
         .catalog()
         .get(numeric)
         .ok_or_else(|| error("Selected request is unavailable"))?;
+    if selected.request_heads.iter().any(|request| {
+        request.boundary == ExchangeBoundary::ClientRequest && request.head.target.path == "*"
+    }) {
+        return Err(error(
+            "Choose an HTML response to a request with a URL path to preview a page.",
+        ));
+    }
     let store = application
         .body_store
         .as_ref()
@@ -598,17 +605,7 @@ fn candidates(
             {
                 return None;
             }
-            let target = &request.head.target;
-            let url = canonical_url(&format!(
-                "{}://{}{}{}",
-                target.scheme,
-                target.authority,
-                target.path,
-                target
-                    .query
-                    .as_ref()
-                    .map_or_else(String::new, |query| format!("?{query}"))
-            ))?;
+            let url = canonical_url(&captured_page_url(&request.head.target)?)?;
             let trace_id = application
                 .traces
                 .source_id(&format!("{:032x}", snapshot.exchange_id.0));
@@ -661,6 +658,10 @@ fn candidates(
         .flatten()
         .collect::<Vec<_>>()
 }
+pub(crate) fn captured_page_url(target: &transmog_core::Target) -> Option<String> {
+    (target.path != "*").then(|| crate::request_actions::target_url(target))
+}
+
 fn canonical_url(input: &str) -> Option<String> {
     let mut url = url::Url::parse(input).ok()?;
     if !matches!(url.scheme(), "http" | "https")

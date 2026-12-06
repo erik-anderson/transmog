@@ -294,6 +294,19 @@ impl SavedBodySource for SazBodySource {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct EmptySavedBody;
+
+impl SavedBodySource for EmptySavedBody {
+    fn open(&self) -> io::Result<Box<dyn Read + Send>> {
+        Ok(Box::new(io::empty()))
+    }
+
+    fn length(&self) -> Option<u64> {
+        Some(0)
+    }
+}
+
 struct CachedArchiveReader {
     reader: io::Take<SourceReader>,
     _cache: Arc<tempfile::NamedTempFile>,

@@ -86,6 +86,17 @@ fn charge(context: &ConnectionContext) -> Result<usize, CaptureError> {
         .and_then(|n| n.checked_add(std::mem::size_of::<ConnectionContext>() + 256))
         .ok_or(CaptureError::QuotaExceeded)
 }
+
+/// Bytes charged to the native index for a distinct connection context.
+///
+/// # Errors
+/// Returns an error when the context cannot be serialized or charged.
+pub fn connection_context_index_bytes(
+    transport: &TransportObservation,
+) -> Result<usize, CaptureError> {
+    charge(&ConnectionContext::split(transport))
+}
+
 fn validate_definition(record: &StoredRecord) -> Result<Definition, CaptureError> {
     if record.exchange_id != 0 || record.sequence != 0 || record.body_index.is_some() {
         return Err(CaptureError::MalformedRecord(

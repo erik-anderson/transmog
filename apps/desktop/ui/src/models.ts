@@ -197,6 +197,8 @@ export interface SessionDetail {
   originalRequestNumber?: string | null;
   originalRequestNumberProvenance?: string | null;
   savedEvidence?: Record<string, string>;
+  sazPipeReuse?: Record<string, boolean>;
+  sazBlindConnect?: boolean;
   sourceIp?: string;
   id: string;
   startedAt?: number;
@@ -253,6 +255,7 @@ export interface HeadView {
   boundary: string;
   method: string | null;
   target: string | null;
+  requestTarget?: string;
   status: number | null;
   protocol: string;
   headers: HeaderView[];

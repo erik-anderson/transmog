@@ -676,12 +676,60 @@ pub(crate) fn append<W: Write>(
     sequence: u64,
     kind: CaptureRecordKind,
 ) -> Result<(), AppError> {
+    let mut record = CaptureRecord {
+        exchange_id: id,
+        sequence,
+        kind,
+    };
+    for (path, replacement, note) in [
+        (
+            "/rawHeaders",
+            serde_json::Value::Null,
+            "Original SAZ header text exceeded the capture record limit. Message headers remain available.",
+        ),
+        (
+            "/sazSource/metrics",
+            serde_json::Value::Object(serde_json::Map::new()),
+            "Some original SAZ metrics exceeded the capture record limit.",
+        ),
+    ] {
+        let CaptureRecordKind::Unknown { kind, payload } = &record.kind else {
+            break;
+        };
+        if kind != "entry-provenance" {
+            break;
+        }
+        if payload
+            .get("source")
+            .and_then(|source| source.pointer(path))
+            .is_none_or(|value| value == &replacement)
+        {
+            continue;
+        }
+        if writer
+            .metadata_record_fits(&record)
+            .map_err(|_| error("Trace provenance could not be encoded"))?
+        {
+            break;
+        }
+        let CaptureRecordKind::Unknown { payload, .. } = &mut record.kind else {
+            break;
+        };
+        if let Some(source) = payload.get_mut("source")
+            && let Some(value) = source.pointer_mut(path)
+        {
+            *value = replacement;
+            if let Some(notes) = source
+                .get_mut("diagnostics")
+                .and_then(serde_json::Value::as_array_mut)
+                && notes.len() < 64
+            {
+                notes.push(note.into());
+            }
+        }
+    }
     writer
-        .append(&CaptureRecord {
-            exchange_id: id,
-            sequence,
-            kind,
-        })
+        .append(&record)
         .map_err(|_| error("Trace output exceeded its limit or could not be written"))
 }
 pub(crate) fn source_entry(application: &Application, session: &SessionSnapshot) -> TraceEntry {
@@ -694,6 +742,7 @@ pub(crate) fn source_entry(application: &Application, session: &SessionSnapshot)
             trace_id: "live".into(),
             original_id: format!("{id:032x}"),
             original_number: None,
+            saz_source: None,
             raw_headers: None,
             timings: std::collections::BTreeMap::default(),
             protocol_known: !session.performance.protocols.is_empty(),
@@ -801,16 +850,7 @@ pub(crate) fn write_session<W: Write>(
         emit(CaptureRecordKind::RequestHead {
             boundary: head.boundary,
             method: head.head.method.clone(),
-            target: format!(
-                "{}://{}{}{}",
-                target.scheme,
-                target.authority,
-                target.path,
-                target
-                    .query
-                    .as_ref()
-                    .map_or_else(String::new, |query| format!("?{query}"))
-            ),
+            target: transmog_capture::recorded_request_target(target),
             headers: headers(&head.head.headers),
         })?;
     }

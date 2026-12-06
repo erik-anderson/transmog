@@ -380,19 +380,23 @@ fn new_summary(session: &Session, client: &TransportObservation, authority: &str
 }
 
 pub(crate) fn opaque_transport(session: &Session) -> Option<&TransportObservation> {
+    let recorded_blind = session.evidence.recorded_blind_connect();
     if session
         .request
         .as_ref()
         .is_none_or(|request| request.method != "CONNECT")
-        || session
-            .evidence
-            .performance
-            .transports
-            .iter()
-            .any(|transport| {
-                transport.leg == "client"
-                    && (transport.tls_version.is_some() || transport.tls.is_some())
-            })
+        || (recorded_blind.is_none() && session.evidence.has_recorded_saz_source())
+        || !recorded_blind.unwrap_or_else(|| {
+            !session
+                .evidence
+                .performance
+                .transports
+                .iter()
+                .any(|transport| {
+                    transport.leg == "client"
+                        && (transport.tls_version.is_some() || transport.tls.is_some())
+                })
+        })
     {
         return None;
     }
@@ -404,6 +408,10 @@ pub(crate) fn opaque_transport(session: &Session) -> Option<&TransportObservatio
         .rev()
         .find(|transport| {
             transport.leg == "upstream"
+                && matches!(
+                    transport.outcome,
+                    TransportOutcome::Connected | TransportOutcome::Unavailable
+                )
                 && transport.tunnel_destination.is_some()
                 && transport.tls_version.is_none()
                 && transport.tls.is_none()
@@ -471,6 +479,9 @@ pub(crate) fn opaque_response(
             .any(|original| original.name.eq_ignore_ascii_case(&field.name))
             && names.insert(field.name.to_ascii_lowercase())
     });
+    if response.headers.len() + headers.len() > crate::import::MAX_CAPTURED_HEADER_FIELDS {
+        return None;
+    }
     headers.splice(0..0, response.headers.iter().cloned());
     Some(CapturedResponse {
         status: response.status,
@@ -826,6 +837,11 @@ pub(crate) mod tests {
                 .count(),
             1
         );
+        let full_response = CapturedResponse {
+            status: 200,
+            headers: vec![header("X-Fixture", "value"); crate::import::MAX_CAPTURED_HEADER_FIELDS],
+        };
+        assert!(opaque_response(&session, &full_response).is_none());
         session.terminal = TerminalState::Open;
         assert!(
             !opaque_response(&session, &response)
@@ -900,8 +916,15 @@ pub(crate) mod tests {
                 opaque_response(&session, session.response.as_ref().unwrap()).is_none(),
                 "{leg}"
             );
-            let metadata =
-                crate::metadata::render(&session, 1, false, false, false, crate::SazMode::Strict);
+            let metadata = crate::metadata::render(
+                &session,
+                1,
+                false,
+                false,
+                crate::metadata::RequestProjection::default(),
+                crate::SazMode::Strict,
+            )
+            .unwrap();
             assert!(!metadata.contains("<TunnelInfo"), "{leg}");
             assert!(!metadata.contains("BitFlags=\"1400\""), "{leg}");
         }
@@ -932,8 +955,15 @@ pub(crate) mod tests {
                 .all(|field| field.name == b"ServerToClientBytes"
                     || field.name == b"Transmog-Byte-Counts")
         );
-        let metadata =
-            crate::metadata::render(&session, 1, false, false, false, crate::SazMode::Strict);
+        let metadata = crate::metadata::render(
+            &session,
+            1,
+            false,
+            false,
+            crate::metadata::RequestProjection::default(),
+            crate::SazMode::Strict,
+        )
+        .unwrap();
         assert!(metadata.contains(
             "N=\"x-transmog-connect-export-headers\" V=\"ServerToClientBytes,Transmog-Byte-Counts\""
         ));
@@ -954,6 +984,7 @@ pub(crate) mod tests {
                 text
             }),
             der: parsed.to_der().unwrap().into(),
+            ..Default::default()
         };
         let mut text = String::new();
         certificate_summary(&mut text, &certificate);

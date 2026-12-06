@@ -577,6 +577,100 @@ export async function checkCopy(page, root) {
 
   await page.goto("https://workspace.test/");
   await page.setViewportSize({ width: 1280, height: 800 });
+  await checkAsteriskRequestActions(page);
+}
+
+async function checkAsteriskRequestActions(page) {
+  await page.evaluate(async () => {
+    const state = globalThis.__workspaceFixture;
+    const row = state.sessions.find((item) => item.id === "first");
+    state.previousAsteriskFixture = {
+      method: row.method,
+      url: row.url,
+      path: row.path,
+      contentType: row.contentType,
+    };
+    row.method = "OPTIONS";
+    row.url = "https://asterisk.example.test:8443/";
+    row.path = "*";
+    row.contentType = "text/html";
+    state.asteriskRequestId = row.id;
+    await document.querySelector("app-shell").traffic.refreshSessions(undefined, true);
+  });
+  await page.locator('tr[data-session-id="first"]').click();
+  await page.getByText("OPTIONS *", { exact: true }).waitFor({ state: "attached" });
+  assert.equal(
+    await page
+      .getByRole("button", { name: "Preview page…", exact: true, includeHidden: true })
+      .first()
+      .isDisabled(),
+    true,
+  );
+  const copied = await page.evaluate(async () => {
+    const copies = [];
+    const clipboard = navigator.clipboard;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text) => {
+          copies.push(text);
+        },
+      },
+    });
+    try {
+      const traffic = document.querySelector("app-shell").traffic;
+      await traffic.copySelectedUrl(true);
+      await traffic.copyRequestSummary(true);
+      return copies;
+    } finally {
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: clipboard });
+    }
+  });
+  assert.equal(copied[0], "https://asterisk.example.test:8443/");
+  assert.equal(copied[1]?.split("\n")[0], "OPTIONS * · https://asterisk.example.test:8443/");
+  const composerCalls = await page.evaluate(
+    () => globalThis.__workspaceFixture.calls.composer_source ?? 0,
+  );
+  await page
+    .locator(".selection-actions")
+    .getByRole("button", { name: "Actions", exact: true })
+    .click();
+  await page.getByRole("button", { name: "Edit and replay", exact: true }).click();
+  await page.waitForFunction(() =>
+    document.querySelector("app-shell").diagnosticText.includes("Copy as cURL"),
+  );
+  await page
+    .locator(".selection-actions")
+    .getByRole("button", { name: "Actions", exact: true })
+    .click();
+  const ruleMenu = page.locator('#selected-request-actions action-submenu[label="Create rule"]');
+  await ruleMenu.getByRole("button", { name: "Create rule", exact: true }).click();
+  assert.equal(
+    await ruleMenu
+      .getByRole("button", { name: "Serve a saved response…", exact: true })
+      .isDisabled(),
+    true,
+  );
+  await ruleMenu.getByRole("button", { name: "Change request headers…", exact: true }).click();
+  await page.waitForFunction(() =>
+    document.querySelector("app-shell").diagnosticText.includes("exact-match rule"),
+  );
+  assert.equal(
+    await page.evaluate(() => document.querySelector("app-shell").activeView),
+    "traffic",
+  );
+  assert.equal(
+    await page.evaluate(() => globalThis.__workspaceFixture.calls.composer_source ?? 0),
+    composerCalls,
+  );
+  await page.evaluate(async () => {
+    const state = globalThis.__workspaceFixture;
+    const row = state.sessions.find((item) => item.id === state.asteriskRequestId);
+    Object.assign(row, state.previousAsteriskFixture);
+    delete state.previousAsteriskFixture;
+    delete state.asteriskRequestId;
+    await document.querySelector("app-shell").traffic.refreshSessions(undefined, true);
+  });
 }
 
 async function checkTextMenus(page, root) {

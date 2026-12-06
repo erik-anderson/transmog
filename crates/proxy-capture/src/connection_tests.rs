@@ -346,6 +346,7 @@ fn certificates_are_shared_across_contexts_and_survive_resaving() {
     let certificate = transmog_core::PublicCertificate {
         sha256: hex::encode(Sha256::digest(&der)),
         der: der.into(),
+        ..Default::default()
     };
     let password = CapturePassword::new("shared certificate".into());
     let encoding = CaptureEncoding {

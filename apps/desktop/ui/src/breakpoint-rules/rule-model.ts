@@ -67,7 +67,7 @@ export interface BreakpointRuleConfiguration {
 export interface BreakpointRulePreview {
   matched: number;
   unavailable: number;
-  examples: { method: string; url: string }[];
+  examples: { method: string; url: string; requestTarget?: "*" }[];
 }
 
 export const operatorNames: Record<BreakpointOperator, string> = {

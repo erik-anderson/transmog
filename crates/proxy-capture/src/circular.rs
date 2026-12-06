@@ -657,6 +657,7 @@ mod tests {
         let public = transmog_core::PublicCertificate {
             sha256,
             der: certificate.to_der().unwrap().into(),
+            ..Default::default()
         };
         let evidence = transmog_core::performance::PerformanceEvidence {
             transports: vec![transmog_core::performance::TransportObservation {
@@ -753,6 +754,7 @@ mod tests {
             transmog_core::PublicCertificate {
                 sha256,
                 der: parsed.to_der().unwrap().into(),
+                ..Default::default()
             }
         });
         for directory in [None, Some(root.path().to_path_buf())] {

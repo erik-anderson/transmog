@@ -68,11 +68,40 @@ unavailable rather than being invented or presented as zero.
 Classic origin-form requests use the recorded HTTPS bit and Host header. Missing
 scheme evidence is reported rather than guessed. Original start lines, ordered
 duplicate headers, timing/metric attributes and session flags are preserved.
+Extended imports can recover metrics from the conventional XML when the JSON
+copy is absent.
+Fiddler Everywhere HTTP/2 request heads can contain an absolute URL followed by
+pseudo-headers. Import reads the control fields separately, uses the recorded
+authority and path, and retains the original head for inspection. A conflict
+between the URL and the recorded authority makes the request head unavailable.
+For `OPTIONS *`, the inspector, timing report, request summary and capture
+comparison retain the asterisk target, and Copy as cURL includes it. Traffic
+Filter and Search both match the origin URL and `OPTIONS *`. Composer and MCP replay,
+captured rule tests, script sandbox input, page previews and automatic exact-rule
+creation require a URL path.
+The importer reports external extended CONNECT requests as unsupported.
 Incomplete or malformed sessions are reported individually without discarding
 usable neighbors. Dropped-body flags and Content-Length mismatches prevent a
 partial body from being presented as complete. Progress and cancellation are
 available to the consuming application. Session flag meanings follow the
 [FiddlerCore enumeration](https://www.telerik.com/fiddler/fiddlercore/documentation/api/fiddler.sessionflags).
+
+Fiddler Everywhere's TLS protocol and cipher fields, socket reuse and CONNECT
+references appear in the connection evidence. Timings distinguishes unset and
+explicitly recorded pipe reuse. SAZ exports preserve the recorded CONNECT mode,
+including an unspecified mode when the connection to the proxy used TLS.
+Transmog HAR also retains recorded pipe reuse, explicit CONNECT modes and
+failed DNS tunnel classification. SAZ and TMCap retain the original CONNECT
+references. The certificate inspector shows the certificate policy result and
+summaries keyed by recorded SHA-256 fingerprints. Fingerprints and certificate
+properties can be inspected when the archive omits public DER.
+Successful Fiddler CONNECT records with zero response transfer bytes show their
+saved diagnostic text with the session diagnostics. Oversized diagnostic text
+stays in the original archive. An unreadable diagnostic gets its own import
+issue. A Fiddler CONNECT DNS error
+shows the saved proxy response and a failed connection outcome.
+Exports preserve the source CONNECT number and remap the conventional reference
+when the associated CONNECT session is included in the copy.
 
 Both export profiles write a recorded caller name and PID to the conventional
 `x-processinfo` flag as `name:pid`. A known PID without a recorded name uses
@@ -159,10 +188,12 @@ hook-effect trail. `saz-extended` adds `transmog/manifest.json` with stable
 native exchange IDs and completeness state; consumers expecting only classic
 members should use strict mode.
 
-Raw messages normalize HTTP/2 and HTTP/3 to textual HTTP/1.1; original protocols
-remain in session flags and extended evidence. Recorded HTTP/1.0 and custom
-response reasons are retained. Entity bytes are re-chunked when needed for
-Transfer-Encoding or trailers. Conventional XML timers contain measured local
+Raw messages represent HTTP/2 and HTTP/3 as textual HTTP/1.1. Session flags and
+extended evidence preserve the original protocols. When an HTTP/1.1 export
+needs a Host field, it uses the request authority and marks the generated field
+so Transmog can restore the captured headers on reimport. Recorded HTTP/1.0
+and custom response reasons are retained. Entity bytes are re-chunked when
+needed for Transfer-Encoding or trailers. Conventional XML timers contain measured local
 observations, with explicit semantic flags: complete request headers and terminal
 proxy processing do not imply first client send or remote receipt. Original
 imported timer attributes remain unchanged. The timer vocabulary follows
@@ -176,6 +207,8 @@ null into the XML date parser and prevents metadata from loading. Both export
 profiles always write these attributes; an unmeasured value uses
 `0001-01-01T00:00:00`, the XML representation of Fiddler's unset
 `DateTime.MinValue`. This sentinel is unavailable evidence, not a measured time.
+Large timer sets are split across `SessionTimers` elements. Each element carries
+the same six required attributes.
 Recorded and original imported values take precedence, and optional unmeasured
 timers and durations stay absent. The
 [LoadMetadata API documentation](https://www.telerik.com/fiddler/fiddlercore/documentation/api/fiddler.session)
@@ -205,9 +238,20 @@ TMCap remains the complete original evidence format. Unsafe line breaks, invalid
 statuses, body-limit overflow, entry-limit overflow, and ZIP failures stop the
 conversion rather than producing ambiguous wire text.
 
+SAZ exports from native captures retain fields in conventional heads above the
+SAZ viewer's 1 MiB and 1,024-field limits. The viewer applies those limits when
+reopening an archive. Generated Fiddler formatting receives a bounded allowance.
+
 Metadata members are bounded to 4 MiB, with the existing aggregate index and ZIP
-budgets enforced before publication. Native TMCap remains the complete persistence
-choice for very large captures or all four HTTP boundaries.
+budgets enforced before publication. Extended SAZ can encode structured header
+bytes as Base64 when the ordinary JSON arrays would exceed that limit. It can
+also omit extra original header text or optional metrics to fit the member.
+An oversized native provenance record can also omit the duplicate header text
+or optional metrics while retaining the structured request and response headers.
+Native import gives structured headers priority when original SAZ header text
+or optional metrics would exceed the aggregate viewer index limit.
+Native TMCap remains the complete persistence choice for very large captures
+or all four HTTP boundaries.
 
 Use the standalone release CLI with a new destination path (no Cargo or
 repository checkout is required):

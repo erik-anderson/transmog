@@ -13,6 +13,9 @@ pub struct PublicCertificate {
     /// while message and transport records carry only the digest reference.
     #[serde(skip)]
     pub der: Arc<[u8]>,
+    /// Public certificate properties recorded by an archive that omits DER.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub recorded_fields: BTreeMap<String, String>,
 }
 impl fmt::Debug for PublicCertificate {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -20,7 +23,7 @@ impl fmt::Debug for PublicCertificate {
             .debug_struct("PublicCertificate")
             .field("sha256", &self.sha256)
             .field("bytes", &self.der.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 impl PublicCertificate {
@@ -30,6 +33,11 @@ impl PublicCertificate {
         self.sha256.len() == 64
             && self.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
             && self.der.len() <= 1024 * 1024
+            && self.recorded_fields.len() <= 16
+            && self
+                .recorded_fields
+                .iter()
+                .all(|(name, value)| !name.is_empty() && name.len() <= 64 && value.len() <= 4096)
     }
 }
 
@@ -183,6 +191,7 @@ mod tests {
         let certificate = PublicCertificate {
             sha256: "a".repeat(64),
             der: Arc::from(b"public certificate DER".as_slice()),
+            ..Default::default()
         };
         let json = serde_json::to_value(&certificate).unwrap();
         assert_eq!(json.as_object().unwrap().len(), 1);

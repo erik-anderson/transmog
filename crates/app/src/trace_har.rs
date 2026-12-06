@@ -224,16 +224,7 @@ fn entry(
     let target = request.map_or(snapshot.metadata.original_target.as_target(), |r| {
         &r.head.target
     });
-    let url = format!(
-        "{}://{}{}{}",
-        target.scheme,
-        target.authority,
-        target.path,
-        target
-            .query
-            .as_ref()
-            .map_or(String::new(), |q| format!("?{q}"))
-    );
+    let url = crate::request_actions::target_url(target);
     let protocol = |boundary: &str| {
         snapshot
             .performance
@@ -258,6 +249,9 @@ fn entry(
             .collect::<Vec<_>>()
     });
     let mut req = json!({"method":request.map_or("GET", |r| r.head.method.as_str()),"url":url,"httpVersion":protocol("client-request"),"cookies":[],"headers":headers(req_headers,redact),"queryString":query,"headersSize":-1,"bodySize":req_size.map_or(-1_i128, i128::from)});
+    if request.is_some_and(|request| request.head.method == "OPTIONS" && target.path == "*") {
+        req["_transmogRequestTarget"] = json!("*");
+    }
     if crate::composer_response::is_prepared_request(snapshot) {
         req["_transmogPreparedRequest"] = json!(true);
         req["httpVersion"] = json!("");
@@ -351,7 +345,15 @@ fn entry(
         .filter_map(|key| timings[*key].as_f64())
         .filter(|n| *n >= 0.0)
         .sum::<f64>();
-    Ok(
-        json!({"startedDateTime":date(snapshot.metadata.started_at),"time":duration,"request":req,"response":{"status":response.map_or(0,|r|r.head.status),"statusText":snapshot.performance.protocols.iter().find(|p|p.boundary=="client-response").and_then(|p|p.reason.as_deref()).unwrap_or(""),"httpVersion":protocol("client-response"),"cookies":[],"headers":headers(resp_headers,redact),"content":content,"redirectURL":header(resp_headers,"location"),"headersSize":-1,"bodySize":size(ExchangeBoundary::ClientResponse).map_or(-1_i128,i128::from)},"cache":{},"timings":timings,"_transmogPerformance":snapshot.performance,"comment":snapshot.stream.as_ref().map(|_| "WebSocket messages and parsed SSE events are omitted. Save TMCap to retain stream activity.")}),
-    )
+    let mut entry = json!({"startedDateTime":date(snapshot.metadata.started_at),"time":duration,"request":req,"response":{"status":response.map_or(0,|r|r.head.status),"statusText":snapshot.performance.protocols.iter().find(|p|p.boundary=="client-response").and_then(|p|p.reason.as_deref()).unwrap_or(""),"httpVersion":protocol("client-response"),"cookies":[],"headers":headers(resp_headers,redact),"content":content,"redirectURL":header(resp_headers,"location"),"headersSize":-1,"bodySize":size(ExchangeBoundary::ClientResponse).map_or(-1_i128,i128::from)},"cache":{},"timings":timings,"_transmogPerformance":snapshot.performance,"comment":snapshot.stream.as_ref().map(|_| "WebSocket messages and parsed SSE events are omitted. Save TMCap to retain stream activity.")});
+    if let Some(reuse) = application.traces.saz_pipe_reuse(snapshot.exchange_id) {
+        entry["_transmogSazPipeReuse"] = json!(reuse);
+    }
+    if let Some(blind) = application
+        .traces
+        .recorded_blind_connect(snapshot.exchange_id)
+    {
+        entry["_transmogSazBlindConnect"] = json!(blind);
+    }
+    Ok(entry)
 }

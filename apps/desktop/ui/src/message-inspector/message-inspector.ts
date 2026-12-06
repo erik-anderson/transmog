@@ -1080,7 +1080,7 @@ export class MessageInspector extends WebUIElement {
       this.detail?.storedBodies.find((body) => body.boundary === this.boundary) ?? null;
     this.headSummary = head
       ? this.side === "request"
-        ? (head.method ?? "") + " " + (head.target ?? "")
+        ? (head.method ?? "") + " " + (head.requestTarget ?? head.target ?? "")
         : "HTTP " + head.status + " · " + (stages[head.boundary] ?? head.boundary)
       : this.detail
         ? "Waiting for " + this.side + " headers"

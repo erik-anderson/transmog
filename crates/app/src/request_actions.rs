@@ -9,7 +9,8 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use transmog_core::{
-    HeaderBlock, HttpLegVersion, RequestHead, intercept::ExchangeId, observe::ExchangeBoundary,
+    HeaderBlock, HttpLegVersion, RequestHead, Target, intercept::ExchangeId,
+    observe::ExchangeBoundary,
 };
 use transmog_session::{ApplicationSessionService, SessionSnapshot, SessionTerminal};
 
@@ -317,6 +318,15 @@ pub(crate) fn command(
     Ok(command)
 }
 
+pub(crate) fn validate_replay_target(head: &RequestHead) -> Result<(), AppError> {
+    if head.target.path == "*" {
+        return Err(unavailable(
+            "Use Copy as cURL to send this request with its asterisk target.",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn composer_source(
     service: &ApplicationSessionService,
     store: Option<&BodyStore>,
@@ -324,6 +334,7 @@ pub(crate) fn composer_source(
 ) -> Result<ComposerSource, AppError> {
     let snapshot = snapshot(service, id)?;
     let head = request_head(&snapshot)?;
+    validate_replay_target(head)?;
     let mut notices = Vec::new();
     let mut headers = Vec::new();
     for field in head.headers.iter() {
@@ -398,7 +409,7 @@ pub(crate) fn copy_all_headers(
     let mut out = format!(
         "{} {} {}",
         head.method,
-        url(head),
+        request_target_text(head),
         snapshot
             .performance
             .protocols
@@ -413,7 +424,7 @@ pub(crate) fn copy_all_headers(
                 |item| item.version.as_str()
             )
     );
-    append_headers(&mut out, &head.headers)?;
+    append_headers(&mut out, &head.headers, snapshot.imported)?;
     let response = snapshot
         .response_heads
         .iter()
@@ -454,7 +465,7 @@ pub(crate) fn copy_all_headers(
         if !reason.is_empty() {
             write!(out, " {reason}").expect("string write");
         }
-        append_headers(&mut out, &response.head.headers)?;
+        append_headers(&mut out, &response.head.headers, snapshot.imported)?;
     }
     Ok(out)
 }
@@ -577,6 +588,11 @@ fn generate_version(
     body: CommandBody<'_>,
     available: bool,
 ) -> Result<RequestCommand, AppError> {
+    if head.target.path == "*" && matches!(format, RequestCommandFormat::Powershell) {
+        return Err(unavailable(
+            "Use Copy as cURL to send this request with its asterisk target.",
+        ));
+    }
     if matches!(format, RequestCommandFormat::Powershell) && !cfg!(windows) {
         return Err(invalid("PowerShell generation is available on Windows"));
     }
@@ -611,7 +627,11 @@ fn generate_version(
     let headers = command_headers(&head.headers)?;
     let text = match format {
         RequestCommandFormat::Curl => {
-            notices.push("Uses POSIX shell quoting. Paste into a shell such as Bash; Windows PowerShell 5.1 has a curl alias, so use Copy as PowerShell there.".into());
+            notices.push(if head.target.path == "*" {
+                "Uses POSIX shell quoting. Paste into a shell such as Bash."
+            } else {
+                "Uses POSIX shell quoting. Paste into a shell such as Bash. Windows PowerShell 5.1 has a curl alias. Use Copy as PowerShell there."
+            }.into());
             curl(head, version, &headers, &body)?
         }
         RequestCommandFormat::Powershell => {
@@ -669,8 +689,8 @@ fn request_protocol(snapshot: &SessionSnapshot) -> &str {
 fn curl_protocol(version: &str) -> &'static str {
     match version {
         "HTTP/1.0" => "--http1.0",
-        "HTTP/2" => "--http2-prior-knowledge",
-        "HTTP/3" => "--http3-only",
+        "HTTP/2" | "HTTP/2.0" => "--http2-prior-knowledge",
+        "HTTP/3" | "HTTP/3.0" => "--http3-only",
         _ => "--http1.1",
     }
 }
@@ -682,12 +702,32 @@ fn protocol(version: HttpLegVersion) -> &'static str {
     }
 }
 pub(crate) fn url(head: &RequestHead) -> String {
+    target_url(&head.target)
+}
+
+pub(crate) const ASTERISK_RULE_UNAVAILABLE: &str =
+    "Choose a request with a URL path to create an exact-match rule.";
+
+pub(crate) fn request_target_text(head: &RequestHead) -> String {
+    if head.target.path == "*" {
+        "*".into()
+    } else {
+        url(head)
+    }
+}
+
+pub(crate) fn target_url(target: &Target) -> String {
+    let path = if target.path == "*" {
+        "/"
+    } else {
+        &target.path
+    };
     format!(
         "{}://{}{}{}",
-        head.target.scheme,
-        head.target.authority,
-        head.target.path,
-        head.target
+        target.scheme,
+        target.authority,
+        path,
+        target
             .query
             .as_ref()
             .map_or_else(String::new, |query| format!("?{query}"))
@@ -702,19 +742,25 @@ fn invalid(message: &str) -> AppError {
 fn unavailable(message: &str) -> AppError {
     AppError::new(ErrorCategory::Unavailable, message, false)
 }
-fn append_headers(out: &mut String, block: &HeaderBlock) -> Result<(), AppError> {
+pub(crate) fn append_escaped_header_bytes(out: &mut String, bytes: &[u8]) {
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(chunk.valid());
+        for byte in chunk.invalid() {
+            write!(out, "\\x{byte:02x}").expect("string write");
+        }
+    }
+}
+
+fn append_headers(out: &mut String, block: &HeaderBlock, imported: bool) -> Result<(), AppError> {
     for field in block.iter() {
-        write!(
-            out,
-            "\r\n{}: {}",
-            text(field.name())?,
-            if field.is_redacted() {
-                "[redacted]"
-            } else {
-                text(field.value())?
-            }
-        )
-        .expect("string write");
+        write!(out, "\r\n{}: ", text(field.name())?).expect("string write");
+        if field.is_redacted() {
+            out.push_str("[redacted]");
+        } else if imported {
+            append_escaped_header_bytes(out, field.value());
+        } else {
+            out.push_str(text(field.value())?);
+        }
     }
     Ok(())
 }
@@ -736,6 +782,9 @@ fn curl(
         curl_protocol(version).into(),
         format!("--request {}", sh_quote(&head.method)),
     ];
+    if head.target.path == "*" {
+        parts.push("--request-target '*'".into());
+    }
     for (name, value) in curl_headers(headers) {
         parts.push(format!(
             "{} {}",

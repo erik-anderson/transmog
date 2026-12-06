@@ -281,6 +281,9 @@ export async function loadSessionDetail(
   return detail!;
 }
 
+export const asteriskRuleUnavailable =
+  "Choose a request with a URL path to create an exact-match rule.";
+
 export function clientResponseSource(
   detail: SessionDetail,
 ): { request: HeadView; response: HeadView; body: StoredBodyMetadata } | null {
@@ -292,6 +295,7 @@ export function clientResponseSource(
     request?.method !== null &&
     request?.target !== null &&
     request !== undefined &&
+    request.requestTarget !== "*" &&
     response !== undefined &&
     response.status !== null &&
     response.status >= 200 &&
@@ -318,8 +322,12 @@ export function autoResponseUnavailableReason(detail: SessionDetail): string {
   if (status !== undefined && status !== null && (status < 200 || status > 599)) {
     return "This response status cannot be replayed as a saved response.";
   }
-  if (!detail.requests.some((head) => head.boundary === "client-request")) {
+  const request = detail.requests.find((head) => head.boundary === "client-request");
+  if (!request) {
     return "The original client request is unavailable.";
+  }
+  if (request.requestTarget === "*") {
+    return asteriskRuleUnavailable;
   }
   if (!detail.responses.some((head) => head.boundary === "client-response")) {
     return "The client-visible response has not completed.";

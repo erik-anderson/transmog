@@ -35,8 +35,10 @@ export async function checkConnectTunnels(page, root) {
   const apply = async (method, transports, routeSelection = null) =>
     page.evaluate(
       ({ original, method, transports, routeSelection }) => {
+        const fixture = globalThis.__workspaceFixture;
         const workspace = document.querySelector("app-shell").traffic,
           detail = structuredClone(original);
+        fixture.sessions.find((row) => row.id === detail.id).method = method;
         detail.requests[0].method = method;
         detail.routeSelection = routeSelection;
         detail.storedBodies = [
@@ -54,7 +56,7 @@ export async function checkConnectTunnels(page, root) {
           },
         ];
         detail.performance = { points: [], protocols: [], transports };
-        globalThis.__workspaceFixture.performance = detail.performance;
+        fixture.performance = detail.performance;
         workspace.applyDetail(detail);
         workspace.querySelector('message-inspector[side="response"]').showMode("body");
       },

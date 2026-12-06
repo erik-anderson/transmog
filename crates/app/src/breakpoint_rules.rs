@@ -214,11 +214,15 @@ pub struct BreakpointPreview {
 
 /// Request identity shown beside preview counts.
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BreakpointExample {
     /// Captured request method, or a dash when it was unavailable.
     pub method: String,
     /// Captured request URL.
     pub url: String,
+    /// The asterisk request target, when used instead of a URL path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_target: Option<&'static str>,
 }
 
 /// A complete, editable local response copied from one saved response revision.
@@ -599,7 +603,12 @@ fn preview_request_source(
 
 fn bypasses_breakpoints(app: &Application, snapshot: &SessionSnapshot, method: &str) -> bool {
     crate::composer_response::is_prepared_request(snapshot)
-        || crate::sessions::is_opaque_connect(snapshot, method == "CONNECT")
+        || (method == "CONNECT"
+            && crate::sessions::is_opaque_connect(
+                snapshot,
+                true,
+                app.traces.recorded_blind_connect(snapshot.exchange_id),
+            ))
         || snapshot.hook_effects.iter().any(|effect| {
             effect.phase == HookPhase::RequestHead
                 && !from_breakpoints(effect)
@@ -716,6 +725,7 @@ async fn preview_snapshot(
                             request.head.method.clone()
                         },
                         url: crate::request_actions::url(&request.head),
+                        request_target: (request.head.target.path == "*").then_some("*"),
                     }),
                 );
             }

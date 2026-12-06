@@ -38,9 +38,24 @@ mod xml_text;
 pub use evidence::{FailureEvidence, SessionEvidence};
 pub use import::{
     ArchiveBody, ArchiveMessage, ArchiveMetadata, ArchiveSession, SazArchive, SazImportLimits,
-    SazIndex, SazIssue,
+    SazIndex, SazIssue, recorded_asterisk_target,
 };
 pub use tls::{tls_alps, tls_http3_alps, tls_negotiation_details, tls_network_profile};
+
+/// Label for the recorded Fiddler certificate policy result in TLS details.
+pub const FIDDLER_CERTIFICATE_POLICY: &str = "Fiddler server certificate policy errors";
+/// Label for the source CONNECT reference in TLS details.
+pub const FIDDLER_CONNECT_SESSION: &str = "Fiddler CONNECT session";
+/// Saved evidence field for the source CONNECT number independent of TLS.
+pub const FIDDLER_CONNECT_SESSION_EVIDENCE: &str = "FiddlerConnectSession";
+/// Namespaced flag preserving the original CONNECT number when a SAZ is renumbered.
+pub const ORIGINAL_FIDDLER_CONNECT_FLAG: &str = "x-transmog-fiddler-source-connect";
+/// Namespaced flag preserving a session's source number when a SAZ is renumbered.
+pub const ORIGINAL_SAZ_SESSION_FLAG: &str = "x-transmog-original-saz-session";
+/// Prefix identifying Fiddler CONNECT text in saved session diagnostics.
+pub const FIDDLER_CONNECT_DIAGNOSTIC: &str = "Fiddler CONNECT diagnostic";
+/// Conventional SAZ flag preserving proxy diagnostic text outside the HTTP entity.
+pub const FIDDLER_CONNECT_DIAGNOSTIC_FLAG: &str = "x-transmog-fiddler-connect-diagnostic";
 
 const CONTENT_TYPES: &str = concat!(
     "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
@@ -219,6 +234,7 @@ impl<W: Write + Seek> SazExporter<W> {
                 u8::from(time.is_some() && session.kind == SessionKind::Captured),
             )
         });
+        let reused_connect_sessions = mapped_connect_sessions(&ordered);
         progress(0, total);
         let mut writer = ZipWriter::new(output);
         let options = self.file_options();
@@ -250,12 +266,15 @@ impl<W: Write + Seek> SazExporter<W> {
             )?;
         }
         let mut manifest = Vec::new();
-        for (exchange_id, session) in &mut ordered {
+        for ((exchange_id, session), reused_connect_session) in
+            ordered.iter_mut().zip(reused_connect_sessions)
+        {
+            session.projected_connect_id = reused_connect_session;
             if exchange_id.is_some() && (session.request.is_none() || session.response.is_none()) {
                 report.placeholder_sessions = report.placeholder_sessions.saturating_add(1);
             }
             let session_id = report.sessions.saturating_add(1);
-            let incomplete = write_http_session(
+            let (incomplete, certificate_summaries_written) = write_http_session(
                 &mut writer,
                 session_id,
                 session,
@@ -282,6 +301,7 @@ impl<W: Write + Seek> SazExporter<W> {
                         session_id,
                         options,
                         self.limits.max_entries.saturating_sub(report.entries),
+                        certificate_summaries_written,
                     )?;
                 }
                 report.incomplete_bodies += usize::from(incomplete);
@@ -327,9 +347,11 @@ impl<W: Write + Seek> SazExporter<W> {
 #[allow(clippy::struct_excessive_bools)] // Independent stream, body completeness and loss evidence.
 struct Session {
     stream: Option<transmog_core::stream::StreamProtocol>,
+    started_authority: Option<String>,
     websocket_messages: Vec<transmog_core::stream::StreamMessage>,
     websocket_omitted: usize,
     kind: SessionKind,
+    projected_connect_id: Option<usize>,
     evidence: SessionEvidence,
     client_ip_without_port: Option<IpAddr>,
     client_body_length: Option<u64>,
@@ -357,6 +379,38 @@ struct Session {
     terminal: TerminalState,
     request_representation: Option<serde_json::Value>,
     response_representation: Option<serde_json::Value>,
+}
+
+fn mapped_connect_sessions(ordered: &[(Option<u128>, Session)]) -> Vec<Option<usize>> {
+    use serde_json::Value;
+    fn source(session: &Session) -> Option<(&str, &Value)> {
+        let source = session.evidence.provenance.as_ref()?.get("source")?;
+        Some((source.get("traceId")?.as_str()?, source.get("sazSource")?))
+    }
+    let mut parents = BTreeMap::new();
+    for (position, (exchange, session)) in ordered.iter().enumerate() {
+        if exchange.is_some()
+            && session
+                .request
+                .as_ref()
+                .is_some_and(|head| head.method == "CONNECT")
+            && let Some((trace, reference)) = source(session)
+            && let Some(number) = reference.get("session").and_then(Value::as_u64)
+        {
+            parents
+                .entry((trace, number))
+                .and_modify(|assigned| *assigned = None)
+                .or_insert(Some(position + 1));
+        }
+    }
+    ordered
+        .iter()
+        .map(|(_, session)| {
+            let (trace, reference) = source(session)?;
+            let parent = reference.get("connectSession")?.as_u64()?;
+            parents.get(&(trace, parent)).copied().flatten()
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -447,6 +501,7 @@ fn collect_sessions(
             CaptureRecordKind::ExchangeStarted {
                 client_addr,
                 client_identity,
+                authority,
                 started_unix_nanos,
                 ..
             } => {
@@ -458,6 +513,7 @@ fn collect_sessions(
                     session.evidence.client_addr = Some(client_addr.clone());
                 }
                 session.evidence.client_identity = Some(client_identity.clone());
+                session.started_authority = Some(authority.clone());
                 session.started_unix_nanos = Some(*started_unix_nanos);
             }
             CaptureRecordKind::Performance(performance) => {
@@ -641,6 +697,15 @@ fn collect_sessions(
         }
     }
     for (exchange_id, session) in &mut sessions {
+        if let Some(request) = &mut session.request
+            && let Some(target) = recorded_asterisk_target(
+                &request.method,
+                &request.target,
+                session.started_authority.as_deref(),
+            )
+        {
+            request.target = transmog_capture::recorded_request_target(&target);
+        }
         websocket::validate(session)?;
         session.breakpoint_effects.request_body_changed |=
             session.breakpoint_request_body.changed();
@@ -674,10 +739,23 @@ fn apply_representation(
     representation: &serde_json::Value,
     bytes: usize,
 ) {
+    let codings = representation["contentCodings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>();
+    let preserve_codings = content_codings_match(headers, &codings);
+    let has_framing = headers.iter().any(|field| {
+        field.name.eq_ignore_ascii_case(b"content-length")
+            || field.name.eq_ignore_ascii_case(b"transfer-encoding")
+    });
     headers.retain(|field| {
+        if field.name.eq_ignore_ascii_case(b"content-encoding") {
+            return preserve_codings;
+        }
         ![
-            b"content-encoding".as_slice(),
-            b"content-type",
+            b"content-type".as_slice(),
             b"content-length",
             b"transfer-encoding",
         ]
@@ -700,14 +778,41 @@ fn apply_representation(
             ),
         );
     }
-    if let Some(codings) = representation["contentCodings"].as_array() {
-        for coding in codings {
-            if let Some(value) = coding.as_str() {
-                add("Content-Encoding", value.into());
+    if !preserve_codings && !codings.is_empty() {
+        add("Content-Encoding", codings.join(", "));
+    }
+    if bytes != 0 || has_framing {
+        add("Content-Length", bytes.to_string());
+    }
+}
+
+fn content_codings_match(headers: &[CapturedHeader], codings: &[&str]) -> bool {
+    let mut expected = codings.iter();
+    for field in headers
+        .iter()
+        .filter(|field| field.name.eq_ignore_ascii_case(b"content-encoding"))
+    {
+        let Some(value) = field
+            .value
+            .as_deref()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        else {
+            return false;
+        };
+        for coding in value
+            .split(',')
+            .map(str::trim)
+            .filter(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
+        {
+            if expected
+                .next()
+                .is_none_or(|expected| !coding.eq_ignore_ascii_case(expected))
+            {
+                return false;
             }
         }
     }
-    add("Content-Length", bytes.to_string());
+    expected.next().is_none()
 }
 
 fn body_finished(
@@ -725,16 +830,23 @@ fn body_finished(
     )
 }
 
+fn response_has_no_entity(request_method: &str, status: u16) -> bool {
+    request_method == "HEAD" || request_method == "CONNECT" && (200..300).contains(&status)
+}
+
 fn render_request(
     request: &CapturedRequest,
     body: &[u8],
     trailers: &[CapturedHeader],
     protocol: &str,
     chunked: Option<&[CapturedHeader]>,
-) -> Result<Vec<u8>, SazError> {
+) -> Result<(Vec<u8>, bool), SazError> {
     validate_line_component(request.method.as_bytes())?;
     validate_line_component(request.target.as_bytes())?;
-    let target = if request.method == "CONNECT" {
+    let asterisk = import::saved_asterisk_target(&request.method, &request.target);
+    let target = if asterisk.is_some() {
+        "*".into()
+    } else if request.method == "CONNECT" {
         let uri: http::Uri = request
             .target
             .parse()
@@ -753,8 +865,38 @@ fn render_request(
     output.push(b' ');
     output.extend_from_slice(target.as_bytes());
     output.extend_from_slice(format!(" {protocol}\r\n").as_bytes());
+    let generated_host = (protocol == "HTTP/1.1" || asterisk.is_some())
+        && !request
+            .headers
+            .iter()
+            .any(|header| header.value.is_some() && header.name.eq_ignore_ascii_case(b"host"));
+    if generated_host {
+        let authority = if let Some((_, authority)) = asterisk {
+            std::borrow::Cow::Borrowed(authority)
+        } else if request.method == "CONNECT" {
+            std::borrow::Cow::Borrowed(target.as_str())
+        } else {
+            let uri: http::Uri = request
+                .target
+                .parse()
+                .map_err(|_| SazError::UnsafeWireField)?;
+            std::borrow::Cow::Owned(
+                uri.authority()
+                    .ok_or(SazError::UnsafeWireField)?
+                    .as_str()
+                    .to_owned(),
+            )
+        };
+        if authority.contains('@') {
+            return Err(SazError::UnsafeWireField);
+        }
+        validate_line_component(authority.as_bytes())?;
+        output.extend_from_slice(b"Host: ");
+        output.extend_from_slice(authority.as_bytes());
+        output.extend_from_slice(b"\r\n");
+    }
     render_entity(&mut output, &request.headers, body, trailers, chunked)?;
-    Ok(output)
+    Ok((output, generated_host))
 }
 
 fn render_response(
@@ -763,6 +905,7 @@ fn render_response(
     trailers: &[CapturedHeader],
     protocol: &str,
     reason: &str,
+    bodyless: bool,
 ) -> Result<Vec<u8>, SazError> {
     if !(100..=999).contains(&response.status) {
         return Err(SazError::UnsafeWireField);
@@ -772,7 +915,13 @@ fn render_response(
         return Err(SazError::UnsafeWireField);
     }
     let headers = cache_headers_first(&response.headers);
-    let chunked = chunked_headers(&headers, trailers);
+    // Framing headers on a bodyless response are evidence about another
+    // representation. They do not require a chunk terminator or an entity.
+    let chunked = if bodyless {
+        None
+    } else {
+        chunked_headers(&headers, trailers)
+    };
     render_entity(&mut output, &headers, body, trailers, chunked.as_deref())?;
     Ok(output)
 }
@@ -1003,7 +1152,7 @@ fn write_http_session<W: Write + Seek>(
     mode: SazMode,
     options: FileOptions<'_, '_, ()>,
     remaining: usize,
-) -> Result<bool, SazError> {
+) -> Result<(bool, bool), SazError> {
     if remaining < 3 {
         return Err(SazError::EntryLimitExceeded);
     }
@@ -1067,7 +1216,7 @@ fn write_http_session<W: Write + Seek>(
             &original_request.headers,
             chunked.as_deref().unwrap_or(&request.headers),
         );
-    let request_wire = render_request(
+    let (request_wire, generated_host) = render_request(
         request,
         &session.request_body,
         request_trailers,
@@ -1092,10 +1241,16 @@ fn write_http_session<W: Write + Seek>(
             original_value_bytes: None,
         });
     }
+    let bodyless = response_body.is_empty()
+        && session.evidence.response_trailers.is_empty()
+        && session.response.as_ref().is_some_and(|response| {
+            response_has_no_entity(&original_request.method, response.status)
+        });
     let represented = session
         .response_representation
         .as_ref()
         .zip(session.response.as_ref())
+        .filter(|_| !bodyless)
         .map(|(representation, response)| {
             let mut response = response.clone();
             apply_representation(
@@ -1105,12 +1260,15 @@ fn write_http_session<W: Write + Seek>(
             );
             response
         });
-    let response = represented
+    let response_before_connect_diagnostics = represented
         .as_ref()
         .or(session.response.as_ref())
         .unwrap_or(&placeholder_response);
-    let opaque_response = connections::opaque_response(session, response);
-    let response = opaque_response.as_ref().unwrap_or(response);
+    let opaque_response =
+        connections::opaque_response(session, response_before_connect_diagnostics);
+    let response = opaque_response
+        .as_ref()
+        .unwrap_or(response_before_connect_diagnostics);
     let websocket_response = websocket::response(session, response);
     let response = websocket_response.as_ref().unwrap_or(response);
     let reason = response_reason(
@@ -1119,21 +1277,39 @@ fn write_http_session<W: Write + Seek>(
         websocket_response.is_some(),
         diagnostic.1,
     );
-    let response_wire = render_response(
-        response,
-        response_body,
-        &session.evidence.response_trailers,
-        &metadata::protocol(session, "client-response"),
-        reason,
-    )?;
+    let response_protocol = metadata::protocol(session, "client-response");
+    let render = |response| {
+        render_response(
+            response,
+            response_body,
+            &session.evidence.response_trailers,
+            &response_protocol,
+            reason,
+            bodyless,
+        )
+    };
+    let mut response_wire = render(response)?;
     let metadata = metadata::render(
         session,
         id,
         request_incomplete,
         response_incomplete,
-        request_headers_projected,
+        metadata::RequestProjection {
+            headers_missing: request_headers_projected,
+            generated_host,
+            asterisk_authority: import::saved_asterisk_target(&request.method, &request.target)
+                .map(|(_, authority)| authority),
+        },
         mode,
-    );
+    )?;
+    if opaque_response.is_some()
+        && websocket_response.is_none()
+        && import::check_rendered_response_head(&response_wire, &metadata, &request.method).is_err()
+    {
+        // The CONNECT details also live in metadata. Keep the original head
+        // readable if adding those display fields would exceed its budget.
+        response_wire = render(response_before_connect_diagnostics)?;
+    }
     write_member(writer, &format!("raw/{id}_c.txt"), &request_wire, options)?;
     write_member(writer, &format!("raw/{id}_s.txt"), &response_wire, options)?;
     write_member(
@@ -1142,7 +1318,10 @@ fn write_http_session<W: Write + Seek>(
         metadata.as_bytes(),
         options,
     )?;
-    Ok(request_incomplete || response_incomplete)
+    Ok((
+        request_incomplete || response_incomplete,
+        metadata.contains("<CertificateChainInfo>"),
+    ))
 }
 
 fn ordering_time(session: &Session) -> Option<u128> {
@@ -1375,8 +1554,38 @@ mod tests {
                 target: target.into(),
                 headers: Vec::new(),
             };
-            let bytes = render_request(&request, &[], &[], "HTTP/1.1", None).unwrap();
+            let (bytes, _) = render_request(&request, &[], &[], "HTTP/1.1", None).unwrap();
             assert!(bytes.starts_with(format!("CONNECT {authority} HTTP/1.1\r\n").as_bytes()));
+        }
+    }
+
+    #[test]
+    fn conventional_export_keeps_native_heads_above_the_saz_viewer_field_limit() {
+        let mut source = capture(true, true);
+        let field_count = import::MAX_CAPTURED_HEADER_FIELDS + 1;
+        for record in &mut source.records {
+            if let CaptureRecordKind::RequestHead { headers, .. }
+            | CaptureRecordKind::ResponseHead { headers, .. } = &mut record.kind
+            {
+                headers.extend(std::iter::repeat_n(
+                    connections::header("X-Fixture", "synthetic"),
+                    field_count,
+                ));
+            }
+        }
+        for mode in [SazMode::Strict, SazMode::Extended] {
+            let (bytes, report) = export(mode, &source);
+            assert_eq!(report.sessions, 1);
+            let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+            for name in ["raw/1_c.txt", "raw/1_s.txt"] {
+                let wire = String::from_utf8(member(&mut archive, name)).unwrap();
+                assert_eq!(
+                    wire.lines()
+                        .filter(|line| *line == "X-Fixture: synthetic")
+                        .count(),
+                    field_count
+                );
+            }
         }
     }
 
@@ -1602,6 +1811,39 @@ mod tests {
         let report = exporter.report().unwrap();
         let bytes = exporter.into_inner().unwrap().into_inner();
         (bytes, report)
+    }
+
+    #[test]
+    fn direct_export_recovers_a_legacy_native_asterisk_target() {
+        let mut source = capture(true, false);
+        source.records[0].kind = CaptureRecordKind::RequestHead {
+            boundary: ExchangeBoundary::ClientRequest,
+            method: "OPTIONS".into(),
+            target: "https://legacy.example.test:8443*".into(),
+            headers: Vec::new(),
+        };
+        source.records.insert(
+            0,
+            CaptureRecord {
+                sequence: 0,
+                exchange_id: 42,
+                kind: CaptureRecordKind::ExchangeStarted {
+                    client_addr: "127.0.0.1:1234".into(),
+                    client_identity: transmog_core::ClientIdentity::LocalUnknown,
+                    listener_addr: "127.0.0.1:8888".into(),
+                    authority: "legacy.example.test:8443".into(),
+                    started_unix_nanos: 0,
+                },
+            },
+        );
+        for mode in [SazMode::Strict, SazMode::Extended] {
+            let (bytes, _) = export(mode, &source);
+            let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+            let request = member(&mut zip, "raw/1_c.txt");
+            assert!(
+                request.starts_with(b"OPTIONS * HTTP/1.1\r\nHost: legacy.example.test:8443\r\n")
+            );
+        }
     }
 
     #[test]

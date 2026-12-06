@@ -119,6 +119,26 @@ pub struct CaptureWriter<W> {
     generation: u64,
 }
 
+fn check_metadata_record(
+    record: &CaptureRecord,
+    stored: &mut StoredRecord,
+    limits: CaptureLimits,
+) -> Result<(), CaptureError> {
+    let original = metadata::check_record(&serde_json::to_vec(stored)?, limits);
+    if original.is_ok() {
+        return original;
+    }
+    let (CaptureRecordKind::RequestHead { headers, .. }
+    | CaptureRecordKind::ResponseHead { headers, .. }
+    | CaptureRecordKind::Trailers { headers, .. }) = &record.kind
+    else {
+        return original;
+    };
+    let compact = crate::SavedHeaderFields::compact(headers, limits.max_record_bytes)?;
+    stored.payload["headers"] = serde_json::to_value(compact)?;
+    metadata::check_record(&serde_json::to_vec(stored)?, limits)
+}
+
 impl<W: Write> CaptureWriter<W> {
     /// Creates an unencrypted capture.
     /// # Errors
@@ -220,6 +240,18 @@ impl<W: Write> CaptureWriter<W> {
             Ok(())
         }
     }
+    /// Checks whether a metadata-only record fits the writer's per-record limits.
+    ///
+    /// # Errors
+    /// Returns a serialization error if the record cannot be encoded.
+    pub fn metadata_record_fits(&self, record: &CaptureRecord) -> Result<bool, CaptureError> {
+        match check_metadata_record(record, &mut store(record)?, self.limits) {
+            Ok(()) => Ok(true),
+            Err(CaptureError::RecordTooLarge { .. } | CaptureError::QuotaExceeded) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Queues one record, splitting bodies into independently readable chunks.
     /// # Errors
     /// Reports invalid records, limits or write failures. Failed writes poison the writer.
@@ -438,7 +470,7 @@ impl<W: Write> CaptureWriter<W> {
             stored = store(record)?;
         }
         // Validate before retaining a metadata payload in the bounded job queue.
-        metadata::check_record(&serde_json::to_vec(&stored)?, self.limits)?;
+        check_metadata_record(record, &mut stored, self.limits)?;
         let ready = !matches!(body, Some(PendingBody::Worker { .. }));
         self.jobs.push_back(PendingRecord {
             stored,

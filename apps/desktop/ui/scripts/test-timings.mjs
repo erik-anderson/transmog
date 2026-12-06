@@ -100,3 +100,57 @@ test("NetLog connections show the recorded facts without inventing a proxy or sa
     ],
   );
 });
+
+test("SAZ connections distinguish recorded reuse from an absent PipeInfo value", () => {
+  const data = detail({});
+  data.sazPipeReuse = { upstream: false };
+  data.performance.transports = [
+    { leg: "client", connectionId: "1", shared: false, outcome: "unavailable" },
+    { leg: "upstream", connectionId: "2", shared: false, outcome: "connected" },
+  ];
+  const [client, upstream] = timingView(data).transports;
+  assert.equal(client.summary, "Reuse not recorded · unavailable · 1");
+  assert.equal(upstream.summary, "Connection not reused · connected · 2");
+});
+
+test("timing reports distinguish an asterisk request from an origin-root request", () => {
+  const data = detail({});
+  data.requests = [
+    { method: "OPTIONS", target: "https://timing.example.test/", requestTarget: "*" },
+  ];
+  assert.equal(
+    timingView(data).report.split("\r\n")[0],
+    "OPTIONS * · https://timing.example.test/ → No response",
+  );
+});
+
+test("CONNECT destination evidence distinguishes opaque, failed, and decrypting exchanges", () => {
+  const data = detail({});
+  data.requests = [{ method: "CONNECT" }];
+  const upstream = {
+    leg: "upstream",
+    connectionId: "upstream",
+    tunnelDestination: "tunnel.example.test:443",
+    shared: false,
+    outcome: "connected",
+  };
+  const destinationNote = () =>
+    timingView(data)
+      .transports.find((row) => row.id === "upstream:upstream")
+      .fields.find((field) => field.label === "CONNECT destination").note;
+  data.performance.transports = [upstream];
+  assert.match(destinationNote(), /^Opaque TCP tunnel/);
+  upstream.outcome = "dns-failed";
+  assert.equal(destinationNote(), "Recorded CONNECT authority for this connection.");
+  upstream.outcome = "connected";
+  data.performance.transports.push({
+    leg: "client",
+    connectionId: "client",
+    shared: false,
+    outcome: "unavailable",
+    tls: { details: { "Fiddler CONNECT tunnel": "Decrypting" } },
+  });
+  assert.equal(destinationNote(), "Recorded CONNECT authority for this connection.");
+  data.sazBlindConnect = true;
+  assert.match(destinationNote(), /^Opaque TCP tunnel/);
+});

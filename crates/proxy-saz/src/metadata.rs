@@ -50,6 +50,61 @@ fn xml(value: &str, projected: bool) -> String {
         .replace('\n', "&#10;")
         .replace('\t', "&#9;")
 }
+
+fn xml_metadata_name(name: &str) -> bool {
+    let mut characters = name.chars();
+    name.len() <= 255
+        && name != "xmlns"
+        && characters.next().is_some_and(xml_name_start)
+        && characters.all(|character| {
+            xml_name_start(character)
+                || matches!(character, '-' | '.' | '0'..='9' | '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}')
+        })
+}
+
+fn xml_name_start(character: char) -> bool {
+    // XML 1.0 NameStartChar, excluding the namespace separator.
+    // https://www.w3.org/TR/xml/#NT-NameStartChar
+    matches!(
+        character,
+        'A'..='Z' | '_' | 'a'..='z'
+            | '\u{C0}'..='\u{D6}'
+            | '\u{D8}'..='\u{F6}'
+            | '\u{F8}'..='\u{2FF}'
+            | '\u{370}'..='\u{37D}'
+            | '\u{37F}'..='\u{1FFF}'
+            | '\u{200C}'..='\u{200D}'
+            | '\u{2070}'..='\u{218F}'
+            | '\u{2C00}'..='\u{2FEF}'
+            | '\u{3001}'..='\u{D7FF}'
+            | '\u{F900}'..='\u{FDCF}'
+            | '\u{FDF0}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{EFFFF}'
+    )
+}
+
+fn render_session_metrics(
+    metrics: Option<&serde_json::Map<String, serde_json::Value>>,
+    projected: bool,
+) -> String {
+    let mut attributes = String::new();
+    if let Some(metrics) = metrics {
+        for (name, value) in metrics
+            .iter()
+            .filter(|(name, _)| xml_metadata_name(name))
+            .take(crate::import::MAX_XML_METADATA_ATTRIBUTES)
+        {
+            if let Some(value) = value.as_str() {
+                let _ = write!(attributes, " {name}=\"{}\"", xml(value, projected));
+            }
+        }
+    }
+    if attributes.is_empty() {
+        attributes
+    } else {
+        format!("<SessionMetrics{attributes}/>")
+    }
+}
 pub(crate) fn timestamp(millis: u64) -> Option<String> {
     let nanos = i128::from(millis) * 1_000_000;
     let value = time::OffsetDateTime::from_unix_timestamp_nanos(nanos).ok()?;
@@ -64,31 +119,113 @@ pub(crate) fn timestamp(millis: u64) -> Option<String> {
         value.millisecond()
     ))
 }
+pub(crate) const GENERATED_HOST: &str = "x-transmog-generated-request-host";
+pub(crate) const ASTERISK_AUTHORITY: &str = "x-transmog-asterisk-authority";
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RequestProjection<'a> {
+    pub headers_missing: bool,
+    pub generated_host: bool,
+    pub asterisk_authority: Option<&'a str>,
+}
+
+fn render_session_timers(
+    timers: &BTreeMap<String, String>,
+    required: &[&str],
+    projected: bool,
+    limit: usize,
+) -> String {
+    const END: &str = "/>";
+    const OPTIONAL_TIMING_FIELDS: &[&str] = &[
+        "ClientBeginRequest",
+        "GotRequestHeaders",
+        "ServerConnected",
+        "FiddlerBeginRequest",
+        "ServerBeginResponse",
+        "GotResponseHeaders",
+        "DNSTime",
+        "TCPConnectTime",
+        "HTTPSHandshakeTime",
+    ];
+    let mut group_prefix = String::from("<SessionTimers");
+    for &name in required {
+        let _ = write!(
+            group_prefix,
+            " {name}=\"{}\"",
+            xml(&timers[name], projected)
+        );
+    }
+    let empty_group_length = group_prefix.len() + END.len();
+    if limit <= empty_group_length {
+        group_prefix.push_str(END);
+        return group_prefix;
+    }
+
+    let core = OPTIONAL_TIMING_FIELDS
+        .iter()
+        .filter_map(|&name| timers.get_key_value(name));
+    let other = timers.iter().filter(|(name, _)| {
+        !required.contains(&name.as_str()) && !OPTIONAL_TIMING_FIELDS.contains(&name.as_str())
+    });
+    let mut output = String::new();
+    let mut group = group_prefix.clone();
+    let mut field_count = required.len();
+    for (name, value) in core.chain(other) {
+        let attribute = format!(" {name}=\"{}\"", xml(value, projected));
+        let group_full = field_count == crate::import::MAX_XML_METADATA_ATTRIBUTES;
+        let extra_group = if group_full { empty_group_length } else { 0 };
+        if output.len() + group.len() + END.len() + extra_group + attribute.len() > limit {
+            continue;
+        }
+        if group_full {
+            group.push_str(END);
+            output.push_str(&group);
+            group.clone_from(&group_prefix);
+            field_count = required.len();
+        }
+        group.push_str(&attribute);
+        field_count += 1;
+    }
+    output.push_str(&group);
+    output.push_str(END);
+    output
+}
+
 #[allow(clippy::too_many_lines)] // One explicit, reviewable timer vocabulary projection.
 pub(crate) fn render(
     session: &Session,
     id: usize,
     request_incomplete: bool,
     response_incomplete: bool,
-    request_headers_projected: bool,
+    request_projection: RequestProjection<'_>,
     mode: SazMode,
-) -> String {
+) -> Result<String, crate::SazError> {
     const END: &str = "</SessionFlags></Session>";
+    const REQUIRED_TIMERS: [&str; 6] = [
+        "ClientConnected",
+        "ClientDoneRequest",
+        "ServerGotRequest",
+        "ServerDoneResponse",
+        "ClientBeginResponse",
+        "ClientDoneResponse",
+    ];
     let mut timers = BTreeMap::new();
-    if let Some(source) = session
+    let source = session
         .evidence
         .provenance
         .as_ref()
-        .and_then(|entry| entry.get("source"))
-        && let Some(original) = source.get("timings").and_then(serde_json::Value::as_object)
+        .and_then(|entry| entry.get("source"));
+    let saz_source = source.and_then(|source| source.get("sazSource"));
+    let metrics = saz_source
+        .and_then(|source| source.get("metrics"))
+        .and_then(serde_json::Value::as_object);
+    let saz_source = saz_source.filter(|source| source["metricsOnly"].as_bool() != Some(true));
+    if let Some(original) = source
+        .and_then(|source| source.get("timings"))
+        .and_then(serde_json::Value::as_object)
     {
         for (name, value) in original {
-            if !name.is_empty()
-                && name.as_bytes()[0].is_ascii_alphabetic()
-                && name.len() <= 256
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            if xml_metadata_name(name)
                 && let Some(value) = value.as_str()
             {
                 timers.insert(name.clone(), value.into());
@@ -149,14 +286,7 @@ pub(crate) fn render(
     // XmlConvert.ToDateTime, even when no timing was measured. Match Fiddler's
     // serialization of an unset DateTime instead of omitting a required field
     // or borrowing a timestamp from a different observation.
-    for name in [
-        "ClientConnected",
-        "ClientDoneRequest",
-        "ServerGotRequest",
-        "ServerDoneResponse",
-        "ClientBeginResponse",
-        "ClientDoneResponse",
-    ] {
+    for name in REQUIRED_TIMERS {
         timers
             .entry(name.into())
             .or_insert_with(|| "0001-01-01T00:00:00".into());
@@ -205,13 +335,22 @@ pub(crate) fn render(
             "x-transmog-missing-request-method",
         ),
         (
-            session.request_headers_missing || request_headers_projected,
+            session.request_headers_missing || request_projection.headers_missing,
             "x-transmog-missing-request-headers",
         ),
     ] {
         if missing {
             flags.insert(flag, "true".into());
         }
+    }
+    if request_projection.generated_host && session.request.is_some() {
+        flags.insert(GENERATED_HOST, "true".into());
+    }
+    if !request_projection.generated_host
+        && let Some(authority) = request_projection.asterisk_authority
+        && authority.len() <= crate::import::MAX_XML_ATTRIBUTE_BYTES
+    {
+        flags.insert(ASTERISK_AUTHORITY, authority.into());
     }
     if session.request_ended_before_breakpoints {
         flags.insert("x-transmog-request-ended-before-breakpoints", "true".into());
@@ -318,18 +457,68 @@ pub(crate) fn render(
             format!("{}:{pid}", name.as_deref().unwrap_or_default()),
         );
     }
-    for (leg, names) in [
-        ("client", ["https-client-protocol", "https-client-cipher"]),
-        ("upstream", ["https-server-protocol", "https-server-cipher"]),
+    let mut certificate_chain: &[transmog_core::PublicCertificate] = &[];
+    let mut certificate_policy = None;
+    let mut pipe_info = String::new();
+    if let Some(parent) = session.projected_connect_id {
+        flags.insert("reused-connect-session-id", parent.to_string());
+    }
+    if let Some(number) = session
+        .evidence
+        .provenance
+        .as_ref()
+        .and_then(|entry| entry.pointer("/source/originalNumber"))
+        .filter(|number| number["provenance"].as_str() == Some("SAZ session number"))
+        .and_then(|number| number["value"].as_str()?.parse::<u64>().ok())
+    {
+        flags.insert(crate::ORIGINAL_SAZ_SESSION_FLAG, number.to_string());
+    }
+    if let Some(parent) = timers.remove(crate::FIDDLER_CONNECT_SESSION_EVIDENCE) {
+        flags.insert(crate::ORIGINAL_FIDDLER_CONNECT_FLAG, parent);
+    }
+    for (leg, reuse_attribute, reuse_field, names) in [
+        (
+            "client",
+            "CltReuse",
+            "clientPipeReused",
+            ["https-client-protocol", "https-client-cipher"],
+        ),
+        (
+            "upstream",
+            "Reused",
+            "serverPipeReused",
+            ["https-server-protocol", "https-server-cipher"],
+        ),
     ] {
-        if let Some(transport) = session
+        let transport = session
             .evidence
             .performance
             .transports
             .iter()
             .rev()
-            .find(|transport| transport.leg == leg)
+            .find(|transport| transport.leg == leg);
+        if let Some(reused) = saz_source
+            .and_then(|source| source.get(reuse_field)?.as_bool())
+            .or_else(|| {
+                transport
+                    .filter(|transport| saz_source.is_none() || transport.shared)
+                    .map(|transport| transport.shared)
+            })
         {
+            let _ = write!(pipe_info, " {reuse_attribute}=\"{reused}\"");
+        }
+        if let Some(transport) = transport {
+            if leg == "upstream"
+                && let Some(tls) = &transport.tls
+            {
+                certificate_chain = &tls.server_chain;
+                certificate_policy = tls.details.get(crate::FIDDLER_CERTIFICATE_POLICY);
+                if let Some(parent) = tls.details.get(crate::FIDDLER_CONNECT_SESSION) {
+                    flags
+                        .entry(crate::ORIGINAL_FIDDLER_CONNECT_FLAG)
+                        .or_insert_with(|| parent.clone());
+                }
+            }
             flags.insert(
                 if leg == "client" {
                     "x-transmog-client-connection-id"
@@ -396,18 +585,32 @@ pub(crate) fn render(
                     name.clone(),
                 );
             }
-            if leg == "client"
-                && let Some(destination) = &transport.tunnel_destination
-            {
-                flags.insert("x-transmog-connect-destination", destination.clone());
+            if let Some(destination) = &transport.tunnel_destination {
+                let flag = if leg == "client" {
+                    "x-transmog-connect-destination"
+                } else {
+                    "x-transmog-server-connect-destination"
+                };
+                flags.insert(flag, destination.clone());
             }
             if leg == "upstream"
-                && let Some(peer) = transport
-                    .peer
-                    .as_ref()
-                    .and_then(|peer| peer.parse::<std::net::SocketAddr>().ok())
+                && let Some(peer) = transport.peer.as_deref()
+                && let Ok(ip) = peer
+                    .parse::<std::net::IpAddr>()
+                    .or_else(|_| peer.parse::<std::net::SocketAddr>().map(|addr| addr.ip()))
             {
-                flags.insert("x-hostIP", peer.ip().to_string());
+                flags.insert("x-hostIP", ip.to_string());
+            }
+            if let Some(tls) = &transport.tls {
+                let prefix = if leg == "client" {
+                    "https-client-"
+                } else {
+                    "https-server-"
+                };
+                negotiation_flags.extend(
+                    conventional_tls_flags(&tls.details, prefix)
+                        .filter(|(name, _)| !flags.contains_key(name.as_str())),
+                );
             }
         }
     }
@@ -432,6 +635,20 @@ pub(crate) fn render(
     if response_incomplete {
         flags.insert("log-drop-response-body", "true".into());
     }
+    if mode == SazMode::Strict
+        && let Some(diagnostics) = session
+            .evidence
+            .provenance
+            .as_ref()
+            .and_then(|entry| entry.pointer("/source/diagnostics"))
+            .and_then(serde_json::Value::as_array)
+        && let Some(diagnostic) = diagnostics
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .find(|text| text.starts_with(crate::FIDDLER_CONNECT_DIAGNOSTIC) && text.len() <= 8192)
+    {
+        flags.insert(crate::FIDDLER_CONNECT_DIAGNOSTIC_FLAG, diagnostic.into());
+    }
     let projected = timers
         .values()
         .any(|value| xml_text::needs_projection(value))
@@ -440,7 +657,19 @@ pub(crate) fn render(
             .any(|value| xml_text::needs_projection(value))
         || negotiation_flags
             .values()
-            .any(|value| xml_text::needs_projection(value));
+            .any(|value| xml_text::needs_projection(value))
+        || metrics.is_some_and(|metrics| {
+            metrics
+                .values()
+                .filter_map(serde_json::Value::as_str)
+                .any(xml_text::needs_projection)
+        })
+        || certificate_policy.is_some_and(|value| xml_text::needs_projection(value))
+        || certificate_chain.iter().any(|certificate| {
+            certificate.recorded_fields.iter().any(|(name, value)| {
+                xml_text::needs_projection(name) || xml_text::needs_projection(value)
+            })
+        });
     if projected {
         flags.insert(xml_text::FLAG, xml_text::MODE.into());
         let note = "Transmog: XML-incompatible characters are shown as Unicode escapes in metadata. Transmog restores the original text on import.";
@@ -457,10 +686,6 @@ pub(crate) fn render(
     } else {
         String::new()
     };
-    let mut attributes = String::new();
-    for (name, value) in &timers {
-        let _ = write!(attributes, " {name}=\"{}\"", xml(value, projected));
-    }
     let mut rendered_flags = String::new();
     for (name, value) in flags.iter().map(|(name, value)| (*name, value)).chain(
         negotiation_flags
@@ -487,7 +712,11 @@ pub(crate) fn render(
     let bit_flags = u32::from(https)
         | 0x400
         | if websocket { 0x40000 } else { 0 }
-        | if (session.kind == crate::SessionKind::ConnectionContext
+        | if connect && let Some(blind) = session.evidence.recorded_blind_connect() {
+            if blind { 0x1000 } else { 0x2000 }
+        } else if connect && session.evidence.has_recorded_saz_source() {
+            0
+        } else if (session.kind == crate::SessionKind::ConnectionContext
             && session
                 .response
                 .as_ref()
@@ -517,7 +746,32 @@ pub(crate) fn render(
             0
         };
     let mut tunnel_info = String::new();
-    if let Some(transport) = crate::connections::opaque_transport(session) {
+    let recorded_tunnel = || {
+        let fiddler_gateway = connect
+            && session.response.as_ref().is_some_and(|response| {
+                response
+                    .headers
+                    .iter()
+                    .any(|header| header.name.eq_ignore_ascii_case(b"fiddlergateway"))
+            });
+        // Conventional source imports get their upstream byte totals from
+        // TunnelInfo, independently of the CONNECT outcome or diagnostic.
+        if saz_source.is_none() && !fiddler_gateway {
+            return None;
+        }
+        session
+            .evidence
+            .performance
+            .transports
+            .iter()
+            .rev()
+            .find(|transport| {
+                transport.leg == "upstream"
+                    && (transport.bytes_read.is_some() || transport.bytes_written.is_some())
+            })
+    };
+    if let Some(transport) = crate::connections::opaque_transport(session).or_else(recorded_tunnel)
+    {
         for (name, count) in [
             ("BytesEgress", transport.bytes_written),
             ("BytesIngress", transport.bytes_read),
@@ -528,10 +782,50 @@ pub(crate) fn render(
         }
         tunnel_info = format!("<TunnelInfo{tunnel_info}/>");
     }
-    let mut metadata = format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?><Session SID=\"{id}\" BitFlags=\"{bit_flags:x}\"{projection_attribute}><SessionTimers{attributes}/>{tunnel_info}<SessionFlags>{rendered_flags}"
-    );
     let limit = SazImportLimits::default().max_metadata_bytes;
+    let policy_attribute = certificate_policy.map_or_else(String::new, |value| {
+        format!(
+            " ServerCertificatePolicyErrors=\"{}\"",
+            xml(value, projected)
+        )
+    });
+    let pipe_info = if pipe_info.is_empty() {
+        pipe_info
+    } else {
+        format!("<PipeInfo{pipe_info}/>")
+    };
+    let mut metadata = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><Session SID=\"{id}\" BitFlags=\"{bit_flags:x}\"{projection_attribute}{policy_attribute}>"
+    );
+    let reserved = metadata.len()
+        + pipe_info.len()
+        + tunnel_info.len()
+        + "<SessionFlags>".len()
+        + rendered_flags.len()
+        + END.len();
+    let chain = render_certificate_summaries(certificate_chain, projected);
+    let required_timers = render_session_timers(&timers, &REQUIRED_TIMERS, projected, 0);
+    let chain = if reserved + required_timers.len() + chain.len() <= limit {
+        chain.as_str()
+    } else {
+        ""
+    };
+    let rendered_timers = render_session_timers(
+        &timers,
+        &REQUIRED_TIMERS,
+        projected,
+        limit.saturating_sub(reserved + chain.len()),
+    );
+    let _ = write!(metadata, "{rendered_timers}{pipe_info}{tunnel_info}");
+    metadata.push_str(chain);
+    let metrics = render_session_metrics(metrics, projected);
+    if metadata.len() + metrics.len() + rendered_flags.len() + "<SessionFlags>".len() + END.len()
+        <= limit
+    {
+        metadata.push_str(&metrics);
+    }
+    metadata.push_str("<SessionFlags>");
+    metadata.push_str(&rendered_flags);
     let client_length = session
         .client_body_length
         .filter(|_| session.request.is_some())
@@ -557,12 +851,154 @@ pub(crate) fn render(
         }
     }
     metadata.push_str(END);
-    metadata
+    if metadata.len() > limit {
+        return Err(crate::SazError::MetadataLimitExceeded);
+    }
+    Ok(metadata)
+}
+
+fn conventional_tls_flags(
+    details: &BTreeMap<String, String>,
+    prefix: &str,
+) -> impl Iterator<Item = (String, String)> {
+    let mut known = BTreeMap::<String, Option<&String>>::new();
+    for (name, value) in details {
+        let name = name.to_ascii_lowercase();
+        if name.starts_with(prefix)
+            && name.len() <= 256
+            && value.len() <= 4096
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            known
+                .entry(name)
+                .and_modify(|first| {
+                    if *first != Some(value) {
+                        *first = None;
+                    }
+                })
+                .or_insert(Some(value));
+        }
+    }
+    known
+        .into_iter()
+        .filter_map(|(name, value)| value.map(|value| (name, value.clone())))
+}
+
+fn render_certificate_summaries(
+    certificates: &[transmog_core::PublicCertificate],
+    projected: bool,
+) -> String {
+    let mut chain = String::new();
+    for certificate in certificates.iter().filter(|certificate| {
+        (certificate.der.is_empty() || !certificate.recorded_fields.is_empty())
+            && certificate.valid()
+    }) {
+        let _ = write!(
+            chain,
+            "<Certificate><CertificateInfo Key=\"sha256thumbprint\" Value=\"{}\"/>",
+            certificate.sha256,
+        );
+        for (name, value) in &certificate.recorded_fields {
+            let _ = write!(
+                chain,
+                "<CertificateInfo Key={} Value={}/>",
+                compact_xml_attribute(name, projected),
+                compact_xml_attribute(value, projected)
+            );
+        }
+        chain.push_str("</Certificate>");
+    }
+    if chain.is_empty() {
+        chain
+    } else {
+        format!("<CertificateChainInfo>{chain}</CertificateChainInfo>")
+    }
+}
+
+fn compact_xml_attribute(value: &str, projected: bool) -> String {
+    let value = if projected {
+        std::borrow::Cow::Owned(xml_text::project(value))
+    } else {
+        std::borrow::Cow::Borrowed(value)
+    };
+    let delimiter = if value.matches('"').count() > value.matches('\'').count() {
+        '\''
+    } else {
+        '"'
+    };
+    let mut output = String::with_capacity(value.len() + 2);
+    output.push(delimiter);
+    for character in value.chars() {
+        match character {
+            '&' => output.push_str("&amp;"),
+            '<' => output.push_str("&lt;"),
+            '"' if delimiter == '"' => output.push_str("&quot;"),
+            '\'' if delimiter == '\'' => output.push_str("&apos;"),
+            '\r' => output.push_str("&#13;"),
+            '\n' => output.push_str("&#10;"),
+            '\t' => output.push_str("&#9;"),
+            character => output.push(character),
+        }
+    }
+    output.push(delimiter);
+    output
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splits_timer_overflow_without_losing_recorded_timing_fields() {
+        let mut timings = (0..256)
+            .map(|index| (format!("Optional{index:03}"), "1"))
+            .collect::<BTreeMap<_, _>>();
+        timings.insert("ClientBeginRequest".into(), "2025-01-02T03:04:05Z");
+        let mut session = Session::default();
+        session.evidence.provenance = Some(serde_json::json!({ "source": { "timings": timings }}));
+        let xml = render(
+            &session,
+            1,
+            false,
+            false,
+            RequestProjection::default(),
+            SazMode::Strict,
+        )
+        .unwrap();
+        assert_eq!(xml.matches("<SessionTimers").count(), 2);
+        assert!(xml.contains("Optional255=\"1\""));
+        assert!(xml.contains("ClientBeginRequest=\"2025-01-02T03:04:05Z\""));
+    }
+
+    #[test]
+    fn emits_one_fiddler_host_ip_flag_for_both_peer_shapes() {
+        for peer in ["192.0.2.51:8443", "192.0.2.51"] {
+            let mut session = Session::default();
+            session.evidence.performance.transports.push(
+                transmog_core::performance::TransportObservation {
+                    leg: "upstream".into(),
+                    peer: Some(peer.into()),
+                    ..Default::default()
+                },
+            );
+            let xml = render(
+                &session,
+                1,
+                false,
+                false,
+                RequestProjection::default(),
+                SazMode::Strict,
+            )
+            .unwrap();
+            assert_eq!(
+                xml.to_ascii_lowercase().matches("n=\"x-hostip\"").count(),
+                1
+            );
+            assert!(xml.contains("N=\"x-hostIP\" V=\"192.0.2.51\""));
+        }
+    }
 
     #[test]
     fn xml_values_preserve_legal_characters_and_project_unrepresentable_ones() {

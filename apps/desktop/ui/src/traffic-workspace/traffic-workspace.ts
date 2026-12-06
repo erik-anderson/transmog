@@ -74,6 +74,7 @@ import {
   describeError,
   loadSessionDetail,
   clientResponseSource,
+  asteriskRuleUnavailable,
   autoResponseUnavailableReason,
 } from "../utilities.js";
 import {
@@ -8158,12 +8159,16 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.selectedDetail = detail;
     this.prepareInspectorContext(false);
     this.scheduleTrafficClock();
-    this.previewPageAvailable = detail.storedBodies.some(
-      (body) =>
-        body.boundary === "client-response" &&
-        body.availability === "complete" &&
-        (body.mediaType === "text/html" || body.mediaType === "application/xhtml+xml"),
-    );
+    this.previewPageAvailable =
+      !detail.requests.some(
+        (head) => head.boundary === "client-request" && head.requestTarget === "*",
+      ) &&
+      detail.storedBodies.some(
+        (body) =>
+          body.boundary === "client-response" &&
+          body.availability === "complete" &&
+          (body.mediaType === "text/html" || body.mediaType === "application/xhtml+xml"),
+      );
     const reusable = clientResponseSource(detail) !== null;
     const status =
       detail.responses.find((head) => head.boundary === "client-response")?.status ?? null;
@@ -8235,6 +8240,12 @@ export class TrafficWorkspace extends WorkspaceElement {
         this.selectedDetail?.id === id
           ? structuredClone(this.selectedDetail)
           : await loadSessionDetail(id, false);
+      if (
+        detail.requests.find((head) => head.boundary === "client-request")?.requestTarget === "*"
+      ) {
+        this.diagnostic = asteriskRuleUnavailable;
+        return;
+      }
       this.$emit("traffic-rule-request", {
         kind,
         source: { sessionId: id, detail, reusable: false },
@@ -8244,7 +8255,7 @@ export class TrafficWorkspace extends WorkspaceElement {
     }
   }
   beginAutoResponseFromSelected(): void {
-    if (this.selectedDetail && this.selectedSessionId) {
+    if (!this.reuseDisabled && this.selectedDetail && this.selectedSessionId) {
       this.$emit("autoresponse-request", {
         sessionId: this.selectedSessionId,
         detail: this.selectedDetail,
@@ -8416,6 +8427,12 @@ export class TrafficWorkspace extends WorkspaceElement {
     try {
       const detail =
         this.selectedDetail?.id === id ? this.selectedDetail : await loadSessionDetail(id, false);
+      const request =
+        detail.requests.find((head) => head.boundary === "client-request") ?? detail.requests[0];
+      if (request?.requestTarget === "*") {
+        this.diagnostic = "Use Copy as cURL to send this request with its asterisk target.";
+        return;
+      }
       this.$emit("replay-request", detail);
     } catch (error: unknown) {
       this.diagnostic = "Replay source unavailable: " + describeError(error);
@@ -8553,8 +8570,10 @@ export class TrafficWorkspace extends WorkspaceElement {
             ? "HTTP " + response.status
             : stateText(detail.terminalState);
       const duration = row?.durationMs == null ? "" : ` · ${row.durationMs} ms`;
+      const target =
+        head?.requestTarget === "*" ? `* · ${head.target ?? ""}` : (head?.target ?? "");
       await navigator.clipboard.writeText(
-        `${head?.method ?? "Request"} ${head?.target ?? ""}\n${outcome}${duration}\nRequest #${detail.requestNumber} in this workspace\n${trace ? "Capture: " + trace.name : "Live traffic"}`,
+        `${head?.method ?? "Request"} ${target}\n${outcome}${duration}\nRequest #${detail.requestNumber} in this workspace\n${trace ? "Capture: " + trace.name : "Live traffic"}`,
       );
       this.diagnostic = "Request summary copied.";
     } catch (error: unknown) {

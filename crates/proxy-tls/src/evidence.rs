@@ -653,6 +653,7 @@ fn certificate_der_evidence(der: &[u8]) -> Option<PublicCertificate> {
     Some(PublicCertificate {
         sha256,
         der: Arc::from(der),
+        ..Default::default()
     })
 }
 

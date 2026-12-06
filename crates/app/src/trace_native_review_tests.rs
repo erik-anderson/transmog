@@ -410,6 +410,7 @@ fn native_charges_shared_certificate_der_once_per_import() {
                 server_chain: vec![transmog_core::PublicCertificate {
                     sha256: hex::encode(Sha256::digest(&der)),
                     der: der.into(),
+                    ..Default::default()
                 }],
                 ..Default::default()
             }),
@@ -522,6 +523,7 @@ fn native_metadata_growth_enforces_budget_before_retention() {
             frame,
             &SourceReader::new(File::open(&path).unwrap()).unwrap(),
             &mut budget,
+            &mut NativeSazEvidenceBudget::new(MAX_HEAD_BYTES),
             &mut HashSet::new()
         )
         .is_err()
@@ -1465,6 +1467,7 @@ fn native_representation_allocations_are_charged_before_retention() {
             frame,
             &SourceReader::new(File::open(&path).unwrap()).unwrap(),
             &mut budget,
+            &mut NativeSazEvidenceBudget::new(MAX_HEAD_BYTES),
             &mut HashSet::new()
         )
         .is_err()

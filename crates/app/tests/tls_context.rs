@@ -26,6 +26,7 @@ fn public(cert: &X509Ref) -> PublicCertificate {
     PublicCertificate {
         sha256,
         der: cert.to_der().unwrap().into(),
+        ..Default::default()
     }
 }
 

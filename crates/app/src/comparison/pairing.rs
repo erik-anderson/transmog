@@ -83,6 +83,7 @@ struct Entry {
     label: String,
     method: String,
     url: String,
+    asterisk_target: bool,
     source: String,
     original: String,
     headers: HeaderBlock,
@@ -422,6 +423,8 @@ fn scope(
         let url = head
             .filter(|h| super::subjects::request_line_available(&h.head))
             .map_or_else(String::new, |h| crate::request_actions::url(&h.head));
+        let asterisk_target = head.is_some_and(|h| h.head.target.path == "*");
+        let target_marker = if asterisk_target { "* · " } else { "" };
         let headers = head.map_or_else(HeaderBlock::default, |h| h.head.headers.clone());
         let source = trace
             .as_ref()
@@ -504,7 +507,7 @@ fn scope(
             order: snapshot.request_number,
             id,
             label: label(&format!(
-                "#{} · {} {} · {}",
+                "#{} · {} {target_marker}{} · {}",
                 snapshot.request_number,
                 method,
                 url,
@@ -514,6 +517,7 @@ fn scope(
                     .map_or_else(|| "Live traffic".into(), |m| m.name)
             )),
             method,
+            asterisk_target,
             url: if trace.is_some_and(|e| !e.target_known) {
                 String::new()
             } else {
@@ -570,7 +574,8 @@ fn validate_options(options: &PairingOptions) -> Result<(), AppError> {
 
 fn key(entry: &Entry, options: &PairingOptions) -> Option<String> {
     let url = normalize_url(&entry.url, &options.excluded_query_names)?;
-    let mut value = format!("{} {url}", entry.method);
+    let target_marker = if entry.asterisk_target { "* " } else { "" };
+    let mut value = format!("{} {target_marker}{url}", entry.method);
     for name in &options.request_headers {
         write!(&mut value, "\n{}:", name.to_ascii_lowercase()).expect("String write");
         for field in entry
@@ -800,6 +805,7 @@ fn row(a: Option<&Entry>, b: Option<&Entry>, reason: &str, ambiguous: bool) -> P
             (Some(a), Some(b))
                 if a.method != b.method
                     || a.url != b.url
+                    || a.asterisk_target != b.asterisk_target
                     || a.status != b.status
                     || a.headers != b.headers
                     || a.response != b.response =>
@@ -1046,6 +1052,7 @@ mod tests {
             label: format!("{side} #{index}"),
             method: "GET".into(),
             url: "https://repeat.test/api".into(),
+            asterisk_target: false,
             source: side.into(),
             original: index.to_string(),
             headers: HeaderBlock::default(),
