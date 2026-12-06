@@ -1,12 +1,12 @@
 """Validate the complete Rust workspace as native Linux binaries in Docker."""
 import argparse
-from docker_tools import build_image, container_arguments
+from docker_tools import LINUX_TOOLS_IMAGE, build_image, container_arguments
 from repo_tools import command, main_guard
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", default="transmog-linux-tools:rust-1.100.0-nightly-2026-10-01")
+    parser.add_argument("--image", default=LINUX_TOOLS_IMAGE)
     args = parser.parse_args()
     docker = build_image(args.image)
     argv = container_arguments(docker, args.image,

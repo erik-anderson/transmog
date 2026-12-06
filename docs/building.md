@@ -100,6 +100,22 @@ captures/profiles. It removes obsolete native build outputs only when their
 fingerprint dependency graph proves they are unused. Reports, logs, screenshots
 and diagnostic JSON remain, including failure evidence.
 
+Cleanup also covers Cargo caches in the existing `transmog-linux-target` and
+`transmog-sdk-linux-local` Docker volumes. Use `--exclude-docker` for a host-only
+run:
+
+```text
+python scripts/clean-disk.py --exclude-docker
+python scripts/clean-disk.py --exclude-docker --apply
+```
+
+The Docker pass skips unavailable Docker installations, missing volumes, and
+volumes attached to running containers. It uses the same Cargo retention,
+lock, and pin rules, including `--conservative` and `--include-release`. It runs
+with the local Linux tools image from `scripts/test-linux-docker.py`. Use
+`--docker-image` to select a different local Linux image with Python 3.11 or
+newer.
+
 `--conservative` retains three variants and recent test-run bulk data under the
 age and space budgets described below. Both policies clear unpinned incremental
 caches. `--deep` is an alias for the default aggressive policy; `--include-release`

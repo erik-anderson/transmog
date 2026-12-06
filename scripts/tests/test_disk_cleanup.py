@@ -5,6 +5,7 @@ import json
 import os
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from subprocess import CompletedProcess
 import sys
 import tempfile
 import time
@@ -82,7 +83,7 @@ class DiskCleanupTests(unittest.TestCase):
         self.assertEqual(preview["testOutputs"]["runs"], 1)
         self.assertTrue(bulk.exists())
         self.assertTrue(all(path.exists() for group in regular + isolated for path in group))
-        result = self.cli("--apply")
+        result = self.cli("--exclude-docker", "--apply")
         self.assertFalse(result["errors"])
         self.assertTrue(all(not path.exists() for group in regular[:2] + isolated[:2] for path in group))
         self.assertTrue(all(path.exists() for group in regular[2:] + isolated[2:] + release for path in group))
@@ -103,21 +104,72 @@ class DiskCleanupTests(unittest.TestCase):
     def test_cli_defaults_to_aggressive_preview_and_supports_explicit_policies(self):
         groups = self.variants(self.target("target"))
         _, bulk = self.completed_run()
-        default = self.cli()
+        with patch("disk_cleanup.executable") as docker:
+            default = self.cli("--exclude-docker")
+        docker.assert_not_called()
         self.assertTrue(default["deep"])
         self.assertEqual(default["status"], "preview")
+        self.assertNotIn("docker", default)
         self.assertEqual(default["testOutputs"]["runs"], 1)
         self.assertGreater(default["reclaimableBytesEstimate"], 0)
         self.assertTrue(bulk.exists())
         self.assertTrue(all(path.exists() for group in groups for path in group))
-        conservative = self.cli("--conservative", "--apply")
+        conservative = self.cli("--exclude-docker", "--conservative", "--apply")
         self.assertFalse(conservative["deep"])
         self.assertEqual(conservative["removedLogicalBytes"], 0)
         self.assertTrue(bulk.exists())
-        self.assertEqual(self.cli("--deep")["reclaimableBytesEstimate"], default["reclaimableBytesEstimate"])
+        self.assertEqual(self.cli("--exclude-docker", "--deep")["reclaimableBytesEstimate"],
+                         default["reclaimableBytesEstimate"])
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
             self.cli("--deep", "--conservative")
         self.assertEqual(raised.exception.code, 2)
+
+    def test_docker_cleanup_forwards_policy_and_skips_a_volume_in_use(self):
+        docker_report = dict(status="applied", errors=[], logicalBytes=100,
+                             reclaimableBytesEstimate=80, removedLogicalBytes=100)
+        with patch("disk_cleanup.executable", return_value="docker"), patch("disk_cleanup.command") as command:
+            command.side_effect = [
+                CompletedProcess([], 0, "transmog-linux-target\ntransmog-sdk-linux-local\nunrelated\n"),
+                CompletedProcess([], 0, "running-container\n"),
+                CompletedProcess([], 0, ""),
+                CompletedProcess([], 0, json.dumps(docker_report)),
+            ]
+            report = self.cli("--apply", "--conservative", "--include-release",
+                              "--docker-image", "custom-tools")
+        self.assertEqual(report["docker"]["volumes"], {
+            "transmog-linux-target": "busy", "transmog-sdk-linux-local": "selected",
+        })
+        self.assertEqual(report["removedLogicalBytes"], 100)
+        self.assertEqual(report["reclaimableBytesEstimate"], 80)
+        arguments = command.call_args.args[0]
+        self.assertIn("type=volume,source=transmog-sdk-linux-local,target=/cache/.local,volume-nocopy", arguments)
+        self.assertFalse(any("transmog-linux-target" in value or "unrelated" in value for value in arguments))
+        self.assertIn("--pull=never", arguments)
+        self.assertIn("custom-tools", arguments)
+        self.assertIn("apply=True, deep=False, include_release=True", arguments[-1])
+
+    def test_docker_cleanup_does_not_create_missing_volumes(self):
+        with patch("disk_cleanup.executable", return_value="docker"), patch("disk_cleanup.command") as command:
+            command.return_value = CompletedProcess([], 0, "unrelated\n")
+            result = self.cli()["docker"]
+        command.assert_called_once()
+        self.assertEqual(result["status"], "skipped")
+        self.assertEqual(result["volumes"], {
+            "transmog-linux-target": "missing", "transmog-sdk-linux-local": "missing",
+        })
+        self.assertEqual(result["reclaimableBytesEstimate"], 0)
+
+    def test_unavailable_docker_does_not_stop_host_cleanup(self):
+        groups = self.variants(self.target("target"))
+        with patch("disk_cleanup.executable", return_value="docker"), patch("disk_cleanup.command") as command:
+            command.return_value = CompletedProcess([], 1, "", "Cannot connect to the Docker daemon")
+            report = self.cli("--apply")
+        command.assert_called_once()
+        self.assertFalse(report["errors"])
+        self.assertEqual(report["docker"]["status"], "skipped")
+        self.assertIn("Cannot connect", report["docker"]["reason"])
+        self.assertFalse(groups[0][1].exists())
+        self.assertTrue(groups[-1][1].exists())
 
     def test_independent_marker_is_not_a_target_triple_and_unmarked_layout_is_preserved(self):
         target = self.target("target")
