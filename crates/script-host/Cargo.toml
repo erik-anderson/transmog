@@ -13,21 +13,21 @@ workspace = true
 
 [dependencies]
 serde_json.workspace = true
-transmog-js-runtime = { version = "=0.1.34", path = "../js-runtime", features = ["debugger"] }
+transmog-js-runtime = { version = "=0.1.35", path = "../js-runtime", features = ["debugger"] }
 url.workspace = true
-transmog-process-sandbox = { version = "=0.1.34", path = "../process-sandbox" }
-transmog-script = { version = "=0.1.34", path = "../proxy-script" }
-transmog-extension-host = { version = "=0.1.34", path = "../extension-host" }
+transmog-process-sandbox = { version = "=0.1.35", path = "../process-sandbox" }
+transmog-script = { version = "=0.1.35", path = "../proxy-script" }
+transmog-extension-host = { version = "=0.1.35", path = "../extension-host" }
 
 [dev-dependencies]
 serde.workspace = true
 tokio.workspace = true
-transmog-script-supervisor = { version = "=0.1.34", path = "../script-supervisor" }
+transmog-script-supervisor = { version = "=0.1.35", path = "../script-supervisor" }
 base64.workspace = true
 tempfile.workspace = true
-transmog-extensions = { version = "=0.1.34", path = "../extensions" }
-transmog-extension-supervisor = { version = "=0.1.34", path = "../extension-supervisor" }
-transmog-extension-registry = { version = "=0.1.34", path = "../extension-registry" }
+transmog-extensions = { version = "=0.1.35", path = "../extensions" }
+transmog-extension-supervisor = { version = "=0.1.35", path = "../extension-supervisor" }
+transmog-extension-registry = { version = "=0.1.35", path = "../extension-registry" }
 
 [[test]]
 name = "extension_sandbox"
