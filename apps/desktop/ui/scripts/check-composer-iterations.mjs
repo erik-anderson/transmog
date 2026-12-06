@@ -2,6 +2,250 @@ import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { waitForBodyText } from "./check-body-source.mjs";
 
+export async function checkComposerTraffic(page, root) {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("https://workspace.test/");
+  const traffic = page.locator("traffic-workspace #traffic"),
+    workspace = page.locator("composer-workspace"),
+    rail = page.locator('app-shell a[data-view="composer"]'),
+    url = workspace.locator('input[name="url"]'),
+    back = workspace.getByRole("button", { name: "Back to Traffic", exact: true }),
+    show = workspace.getByRole("button", { name: "Show in Traffic", exact: true }),
+    newRequest = workspace.getByRole("button", { name: "New request", exact: true }),
+    search = traffic.getByRole("searchbox"),
+    target = "http://example.test/composed/" + "long-path-".repeat(12),
+    first = traffic.locator('tr[data-session-id="first"]');
+  const waitForSelection = (id) =>
+    page.waitForFunction(
+      (id) => document.querySelector("app-shell").traffic.selectedDetail?.id === id,
+      id,
+    );
+  const send = () => workspace.getByRole("button", { name: "Send request", exact: true }).click();
+  const waitForResult = (id) =>
+    page.waitForFunction(
+      (id) => document.querySelector("app-shell").composer.composerResult?.id === id,
+      id,
+    );
+
+  await search.fill("first");
+  await first.click({ button: "right" });
+  await traffic.getByRole("button", { name: "Edit and replay", exact: true }).click();
+  await url.waitFor();
+  await page.waitForFunction(() => document.querySelector("app-shell").composer.composerSourceId);
+  await url.fill(target);
+  await back.click();
+  await waitForSelection("first");
+  assert.equal(await search.inputValue(), "first");
+  assert.equal(await traffic.getByRole("grid").evaluate((grid) => grid.matches(":focus")), true);
+  await rail.click();
+  assert.equal(await url.inputValue(), target);
+  await url.press("Alt+ArrowLeft");
+  await traffic.waitFor();
+  await rail.click();
+  await url.waitFor();
+  await rail.press("Alt+ArrowLeft");
+  await traffic.waitFor();
+  await rail.click();
+  await page.evaluate(() => {
+    globalThis.__workspaceFixture.publishComposerResults = true;
+    globalThis.__workspaceFixture.deferComposer = true;
+  });
+  await workspace.locator('textarea[name="body"]').fill("prepared request body");
+  await send();
+  await page.waitForFunction(() => globalThis.__workspaceFixture.composerPending);
+  await back.click();
+  await page.evaluate(() => {
+    globalThis.__workspaceFixture.deferComposer = false;
+    globalThis.__workspaceFixture.finishComposer();
+  });
+  await waitForResult(1);
+  assert.equal(await traffic.isVisible(), true, "A late send changed workspaces");
+  assert.equal(await search.inputValue(), "first");
+  await rail.click();
+  await send();
+  await waitForResult(2);
+  for (const [width, height] of [
+    [1440, 900],
+    [960, 720],
+    [800, 600],
+  ]) {
+    await page.setViewportSize({ width, height });
+    const resultTab = workspace.getByRole("button", { name: "Result", exact: true });
+    if (await resultTab.isVisible()) {
+      await resultTab.click();
+    }
+    for (const action of [back, newRequest, show]) {
+      const bounds = await action.boundingBox();
+      assert.ok(bounds && bounds.x + bounds.width <= width && bounds.y + bounds.height <= height);
+    }
+    await page.screenshot({
+      path: resolve(root, `../../../target/ui-check/composer-navigation-${width}.png`),
+    });
+  }
+  await show.press("Enter");
+  await waitForSelection("composer-traffic-2");
+  assert.equal(await search.inputValue(), "");
+  const sent = traffic.locator('tr[data-session-id="composer-traffic-2"]');
+  await page.waitForFunction(() =>
+    document
+      .querySelector("app-shell")
+      .shadowRoot.activeElement?.matches('tr[data-session-id="composer-traffic-2"]'),
+  );
+  assert.equal(await sent.getAttribute("aria-selected"), "true");
+  const requestSide = traffic.getByRole("radio", { name: "Request", exact: true });
+  if (await requestSide.isVisible()) {
+    await requestSide.check();
+  }
+  await traffic
+    .getByText(
+      "Prepared request from Composer. Transport-generated headers and protocol framing were unavailable.",
+      { exact: true },
+    )
+    .waitFor();
+  await traffic.getByRole("button", { name: "Body", exact: true }).click();
+  await traffic.locator('message-inspector[pane="traffic-request"] .body-facts summary').click();
+  await traffic.getByText(/retained \/ .* prepared/).waitFor();
+  await sent.press("Delete");
+  await sent.waitFor({ state: "detached" });
+  await rail.click();
+  await show.press("Enter");
+  await page.getByText("This Composer result is no longer in Traffic.", { exact: true }).waitFor();
+  assert.equal(await workspace.locator("#composer").isVisible(), true);
+
+  await back.click();
+  await first.click();
+  await waitForSelection("first");
+  await traffic.getByRole("button", { name: /^Expand/ }).click();
+  await rail.click();
+  await back.click();
+  const restore = traffic.getByRole("button", { name: "Restore", exact: true });
+  await restore.waitFor();
+  const waitForRestoreFocus = () =>
+    page.waitForFunction(() =>
+      document.querySelector("app-shell").traffic.inspectorExpandButton.matches(":focus"),
+    );
+  await waitForRestoreFocus();
+
+  await rail.click();
+  const history = workspace.locator(".composer-history");
+  await history.locator("summary").click();
+  const earlier = history
+    .locator(".composer-history-row")
+    .filter({ has: page.locator("#composer-history-1") });
+  const earlierActions = earlier.getByRole("button", { name: /^Actions for/ });
+  await workspace.evaluate((composer) => {
+    const render = composer.$whenRendered.bind(composer);
+    composer.$whenRendered = () => {
+      composer.$whenRendered = render;
+      return new Promise((resolve) => {
+        globalThis.__workspaceFixture.releaseComposerMenu = async () => resolve(await render());
+      });
+    };
+  });
+  await earlierActions.click();
+  await page.waitForFunction(() => globalThis.__workspaceFixture.releaseComposerMenu);
+  await earlierActions.press("Escape");
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseComposerMenu());
+  assert.equal(await workspace.getByRole("menu", { name: "Replay actions" }).isVisible(), false);
+  await page.evaluate(() => {
+    const shell = document.querySelector("app-shell");
+    const rendered = shell.$whenRendered.bind(shell);
+    shell.$whenRendered = () => {
+      if (shell.activeView !== "traffic") return rendered();
+      shell.$whenRendered = rendered;
+      return new Promise((resolve) => {
+        globalThis.__workspaceFixture.releaseComposerNavigation = async () =>
+          resolve(await rendered());
+      });
+    };
+  });
+  await earlierActions.click();
+  await workspace.getByRole("menuitem", { name: "Show in Traffic", exact: true }).click();
+  await page.waitForFunction(() => globalThis.__workspaceFixture.releaseComposerNavigation);
+  await rail.focus();
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseComposerNavigation());
+  await waitForSelection("composer-traffic-1");
+  assert.equal(await rail.evaluate((link) => link.matches(":focus")), true);
+
+  await rail.click();
+  await workspace.getByRole("button", { name: "Draft", exact: true }).click();
+  await url.fill(target + "/edited");
+  const replace = workspace.getByRole("dialog", { name: "Replace the current request draft?" });
+  await newRequest.click();
+  await replace.getByRole("button", { name: "Keep editing", exact: true }).press("Escape");
+  assert.equal(await url.inputValue(), target + "/edited");
+  await newRequest.click();
+  await replace.getByRole("button", { name: "Replace draft", exact: true }).click();
+  await page.waitForFunction(() =>
+    document
+      .querySelector("app-shell")
+      .shadowRoot.activeElement?.matches('#composer input[name="url"]'),
+  );
+  assert.equal(await url.inputValue(), "");
+  assert.equal(await workspace.getByLabel("Request body view").inputValue(), "text");
+  assert.equal(await show.isVisible(), false);
+  assert.equal(await earlier.isVisible(), true);
+
+  await url.fill(target);
+  await workspace.locator('textarea[name="body"]').fill("fresh draft text");
+  await page.evaluate(() => {
+    globalThis.__workspaceFixture.publishComposerResults = false;
+    globalThis.__workspaceFixture.composerTrafficError = "Saved Traffic limit reached.";
+  });
+  await send();
+  await waitForResult(3);
+  await workspace.getByRole("button", { name: "Result", exact: true }).click();
+  const trafficError = workspace.getByText(
+    "This result could not be added to Traffic. Saved Traffic limit reached.",
+  );
+  await trafficError.waitFor();
+  const errorBounds = await trafficError.boundingBox();
+  assert.ok(errorBounds && errorBounds.height < 72, "Traffic feedback crowded the result");
+
+  await back.click();
+  await restore.click();
+  await page.evaluate(async () => {
+    const fixture = globalThis.__workspaceFixture;
+    const source = fixture.sessions.find((row) => row.id === "first");
+    for (let number = 0; number < 60; number++) {
+      fixture.sessions.push({
+        ...source,
+        id: "later-" + number,
+        requestNumber: String(100 + number),
+        startedAt: source.startedAt + 1000 + number,
+      });
+    }
+    await document.querySelector("app-shell").traffic.refreshSessions(undefined, true);
+  });
+  await traffic.getByRole("button", { name: "Timeline", exact: true }).click();
+  await page.waitForFunction(() => {
+    const traffic = document.querySelector("app-shell").traffic;
+    return traffic.timelineEntries.length > 60 && !traffic.timelineBusy;
+  });
+  await traffic.getByRole("button", { name: "Show all matches", exact: true }).click();
+  await page.waitForFunction(() => {
+    const viewport = document.querySelector("app-shell").traffic.timeline.viewport;
+    return viewport.scrollHeight > viewport.clientHeight;
+  });
+  const timelineRow = traffic.locator("traffic-timeline .timeline-row").first();
+  const timelineId = await timelineRow.getAttribute("data-id");
+  await timelineRow.click();
+  await waitForSelection(timelineId);
+  const timelineViewport = traffic.getByLabel("Timeline requests", { exact: true });
+  const scrollTop = await timelineViewport.evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+    return el.scrollTop;
+  });
+  await traffic.locator(`#timeline-${timelineId}`).waitFor({ state: "detached" });
+  await rail.click();
+  await back.click();
+  await page.waitForFunction(() =>
+    document.querySelector("app-shell").traffic.timeline.viewport.matches(":focus"),
+  );
+  assert.equal(await timelineViewport.evaluate((el) => el.scrollTop), scrollTop);
+  await page.setViewportSize({ width: 1280, height: 800 });
+}
+
 /** Replay controls keep the editable draft separate from retained send evidence. */
 export async function checkComposerIterations(page, root) {
   await page.goto("https://workspace.test/");
@@ -244,7 +488,7 @@ export async function checkComposerIterations(page, root) {
       let held = false;
       window.__TAURI_INTERNALS__.invoke = async (command, args) => {
         const result = await invoke(command, args);
-        if (command === "session_detail" && !held) {
+        if (command === "session_summaries" && !held) {
           held = true;
           state.sourceNavigationPending = true;
           await new Promise((resolve) => (state.finishSourceNavigation = resolve));

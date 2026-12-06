@@ -614,7 +614,9 @@ fn candidates(
                 .source_id(&format!("{:032x}", snapshot.exchange_id.0));
             Some(Candidate {
                 process: match snapshot.metadata.client_identity {
-                    transmog_core::ClientIdentity::LocalProcess { pid, .. } if pid != 0 => {
+                    transmog_core::ClientIdentity::LocalProcess { pid, .. }
+                        if pid != 0 && !crate::composer_response::is_prepared_request(snapshot) =>
+                    {
                         Some(ProcessContext {
                             trace_id: trace_id.clone(),
                             pid,

@@ -410,3 +410,55 @@ async fn imported_har_uses_the_same_lazy_body_analysis_and_missing_connection_st
     let related = app.related_auth(&view.handle).unwrap();
     assert!(related.detail.contains("connection metadata is missing"));
 }
+
+#[tokio::test]
+async fn imported_composer_requests_do_not_supply_observed_redirect_evidence() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("redirect.har");
+    let destination = "https://example.invalid/destination";
+    let row = |url, status| {
+        serde_json::json!({
+            "startedDateTime": "2023-11-14T22:13:20Z", "time": 1,
+            "request": {"method": "GET", "url": url, "httpVersion": "HTTP/1.1", "headers": [], "bodySize": 0},
+            "response": {"status": status, "httpVersion": "HTTP/1.1", "headers": [], "bodySize": 0, "content": {"size": 0, "mimeType": "text/plain"}},
+            "timings": {"send": 0, "wait": 1, "receive": 0}
+        })
+    };
+    let mut redirect = row("https://example.invalid/start", 302);
+    redirect["response"]["headers"] =
+        serde_json::json!([{"name": "Location", "value": destination}]);
+    let mut prepared = row(destination, 200);
+    prepared["request"]["_transmogPreparedRequest"] = serde_json::json!(true);
+    let archive = serde_json::json!({"log": {"version": "1.2", "entries": [redirect, row(destination, 200), prepared]}});
+    std::fs::write(&path, serde_json::to_vec(&archive).unwrap()).unwrap();
+    let app = Application::new(AppConfig {
+        body_store: Some(crate::BodyStoreConfig::product_default(
+            root.path().join("bodies"),
+        )),
+        ..Default::default()
+    })
+    .unwrap();
+    app.import_trace(
+        crate::TraceImportRequest {
+            password: None,
+            path,
+            operation_id: "import-redirect".into(),
+            max_file_bytes: 1024 * 1024,
+        },
+        Arc::new(|_| {}),
+    )
+    .await
+    .unwrap();
+    let ids = app.service.catalog().ordered_ids(None, None, false, 3);
+    assert_eq!(ids.len(), 3);
+    let mut selection = request(&app, "1");
+    selection.session_id = format!("{:032x}", ids[0].1.0);
+    selection.boundary = "client-response".into();
+    let view = app.inspect_auth(selection).await.unwrap();
+    let related = app.related_auth(&view.handle).unwrap();
+    assert_eq!(related.entries.len(), 1);
+    assert_eq!(
+        related.entries[0].session_id,
+        format!("{:032x}", ids[1].1.0)
+    );
+}

@@ -115,6 +115,8 @@ pub struct SessionSnapshot {
     pub performance: transmog_core::performance::PerformanceEvidence,
     /// Whether this is immutable saved evidence, independent of live retention.
     pub imported: bool,
+    /// Whether immutable evidence was published locally by its owner in this run.
+    pub local_evidence: bool,
     /// Stable exchange identifier.
     pub exchange_id: ExchangeId,
     /// Original immutable exchange metadata.
@@ -163,6 +165,8 @@ pub struct SessionHeads<'a> {
     pub request_heads: &'a [ObservedRequestHead],
     /// Response heads at their exact observation boundaries.
     pub response_heads: &'a [ObservedResponseHead],
+    /// Last selected route policy and reason, if available.
+    pub route_selection: Option<&'a (Arc<str>, Arc<str>)>,
 }
 impl<'a> From<&'a SessionSnapshot> for SessionHeads<'a> {
     fn from(snapshot: &'a SessionSnapshot) -> Self {
@@ -172,6 +176,7 @@ impl<'a> From<&'a SessionSnapshot> for SessionHeads<'a> {
             imported: snapshot.imported,
             request_heads: &snapshot.request_heads,
             response_heads: &snapshot.response_heads,
+            route_selection: snapshot.route_selection.as_ref(),
         }
     }
 }
@@ -344,6 +349,7 @@ struct MutableSession {
     request_number: u64,
     performance: transmog_core::performance::PerformanceEvidence,
     imported: bool,
+    local_evidence: bool,
     metadata: Arc<ExchangeMetadata>,
     last_sequence: u64,
     sequence_loss: u64,
@@ -364,6 +370,11 @@ struct MutableSession {
 }
 
 impl SessionSnapshot {
+    /// Whether this exchange belongs to the current workspace Traffic source.
+    pub fn is_current_run(&self) -> bool {
+        !self.imported || self.local_evidence
+    }
+
     /// Effective category used consistently by traffic queries and inspectors.
     pub fn state(&self) -> &'static str {
         if matches!(
@@ -434,6 +445,7 @@ impl MutableSession {
             request_number: self.request_number,
             performance: self.performance.clone(),
             imported: self.imported,
+            local_evidence: self.local_evidence,
             exchange_id: self.metadata.exchange_id,
             metadata: Arc::clone(&self.metadata),
             last_sequence: self.last_sequence,
@@ -579,6 +591,7 @@ impl SessionCatalog {
                     request_number: admission,
                     performance: transmog_core::performance::PerformanceEvidence::default(),
                     imported: false,
+                    local_evidence: false,
                     metadata: Arc::clone(metadata),
                     last_sequence: 0,
                     sequence_loss: 0,
@@ -761,6 +774,7 @@ impl SessionCatalog {
                 imported: entry.imported,
                 request_heads: &entry.request_heads,
                 response_heads: &entry.response_heads,
+                route_selection: entry.route_selection.as_ref(),
             })
         })
     }
@@ -882,6 +896,31 @@ impl SessionCatalog {
         sessions: Vec<SessionSnapshot>,
         prepare: impl FnOnce() -> Result<(), CatalogError>,
     ) -> Result<(), CatalogError> {
+        self.publish_immutable_sessions(sessions, false, prepare)
+    }
+
+    /// Publishes a completed local exchange whose retention is managed by its owner.
+    /// The body preparation callback runs under the catalog lock and must not re-enter it.
+    ///
+    /// # Errors
+    /// Returns a bound or collision error before invoking the callback.
+    pub fn publish_local_session_with(
+        &self,
+        session: SessionSnapshot,
+        prepare: impl FnOnce(),
+    ) -> Result<(), CatalogError> {
+        self.publish_immutable_sessions(vec![session], true, || {
+            prepare();
+            Ok(())
+        })
+    }
+
+    fn publish_immutable_sessions(
+        &self,
+        sessions: Vec<SessionSnapshot>,
+        local_evidence: bool,
+        prepare: impl FnOnce() -> Result<(), CatalogError>,
+    ) -> Result<(), CatalogError> {
         let mut state = self.lock_state();
         let mut ids = HashSet::new();
         if state.imported_count.saturating_add(sessions.len()) > 100_000
@@ -923,6 +962,7 @@ impl SessionCatalog {
                     run_ended: true,
                     request_number: admission,
                     imported: true,
+                    local_evidence,
                     performance: snapshot.performance,
                     metadata: snapshot.metadata,
                     last_sequence: snapshot.last_sequence,
@@ -1069,6 +1109,9 @@ impl SessionCatalog {
             .by_id
             .iter()
             .filter(|(id, session)| !session.live_websocket() || terminated.contains(id))
+            .filter(|(id, _)| {
+                !state.dismissed.contains(id) || state.dismissal_versions.contains_key(id)
+            })
             .map(|(id, _)| *id)
             .collect::<Vec<_>>();
         state.dismissed.extend(ids.iter().copied());
@@ -1082,6 +1125,37 @@ impl SessionCatalog {
     pub fn forget_dismissed(&self, ids: &[ExchangeId]) -> Vec<ExchangeId> {
         let mut state = self.lock_state();
         forget_dismissed(&mut state, ids)
+    }
+
+    /// Expires one local exchange whose evidence has a separate retention budget.
+    /// Returns whether the caller can release the associated bodies immediately.
+    pub fn expire_local_session(&self, id: ExchangeId) -> bool {
+        let mut state = self.lock_state();
+        let Some(entry) = state
+            .by_id
+            .get(&id)
+            .filter(|session| session.local_evidence)
+        else {
+            return false;
+        };
+        let number = entry.request_number;
+        let visible = !state.dismissed.contains(&id);
+        let removed = !state.pins.contains_key(&id);
+        state.dismissal_versions.remove(&id);
+        if removed {
+            state.by_id.remove(&id);
+            state.order.remove(&number);
+            state.dismissed.remove(&id);
+            state.imported_count = state.imported_count.saturating_sub(1);
+        } else {
+            // Existing references keep their evidence until their window closes.
+            state.dismissed.insert(id);
+        }
+        drop(state);
+        if visible {
+            self.notify_view_change(&[id]);
+        }
+        removed
     }
 
     /// Snapshot dismissal identities so a stale expiry cannot erase later work.
@@ -1162,7 +1236,7 @@ impl SessionCatalog {
         let changed = ids
             .iter()
             .copied()
-            .filter(|id| state.dismissed.remove(id))
+            .filter(|id| state.dismissal_versions.contains_key(id) && state.dismissed.remove(id))
             .collect::<Vec<_>>();
         for id in &changed {
             state.dismissal_versions.remove(id);

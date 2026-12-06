@@ -249,7 +249,7 @@ impl Application {
         let mut entries = 0;
         self.service.catalog().project_retained(|s| {
             let id = format!("{:032x}", s.exchange_id.0);
-            if (s.imported || trace_id != "live")
+            if (trace_id != "live" || !s.is_current_run())
                 && self.traces.source_id(&id).as_deref() != Some(trace_id)
             {
                 return;
@@ -385,7 +385,7 @@ pub(crate) fn restrict(
         .catalog()
         .project_retained(|s| {
             let id = format!("{:032x}", s.exchange_id.0);
-            if ((s.imported || window.trace_id != "live")
+            if ((window.trace_id != "live" || !s.is_current_run())
                 && app.traces.source_id(&id).as_deref() != Some(&window.trace_id))
                 || matching.as_ref().is_some_and(|ids| !ids.contains(&id))
             {

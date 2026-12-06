@@ -1566,6 +1566,26 @@ export class AppShell extends WebUIElement {
       return;
     }
     if (
+      this.activeView === "composer" &&
+      !event.defaultPrevented &&
+      !event.isComposing &&
+      event.key === "ArrowLeft" &&
+      event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.shiftKey &&
+      !this.composer?.querySelector("dialog[open], :popover-open") &&
+      !event
+        .composedPath()
+        .some((node) => node instanceof HTMLElement && node.matches(":popover-open"))
+    ) {
+      event.preventDefault();
+      if (!event.repeat) {
+        this.composer?.returnToTraffic();
+      }
+      return;
+    }
+    if (
       !this.viewerMode &&
       !event.defaultPrevented &&
       !event.isComposing &&
@@ -2042,12 +2062,23 @@ export class AppShell extends WebUIElement {
       this.settings.showSettingsSection("integrations");
     }
   }
-  onNavigate(event: CustomEvent<ViewName>): void {
+  async onNavigate(event: CustomEvent<ViewName>): Promise<void> {
     if (event.detail === "settings") {
-      void this.openConnectionSettings();
-    } else {
-      void this.activateView(event.detail);
+      await this.openConnectionSettings();
+      return;
     }
+    if (event.detail === "traffic" && this.activeView === "composer") {
+      const focus = this.traffic.trackNavigationFocus();
+      try {
+        if ((await this.activateView("traffic")) && focus.unchanged()) {
+          await this.traffic.focusTraffic("viewport");
+        }
+      } finally {
+        focus.dispose();
+      }
+      return;
+    }
+    await this.activateView(event.detail);
   }
   async openTrafficFiles(): Promise<void> {
     if (await this.activateView("traffic")) {
@@ -2320,18 +2351,24 @@ export class AppShell extends WebUIElement {
     }
   }
   async onSourceTraffic(event: CustomEvent<string>): Promise<void> {
+    const focus = this.traffic.trackNavigationFocus();
     const activation = this.activateView("traffic");
     const navigation = this.navigationGeneration;
     const current = () =>
       this.isConnected && navigation === this.navigationGeneration && this.activeView === "traffic";
-    if (!(await activation) || !current()) {
-      return;
-    }
-    if (this.traffic.previewReportDialog.open) {
-      this.traffic.closePreviewReport();
-    }
-    if (!(await this.traffic.revealSession(event.detail, current, current)) && current()) {
-      await this.automation?.refreshSourceAvailability?.();
+    try {
+      if (!(await activation) || !current()) {
+        return;
+      }
+      if (this.traffic.previewReportDialog.open) {
+        this.traffic.closePreviewReport();
+      }
+      const canFocus = () => current() && focus.unchanged();
+      if (!(await this.traffic.revealSession(event.detail, canFocus, current)) && current()) {
+        await this.automation?.refreshSourceAvailability?.();
+      }
+    } finally {
+      focus.dispose();
     }
   }
   private async revealDebuggerRequest(id: string): Promise<void> {

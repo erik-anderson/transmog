@@ -258,6 +258,10 @@ fn entry(
             .collect::<Vec<_>>()
     });
     let mut req = json!({"method":request.map_or("GET", |r| r.head.method.as_str()),"url":url,"httpVersion":protocol("client-request"),"cookies":[],"headers":headers(req_headers,redact),"queryString":query,"headersSize":-1,"bodySize":req_size.map_or(-1_i128, i128::from)});
+    if crate::composer_response::is_prepared_request(snapshot) {
+        req["_transmogPreparedRequest"] = json!(true);
+        req["httpVersion"] = json!("");
+    }
     if let Some(body) = request_body {
         let normalized = application.traces.request_body_utf8(snapshot.exchange_id);
         if !body.is_empty() || normalized {

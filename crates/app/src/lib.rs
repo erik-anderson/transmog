@@ -486,6 +486,68 @@ impl Drop for ProductSettingsStartGuard {
     }
 }
 
+/// Holds the published Composer evidence selected for a workspace close snapshot.
+#[derive(Clone)]
+pub struct WorkspaceLiveCapture {
+    application: Application,
+    composer_responses: WorkspaceComposerResponses,
+}
+
+type WorkspaceComposerResponses = std::collections::HashMap<
+    transmog_core::intercept::ExchangeId,
+    Arc<composer_response::ComposerResponse>,
+>;
+
+impl WorkspaceLiveCapture {
+    fn retain_current_composer_responses(&mut self) {
+        let catalog = self.application.service.catalog();
+        self.composer_responses.extend(
+            self.application
+                .composer
+                .published_responses()
+                .into_iter()
+                .filter_map(|response| {
+                    let id = response.traffic_exchange()?;
+                    catalog.with_heads(id, |_| ())?;
+                    Some((id, response))
+                }),
+        );
+    }
+
+    /// Also holds the Composer responses published since the close prompt opened.
+    #[must_use]
+    pub fn with_current_composer_responses(&self) -> Self {
+        let mut capture = self.clone();
+        capture.retain_current_composer_responses();
+        capture
+    }
+
+    /// Whether this run has visible proxy or Composer traffic to save.
+    pub fn has_traffic(&self) -> bool {
+        self.application
+            .service
+            .catalog()
+            .has_visible_live_entries()
+            || !self.composer_responses.is_empty()
+    }
+
+    /// Saves the selected Composer exchanges and the proxy traffic retained after shutdown.
+    ///
+    /// # Errors
+    /// Returns an error if there is no evidence, the export fails, or the destination exists.
+    pub async fn save(&self, destination: PathBuf) -> Result<TraceSaveResult, AppError> {
+        trace_save::save(
+            self.application.clone(),
+            destination,
+            TraceSaveOptions::default(),
+            trace_save::DestinationPolicy::CreateNew,
+            trace_save::SaveScope::LiveWorkspace(self.composer_responses.clone()),
+            Arc::new(|_| {}),
+        )
+        .await
+    }
+}
+
 /// Cloneable owner of authoritative application state.
 #[derive(Clone)]
 pub struct Application {
@@ -2571,6 +2633,10 @@ impl Application {
             .traces
             .entry(id)
             .is_some_and(|entry| !entry.protocol_known)
+            && !command
+                .notices
+                .iter()
+                .any(|notice| notice == request_actions::UNKNOWN_PROTOCOL_NOTICE)
         {
             command.notices.push(
                 "The HTTP version was not recorded in this trace; the command uses HTTP/1.1."
@@ -2919,7 +2985,17 @@ impl Application {
         .await
     }
 
-    /// Keeps the current live evidence in a new native capture when closing a workspace.
+    /// Holds current Composer exchanges while the desktop stops the workspace listeners.
+    pub fn prepare_workspace_live_capture(&self) -> WorkspaceLiveCapture {
+        let mut capture = WorkspaceLiveCapture {
+            application: self.clone(),
+            composer_responses: WorkspaceComposerResponses::new(),
+        };
+        capture.retain_current_composer_responses();
+        capture
+    }
+
+    /// Keeps the current proxy and Composer traffic in a new native capture when closing a workspace.
     ///
     /// # Errors
     /// Returns an error if there is no live evidence, the export fails, or the
@@ -2928,15 +3004,9 @@ impl Application {
         &self,
         destination: PathBuf,
     ) -> Result<TraceSaveResult, AppError> {
-        trace_save::save(
-            self.clone(),
-            destination,
-            TraceSaveOptions::default(),
-            trace_save::DestinationPolicy::CreateNew,
-            trace_save::SaveScope::LiveWorkspace,
-            Arc::new(|_| {}),
-        )
-        .await
+        self.prepare_workspace_live_capture()
+            .save(destination)
+            .await
     }
 
     /// Atomically checkpoints the current Traffic view in the workspace's private recovery file.
@@ -3284,6 +3354,35 @@ impl Application {
         request: ComposerRequest,
     ) -> Result<ComposerResult, AppError> {
         self.execute_composer_operation(request, None).await
+    }
+
+    /// Links a completed desktop send to its Traffic entry while the workspace still owns it.
+    pub fn publish_composer_result(&self, result: &mut ComposerResult) {
+        if result.traffic_entry_id.is_some() {
+            return;
+        }
+        if let (Some(store), Some(response)) =
+            (&self.body_store, self.composer.response(&result.detail.id))
+        {
+            let redact = self.product_state().privacy.redact_sensitive_headers;
+            match response.publish_to_traffic(&self.service, store, redact) {
+                Ok(id) => result.traffic_entry_id = Some(id),
+                Err(error) => result.traffic_error = Some(error.message),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    async fn execute_composer_in_traffic(
+        &self,
+        request: ComposerRequest,
+        operation_id: Option<String>,
+    ) -> Result<ComposerResult, AppError> {
+        let mut result = self
+            .execute_composer_operation(request, operation_id)
+            .await?;
+        self.publish_composer_result(&mut result);
+        Ok(result)
     }
 
     /// Sends one request using an owning-window operation identifier.

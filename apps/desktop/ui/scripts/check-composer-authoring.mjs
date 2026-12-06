@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { checkQueryEditor } from "./check-query-editor.mjs";
-import { checkComposerIterations } from "./check-composer-iterations.mjs";
+import { checkComposerIterations, checkComposerTraffic } from "./check-composer-iterations.mjs";
 import { resolve } from "node:path";
 import { fillHeaderEditor } from "./header-editor-helpers.mjs";
 
@@ -767,4 +767,5 @@ export async function checkComposerAuthoring(page, root) {
     globalThis.__workspaceFixture.composerError = false;
   });
   await checkComposerIterations(page, root);
+  await checkComposerTraffic(page, root);
 }

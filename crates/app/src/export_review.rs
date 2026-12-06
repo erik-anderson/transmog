@@ -70,8 +70,8 @@ pub(crate) fn scope_ids(
                 .project_retained(|s| {
                     let id = format!("{:032x}", s.exchange_id.0);
                     (app.traces.source_id(&id) == *trace_id
-                        || trace_id.as_deref() == Some("live") && !s.imported)
-                        .then_some(id)
+                        || trace_id.as_deref() == Some("live") && s.is_current_run())
+                    .then_some(id)
                 })
                 .into_iter()
                 .flatten()
@@ -122,7 +122,7 @@ impl Application {
                     found += 1;
                     if let Some(source) = self.traces.source_id(&id) {
                         sources.insert(source);
-                    } else if !s.imported && self.traces.metadata("live").is_some() {
+                    } else if s.is_current_run() && self.traces.metadata("live").is_some() {
                         sources.insert("live".into());
                     }
                     if let Some(head) = s.request_heads.iter().find(|h| {

@@ -181,11 +181,10 @@ pub(crate) enum DestinationPolicy {
     CreateNew,
 }
 
-#[derive(Clone, Copy)]
 pub(crate) enum SaveScope {
     Traffic,
     Workspace,
-    LiveWorkspace,
+    LiveWorkspace(crate::WorkspaceComposerResponses),
     Checkpoint,
 }
 
@@ -265,7 +264,7 @@ pub(crate) async fn save(
             network.as_ref(),
             options,
             policy,
-            scope,
+            &scope,
             progress.as_ref(),
         )
     })
@@ -279,7 +278,7 @@ fn write(
     network: Option<&transmog_network::context::NetworkContext>,
     options: TraceSaveOptions,
     policy: DestinationPolicy,
-    scope: SaveScope,
+    scope: &SaveScope,
     progress: &Progress,
 ) -> Result<TraceSaveResult, AppError> {
     // Exports are copies. Native overwrite consent must never replace loaded evidence.
@@ -302,7 +301,7 @@ fn write(
     let mut original_sources = application
         .traces
         .marker_export_sources(review.as_deref())?;
-    if matches!(scope, SaveScope::LiveWorkspace) {
+    if matches!(scope, SaveScope::LiveWorkspace(_)) {
         original_sources.retain(|source| source.id == "live");
     }
     if matches!(scope, SaveScope::Checkpoint) {
@@ -365,11 +364,19 @@ fn write(
     store
         .flush()
         .map_err(|_| error("Body metadata is temporarily unavailable"))?;
+    let composer_traffic = if let SaveScope::LiveWorkspace(responses) = scope {
+        Some(responses)
+    } else {
+        None
+    };
     let sessions = application
         .service
         .catalog()
         .project_retained(|session| {
-            if (matches!(scope, SaveScope::LiveWorkspace) && session.imported)
+            if (session.imported
+                && composer_traffic
+                    .as_ref()
+                    .is_some_and(|responses| !responses.contains_key(&session.exchange_id)))
                 || review.as_ref().is_some_and(|review| {
                     !review
                         .ids
@@ -420,7 +427,7 @@ fn write(
                 .get("netlog")
                 .is_some_and(serde_json::Value::is_object)
         });
-    if matches!(scope, SaveScope::Workspace | SaveScope::LiveWorkspace)
+    if matches!(scope, SaveScope::Workspace | SaveScope::LiveWorkspace(_))
         && sessions.is_empty()
         && !(include_markers && marker_count > 0)
         && !includes_browser_details
@@ -584,7 +591,7 @@ fn write_records(
     redact: bool,
     encoding: &transmog_capture::CaptureEncoding,
     progress: &Progress,
-    scope: SaveScope,
+    scope: &SaveScope,
     include_original_context: bool,
     original_sources: &[crate::traces::TraceMetadataView],
 ) -> Result<usize, AppError> {
@@ -629,16 +636,18 @@ fn write_records(
             },
         )?;
     }
-    if sessions.iter().any(|session| !session.imported)
-        && !original_sources.iter().any(|source| source.id == "live")
-    {
+    let live_source_count = sessions
+        .iter()
+        .filter(|session| session.is_current_run())
+        .count();
+    if live_source_count > 0 && !original_sources.iter().any(|source| source.id == "live") {
         append(
             &mut writer,
             0,
             0,
             CaptureRecordKind::Unknown {
                 kind: "trace-source".into(),
-                payload: serde_json::json!({"id":"live","name":"Live traffic","format":"live","path":"","sessions":sessions.iter().filter(|session|!session.imported).count(),"importedAt":millis(SystemTime::now()),"context":{"networkContext":network},"notes":["Network configuration, when included, was collected when this workspace was saved."]}),
+                payload: serde_json::json!({"id":"live","name":"Live traffic","format":"live","path":"","sessions":live_source_count,"importedAt":millis(SystemTime::now()),"context":{"networkContext":network},"notes":["Network configuration, when included, was collected when this workspace was saved."]}),
             },
         )?;
     }
@@ -699,6 +708,7 @@ pub(crate) fn source_entry(application: &Application, session: &SessionSnapshot)
             diagnostics: vec![],
         })
 }
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn write_session<W: Write>(
     writer: &mut CaptureWriter<W>,
@@ -707,7 +717,7 @@ pub(crate) fn write_session<W: Write>(
     session: &SessionSnapshot,
     redact: bool,
     provenance: Option<TraceEntry>,
-    scope: SaveScope,
+    scope: &SaveScope,
 ) -> Result<usize, AppError> {
     let id = session.exchange_id.0;
     let mut sequence = 0;
@@ -735,7 +745,14 @@ pub(crate) fn write_session<W: Write>(
             .unwrap_or_default()
             .as_nanos(),
     })?;
-    let entry = provenance.unwrap_or_else(|| source_entry(application, session));
+    let mut entry = provenance.unwrap_or_else(|| source_entry(application, session));
+    let prepared = crate::composer_response::PREPARED_REQUEST_NOTE;
+    if crate::composer_response::is_prepared_request(session)
+        && entry.diagnostics.len() < 64
+        && !entry.diagnostics.iter().any(|note| note == prepared)
+    {
+        entry.diagnostics.push(prepared.into());
+    }
     // A recorded loopback IP without a port shares the legacy unknown endpoint.
     if let Some(ip) = entry.client_ip
         && recorded_socket_ip(session.metadata.client_addr).is_none()

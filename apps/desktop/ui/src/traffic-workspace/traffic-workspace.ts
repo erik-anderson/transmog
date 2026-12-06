@@ -940,9 +940,15 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.trafficSelection.anchor = ids[0] ?? null;
     this.updateTrafficSelection();
   }
-  async focusTraffic(): Promise<void> {
-    if (this.timelineMode) {
-      await this.timeline.reveal(this.selectedSessionId ?? "");
+  async focusTraffic(timelineTarget: "selection" | "viewport" = "selection"): Promise<void> {
+    if (this.inspectorExpanded) {
+      this.inspectorExpandButton.focus({ preventScroll: true });
+    } else if (this.timelineMode) {
+      if (timelineTarget === "viewport") {
+        this.timeline.viewport.focus({ preventScroll: true });
+      } else {
+        await this.timeline.reveal(this.selectedSessionId ?? "");
+      }
     } else {
       this.trafficTable.focus({ preventScroll: true });
     }
@@ -8335,7 +8341,13 @@ export class TrafficWorkspace extends WorkspaceElement {
           }
           await this.timeline.resetRange();
           await this.timeline.$whenRendered();
-          if (current() && this.timelineMode && this.selectedSessionId === id && restoreFocus()) {
+          if (
+            current() &&
+            this.timelineMode &&
+            !this.inspectorExpanded &&
+            this.selectedSessionId === id &&
+            restoreFocus()
+          ) {
             await this.timeline.reveal(id);
           }
         }
@@ -8345,7 +8357,7 @@ export class TrafficWorkspace extends WorkspaceElement {
           return false;
         }
         if (!row) {
-          throw new Error("Source no longer in Traffic.");
+          throw new Error("This request is no longer in Traffic.");
         }
         const pending = this.inspectSession(row);
         inspection = this.inspectionGeneration;
@@ -8356,19 +8368,23 @@ export class TrafficWorkspace extends WorkspaceElement {
         return true;
       }
       const element = (this.getRootNode() as ShadowRoot).getElementById("session-" + id);
-      if (!this.timelineMode && restoreFocus()) {
-        element?.scrollIntoView({ block: "nearest" });
-        element?.focus({ preventScroll: true });
+      if (restoreFocus()) {
+        if (this.inspectorExpanded) {
+          this.inspectorExpandButton.focus({ preventScroll: true });
+        } else if (!this.timelineMode) {
+          element?.scrollIntoView({ block: "nearest" });
+          element?.focus({ preventScroll: true });
+        }
       }
       if (filtered) {
-        this.diagnostic = "Traffic filters cleared to reveal the source request.";
+        this.diagnostic = "Traffic filters cleared to reveal the request.";
       }
       return true;
     } catch (error: unknown) {
       if (!current()) {
         return false;
       }
-      this.showNotice("Source unavailable", describeError(error), null, null);
+      this.showNotice("Request unavailable", describeError(error), null, null);
       return false;
     } finally {
       focus.dispose();

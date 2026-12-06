@@ -481,6 +481,9 @@ fn har(
             }
             snapshot.performance.merge(&performance);
         }
+        if req["_transmogPreparedRequest"].as_bool() == Some(true) {
+            crate::composer_response::mark_prepared_request(&mut snapshot);
+        }
         if entry.get("_transmogPerformance").is_none()
             && let Some(security) = entry
                 .get("_securityDetails")

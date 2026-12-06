@@ -126,6 +126,7 @@ export class MessageInspector extends WebUIElement {
   @observable authScanFailed = false;
   @observable authInterpretation = "auto";
   @observable authSourceNotice = "";
+  @observable preparedComposerRequest = false;
   private authRequestedKey = "";
   authTab!: HTMLButtonElement;
   bodyViewerControl!: HTMLSelectElement;
@@ -804,6 +805,8 @@ export class MessageInspector extends WebUIElement {
     this.headerShare = this.split + "%";
   }
   detailChanged(): void {
+    this.preparedComposerRequest =
+      this.detail?.routeSelection?.startsWith("composer-direct:") ?? false;
     if (this.detail?.id !== this.previousId) {
       this.authSourceNotice = "";
       this.previousId = this.detail?.id ?? null;
@@ -2062,6 +2065,7 @@ export class MessageInspector extends WebUIElement {
       .join("\n");
   }
   private retentionFacts(body: StoredBodyMetadata): string {
+    const prepared = this.preparedComposerRequest && body.boundary === "client-request";
     const bytes = (value: number) =>
       body.availability === "complete" ? formatBytes(value) : value.toLocaleString() + " B";
     return (
@@ -2070,8 +2074,8 @@ export class MessageInspector extends WebUIElement {
       bytes(body.retainedBytes) +
       " retained / " +
       bytes(body.observedBytes) +
-      " observed" +
-      (body.contentCodings.length && body.wireBodyBytes != null
+      (prepared ? " prepared" : " observed") +
+      (!prepared && body.contentCodings.length && body.wireBodyBytes != null
         ? " · " +
           body.wireBodyBytes.toLocaleString() +
           " wire body bytes (" +

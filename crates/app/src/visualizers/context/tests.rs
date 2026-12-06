@@ -99,6 +99,9 @@ fn origin_capture_caller_endpoint_and_correlation_are_independent_native_constra
     let app = Application::new(AppConfig::default()).unwrap();
     let (base, declaration) = fixture(&app);
     let expected = identity(&base, &declaration, "capture-a").unwrap();
+    let mut prepared = base.clone();
+    crate::composer_response::mark_prepared_request(&mut prepared);
+    assert!(identity(&prepared, &declaration, "capture-a").is_none());
     let changed = |mutate: fn(&mut SessionSnapshot)| {
         let mut value = base.clone();
         mutate(&mut value);

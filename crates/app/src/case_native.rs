@@ -61,14 +61,15 @@ pub(super) fn snapshot(
     let mut entries = Vec::new();
     for session in &sessions {
         let runtime_id = format!("{:032x}", session.exchange_id.0);
-        if session.imported && app.traces.entry(&runtime_id).is_none() {
+        let from_saved_source = !session.is_current_run();
+        if from_saved_source && app.traces.entry(&runtime_id).is_none() {
             return Err(invalid("Original source was removed after review"));
         }
         let mut entry = crate::trace_save::source_entry(app, session);
         original_occurrences.insert(runtime_id.clone(), app.traces.entry_occurrence(&runtime_id));
         if !source_keys.contains_key(&entry.trace_id) {
             let metadata = app.traces.metadata(&entry.trace_id);
-            if session.imported && metadata.is_none() {
+            if from_saved_source && metadata.is_none() {
                 return Err(invalid("Original source metadata was removed after review"));
             }
             frozen.insert(
@@ -152,7 +153,7 @@ pub(super) fn snapshot(
             session,
             false,
             Some(entry.clone()),
-            crate::trace_save::SaveScope::Traffic,
+            &crate::trace_save::SaveScope::Traffic,
         )?;
         if incomplete > 0 || session.sequence_loss > 0 {
             incomplete_sources.insert(entry.trace_id.clone());

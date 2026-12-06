@@ -768,11 +768,17 @@ pub(crate) fn detail_from_snapshot(
                 .as_bytes(),
             )),
             status: None,
-            protocol: message_protocol(
-                &snapshot.performance,
-                &boundary(observed.boundary),
-                observed.head.source_version,
-            ),
+            protocol: if observed.boundary == ExchangeBoundary::ClientRequest
+                && crate::composer_response::is_prepared_request(snapshot)
+            {
+                "Unavailable".into()
+            } else {
+                message_protocol(
+                    &snapshot.performance,
+                    &boundary(observed.boundary),
+                    observed.head.source_version,
+                )
+            },
             summary: header_summary(&observed.head.headers),
             headers: headers(&observed.head.headers),
         })

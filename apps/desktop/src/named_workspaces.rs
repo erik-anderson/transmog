@@ -66,7 +66,7 @@ struct CaptureCloseTarget {
     id: String,
     name: String,
     root: PathBuf,
-    application: Application,
+    capture: transmog_app::WorkspaceLiveCapture,
 }
 
 impl CaptureCloseTarget {
@@ -76,8 +76,8 @@ impl CaptureCloseTarget {
             .prefix(".workspace-close-")
             .tempdir_in(&self.root)
             .map_err(storage_error)?;
-        self.application
-            .save_workspace_live_capture(folder.path().join(&filename))
+        self.capture
+            .save(folder.path().join(&filename))
             .await
             .map_err(|error| error.message)?;
         Ok((folder, filename))
@@ -85,8 +85,9 @@ impl CaptureCloseTarget {
 }
 
 pub(super) struct CloseCaptures<'a> {
-    _opening: tokio::sync::MutexGuard<'a, ()>,
     targets: Vec<CaptureCloseTarget>,
+    _composer_publications: Vec<tokio::sync::OwnedMutexGuard<()>>,
+    _opening: tokio::sync::MutexGuard<'a, ()>,
 }
 
 impl CloseCaptures<'_> {
@@ -134,6 +135,7 @@ struct Workspace {
     visible: bool,
     closing: bool,
     close_generation: u64,
+    composer_publication: Arc<tokio::sync::Mutex<()>>,
     focused_at: u64,
 }
 
@@ -194,6 +196,7 @@ impl NamedWorkspaces {
                 visible: false,
                 closing: false,
                 close_generation: 0,
+                composer_publication: Arc::default(),
                 focused_at: 0,
             });
         }
@@ -215,6 +218,7 @@ impl NamedWorkspaces {
             visible: false,
             closing: false,
             close_generation: 0,
+            composer_publication: Arc::default(),
             focused_at: 0,
         });
         entry.application = Some(application);
@@ -405,6 +409,44 @@ impl NamedWorkspaces {
         Ok(entry.close_generation)
     }
 
+    pub(super) fn can_publish_composer(&self, label: &str, id: &str) -> bool {
+        self.entries().get(id).is_some_and(|entry| {
+            entry.window.as_deref() == Some(label) && (!entry.closing || entry.visible)
+        })
+    }
+
+    pub(super) fn composer_publication_lock(
+        &self,
+        id: &str,
+    ) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        self.entries()
+            .get(id)
+            .map(|entry| Arc::clone(&entry.composer_publication))
+    }
+
+    async fn lock_closing_composer_publications(
+        &self,
+        label: &str,
+        last: bool,
+    ) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+        let locks = self
+            .entries()
+            .values()
+            .filter_map(|entry| {
+                entry
+                    .window
+                    .as_deref()
+                    .filter(|window| last || *window == label)?;
+                Some(Arc::clone(&entry.composer_publication))
+            })
+            .collect::<Vec<_>>();
+        let mut guards = Vec::with_capacity(locks.len());
+        for lock in locks {
+            guards.push(lock.lock_owned().await);
+        }
+        guards
+    }
+
     pub(super) fn cancel_close(&self, label: &str) {
         if let Some(entry) = self
             .entries()
@@ -485,7 +527,12 @@ impl NamedWorkspaces {
             .any(|entry| entry.visible && entry.window.as_deref() != Some(closing_label))
     }
 
-    fn capture_close_targets(&self, closing_label: &str, last: bool) -> Vec<CaptureCloseTarget> {
+    fn capture_close_targets(
+        &self,
+        closing_label: &str,
+        last: bool,
+        decisions: &BTreeMap<String, Option<transmog_app::WorkspaceLiveCapture>>,
+    ) -> Vec<CaptureCloseTarget> {
         let candidates = self
             .entries()
             .values()
@@ -495,22 +542,27 @@ impl NamedWorkspaces {
                     && (last || entry.window.as_deref() == Some(closing_label))
             })
             .filter_map(|entry| {
-                Some(CaptureCloseTarget {
-                    id: entry.manifest.id.clone(),
-                    name: entry.manifest.name.clone(),
-                    root: entry.root.clone(),
-                    application: entry.application.as_ref()?.clone(),
-                })
+                Some((
+                    entry.manifest.id.clone(),
+                    entry.manifest.name.clone(),
+                    entry.root.clone(),
+                    entry.application.as_ref()?.clone(),
+                ))
             })
             .collect::<Vec<_>>();
         candidates
             .into_iter()
-            .filter(|target| {
-                target
-                    .application
-                    .session_service()
-                    .catalog()
-                    .has_visible_live_entries()
+            .filter_map(|(id, name, root, application)| {
+                let capture = decisions.get(&id).and_then(Option::as_ref).map_or_else(
+                    || application.prepare_workspace_live_capture(),
+                    transmog_app::WorkspaceLiveCapture::with_current_composer_responses,
+                );
+                capture.has_traffic().then_some(CaptureCloseTarget {
+                    id,
+                    name,
+                    root,
+                    capture,
+                })
             })
             .collect()
     }
@@ -700,6 +752,7 @@ impl NamedWorkspaces {
                 visible: false,
                 closing: false,
                 close_generation: 0,
+                composer_publication: Arc::default(),
                 focused_at: 0,
             },
         );
@@ -1488,23 +1541,35 @@ pub(super) async fn confirm_close_captures<'a>(
             return Some(CloseCaptures {
                 _opening: opening,
                 targets: Vec::new(),
+                _composer_publications: Vec::new(),
             });
         }
-        let eligible = state.named.capture_close_targets(window.label(), last);
-        let pending: Vec<_> = eligible
+        let publications = state
+            .named
+            .lock_closing_composer_publications(window.label(), last)
+            .await;
+        let eligible = state
+            .named
+            .capture_close_targets(window.label(), last, &decisions);
+        if eligible
             .iter()
-            .filter(|target| !decisions.contains_key(&target.id))
-            .collect();
-        if pending.is_empty() {
+            .all(|target| decisions.contains_key(&target.id))
+        {
             let targets = eligible
                 .into_iter()
-                .filter(|target| decisions.get(&target.id) == Some(&true))
+                .filter(|target| decisions.get(&target.id).is_some_and(Option::is_some))
                 .collect();
             return Some(CloseCaptures {
                 _opening: opening,
                 targets,
+                _composer_publications: publications,
             });
         }
+        let pending: Vec<_> = eligible
+            .into_iter()
+            .filter(|target| !decisions.contains_key(&target.id))
+            .collect();
+        drop(publications);
         drop(opening);
 
         let names = pending
@@ -1524,7 +1589,9 @@ pub(super) async fn confirm_close_captures<'a>(
             rfd::MessageDialogResult::No => false,
             _ => return None,
         };
-        decisions.extend(pending.into_iter().map(|target| (target.id.clone(), save)));
+        for target in pending {
+            decisions.insert(target.id, save.then_some(target.capture));
+        }
         opening = state.named.opening.lock().await;
     }
 }
@@ -1828,7 +1895,9 @@ mod tests {
             .change("unnamed", Some("Checkout".into()), None, Some(true))
             .unwrap();
         state.named.change(&id_b, None, None, Some(true)).unwrap();
-        let current = state.named.capture_close_targets("workspace-b", false);
+        let current = state
+            .named
+            .capture_close_targets("workspace-b", false, &BTreeMap::new());
         assert_eq!(
             current
                 .iter()
@@ -1839,6 +1908,7 @@ mod tests {
         let plan = CloseCaptures {
             _opening: state.named.opening.lock().await,
             targets: current,
+            _composer_publications: Vec::new(),
         };
         let target = &plan.targets[0];
         b.save_workspace_live_capture(target.root.join("History.tmcap"))
@@ -1892,7 +1962,9 @@ mod tests {
             "Include traffic received between the prompt and shutdown, excluding imported copies"
         );
         drop(plan);
-        let all = state.named.capture_close_targets("workspace-b", true);
+        let all = state
+            .named
+            .capture_close_targets("workspace-b", true, &BTreeMap::new());
         assert_eq!(all.len(), 2);
         assert!(all.iter().any(|target| target.id == "unnamed"));
         assert!(matches!(
@@ -1914,6 +1986,7 @@ mod tests {
         let mut both = CloseCaptures {
             _opening: state.named.opening.lock().await,
             targets: all,
+            _composer_publications: Vec::new(),
         };
         let first_root = both.targets[0].root.clone();
         let count = saved_captures(&first_root).unwrap().len();
@@ -1926,8 +1999,8 @@ mod tests {
         assert_eq!(saved_captures(&first_root).unwrap().len(), count + 1);
     }
 
-    #[test]
-    fn close_requests_are_claimed_per_workbench_and_can_retry() {
+    #[tokio::test]
+    async fn close_requests_are_claimed_per_workbench_and_can_retry() {
         let profile = tempfile::tempdir().unwrap();
         let store = NamedWorkspaces::load(
             profile.path(),
@@ -1938,7 +2011,23 @@ mod tests {
         store.bind(&other, "workspace-comparison").unwrap();
         store.focused("main");
         store.focused("workspace-comparison");
+        let main_send = store.composer_publication_lock("unnamed").unwrap();
+        let other_send = store.composer_publication_lock(&other).unwrap();
+        let close = store
+            .lock_closing_composer_publications("workspace-comparison", false)
+            .await;
+        assert!(main_send.try_lock().is_ok());
+        assert!(other_send.try_lock().is_err());
+        drop(close);
+        let last_close = store
+            .lock_closing_composer_publications("workspace-comparison", true)
+            .await;
+        assert!(main_send.try_lock().is_err());
+        assert!(other_send.try_lock().is_err());
+        drop(last_close);
+        assert!(store.can_publish_composer("workspace-comparison", &other));
         assert!(store.begin_close("workspace-comparison"));
+        assert!(store.can_publish_composer("workspace-comparison", &other));
         assert!(store.begin_close("main"));
         assert!(!store.begin_close("workspace-comparison"));
         assert_eq!(
@@ -1946,19 +2035,24 @@ mod tests {
             Err("This workbench is closing.")
         );
         store.hide("workspace-comparison");
+        assert!(!store.can_publish_composer("workspace-comparison", &other));
         assert!(!store.focused("workspace-comparison"));
         assert_eq!(store.active_window().as_deref(), Some("main"));
         store.cancel_close("workspace-comparison");
         assert!(store.focused("workspace-comparison"));
+        assert!(store.can_publish_composer("workspace-comparison", &other));
         assert_eq!(
             store.workbench_id_for_action("workspace-comparison"),
-            Ok(other)
+            Ok(other.clone())
         );
         assert_eq!(
             store.active_window().as_deref(),
             Some("workspace-comparison")
         );
         assert!(store.begin_close("workspace-comparison"));
+        store.unbind("workspace-comparison");
+        store.bind(&other, "workspace-next").unwrap();
+        assert!(!store.can_publish_composer("workspace-comparison", &other));
     }
 
     #[test]

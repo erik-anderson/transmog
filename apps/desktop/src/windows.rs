@@ -2075,6 +2075,15 @@ fn query_sessions(
 }
 
 #[tauri::command]
+fn session_summaries(
+    ids: Vec<String>,
+    window: tauri::WebviewWindow,
+    state: WorkspaceState,
+) -> Result<Vec<transmog_app::SessionSummary>, AppError> {
+    state.window_application(&window)?.session_summaries(&ids)
+}
+
+#[tauri::command]
 fn traffic_favorites(
     dimension: transmog_app::TrafficDimension,
     offset: usize,
@@ -2889,11 +2898,38 @@ async fn execute_composer(
     operation_id: Option<String>,
     window: tauri::WebviewWindow,
     state: WorkspaceState,
+    updates: State<'_, Arc<crate::updates::UpdateCoordinator>>,
 ) -> Result<ComposerResult, AppError> {
+    let workbench = if is_workbench(window.label()) {
+        let id = state.require_open_workbench()?;
+        let publication = state
+            .named
+            .composer_publication_lock(&id)
+            .ok_or_else(|| unavailable_workbench("Workspace is no longer available."))?;
+        Some((id, publication))
+    } else {
+        None
+    };
     let application = state.window_application(&window)?;
-    application
+    let mut result = application
         .execute_composer_operation(request, operation_id)
-        .await
+        .await?;
+    if let Some((id, publication)) = workbench {
+        // Close locks only the affected workbenches, and releases their locks
+        // while the user decides whether to save.
+        let _publication = publication.lock().await;
+        let installing =
+            state.closing.load(Ordering::Acquire) && updates.status().phase == "installing";
+        if !installing && state.named.can_publish_composer(window.label(), &id) {
+            application.publish_composer_result(&mut result);
+        } else {
+            result.traffic_error =
+                Some("The workbench began closing before Traffic could be updated.".into());
+        }
+    } else {
+        application.publish_composer_result(&mut result);
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -3542,6 +3578,7 @@ pub fn run() {
                 create_ca,
                 reset_ca,
                 query_sessions,
+                session_summaries,
                 query_traffic_view,
                 traffic_facets,
                 traffic_favorites,

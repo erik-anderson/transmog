@@ -1042,6 +1042,12 @@ impl TraceRegistry {
         let group_sources = std::iter::once(trace_id.clone())
             .chain(imported.sources.keys().cloned())
             .collect::<Vec<_>>();
+        let prepared_requests = imported
+            .sessions
+            .iter()
+            .filter(|session| crate::composer_response::is_prepared_request(session))
+            .map(|session| session.exchange_id)
+            .collect::<Vec<_>>();
         // Catalog publication is atomic. All fallible source/index work precedes
         // it, so canceling or a bad file never leaves half an import in Traffic.
         service
@@ -1063,6 +1069,7 @@ impl TraceRegistry {
                         body.complete,
                     );
                 }
+                store.mark_prepared_requests(&prepared_requests);
                 let mut state = self.lock();
                 state.index_bytes = state.index_bytes.saturating_add(imported.index_bytes);
                 state.stream_index_bytes = state
@@ -1988,6 +1995,15 @@ fn import_saz(
         }
         if let Some(evidence) = &evidence {
             snapshot.performance.merge(&evidence.performance);
+            if saved.as_ref().is_some_and(|entry| {
+                entry
+                    .source
+                    .diagnostics
+                    .iter()
+                    .any(|note| note == crate::composer_response::PREPARED_REQUEST_NOTE)
+            }) {
+                crate::composer_response::mark_prepared_request(&mut snapshot);
+            }
         }
         if request
             .as_ref()
@@ -3229,6 +3245,9 @@ fn append_native(
             }
         });
     if !protocol_known
+        && !row.route_selection.as_ref().is_some_and(|(policy, _)| {
+            policy.as_ref() == crate::composer_response::COMPOSER_DIRECT_ROUTE
+        })
         && !result
             .notes
             .iter()
@@ -3704,6 +3723,7 @@ fn empty_snapshot(
     SessionSnapshot {
         request_number: 0,
         imported: true,
+        local_evidence: false,
         performance: transmog_core::performance::PerformanceEvidence::default(),
         exchange_id: metadata.exchange_id,
         metadata,

@@ -6,7 +6,7 @@ use crate::{
 use bytes::Bytes;
 use std::{
     io::{self, Read},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::SystemTime,
 };
 use transmog_core::{
@@ -15,8 +15,28 @@ use transmog_core::{
     observe::ExchangeBoundary,
 };
 use transmog_session::{
-    ObservedRequestHead, ObservedResponseHead, ReplayResponse, SessionSnapshot, SessionTerminal,
+    BodySnapshot, ObservedRequestHead, ObservedResponseHead, ReplayResponse, SessionCatalog,
+    SessionSnapshot, SessionTerminal,
 };
+
+pub(crate) const COMPOSER_DIRECT_ROUTE: &str = "composer-direct";
+pub(crate) const PREPARED_REQUEST_NOTE: &str = "Prepared request with applied body framing. Reconstructed from this send; transport-generated headers and protocol framing were not observed.";
+
+pub(crate) fn mark_prepared_request(snapshot: &mut SessionSnapshot) {
+    snapshot.route_selection = Some((COMPOSER_DIRECT_ROUTE.into(), PREPARED_REQUEST_NOTE.into()));
+    snapshot
+        .performance
+        .protocols
+        .retain(|head| head.boundary != "client-request");
+}
+
+pub(crate) fn is_prepared_request(snapshot: &SessionSnapshot) -> bool {
+    is_prepared_route(snapshot.route_selection.as_ref())
+}
+
+pub(crate) fn is_prepared_route(route: Option<&(Arc<str>, Arc<str>)>) -> bool {
+    route.is_some_and(|(policy, _)| policy.as_ref() == COMPOSER_DIRECT_ROUTE)
+}
 
 pub(crate) struct ComposerResponse {
     pub snapshot: SessionSnapshot,
@@ -24,6 +44,21 @@ pub(crate) struct ComposerResponse {
     origin: Option<crate::ComposerOrigin>,
     submitted: Option<crate::ComposerRequest>,
     direct: bool,
+    traffic: OnceLock<TrafficPublication>,
+}
+
+struct TrafficPublication {
+    catalog: SessionCatalog,
+    store: BodyStore,
+    id: ExchangeId,
+}
+
+impl Drop for TrafficPublication {
+    fn drop(&mut self) {
+        if self.catalog.expire_local_session(self.id) {
+            self.store.forget_composer_bodies(self.id);
+        }
+    }
 }
 
 pub(crate) struct PreparedComposerResponse {
@@ -141,6 +176,7 @@ impl ComposerResponse {
                 performance
             },
             imported: false,
+            local_evidence: false,
             exchange_id,
             metadata: metadata.clone(),
             last_sequence: 0,
@@ -176,20 +212,94 @@ impl ComposerResponse {
             origin,
             submitted,
             direct: true,
+            traffic: OnceLock::new(),
         });
         let detail = retained.detail()?;
         Ok((retained, detail))
     }
+
+    pub(crate) fn publish_to_traffic(
+        &self,
+        service: &transmog_session::ApplicationSessionService,
+        store: &BodyStore,
+        redact: bool,
+    ) -> Result<String, AppError> {
+        let catalog = service.catalog();
+        let id = response_id(service)?;
+        let private_id = self.snapshot.exchange_id;
+        let mut snapshot = self.snapshot.clone();
+        snapshot.exchange_id = id;
+        Arc::make_mut(&mut snapshot.metadata).exchange_id = id;
+        mark_prepared_request(&mut snapshot);
+        let request = &mut snapshot.request_heads[0];
+        let response = &mut snapshot.response_heads[0];
+        if redact {
+            request.head.headers.redact_sensitive();
+            response.head.headers.redact_sensitive();
+        }
+        snapshot.terminal = Some(SessionTerminal::Completed(CompletedExchange {
+            metadata: snapshot.metadata.clone(),
+            request_head: request.head.clone(),
+            response_head: response.head.clone(),
+        }));
+        let bodies = [
+            (request.boundary, request.head.headers.clone(), None),
+            (
+                response.boundary,
+                response.head.headers.clone(),
+                Some(response.head.clone()),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(boundary, headers, head)| {
+            let source = self.store.saved_body_source(private_id, boundary)?;
+            let bytes = source.length()?;
+            Some((boundary, headers, head, source, bytes))
+        })
+        .collect::<Vec<_>>();
+        snapshot.bodies = bodies
+            .iter()
+            .map(|(boundary, _, _, _, bytes)| BodySnapshot {
+                boundary: *boundary,
+                observed_bytes: *bytes,
+                retained_prefix: Bytes::new(),
+                truncated: *bytes != 0,
+                trailers: None,
+            })
+            .collect();
+        // Traffic uses a distinct identity so shared inspection commands apply its
+        // retention policy without granting access to Composer's private evidence.
+        catalog
+            .publish_local_session_with(snapshot, || {
+                for (boundary, headers, head, source, bytes) in bodies {
+                    store.register_composer_body(id, boundary, &headers, head, source, bytes);
+                }
+            })
+            .map_err(|error| AppError::new(ErrorCategory::Unavailable, error.to_string(), false))?;
+        let _ = self.traffic.set(TrafficPublication {
+            catalog: catalog.clone(),
+            store: store.clone(),
+            id,
+        });
+        Ok(format!("{:032x}", id.0))
+    }
+
+    pub(crate) fn traffic_entry_id(&self) -> Option<String> {
+        self.traffic_exchange().map(|id| format!("{:032x}", id.0))
+    }
+
+    pub(crate) fn traffic_exchange(&self) -> Option<ExchangeId> {
+        self.traffic.get().map(|traffic| traffic.id)
+    }
+
     pub(crate) fn detail(&self) -> Result<SessionDetail, AppError> {
         // This store is filled synchronously once, so its immutable metadata
         // does not need to wait on an observer worker after the send completed.
         let mut detail = inspector::detail_from_snapshot(&self.snapshot, None)?;
         detail.stored_bodies = self.store.metadata(self.snapshot.exchange_id);
         detail.composer_origin.clone_from(&self.origin);
-        if self.snapshot.request_number == 0 {
-            detail
-                .diagnostics
-                .push("Response received from a live server by Composer.".into());
+        if self.direct {
+            detail.diagnostics.push(self.sent_request().note.into());
         }
         Ok(detail)
     }
@@ -213,7 +323,7 @@ impl ComposerResponse {
             crate::ComposerSentRequest {
                 evidence: "reconstructed",
                 request_boundary: "client-request",
-                note: "Prepared request with applied body framing. Reconstructed from this send; transport-generated headers and protocol framing were not observed.",
+                note: PREPARED_REQUEST_NOTE,
             }
         } else if self
             .snapshot
@@ -277,6 +387,7 @@ impl ComposerResponse {
             origin,
             submitted: Some(submitted),
             direct: false,
+            traffic: OnceLock::new(),
         })
     }
 }
@@ -565,6 +676,387 @@ mod tests {
         let saved = leased.save_to(root.path().join("saved.bin")).await.unwrap();
         assert_eq!(saved.bytes, bytes.len() as u64);
         assert_eq!(std::fs::read(root.path().join("saved.bin")).unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn desktop_composer_results_are_independently_selectable_in_the_sending_window() {
+        let root = tempfile::tempdir().unwrap();
+        let executor = Arc::new(FixtureExecutor(Mutex::new(ReplayResponse {
+            source_version: HttpLegVersion::Http2,
+            status: 201,
+            body: Bytes::from_static(b"first"),
+            headers: HeaderBlock::default(),
+        })));
+        let app = Application::new(AppConfig {
+            body_store: Some(BodyStoreConfig::product_default(root.path().join("main"))),
+            replay_executor: Some(executor.clone()),
+            ..AppConfig::default()
+        })
+        .unwrap();
+        let viewer = app
+            .create_inspection_session(root.path().join("viewer"))
+            .unwrap();
+        let first = viewer
+            .execute_composer_in_traffic(input(), None)
+            .await
+            .unwrap();
+        executor.0.lock().unwrap().body = Bytes::from_static(b"second");
+        let second = viewer
+            .execute_composer_in_traffic(input(), None)
+            .await
+            .unwrap();
+        assert_ne!(first.detail.id, second.detail.id);
+        let first_traffic = first.traffic_entry_id.unwrap();
+        let second_traffic = second.traffic_entry_id.unwrap();
+        assert_ne!(first.detail.id, first_traffic);
+        assert_ne!(first_traffic, second_traffic);
+        assert_eq!(
+            viewer
+                .session_detail(&first_traffic)
+                .unwrap()
+                .request_number,
+            "1"
+        );
+        assert_eq!(
+            app.query_sessions(crate::SessionQueryInput::default())
+                .unwrap()
+                .sessions,
+            [] as [crate::SessionSummary; 0]
+        );
+        assert!(
+            viewer
+                .query_traffic_view(&crate::SessionQueryInput {
+                    focus_id: Some(second_traffic.clone()),
+                    ..Default::default()
+                })
+                .is_ok()
+        );
+        let detail = viewer.session_detail(&second_traffic).unwrap();
+        assert_eq!(detail.requests[0].target, Some(input().url));
+        let rows = viewer
+            .session_summaries(std::slice::from_ref(&second_traffic))
+            .unwrap();
+        assert_eq!(rows[0].protocol, "Unavailable");
+        let command = viewer
+            .request_command(&second_traffic, crate::RequestCommandFormat::Curl)
+            .unwrap();
+        assert!(command.text.contains("--http1.1"));
+        assert!(
+            command
+                .notices
+                .iter()
+                .any(|notice| notice == crate::request_actions::UNKNOWN_PROTOCOL_NOTICE)
+        );
+        assert!(
+            detail
+                .route_selection
+                .unwrap()
+                .starts_with("composer-direct:")
+        );
+        let body = viewer
+            .read_body_range(request(&second_traffic, 0, 6))
+            .await
+            .unwrap();
+        assert_eq!(body.bytes, b"second");
+        assert_prepared_inspection(&viewer, &first_traffic, &second_traffic).await;
+        let removed = viewer
+            .remove_traffic_entries(std::slice::from_ref(&second_traffic), false)
+            .await
+            .unwrap();
+        assert_eq!(removed, std::slice::from_ref(&second_traffic));
+        assert_eq!(
+            viewer.composer_history_result(second.id).unwrap().detail.id,
+            second.detail.id
+        );
+        viewer.remove_traffic_entries(&removed, true).await.unwrap();
+        assert_eq!(
+            viewer
+                .session_detail(&second_traffic)
+                .unwrap()
+                .request_number,
+            "2"
+        );
+    }
+
+    #[tokio::test]
+    async fn desktop_composer_traffic_obeys_body_retention_without_changing_history() {
+        let root = tempfile::tempdir().unwrap();
+        let app = Application::new(AppConfig {
+            body_store: Some(BodyStoreConfig::product_default(root.path().join("bodies"))),
+            replay_executor: Some(Arc::new(FixtureExecutor(Mutex::new(ReplayResponse {
+                source_version: HttpLegVersion::Http2,
+                status: 201,
+                body: Bytes::from_static(b"response bytes"),
+                headers: HeaderBlock::default(),
+            })))),
+            ..AppConfig::default()
+        })
+        .unwrap();
+        let mut input = input();
+        input.body = "request bytes".into();
+        let mut preferences = app.product_state();
+        preferences.privacy.retain_request_bodies = false;
+        preferences.privacy.retain_response_bodies = false;
+        app.save_product_state(preferences.clone()).unwrap();
+        let result = app
+            .execute_composer_in_traffic(input.clone(), None)
+            .await
+            .unwrap();
+        let detail = app
+            .session_detail(result.traffic_entry_id.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(detail.stored_bodies.len(), 2);
+        assert!(detail.stored_bodies.iter().all(|body| {
+            body.retained_bytes == 0 && body.availability == crate::BodyAvailability::Disabled
+        }));
+        assert!(
+            app.prepare_response_file(&detail.id, "client-response")
+                .is_err()
+        );
+        assert!(
+            app.prepare_response_file(&result.detail.id, "client-response")
+                .is_ok()
+        );
+        assert!(app.prepare_request_file(&result.detail.id).is_ok());
+
+        app.checkpoint_workspace_traffic(root.path()).await.unwrap();
+        assert_prepared_export(&app, root.path(), Application::WORKSPACE_TRAFFIC_CHECKPOINT).await;
+        assert!(app.prepare_workspace_live_capture().has_traffic());
+        let close_capture = app
+            .save_workspace_live_capture(root.path().join("saved-on-close.tmcap"))
+            .await
+            .unwrap();
+        assert_eq!(close_capture.entries, 1);
+        assert_prepared_export(&app, root.path(), "saved-on-close.tmcap").await;
+        assert_live_source_scopes(&app, &detail.id);
+        assert_prepared_case(&app, root.path()).await;
+        for (file, format) in [
+            ("composer.har", crate::TraceSaveFormat::Har),
+            ("composer.saz", crate::TraceSaveFormat::SazExtended),
+        ] {
+            app.save_traffic_trace(
+                root.path().join(file),
+                crate::TraceSaveOptions {
+                    format,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_prepared_export(&app, root.path(), file).await;
+        }
+
+        preferences.privacy.retain_request_bodies = true;
+        app.save_product_state(preferences).unwrap();
+        app.body_store().unwrap().set_request_body_limit(Some(3));
+        let result = app
+            .execute_composer_in_traffic(input.clone(), None)
+            .await
+            .unwrap();
+        let detail = app
+            .session_detail(result.traffic_entry_id.as_deref().unwrap())
+            .unwrap();
+        let request = detail
+            .stored_bodies
+            .iter()
+            .find(|body| body.boundary == "client-request")
+            .unwrap();
+        assert_eq!(request.retained_bytes, 3);
+        assert_eq!(request.observed_bytes, 13);
+        assert_eq!(request.wire_body_bytes, None);
+        assert_eq!(request.availability, crate::BodyAvailability::Truncated);
+        assert!(app.prepare_request_file(&detail.id).is_err());
+
+        app.body_store().unwrap().set_request_body_limit(None);
+        let result = app.execute_composer_in_traffic(input, None).await.unwrap();
+        let traffic_id = result.traffic_entry_id.unwrap();
+        assert_eq!(
+            app.prepare_request_file(&traffic_id).unwrap().byte_length(),
+            Some(13)
+        );
+    }
+
+    async fn assert_prepared_inspection(app: &Application, first: &str, second: &str) {
+        use crate::comparison::{ComparisonOptions, ComparisonRequest, ComparisonSubject};
+        let subject = |id: &str| ComparisonSubject::Exchange {
+            id: id.into(),
+            request_boundary: "client-request".into(),
+            response_boundary: "client-response".into(),
+        };
+        let comparison = app
+            .compare_evidence(
+                ComparisonRequest {
+                    operation_id: "composer-traffic-comparison".into(),
+                    left: subject(first),
+                    right: subject(second),
+                    options: ComparisonOptions::default(),
+                },
+                [None, None],
+            )
+            .await
+            .unwrap();
+        assert!(
+            comparison
+                .left
+                .notes
+                .iter()
+                .any(|note| note == PREPARED_REQUEST_NOTE)
+        );
+        let auth = app
+            .inspect_auth(crate::auth::AuthRequest {
+                interpretation: "auto".into(),
+                slot: "request-auth".into(),
+                generation: "1".into(),
+                page_id: app.visualizer_page(),
+                session_id: first.into(),
+                boundary: "client-request".into(),
+                scan_body: false,
+            })
+            .await
+            .unwrap();
+        let related = app.related_auth(&auth.handle).unwrap();
+        assert!(
+            related
+                .detail
+                .contains("Composer retained the prepared request")
+        );
+        assert_eq!(related.searched, 0);
+    }
+
+    fn assert_live_source_scopes(app: &Application, id: &str) {
+        use crate::comparison::ComparisonScope;
+        let marked = app
+            .add_trace_marker(id, "request", "Review Composer request".into())
+            .unwrap();
+        for scope in [
+            ComparisonScope::Source {
+                trace_id: Some("live".into()),
+            },
+            ComparisonScope::Selected {
+                ids: vec![id.into()],
+            },
+        ] {
+            let review = app.review_traffic_export(Some(scope)).unwrap();
+            assert_eq!(review.entries, 1);
+            assert_eq!(review.incident_markers, 1);
+        }
+        assert_eq!(app.incident_intake("live").unwrap().entries, 1);
+        let result = app
+            .query_sessions(crate::SessionQueryInput {
+                incident_window: Some(crate::incidents::IncidentWindow {
+                    trace_id: "live".into(),
+                    marker_id: marked.markers[0].id.clone(),
+                    before_seconds: 1,
+                    after_seconds: 1,
+                    relevant_hosts_only: false,
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(result.sessions[0].id, id);
+    }
+
+    async fn assert_prepared_case(app: &Application, root: &std::path::Path) {
+        let canceled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let case = app
+            .prepare_investigation(
+                &crate::CaseExportRequest {
+                    rules: crate::RuleExportRequest {
+                        id: "composer-case".into(),
+                        revision: "1".into(),
+                        title: "Composer evidence".into(),
+                        rule_ids: vec![],
+                        selections: vec![],
+                    },
+                    evidence_review_id: Some(app.review_traffic_export(None).unwrap().id),
+                    derived_plaintext: true,
+                    notes: vec![],
+                    comparison_ids: vec![],
+                },
+                root,
+                &canceled,
+            )
+            .unwrap();
+        let viewer = app
+            .create_inspection_session(root.join("case-viewer"))
+            .unwrap();
+        let sources = &case.manifest().sources;
+        assert_eq!(sources.len(), 1);
+        assert_eq!(case.manifest().markers.len(), 1);
+        let opened = viewer
+            .open_investigation_evidence(&case, &sources[0].id, None, canceled)
+            .await
+            .unwrap();
+        assert_eq!(opened.links.len(), 1);
+        let detail = viewer.session_detail(&opened.links[0].exchange_id).unwrap();
+        assert_eq!(detail.requests[0].protocol, "Unavailable");
+        assert!(
+            detail
+                .stored_bodies
+                .iter()
+                .filter(|body| body.boundary == "client-request")
+                .all(|body| body.wire_body_bytes.is_none())
+        );
+        assert!(
+            detail
+                .route_selection
+                .unwrap()
+                .starts_with("composer-direct:")
+        );
+    }
+
+    async fn assert_prepared_export(app: &Application, root: &std::path::Path, file: &str) {
+        let workspace = app
+            .create_inspection_session(root.join(format!("{file}-viewer")))
+            .unwrap();
+        workspace
+            .import_trace(
+                crate::TraceImportRequest {
+                    operation_id: "restore-composer-traffic".into(),
+                    path: root.join(file),
+                    password: None,
+                    max_file_bytes: u64::MAX,
+                },
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap();
+        let rows = workspace
+            .query_sessions(crate::SessionQueryInput::default())
+            .unwrap()
+            .sessions;
+        assert_eq!(rows.len(), 1);
+        assert!(!workspace.prepare_workspace_live_capture().has_traffic());
+        let id = ExchangeId(inspector::parse_session_id(&rows[0].id).unwrap());
+        assert!(
+            !workspace
+                .service
+                .catalog()
+                .get(id)
+                .unwrap()
+                .is_current_run()
+        );
+        let detail = workspace.session_detail(&rows[0].id).unwrap();
+        assert!(
+            detail
+                .route_selection
+                .unwrap()
+                .starts_with("composer-direct:")
+        );
+        assert_eq!(detail.requests[0].protocol, "Unavailable");
+        assert!(
+            detail
+                .performance
+                .protocols
+                .iter()
+                .all(|head| head.boundary != "client-request")
+        );
+        assert!(
+            detail
+                .stored_bodies
+                .iter()
+                .all(|body| body.retained_bytes == 0)
+        );
     }
 
     #[tokio::test]

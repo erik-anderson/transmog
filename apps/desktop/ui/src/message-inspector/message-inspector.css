@@ -10,7 +10,7 @@ message-inspector { display:block; min-width:0; min-height:0; height:100%; overf
 .message-stage span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:.7rem; color:var(--muted); }
 .message-content { display:grid; flex:1; min-height:0; overflow:auto; }
 .message-content[data-mode="auth"] { grid-template-rows:minmax(0,1fr); }
-.auth-source-notice { margin:0; padding:.3rem .5rem; font-size:.72rem; color:var(--muted); overflow-wrap:anywhere; }
+.auth-source-notice, .request-provenance { margin:0; padding:.3rem .5rem; font-size:.72rem; color:var(--muted); overflow-wrap:anywhere; }
 auth-inspector { container-type:inline-size; }
 .message-content[data-mode="split"] { grid-template-rows:minmax(4rem,35%) 6px minmax(4rem,1fr); }
 @supports (height:attr(data-size type(<length>))) { .message-content[data-mode="split"] { grid-template-rows:minmax(4rem,attr(data-header-share type(<percentage>),35%)) 6px minmax(4rem,1fr); } }

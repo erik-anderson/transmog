@@ -729,6 +729,9 @@ pub(crate) fn response_header_duration(snapshot: &SessionSnapshot) -> Option<u64
 fn traffic_protocol(snapshot: &SessionSnapshot) -> String {
     use transmog_core::performance::TransportOutcome;
 
+    if crate::composer_response::is_prepared_request(snapshot) {
+        return "Unavailable".into();
+    }
     let upstream_http_observed = snapshot.performance.protocols.iter().any(|item| {
         matches!(
             item.boundary.as_str(),
@@ -1004,7 +1007,7 @@ fn page_offset(
             find(id).map(|index| index / limit * limit).ok_or_else(|| {
                 AppError::new(
                     ErrorCategory::Unavailable,
-                    "source is no longer in the matching retained traffic",
+                    "This request is no longer in the matching retained traffic.",
                     false,
                 )
             })
@@ -1251,7 +1254,9 @@ pub(crate) fn timeline_row(
                 .and_then(|offset| u64::try_from(offset).ok())
         })
         .filter(|offset| duration_micros.is_some_and(|duration| *offset <= duration));
-    let basis = if measured.is_some() {
+    let basis = if crate::composer_response::is_prepared_request(snapshot) {
+        "Recorded Composer send interval"
+    } else if measured.is_some() {
         "Request headers to proxy completion"
     } else if snapshot.imported {
         "Recorded source interval; source clock"

@@ -1121,7 +1121,7 @@ try {
       assert.equal(replayBytes, replayLength);
       assert.equal(replayError, "");
       const replayResult = await viewer.evaluate(
-        `({status:${composer}.composerResult?.status,body:${composer}.composerResult?.body,source:${composer}.composerResult?.source,error:${composer}.composerError})`,
+        `({id:${composer}.composerResult?.detail.id,trafficEntryId:${composer}.composerResult?.trafficEntryId,status:${composer}.composerResult?.status,body:${composer}.composerResult?.body,source:${composer}.composerResult?.source,error:${composer}.composerError})`,
       );
       assert.equal(replayResult.error, "");
       assert.equal(replayResult.status, 200);
@@ -1132,6 +1132,24 @@ try {
       await waitFor(
         () => viewer.evaluate(`${composerResponse}?.bodyText==='received ${replayLength}'`),
         "Composer text did not use the shared message inspector",
+      );
+      assert.notEqual(replayResult.id, replayId);
+      assert.ok(replayResult.trafficEntryId);
+      assert.notEqual(replayResult.id, replayResult.trafficEntryId);
+      await viewer.evaluate(
+        `[...${composer}.querySelectorAll('.composer-result-main button')].find(button => button.textContent === 'Show in Traffic').click()`,
+      );
+      await waitFor(
+        () =>
+          viewer.evaluate(
+            `${traffic}.selectedDetail?.id === ${JSON.stringify(replayResult.trafficEntryId)} && ${traffic}.view === 'traffic'`,
+          ),
+        "Show in Traffic did not select this viewer's completed Composer exchange",
+      );
+      await viewer.evaluate(`${root}.shadowRoot.querySelector('a[data-view="composer"]').click()`);
+      await waitFor(
+        () => viewer.evaluate(`${composer}.view === 'composer'`),
+        "Could not reopen Composer",
       );
       const composerFixtureUrl = "http://127.0.0.1:" + replayServer.address().port;
       await viewer.evaluate(

@@ -9,6 +9,7 @@ import type {
   ComposerOrigin,
   ComposerHistoryRequest,
   SessionDetail,
+  SessionSummary,
 } from "../models.js";
 import { describeError, responseTextEncoding, shortUrl } from "../utilities.js";
 import type { CertificateViewer } from "../certificate-viewer/certificate-viewer.js";
@@ -23,6 +24,7 @@ import type { QueryEditor, QueryChangeDetail } from "../query-editor/query-edito
 import "../query-editor/query-editor.js";
 import type { ComparisonOpen } from "../comparison-models.js";
 import { MeasuredMenu, menuAnchor, navigateMenu } from "../context-menu.js";
+import { renderPresentation } from "../rendering.js";
 
 interface ComposerHistoryRow {
   id: number;
@@ -31,6 +33,7 @@ interface ComposerHistoryRow {
   sourceId: string;
   sourceLabel: string;
   entryId: string;
+  trafficEntryId: string;
   retained: boolean;
   stats: string;
   pressed: string;
@@ -132,6 +135,7 @@ export class ComposerWorkspace extends WorkspaceElement {
   viewChanged(): void {
     if (this.view !== "composer") {
       this.historyActionRevision++;
+      this.paneRevision++;
       this.closeComposerActions(false);
       this.composerSourcePopover?.hidePopover();
     }
@@ -316,6 +320,9 @@ export class ComposerWorkspace extends WorkspaceElement {
   }
   async openComposerActions(kind: string, event: MouseEvent, id = 0): Promise<void> {
     const eventTarget = event?.currentTarget;
+    if (!(eventTarget instanceof HTMLElement)) {
+      return;
+    }
     const result = this.composerResult;
     this.composerActionKind = kind;
     this.composerAction =
@@ -333,6 +340,7 @@ export class ComposerWorkspace extends WorkspaceElement {
                   (result.source.originalId ?? result.source.entryId)
                 : "Composed request",
               entryId: result.detail.id,
+              trafficEntryId: result.trafficEntryId ?? "",
               retained: true,
               stats: this.resultStats,
               pressed: "true",
@@ -341,10 +349,17 @@ export class ComposerWorkspace extends WorkspaceElement {
     if (!this.composerAction) {
       return;
     }
-    this.menuReturnFocus = eventTarget as HTMLElement;
-    await this.$whenRendered();
-    this.composerActionsMenu.showPopover({ source: this.menuReturnFocus });
-    this.menuPlacement.open(menuAnchor(event, this.menuReturnFocus));
+    this.menuReturnFocus = eventTarget;
+    const current = await renderPresentation(this, () => [
+      this.view,
+      this.composerAction,
+      this.menuReturnFocus,
+    ]);
+    if (!current() || this.view !== "composer" || !eventTarget.getClientRects().length) {
+      return;
+    }
+    this.composerActionsMenu.showPopover({ source: eventTarget });
+    this.menuPlacement.open(menuAnchor(event, eventTarget));
     this.composerActionsMenu
       .querySelector<HTMLButtonElement>("button:not(:disabled):not([hidden])")
       ?.focus();
@@ -352,8 +367,10 @@ export class ComposerWorkspace extends WorkspaceElement {
   closeComposerActions(focus = true): void {
     this.menuPlacement.close();
     this.composerActionsMenu?.hidePopover();
-    if (focus && this.menuReturnFocus?.isConnected) {
-      this.menuReturnFocus.focus({ preventScroll: true });
+    const button = this.menuReturnFocus;
+    this.menuReturnFocus = null;
+    if (focus && button?.isConnected) {
+      button.focus({ preventScroll: true });
     }
   }
   composerActionsToggled(event: ToggleEvent): void {
@@ -396,6 +413,8 @@ export class ComposerWorkspace extends WorkspaceElement {
       this.compareWithSource(row.sourceId, row.entryId);
     } else if (action === "source") {
       void this.showHistorySource(row.sourceId);
+    } else if (action === "traffic") {
+      void this.showResultInTraffic(row.trafficEntryId);
     } else if (action === "certificates" && returnFocus) {
       void this.certificateViewer.show(row.entryId, returnFocus);
     }
@@ -693,6 +712,7 @@ export class ComposerWorkspace extends WorkspaceElement {
             (row.source.originalId ?? row.source.entryId)
           : "Composed request",
         entryId: row.entryId ?? "",
+        trafficEntryId: row.trafficEntryId ?? "",
         retained: row.retained,
         stats: this.resultStatistics(row.elapsedMs, row.responseBodyBytes),
         pressed: String(row.id === this.resultHistoryId),
@@ -826,37 +846,53 @@ export class ComposerWorkspace extends WorkspaceElement {
     );
   }
   async showHistorySource(id: string): Promise<void> {
+    await this.revealTrafficEntry(id, "The source request is no longer in Traffic.");
+  }
+  private async revealTrafficEntry(id: string, unavailable: string): Promise<void> {
     const action = ++this.historyActionRevision,
       paneRevision = this.paneRevision,
       root = this.getRootNode() as Document | ShadowRoot,
-      focusAtStart = root.activeElement;
-    try {
-      await invoke("session_detail", { id });
-      if (
+      focusAtStart = root.activeElement,
+      current = () =>
         action === this.historyActionRevision &&
         paneRevision === this.paneRevision &&
         root.activeElement === focusAtStart &&
         this.view === "composer" &&
-        this.isConnected
-      ) {
-        this.$emit("source-traffic-request", id);
+        this.isConnected;
+    try {
+      const available = await this.trafficEntryAvailable(id);
+      if (!current()) {
+        return;
       }
-    } catch {
-      if (action === this.historyActionRevision && this.isConnected && this.view === "composer") {
-        this.composerHistoryError =
-          "This source entry is no longer in Traffic. Its trace and original entry association remain in history.";
+      if (available) {
+        this.$emit("source-traffic-request", id);
+      } else {
+        this.diagnostic = unavailable;
+      }
+    } catch (error) {
+      if (current()) {
+        this.diagnostic = "Traffic could not be opened: " + describeError(error);
       }
     }
   }
   returnToTraffic(): void {
     this.activateView("traffic");
   }
+  async showResultInTraffic(id = this.composerResult?.trafficEntryId): Promise<void> {
+    if (id) {
+      await this.revealTrafficEntry(id, "This Composer result is no longer in Traffic.");
+    }
+  }
+  private async trafficEntryAvailable(id: string): Promise<boolean> {
+    const rows = await invoke<SessionSummary[]>("session_summaries", { ids: [id] });
+    return rows.some((row) => row.id === id);
+  }
   private async checkSource(): Promise<void> {
     const id = this.composerSourceId;
     try {
-      await invoke("session_detail", { id });
+      const available = await this.trafficEntryAvailable(id);
       if (this.composerSourceId === id) {
-        this.composerSourceAvailable = true;
+        this.composerSourceAvailable = available;
       }
     } catch {
       if (this.composerSourceId === id) {
@@ -896,6 +932,27 @@ export class ComposerWorkspace extends WorkspaceElement {
     event.preventDefault();
     this.resolveComposerReplacement(false);
   }
+  async newRequest(): Promise<void> {
+    await this.populateDraft(
+      async () => ({
+        source: {
+          method: "GET",
+          url: "",
+          headers: [],
+          body: "",
+          bodyAvailable: true,
+          notices: [],
+        },
+        origin: null,
+        capturedId: "",
+        file: "",
+        blank: true,
+      }),
+      "",
+      "",
+      "New request",
+    );
+  }
   async populateRequest(detail: SessionDetail): Promise<void> {
     await this.populateDraft(
       async () => ({
@@ -915,6 +972,7 @@ export class ComposerWorkspace extends WorkspaceElement {
       capturedId: string;
       file: string;
       sourceLabel?: string;
+      blank?: boolean;
     }>,
     loading: string,
     loaded: string,
@@ -945,7 +1003,7 @@ export class ComposerWorkspace extends WorkspaceElement {
     const root = this.getRootNode(),
       focusAtStart = root instanceof ShadowRoot ? root.activeElement : document.activeElement;
     try {
-      const { source, origin, capturedId, file, sourceLabel } = await load();
+      const { source, origin, capturedId, file, sourceLabel, blank } = await load();
       if (
         generation !== this.draftGeneration ||
         revision !== this.bodyRevision ||
@@ -999,6 +1057,13 @@ export class ComposerWorkspace extends WorkspaceElement {
       }
       this.composerDirty = false;
       this.resultMatchesDraft = false;
+      if (blank) {
+        this.composerResult = null;
+        this.resultInspectionDetail = null;
+        this.resultHistoryId = 0;
+        this.composerHistory = this.composerHistory.map((row) => ({ ...row, pressed: "false" }));
+        this.composerForm.querySelector(".composer-request-fields")?.scrollTo(0, 0);
+      }
       const appliedVersion = ++this.editVersion;
       if (revealRequest) {
         this.composerPane = "request";

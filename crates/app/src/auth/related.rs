@@ -91,6 +91,14 @@ impl Application {
     pub fn related_auth(&self, handle: &AuthHandle) -> Result<RelatedAuth, AppError> {
         let active = self.authorized_auth(handle)?;
         let (anchor, _) = self.visualizer_evidence(&active.request.session_id)?;
+        if crate::composer_response::is_prepared_request(&anchor) {
+            return Ok(RelatedAuth {
+                entries: Vec::new(),
+                searched: 0,
+                limited: false,
+                detail: "Related authentication evidence requires an observed client connection. Composer retained the prepared request and server response.".into(),
+            });
+        }
         let namespace = self.traces.context_source_id(&active.request.session_id);
         let original = anchor.metadata.original_target.as_target();
         let absolute = |target: &transmog_core::Target| {
@@ -172,6 +180,9 @@ impl Application {
                 .service
                 .catalog()
                 .with_heads(id, |heads| {
+                    if crate::composer_response::is_prepared_route(heads.route_selection) {
+                        return None;
+                    }
                     let target = heads.metadata.original_target.as_target();
                     let redirect_candidate =
                         absolute(target).is_some_and(|url| redirects.contains(&url));

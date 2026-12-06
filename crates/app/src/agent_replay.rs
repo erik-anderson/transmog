@@ -333,6 +333,8 @@ impl Application {
         }
         Ok(ComposerResult {
             detail,
+            traffic_entry_id: None,
+            traffic_error: None,
             id,
             status,
             headers: Vec::new(),

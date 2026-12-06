@@ -879,6 +879,10 @@ async fn preview_distinguishes_known_empty_http2_requests_from_unknown_streams()
     let mut snapshot = catalog.get_metadata(metadata.exchange_id).unwrap();
     let (matched, _) = preview_snapshot(&app, &snapshot, &selected, &compiled, None).await;
     assert_eq!(matched, BreakpointMatch::Match);
+    let mut prepared = snapshot.clone();
+    crate::composer_response::mark_prepared_request(&mut prepared);
+    let (prepared_match, _) = preview_snapshot(&app, &prepared, &selected, &compiled, None).await;
+    assert_eq!(prepared_match, BreakpointMatch::NoMatch);
 
     snapshot.imported = true;
     Arc::make_mut(&mut snapshot.metadata).client_body_length = None;

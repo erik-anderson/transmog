@@ -71,6 +71,7 @@
   "authCount": -1,
   "authScanFailed": false,
   "authSourceNotice": "",
+  "preparedComposerRequest": false,
   "authBusy": false,
   "authInterpretation": "auto",
   "interpretation": "auto",

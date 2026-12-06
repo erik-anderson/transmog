@@ -189,7 +189,7 @@ pub struct StoredBodyMetadata {
     pub exchange_id: String,
     /// Explicit observation boundary.
     pub boundary: &'static str,
-    /// Total bytes reported by the runtime observer.
+    /// Entity size represented by this boundary, including prepared request sizes.
     pub observed_bytes: u64,
     /// Complete observed entity bytes, still content-encoded; excludes HTTP framing and TLS.
     pub wire_body_bytes: Option<u64>,
@@ -359,6 +359,7 @@ impl Hash for BodyKey {
 struct StoredBody {
     source: Option<Arc<dyn SavedBodySource>>,
     source_size_deferred: bool,
+    prepared_request: bool,
     path: Option<PathBuf>,
     memory: Option<Vec<MemoryChunk>>,
     observed_bytes: u64,
@@ -380,6 +381,7 @@ impl StoredBody {
         Self {
             source: None,
             source_size_deferred: false,
+            prepared_request: false,
             path: None,
             memory: (storage == BufferStorage::Memory).then(Vec::new),
             observed_bytes: 0,
@@ -432,6 +434,7 @@ impl StoredBody {
             },
             wire_body_bytes: ((self.terminal || body_completed)
                 && self.availability != BodyAvailability::Lost
+                && !self.prepared_request
                 && !self.source_size_deferred)
                 .then_some(self.observed_bytes),
             retained_bytes: self
@@ -594,6 +597,30 @@ pub(crate) trait SavedBodySource: Send + Sync + std::fmt::Debug {
 }
 
 #[derive(Debug)]
+struct SavedBodyPrefix {
+    source: Arc<dyn SavedBodySource>,
+    length: u64,
+}
+
+impl SavedBodySource for SavedBodyPrefix {
+    fn open(&self) -> std::io::Result<Box<dyn Read + Send>> {
+        self.open_at(0)
+    }
+
+    fn open_at(&self, offset: u64) -> std::io::Result<Box<dyn Read + Send>> {
+        let remaining = self
+            .length
+            .checked_sub(offset)
+            .ok_or(std::io::ErrorKind::UnexpectedEof)?;
+        Ok(Box::new(self.source.open_at(offset)?.take(remaining)))
+    }
+
+    fn length(&self) -> Option<u64> {
+        Some(self.length)
+    }
+}
+
+#[derive(Debug)]
 struct StoreState {
     memory_bytes: Arc<AtomicU64>,
     mode: RetentionMode,
@@ -700,6 +727,21 @@ impl std::fmt::Debug for BodyStore {
 }
 
 impl BodyStore {
+    pub(crate) fn saved_body_source(
+        &self,
+        id: ExchangeId,
+        boundary: ExchangeBoundary,
+    ) -> Option<Arc<dyn SavedBodySource>> {
+        self.lock_state()
+            .records
+            .get(&BodyKey {
+                exchange_id: id,
+                boundary: BoundaryKey::from_boundary(boundary),
+            })?
+            .source
+            .clone()
+    }
+
     pub(crate) fn with_live_source(
         mut self,
         source: BodyStore,
@@ -747,6 +789,74 @@ impl BodyStore {
         };
         record.reason =
             (!complete).then(|| "The saved trace did not retain a complete body".into());
+    }
+
+    /// Publishes an already completed Composer boundary using Traffic's body policy.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn register_composer_body(
+        &self,
+        id: ExchangeId,
+        boundary: ExchangeBoundary,
+        headers: &HeaderBlock,
+        response: Option<ResponseHead>,
+        source: Arc<dyn SavedBodySource>,
+        bytes: u64,
+    ) {
+        let mut state = self.lock_state();
+        let key = BodyKey {
+            exchange_id: id,
+            boundary: BoundaryKey::from_boundary(boundary),
+        };
+        observe_headers(&self.inner, &mut state, id, boundary, headers);
+        let record = state.records.get_mut(&key).expect("registered head");
+        record.response_head = response;
+        record.observed_bytes = bytes;
+        record.terminal = true;
+        record.prepared_request = boundary == ExchangeBoundary::ClientRequest;
+        if record.availability == BodyAvailability::Disabled && bytes != 0 {
+            record.reason = Some("Body retention was disabled".into());
+            return;
+        }
+        let limit = self.inner.request_limit.load(Ordering::Acquire);
+        if key.boundary.direction() == BodyDirection::Request && limit > 0 && bytes > limit {
+            record.source = Some(Arc::new(SavedBodyPrefix {
+                source,
+                length: limit,
+            }));
+            record.retained_bytes = limit;
+            record.availability = BodyAvailability::Truncated;
+            record.reason = Some("Per-request body retention limit reached".into());
+        } else {
+            record.source = Some(source);
+            record.retained_bytes = bytes;
+            record.availability = BodyAvailability::Complete;
+        }
+    }
+
+    pub(crate) fn mark_prepared_requests(&self, ids: &[ExchangeId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut state = self.lock_state();
+        for &exchange_id in ids {
+            if let Some(record) = state.records.get_mut(&BodyKey {
+                exchange_id,
+                boundary: BoundaryKey::ClientRequest,
+            }) {
+                record.prepared_request = true;
+            }
+        }
+    }
+
+    /// Releases synchronous Composer projections without waiting on live capture.
+    pub(crate) fn forget_composer_bodies(&self, id: ExchangeId) {
+        let mut state = self.lock_state();
+        for boundary in [BoundaryKey::ClientRequest, BoundaryKey::ClientResponse] {
+            state.records.remove(&BodyKey {
+                exchange_id: id,
+                boundary,
+            });
+        }
     }
     /// Creates the cache, removes stale temporary files, and starts its bounded
     /// storage worker.

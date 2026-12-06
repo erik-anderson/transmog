@@ -116,9 +116,10 @@ copy. Turning retention off deletes it and leaves separately saved captures
 available in the library.
 
 With automatic retention off, enable **Ask to save traffic on close** in the
-workspace’s row actions for a reminder to save live traffic. The setting is off by
-default. Closing the last workbench includes any opted-in background workspaces
-with live traffic. If you choose **Yes**, Transmog stops the listeners before
+workspace’s row actions for a reminder to save the current run’s proxy traffic
+and Composer sends. The setting is off by default. Closing the last workbench
+includes any opted-in background workspaces with current traffic. If you choose
+**Yes**, Transmog stops the listeners before
 writing the snapshots, so requests received while you decide are included.
 Cancel leaves the windows and listeners running. Row actions
 also include pinning, duplicating the saved setup and finding its folder in Explorer.

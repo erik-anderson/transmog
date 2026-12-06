@@ -420,6 +420,7 @@ export interface ComposerSnapshot {
   status: number | null;
   source?: ComposerOrigin | null;
   entryId: string | null;
+  trafficEntryId?: string;
   elapsedMs: number | null;
   responseBodyBytes: number | null;
   retained: boolean;
@@ -449,6 +450,8 @@ export interface ComposerOrigin {
 }
 export interface ComposerResult {
   detail: SessionDetail;
+  trafficEntryId?: string;
+  trafficError?: string;
   source?: ComposerOrigin | null;
   id: number;
   status: number;

@@ -13,6 +13,7 @@
       <span title="{{headSummary}}">{{headSummary}}</span>
     </div>
     <if condition="liveSource && headSummary"><div class="message-stage"><span title="{{headSummary}}">{{headSummary}}</span></div></if>
+    <if condition="preparedComposerRequest && side == 'request'"><p class="request-provenance">Prepared request from Composer. Transport-generated headers and protocol framing were unavailable.</p></if>
     <if condition="authSourceNotice"><p class="auth-source-notice" role="status">{{authSourceNotice}}</p></if>
     <div class="message-content" data-mode="{{mode}}" data-header-share="{{headerShare}}">
       <auth-inspector slot="{{pane}}-auth" ?hidden="{{mode != 'auth'}}" ?active="{{mode == 'auth'}}" ?visible="{{authVisible}}" :selection="{{authSelection}}" :interpretation="{{authInterpretation}}" @auth-body-close="{closeAuthBody()}" @auth-count="{onAuthCount(e)}" @auth-source="{showAuthSource(e)}"></auth-inspector>

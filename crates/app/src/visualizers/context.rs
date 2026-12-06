@@ -91,7 +91,9 @@ fn scope(
     capture: String,
     expected: Option<&Scope>,
 ) -> Option<Scope> {
-    if expected.is_some_and(|expected| expected.capture != capture) {
+    if crate::composer_response::is_prepared_route(heads.route_selection)
+        || expected.is_some_and(|expected| expected.capture != capture)
+    {
         return None;
     }
     let context = declaration.context.as_ref();

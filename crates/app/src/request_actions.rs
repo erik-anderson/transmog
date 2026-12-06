@@ -567,6 +567,9 @@ fn generate(
     generate_version(head, protocol(head.source_version), format, body, available)
 }
 
+pub(crate) const UNKNOWN_PROTOCOL_NOTICE: &str =
+    "The request’s HTTP version is unavailable. The command uses HTTP/1.1.";
+
 fn generate_version(
     head: &RequestHead,
     version: &str,
@@ -578,6 +581,12 @@ fn generate_version(
         return Err(invalid("PowerShell generation is available on Windows"));
     }
     let mut notices = Vec::new();
+    let version = if version == "Unavailable" {
+        notices.push(UNKNOWN_PROTOCOL_NOTICE.into());
+        "HTTP/1.1"
+    } else {
+        version
+    };
     if head
         .headers
         .iter()
@@ -644,6 +653,9 @@ fn framing(field: &transmog_core::HeaderField) -> bool {
     field.name_eq("content-length") || field.name_eq("transfer-encoding")
 }
 fn request_protocol(snapshot: &SessionSnapshot) -> &str {
+    if crate::composer_response::is_prepared_request(snapshot) {
+        return "Unavailable";
+    }
     snapshot
         .performance
         .protocols

@@ -295,6 +295,16 @@ await page.addInitScript(
       if (state.composerResults) {
         const result = Object.values(state.composerResults).find((row) => row.detail.id === id);
         if (result) return structuredClone(result.detail);
+        const linked = Object.values(state.composerResults).find(
+          (row) => row.trafficEntryId === id,
+        );
+        if (linked) {
+          return {
+            ...structuredClone(linked.detail),
+            id,
+            routeSelection: "composer-direct: Prepared request from Composer.",
+          };
+        }
       }
       if (state.composerResponseDetail?.id === id)
         return structuredClone(state.composerResponseDetail);
@@ -3297,6 +3307,10 @@ await page.addInitScript(
               }),
             };
           }
+          case "session_summaries":
+            return trafficRows().filter(
+              (row) => args.ids.includes(row.id) && !state.evictedIds?.includes(row.id),
+            );
           case "query_sessions":
           case "query_traffic_view": {
             if (state.deferResultQuery && args.query.searchResultId) {
@@ -4894,6 +4908,22 @@ await page.addInitScript(
               { name: "X-Duplicate", value: "first", sensitive: false, binary: false },
               { name: "X-Duplicate", value: "second", sensitive: false, binary: false },
             ];
+            const trafficEntryId = state.publishComposerResults
+              ? "composer-traffic-" + state.composerResponseCount
+              : undefined;
+            if (trafficEntryId) {
+              const target = new URL(args.request.url);
+              const row = {
+                ...summary(trafficEntryId, state.sessions.length),
+                method: args.request.method,
+                url: args.request.url,
+                host: target.hostname,
+                path: target.pathname + target.search,
+                status: 201,
+              };
+              state.sessions.push(row);
+              response.requestNumber = row.requestNumber;
+            }
             state.composerBytes =
               state.nextComposerBytes ?? Array.from(new TextEncoder().encode(body));
             Object.assign(response.storedBodies[0], {
@@ -4915,9 +4945,14 @@ await page.addInitScript(
               "client-request": requestBytes,
               "client-response": state.composerBytes,
             };
+            if (trafficEntryId) {
+              state.composerBodies[trafficEntryId] = state.composerBodies[id];
+            }
             state.composerResponseDetail = response;
             const result = {
               detail: structuredClone(response),
+              trafficEntryId,
+              trafficError: state.composerTrafficError,
               id: state.composerResponseCount,
               status: 201,
               headers: response.responses[0].headers,
@@ -4946,6 +4981,7 @@ await page.addInitScript(
               status: result.status,
               source: result.source,
               entryId: response.id,
+              trafficEntryId,
               retained: true,
               elapsedMs: result.elapsedMs,
               responseBodyBytes: result.responseBodyBytes,

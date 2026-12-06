@@ -597,15 +597,21 @@ fn preview_request_source(
     (caller, missing)
 }
 
-fn ended_before_breakpoints(snapshot: &SessionSnapshot) -> bool {
-    snapshot.hook_effects.iter().any(|effect| {
-        effect.phase == HookPhase::RequestHead
-            && !from_breakpoints(effect)
-            && matches!(
-                effect.action,
-                HookEffectAction::Respond { .. } | HookEffectAction::Abort(_)
-            )
-    })
+fn bypasses_breakpoints(app: &Application, snapshot: &SessionSnapshot, method: &str) -> bool {
+    crate::composer_response::is_prepared_request(snapshot)
+        || crate::sessions::is_opaque_connect(snapshot, method == "CONNECT")
+        || snapshot.hook_effects.iter().any(|effect| {
+            effect.phase == HookPhase::RequestHead
+                && !from_breakpoints(effect)
+                && matches!(
+                    effect.action,
+                    HookEffectAction::Respond { .. } | HookEffectAction::Abort(_)
+                )
+        })
+        || (snapshot.imported
+            && app
+                .traces
+                .request_ended_before_breakpoints(snapshot.exchange_id))
 }
 
 fn preview_boundaries(rule: &BreakpointRule) -> &'static [ExchangeBoundary] {
@@ -634,14 +640,7 @@ async fn preview_snapshot(
     else {
         return (BreakpointMatch::Unknown, None);
     };
-    // Opaque tunnels and requests that end in earlier hooks never reach Breakpoints.
-    if crate::sessions::is_opaque_connect(snapshot, request.head.method == "CONNECT")
-        || ended_before_breakpoints(snapshot)
-        || snapshot.imported
-            && app
-                .traces
-                .request_ended_before_breakpoints(snapshot.exchange_id)
-    {
+    if bypasses_breakpoints(app, snapshot, &request.head.method) {
         return (BreakpointMatch::NoMatch, None);
     }
     let response = preview_response(app, snapshot);

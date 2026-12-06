@@ -128,12 +128,22 @@ pub(super) async fn acquire(
                 format!("{request_boundary} / {response_boundary}")
             };
             evidence.side.source = "Live traffic".into();
+            let trace = app.traces.entry(id);
+            let prepared_request = crate::composer_response::PREPARED_REQUEST_NOTE;
             if let Some(replay) = &replay {
                 evidence.side.label = "Composer replay".into();
                 evidence.side.source = "Composer".into();
                 evidence.side.notes.push(replay.sent_request().note.into());
+            } else if crate::composer_response::is_prepared_request(&snapshot)
+                && !trace.as_ref().is_some_and(|entry| {
+                    entry
+                        .diagnostics
+                        .iter()
+                        .any(|note| note == prepared_request)
+                })
+            {
+                evidence.side.notes.push(prepared_request.into());
             }
-            let trace = app.traces.entry(id);
             if let Some(entry) = &trace {
                 evidence.side.source = app
                     .traces

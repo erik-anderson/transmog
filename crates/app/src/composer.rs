@@ -119,6 +119,9 @@ pub struct ComposerSnapshot {
     pub source: Option<ComposerOrigin>,
     /// Retained request/response inspection identity, if execution completed.
     pub entry_id: Option<String>,
+    /// Linked Traffic row, when a desktop send was published there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traffic_entry_id: Option<String>,
     /// Locally measured send duration in milliseconds.
     pub elapsed_ms: Option<u64>,
     /// Complete encoded response entity bytes.
@@ -159,6 +162,12 @@ pub struct ComposerHistoryRequest {
 pub struct ComposerResult {
     /// Full response evidence consumed by the shared Traffic message inspector.
     pub detail: crate::SessionDetail,
+    /// Linked Traffic row, when a desktop send was published there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traffic_entry_id: Option<String>,
+    /// Failure to publish a completed send in the desktop Traffic list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traffic_error: Option<String>,
     /// History identifier.
     pub id: u64,
     /// Response status.
@@ -493,6 +502,8 @@ impl ComposerManager {
         let (body, body_is_hex) = safe_bytes(&response.body);
         Ok(ComposerResult {
             detail,
+            traffic_entry_id: None,
+            traffic_error: None,
             id,
             status: response.status,
             headers,
@@ -522,10 +533,11 @@ impl ComposerManager {
             .cloned()
             .collect();
         for item in &mut items {
-            item.retained = item
-                .entry_id
+            let response = item.entry_id.as_ref().and_then(|id| self.response(id));
+            item.traffic_entry_id = response
                 .as_ref()
-                .is_some_and(|id| self.response(id).is_some());
+                .and_then(|response| response.traffic_entry_id());
+            item.retained = response.is_some();
         }
         items
     }
@@ -556,6 +568,8 @@ impl ComposerManager {
             .ok_or_else(history_expired)?;
         Ok(ComposerResult {
             detail: retained.detail()?,
+            traffic_entry_id: retained.traffic_entry_id(),
+            traffic_error: None,
             id,
             status: item.status.ok_or_else(history_expired)?,
             headers: Vec::new(),
@@ -596,6 +610,18 @@ impl ComposerManager {
             .cloned()
     }
 
+    pub(crate) fn published_responses(
+        &self,
+    ) -> Vec<Arc<crate::composer_response::ComposerResponse>> {
+        self.response
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|response| response.traffic_exchange().is_some())
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn retain_response(
         &self,
         response: Arc<crate::composer_response::ComposerResponse>,
@@ -620,6 +646,7 @@ impl ComposerManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         retained.push_front(response);
         drop(retained);
+        let mut expired = Vec::new();
         while pool.len() > MAX_HISTORY
             || pool
                 .iter()
@@ -629,12 +656,20 @@ impl ComposerManager {
             if let Some(entry) = pool.pop_back()
                 && let Some(owner) = entry.owner.upgrade()
             {
-                owner
+                let mut responses = owner
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .retain(|response| response.snapshot.exchange_id != entry.id);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(index) = responses
+                    .iter()
+                    .position(|response| response.snapshot.exchange_id == entry.id)
+                {
+                    expired.extend(responses.remove(index));
+                }
             }
         }
+        drop(pool);
+        // Expiring a published response also retires its Traffic row and body references.
+        drop(expired);
         true
     }
 
@@ -659,6 +694,7 @@ impl ComposerManager {
             source,
             attribution: "transmog.app.composer-replay",
             entry_id: None,
+            traffic_entry_id: None,
             elapsed_ms: None,
             response_body_bytes: None,
             retained: false,
@@ -1873,25 +1909,54 @@ mod tests {
 
     #[tokio::test]
     async fn shared_retention_eviction_disables_history_without_using_later_source() {
-        let service =
-            ApplicationSessionService::new(transmog_session::ServiceConfig::default()).unwrap();
-        let owner = ComposerManager::new(Some(Arc::new(EchoExecutor)));
-        let first = owner
-            .execute(&service, draft(), None, None, false)
+        let root = tempfile::tempdir().unwrap();
+        let app = crate::Application::new(crate::AppConfig {
+            body_store: Some(crate::BodyStoreConfig::product_default(
+                root.path().join("bodies"),
+            )),
+            replay_executor: Some(Arc::new(EchoExecutor)),
+            ..Default::default()
+        })
+        .unwrap();
+        let first = app
+            .execute_composer_in_traffic(draft(), None)
             .await
             .unwrap();
-        let other = owner.fork();
+        let traffic_id = first.traffic_entry_id.unwrap();
+        let exchange = transmog_core::intercept::ExchangeId(
+            crate::inspector::parse_session_id(&traffic_id).unwrap(),
+        );
+        let close_capture = app.prepare_workspace_live_capture();
+        assert!(close_capture.has_traffic());
+        let other = app
+            .create_inspection_session(root.path().join("viewer"))
+            .unwrap();
         for _ in 0..MAX_HISTORY {
-            other
-                .execute(&service, draft(), None, None, false)
-                .await
-                .unwrap();
+            other.execute_composer(draft()).await.unwrap();
         }
-        assert_eq!(other.history().len(), MAX_HISTORY);
+        let owner = &app.composer;
+        assert_eq!(other.composer.history().len(), MAX_HISTORY);
         assert!(!owner.history()[0].retained);
         assert!(owner.history_request(first.id).is_err());
         assert!(owner.history_result(first.id).is_err());
         assert!(owner.response(&first.detail.id).is_none());
+        app.execute_composer_in_traffic(draft(), None)
+            .await
+            .unwrap();
+        let accepted_capture = close_capture.with_current_composer_responses();
+        drop(close_capture);
+        let capture = accepted_capture
+            .save(root.path().join("close.tmcap"))
+            .await
+            .unwrap();
+        assert_eq!(capture.entries, 2);
+        assert_eq!(capture.incomplete_bodies, 0);
+        drop(accepted_capture);
+        assert!(app.service.catalog().get(exchange).is_none());
+        assert_eq!(
+            app.body_store().unwrap().metadata(exchange),
+            [] as [crate::StoredBodyMetadata; 0]
+        );
         assert_eq!(owner.response_pool.lock().unwrap().len(), MAX_HISTORY);
     }
 

@@ -611,12 +611,16 @@ can stop one connection while keeping its row.
 
 ## Edit and replay
 
-**Edit and replay** opens the original request in Composer. Edit headers in
-Name/Value rows, or choose **Edit as text** to paste a block. Duplicate headers,
-their order and empty values are retained. Errors identify the row or line to
-repair. Uncheck a header to exclude it without deleting its value. Text mode
-edits enabled headers and preserves disabled rows for when you return to rows.
-**Undo remove** restores the last removed header.
+**Edit and replay** opens the original request in Composer. **Back to Traffic**
+or **Alt+Left** returns to your Traffic selection and keeps the draft. Choose
+**New request** to clear the editor and start a blank draft. Composer asks before
+replacing an edited draft and keeps earlier sends in **History**.
+
+Edit headers in Name/Value rows, or choose **Edit as text** to paste a block.
+Duplicate headers, their order and empty values are retained. Errors identify the
+row or line to repair. Uncheck a header to exclude it without deleting its value.
+Text mode edits enabled headers and preserves disabled rows for when you return to
+rows. **Undo remove** restores the last removed header.
 
 **Query parameters** below the URL edits its names and values in compact rows.
 The URL remains directly editable. Opening the rows does not change its encoding,
@@ -641,6 +645,15 @@ work already performed by the server.
 The send controls remain visible while the draft scrolls. Compact windows use
 **Draft** and **Result** tabs; wide windows show both together.
 **Source** shows the original request association and its link back to Traffic.
+**Show in Traffic** selects the exact completed exchange from the result or a
+history row's **Actions** menu. It clears active Traffic filters so the entry is
+visible. The exchange stays in the sending window and follows Composer history
+retention. Traffic applies **Keep request bodies**, **Keep response bodies**, and
+the per-request body limit. Available bytes for these rows use the Composer
+history budget. Composer history keeps the send's original evidence. Traffic
+labels the reconstructed request as prepared evidence, which TMCap, extended SAZ,
+Transmog HAR, and Portable Case exports preserve.
+
 Replay uses the verifying Rust HTTP/TLS stack with the proxy either running or
 stopped. Failure keeps the draft ready to retry. The response identifies whether
 the current request has changed since it was sent, alongside elapsed time and

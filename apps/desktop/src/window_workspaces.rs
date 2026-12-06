@@ -109,6 +109,7 @@ pub(super) fn viewer_command_allowed(command: &str) -> bool {
             | "desktop_bootstrap"
             | "record_frontend_diagnostic"
             | "query_sessions"
+            | "session_summaries"
             | "query_traffic_view"
             | "traffic_facets"
             | "traffic_favorites"
