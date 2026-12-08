@@ -384,6 +384,23 @@ pub(crate) fn write_session<W: std::io::Write + std::io::Seek>(
         }
         bytes = serialize_evidence(&mut session.evidence, compact)?;
     }
+    // Conventional XML already holds these annotations in full.
+    if bytes.len() > limit
+        && let Some(annotations) = session
+            .evidence
+            .provenance
+            .as_mut()
+            .and_then(|entry| entry.pointer_mut("/source/sazSource/annotations"))
+            .and_then(serde_json::Value::as_object_mut)
+        && !annotations.is_empty()
+        && annotations.iter().all(|(name, value)| {
+            crate::import::ANNOTATION_FLAGS.contains(&name.as_str())
+                && value.as_str().is_some_and(|value| value.len() <= 4096)
+        })
+    {
+        annotations.clear();
+        bytes = serialize_evidence(&mut session.evidence, compact)?;
+    }
     // Prefer structured headers and recorded timing over duplicate source
     // heads and optional metrics when the source fits only without them.
     for (path, replacement, note) in [

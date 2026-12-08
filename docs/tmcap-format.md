@@ -290,9 +290,10 @@ certificate without trailing bytes. Definitions are shared by digest. A
 ## Application stream records
 
 `stream-state` contains `protocol` (`web-socket` or `sse`), `status`
-(`connecting`, `open`, `closing`, `closed`, `failed` or `interrupted`), `atMillis`
-and optional `reason`. It may follow HTTP `completed`: a 101 handshake does not
-complete the upgraded stream.
+(`connecting`, `open`, `closing`, `closed`, `failed`, `interrupted` or `unknown`),
+`atMillis` and optional `reason`. Imported stream histories can have unknown
+lifetime state and an unavailable timestamp represented as zero. Stream records
+may follow HTTP `completed` because the stream can continue after a 101 handshake.
 
 `stream-message` contains `atMillis`, `sender`, `kind`, `byteCount`, `payload`,
 `truncated`, `compressed`, `event`, `eventId`, `retry`, `raw` and `closeCode`.

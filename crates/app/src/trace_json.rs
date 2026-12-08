@@ -441,7 +441,7 @@ fn har(
             Duration::try_from_secs_f64(duration / 1000.0)
                 .map_err(|_| invalid("HAR elapsed time exceeds its range"))?,
         );
-        let meta = metadata(
+        let mut meta = metadata(
             id,
             request.target.clone(),
             "127.0.0.1:0".parse().expect("constant endpoint"),
@@ -449,6 +449,13 @@ fn har(
             request.source_version,
             started,
         );
+        if transmog_har
+            && req["_transmogExtendedWebSocket"].as_bool() == Some(true)
+            && request.method == "CONNECT"
+            && request.source_version != HttpLegVersion::Http1
+        {
+            Arc::make_mut(&mut meta).websocket_requested = true;
+        }
         let mut snapshot = empty_snapshot(meta, Some(request.clone()), response.clone(), ended);
         protocol(
             &mut snapshot,
@@ -572,7 +579,9 @@ fn har(
             }
         }
         let (request_body, request_body_utf8, reconstructed_request_body) =
-            if let Some(text) = req["_transmogBodyBase64"].as_str() {
+            if transmog_har && req["_transmogBodyUnavailable"].as_bool() == Some(true) {
+                (None, false, false)
+            } else if let Some(text) = req["_transmogBodyBase64"].as_str() {
                 let bytes = STANDARD
                     .decode(text)
                     .map_err(|_| invalid("Invalid saved binary request body"))?;
@@ -635,6 +644,9 @@ fn har(
                 || transmog_har
                     && string(content, "_transmogResponseBodyRepresentation") == "normalized-text");
         let body = match content["text"].as_str() {
+            None if transmog_har && content["_transmogBodyUnavailable"].as_bool() == Some(true) => {
+                None
+            }
             Some(text) if string(content, "encoding") == "base64" => Some(
                 STANDARD
                     .decode(text)

@@ -1069,6 +1069,7 @@ enum class transmog_sdk_stream_status : uint32_t {
   Closed = 3,
   Failed = 4,
   Interrupted = 5,
+  Unknown = 6,
 };
 #else
 typedef uint32_t transmog_sdk_stream_status;
@@ -1079,6 +1080,7 @@ enum {
   TRANSMOG_STREAM_STATUS_CLOSED = 3,
   TRANSMOG_STREAM_STATUS_FAILED = 4,
   TRANSMOG_STREAM_STATUS_INTERRUPTED = 5,
+  TRANSMOG_STREAM_STATUS_UNKNOWN = 6,
 };
 #endif
 // Timestamped stream state retained and saved with its originating exchange.
@@ -1087,7 +1089,7 @@ typedef struct transmog_sdk_stream_state {
   transmog_sdk_stream_protocol protocol;
   // Observed lifetime state.
   transmog_sdk_stream_status status;
-  // Observation time in Unix milliseconds.
+  // Observation time in Unix milliseconds, or zero when unavailable.
   uint64_t at_millis;
   // Optional operator-safe close or failure explanation.
   transmog_sdk_optional_text reason;

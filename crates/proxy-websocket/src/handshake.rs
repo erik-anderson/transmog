@@ -279,7 +279,11 @@ fn parse_extension_offer(value: Option<&str>) -> Result<bool, HandshakeError> {
     Ok(offered)
 }
 
-fn parse_extension_response(
+/// Parses recorded server extension fields without requiring a replayable handshake.
+///
+/// # Errors
+/// Rejects unsupported extensions and invalid or repeated parameters.
+pub fn parse_extension_response(
     value: Option<&str>,
 ) -> Result<Option<PerMessageDeflate>, HandshakeError> {
     let Some(value) = value else {

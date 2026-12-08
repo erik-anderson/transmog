@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamMessage {
-    /// Local observation time.
+    /// Observation time in Unix milliseconds, or zero when unavailable.
     pub at_millis: u64,
     /// `client` or `server`, identifying the sender.
     pub sender: String,
@@ -132,7 +132,9 @@ pub struct StreamHistory {
 impl StreamHistory {
     /// Records lifecycle evidence. Imported event timestamps retain their source clock.
     pub fn observe_state(&mut self, state: &StreamState, live: bool) {
-        self.opened_at.get_or_insert(state.at_millis);
+        if state.at_millis != 0 {
+            self.opened_at.get_or_insert(state.at_millis);
+        }
         if state.status == StreamStatus::Open
             && self.established_at.is_none()
             && state.at_millis > 0
@@ -240,7 +242,9 @@ impl StreamHistory {
     /// Retains every observed item until the owning session is removed.
     pub fn push(&mut self, sequence: u64, message: StreamMessage) {
         self.observed = self.observed.saturating_add(1);
-        self.last_activity = Some(message.at_millis);
+        if message.at_millis != 0 {
+            self.last_activity = Some(message.at_millis);
+        }
         if message.kind == "unavailable" || message.kind == "incomplete" {
             // Diagnostic text is not application payload.
         } else if message.sender == "client" {
@@ -285,6 +289,8 @@ pub enum StreamStatus {
     Failed,
     /// The application stopped observation before normal closure.
     Interrupted,
+    /// The archive did not record a lifetime state.
+    Unknown,
 }
 
 impl StreamStatus {
@@ -302,7 +308,7 @@ pub struct StreamState {
     pub protocol: StreamProtocol,
     /// Observed lifetime state.
     pub status: StreamStatus,
-    /// Observation time in Unix milliseconds.
+    /// Observation time in Unix milliseconds, or zero when unavailable.
     pub at_millis: u64,
     /// Optional operator-safe close or failure explanation.
     pub reason: Option<String>,

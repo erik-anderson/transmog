@@ -16,6 +16,16 @@ use zip::{CompressionMethod, ZipArchive};
 use crate::SazError;
 
 pub(crate) const MAX_CAPTURED_HEADER_FIELDS: usize = 1024;
+pub(crate) const GENERATED_UI_COMMENT_FLAG: &str = "x-transmog-ui-comment-note";
+const MAX_ANNOTATION_BYTES: usize = 4096;
+pub(crate) const ANNOTATION_FLAGS: [&str; 6] = [
+    "ui-comments",
+    "ui-hide",
+    "ui-color",
+    "ui-backcolor",
+    "ui-bold",
+    "ui-italic",
+];
 const MAX_CONVENTIONAL_FRAMING_BYTES: usize = "Content-Length: 18446744073709551615\r\n".len();
 
 /// Finite bounds for an untrusted session archive.
@@ -68,8 +78,14 @@ pub struct ArchiveBody {
     pub wire_bytes: u64,
     /// Whether the stored body uses HTTP chunk framing.
     pub chunked: bool,
+    /// Compression layers still applied after removing chunk framing.
+    pub transfer_codings: Vec<&'static str>,
+    /// The saved transfer coding cannot be interpreted as an entity body.
+    pub unsupported_transfer: bool,
     /// Whether source metadata explicitly declares omitted body bytes.
     pub dropped: bool,
+    /// Bytes eligible for retention as a prefix after ZIP integrity verification.
+    pub stored_prefix_bytes: Option<u64>,
 }
 
 /// Parsed head with original bytes and a body which has not been materialized.
@@ -192,7 +208,13 @@ impl ArchiveMessage {
         metadata: &ArchiveMetadata,
     ) -> Result<Target, SazError> {
         let pseudo = |name| self.pseudo_headers.get(name).map(String::as_str);
+        let extended_websocket = method == "CONNECT" && pseudo(":protocol") == Some("websocket");
         if pseudo(":method").is_some_and(|value| value != method)
+            || pseudo(":protocol").is_some()
+                && (!extended_websocket
+                    || [":scheme", ":authority", ":path"]
+                        .iter()
+                        .any(|name| pseudo(name).is_none()))
             || request_target.contains('#')
             || pseudo(":path").is_some_and(|value| value.contains('#'))
             || (request_target == "*" && pseudo(":path").is_some_and(|value| value != "*"))
@@ -230,7 +252,7 @@ impl ArchiveMessage {
         {
             if path == "*" && method == "OPTIONS" {
                 asterisk_target(scheme, authority.as_str())?
-            } else if !path.starts_with('/') || method == "CONNECT" {
+            } else if !path.starts_with('/') || method == "CONNECT" && !extended_websocket {
                 return Err(SazError::InvalidArchive);
             } else {
                 parse_target(&format!("{scheme}://{authority}{path}"))?
@@ -298,6 +320,8 @@ impl ArchiveMessage {
 pub struct ArchiveMetadata {
     /// Fiddler's documented session bit flags.
     pub bit_flags: u64,
+    /// Whether conventional metadata explicitly marks the exchange as aborted.
+    pub aborted: bool,
     /// Whether metadata recorded the scheme bit, rather than leaving it unknown.
     pub scheme_recorded: bool,
     /// Duplicate-free `SessionFlag` name/value pairs.
@@ -319,6 +343,33 @@ pub struct ArchiveMetadata {
 }
 
 impl ArchiveMetadata {
+    /// Recorded display annotations, kept as inert metadata.
+    #[must_use]
+    pub fn annotations(&self) -> BTreeMap<String, String> {
+        ANNOTATION_FLAGS
+            .into_iter()
+            .filter_map(|name| {
+                let value = if name == "ui-comments" {
+                    let value = self.flag(name, MAX_ANNOTATION_BYTES * 2 + 1)?;
+                    match self.flag(GENERATED_UI_COMMENT_FLAG, MAX_ANNOTATION_BYTES) {
+                        Some(note) if value == note => return None,
+                        Some(note) => value
+                            .strip_suffix(note)
+                            .and_then(|prefix| prefix.strip_suffix(' '))
+                            .unwrap_or(value),
+                        None if crate::metadata::legacy_generated_comment(self, value) => {
+                            return None;
+                        }
+                        None => value,
+                    }
+                } else {
+                    self.flag(name, MAX_ANNOTATION_BYTES)?
+                };
+                (value.len() <= MAX_ANNOTATION_BYTES).then(|| (name.into(), value.into()))
+            })
+            .collect()
+    }
+
     fn recorded_scheme(&self) -> Option<&'static str> {
         self.scheme_recorded.then_some(if self.bit_flags & 1 != 0 {
             "https"
@@ -330,18 +381,15 @@ impl ArchiveMetadata {
     /// Returns the source pipe's explicit reuse state, when recorded.
     #[must_use]
     pub fn pipe_reuse(&self, leg: &str) -> Option<bool> {
-        let key = match leg {
-            "client" => "CltReuse",
-            "upstream" => "Reused",
+        let (key, bit) = match leg {
+            "client" => ("CltReuse", 0x8),
+            "upstream" => ("Reused", 0x10),
             _ => return None,
         };
-        let value = self.pipe_info.get(key)?;
-        if value.eq_ignore_ascii_case("true") {
-            Some(true)
-        } else if value.eq_ignore_ascii_case("false") {
-            Some(false)
-        } else {
-            None
+        match self.pipe_info.get(key) {
+            Some(value) if value.eq_ignore_ascii_case("true") => Some(true),
+            Some(value) if value.eq_ignore_ascii_case("false") => Some(false),
+            _ => (self.bit_flags & bit != 0).then_some(true),
         }
     }
 
@@ -438,12 +486,23 @@ pub struct ArchiveSession {
     pub request: Option<ArchiveMessage>,
     /// Response, if present and parseable.
     pub response: Option<ArchiveMessage>,
+    /// Optional central-directory location of the saved WebSocket frame list.
+    pub websocket_member: Option<usize>,
     /// Original metadata, including latency evidence and client information.
     pub metadata: ArchiveMetadata,
     /// Bounded namespaced Transmog evidence, if provided by an extended exporter.
     pub evidence: Option<crate::SessionEvidence>,
     /// Serialized evidence bytes plus any certificate fields restored from XML.
     pub evidence_bytes: usize,
+}
+
+/// Complete observations recovered from a saved WebSocket frame list.
+#[derive(Debug)]
+pub struct ArchiveWebSocket {
+    /// Decoded messages and control frames, in archive order.
+    pub history: transmog_core::stream::StreamHistory,
+    /// Fragmented messages still in progress at ZIP EOF, counted per direction.
+    pub unfinished_messages: u64,
 }
 
 /// An actionable per-session issue without captured credentials or bodies.
@@ -483,6 +542,7 @@ pub struct SazArchive<R> {
 struct Parts {
     request: Option<usize>,
     response: Option<usize>,
+    websocket: Option<usize>,
     metadata: Option<usize>,
     evidence: Option<usize>,
 }
@@ -670,6 +730,7 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
                 let slot = match kind {
                     'c' => &mut session.request,
                     's' => &mut session.response,
+                    'w' => &mut session.websocket,
                     'm' => &mut session.metadata,
                     _ => continue,
                 };
@@ -768,7 +829,11 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
                 &source_id,
                 &mut result,
             );
-            if request.is_some() || response.is_some() {
+            if request.is_some()
+                || response.is_some()
+                || metadata.aborted
+                || metadata.bit_flags & 0x40000 != 0
+            {
                 index_bytes = index_bytes.saturating_add(metadata.index_bytes());
                 // Parsed fields duplicate head strings; budget both copies.
                 index_bytes = index_bytes.saturating_add(
@@ -785,6 +850,7 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
                     source_id,
                     request,
                     response,
+                    websocket_member: parts.websocket,
                     metadata,
                     evidence,
                     evidence_bytes: encoded_evidence_bytes.saturating_add(certificate_bytes),
@@ -796,7 +862,8 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
     }
 
     /// Streams original content bytes on demand, removing HTTP chunk framing.
-    /// Content-Encoding is preserved. Reading through EOF verifies ZIP CRC.
+    /// Remaining compression is described by `transfer_codings` and the captured
+    /// Content-Encoding fields. Reading through EOF verifies ZIP CRC.
     ///
     /// # Errors
     /// Returns missing/dropped body, framing, checksum, cancellation or limits.
@@ -808,6 +875,28 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
     ) -> Result<u64, SazError> {
         self.copy_body_with_trailers(body, output, canceled)
             .map(|(bytes, _)| bytes)
+    }
+
+    /// Reads a session's saved WebSocket frames into bounded observed history.
+    ///
+    /// # Errors
+    /// Returns archive, frame, cancellation or retention errors.
+    pub fn read_websocket(
+        &mut self,
+        index: usize,
+        response: Option<&HeaderBlock>,
+        history_limit: usize,
+        canceled: impl Fn() -> bool,
+    ) -> Result<ArchiveWebSocket, SazError> {
+        let member = self.member(index)?;
+        let member_size = member.size();
+        crate::websocket_import::read(
+            BufReader::new(member),
+            member_size,
+            response,
+            history_limit,
+            canceled,
+        )
     }
 
     /// Streams entity bytes and returns validated original trailers.
@@ -823,6 +912,36 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
         if body.dropped {
             return Err(SazError::InvalidArchive);
         }
+        self.copy_stored_body(body, output, canceled)
+    }
+
+    /// Streams a retained incomplete entity prefix from an unchunked member.
+    ///
+    /// # Errors
+    /// Rejects ambiguous framing, unavailable, corrupt, oversized or canceled reads.
+    pub fn copy_retained_prefix(
+        &mut self,
+        body: &ArchiveBody,
+        output: &mut impl Write,
+        canceled: impl Fn() -> bool,
+    ) -> Result<u64, SazError> {
+        if !body.dropped
+            || body.chunked
+            || body.unsupported_transfer
+            || body.stored_prefix_bytes != Some(body.wire_bytes)
+        {
+            return Err(SazError::InvalidArchive);
+        }
+        self.copy_stored_body(body, output, canceled)
+            .map(|(length, _)| length)
+    }
+
+    fn copy_stored_body(
+        &mut self,
+        body: &ArchiveBody,
+        output: &mut impl Write,
+        canceled: impl Fn() -> bool,
+    ) -> Result<(u64, HeaderBlock), SazError> {
         let bound = self.limits.max_member_bytes;
         let member = self.member(body.member)?;
         if body.offset > member.size() || member.size() - body.offset != body.wire_bytes {
@@ -864,7 +983,11 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
         source_id: &str,
         result: &mut SazIndex,
     ) -> Option<ArchiveMessage> {
-        let Some(index) = index else {
+        let Some(index) = index.filter(|&index| {
+            self.archive
+                .by_index_raw(index)
+                .map_or(true, |member| member.size() != 0)
+        }) else {
             issue(
                 result,
                 source_id,
@@ -887,6 +1010,17 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
                 Ok(message)
             });
         if let Ok(message) = message {
+            if message.body.unsupported_transfer {
+                issue(
+                    result,
+                    source_id,
+                    if request {
+                        "Request body uses unsupported transfer framing"
+                    } else {
+                        "Response body uses unsupported transfer framing"
+                    },
+                );
+            }
             Some(message)
         } else {
             issue(
@@ -970,17 +1104,42 @@ fn read_archive_message(
     let wire_bytes = size.checked_sub(offset).ok_or(SazError::InvalidArchive)?;
     // An empty HEAD or successful CONNECT response has no HTTP entity.
     // Preserve the recorded headers even if they describe another length.
-    let empty_without_entity = wire_bytes == 0
-        && request_method.is_some_and(|method| {
-            line.split_ascii_whitespace()
-                .nth(1)
-                .and_then(|status| status.parse().ok())
-                .is_some_and(|status| super::response_has_no_entity(method, status))
-        });
-    let chunked = !empty_without_entity && chunked(&headers)?;
-    let dropped = body_explicitly_dropped(metadata, request)
+    let empty_without_entity = !request
+        && wire_bytes == 0
+        && line
+            .split_ascii_whitespace()
+            .nth(1)
+            .and_then(|status| status.parse().ok())
+            .is_some_and(|status| {
+                super::response_has_no_entity(request_method.unwrap_or_default(), status)
+            });
+    let transfer = if empty_without_entity {
+        Ok((false, Vec::new()))
+    } else {
+        transfer_codings(&headers, request)
+    };
+    let unsupported_transfer = transfer.is_err();
+    let (chunked, transfer_codings) = transfer.unwrap_or_default();
+    let content_length = declared_content_length(&headers);
+    let dropped = unsupported_transfer
+        || body_explicitly_dropped(metadata, request)
         || !empty_without_entity
-            && declared_body_mismatch(&headers, wire_bytes, chunked, &line, request);
+            && declared_body_mismatch(
+                &content_length,
+                wire_bytes,
+                chunked || !transfer_codings.is_empty(),
+                &line,
+                request,
+            );
+    let stored_prefix_bytes = (dropped
+        && !unsupported_transfer
+        && !chunked
+        && !empty_without_entity
+        && wire_bytes != 0
+        && content_length.as_ref().is_ok_and(|length| {
+            length.is_none_or(|length| transfer_codings.is_empty() && length >= wire_bytes)
+        }))
+    .then_some(wire_bytes);
     Ok(ArchiveMessage {
         start_line: line,
         headers,
@@ -991,7 +1150,10 @@ fn read_archive_message(
             offset,
             wire_bytes,
             chunked,
+            transfer_codings,
+            unsupported_transfer,
             dropped,
+            stored_prefix_bytes,
         },
     })
 }
@@ -1001,7 +1163,14 @@ struct HeadSizePolicy<'a> {
     request: bool,
     generated_host: bool,
     projected_protocol: Option<&'a str>,
-    conventional_format: bool,
+    projection: HeadProjection,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum HeadProjection {
+    Recorded,
+    Conventional,
+    WebSocket,
 }
 
 impl<'a> HeadSizePolicy<'a> {
@@ -1017,17 +1186,28 @@ impl<'a> HeadSizePolicy<'a> {
                 Ok(HttpLegVersion::Http2 | HttpLegVersion::Http3)
             )
         });
+        let projection = if metadata.bit_flags & 0x40000 != 0
+            && metadata.flag("x-transmog-websocket-framing", 512).is_some()
+            || request && metadata.flag(crate::WEBSOCKET_REQUEST_PROJECTION_FLAG, 4) == Some("true")
+        {
+            HeadProjection::WebSocket
+        } else if projected_protocol.is_some()
+            || matches!(
+                metadata.flag("x-transmog-terminal", 9),
+                Some("active" | "completed" | "failed")
+            )
+        {
+            HeadProjection::Conventional
+        } else {
+            HeadProjection::Recorded
+        };
         Self {
             captured_bound,
             request,
             generated_host: request
                 && metadata.flag(crate::metadata::GENERATED_HOST, 4) == Some("true"),
             projected_protocol,
-            conventional_format: projected_protocol.is_some()
-                || matches!(
-                    metadata.flag("x-transmog-terminal", 9),
-                    Some("active" | "completed" | "failed")
-                ),
+            projection,
         }
     }
 
@@ -1035,15 +1215,20 @@ impl<'a> HeadSizePolicy<'a> {
         // The conventional format can repeat the authority in the absolute target
         // and Host line. Measure the repeated bytes after parsing the head.
         let may_repeat_authority =
-            self.generated_host || (self.request && self.conventional_format);
+            self.generated_host || (self.request && self.projection != HeadProjection::Recorded);
         self.captured_bound
             .saturating_add(if may_repeat_authority {
                 self.captured_bound
             } else {
                 0
             })
-            .saturating_add(if self.conventional_format {
+            .saturating_add(if self.projection == HeadProjection::Recorded {
+                0
+            } else {
                 2 * MAX_CAPTURED_HEADER_FIELDS + 5 + MAX_CONVENTIONAL_FRAMING_BYTES
+            })
+            .saturating_add(if self.projection == HeadProjection::WebSocket {
+                160
             } else {
                 0
             })
@@ -1052,7 +1237,8 @@ impl<'a> HeadSizePolicy<'a> {
     fn wire_field_bound(&self) -> usize {
         MAX_CAPTURED_HEADER_FIELDS
             + usize::from(self.generated_host)
-            + usize::from(self.conventional_format)
+            + usize::from(self.projection != HeadProjection::Recorded)
+            + 3 * usize::from(self.projection == HeadProjection::WebSocket)
     }
 
     fn check(
@@ -1080,12 +1266,18 @@ impl<'a> HeadSizePolicy<'a> {
             return Ok(());
         }
         let Some(version @ ("HTTP/1.0" | "HTTP/1.1")) =
-            version.filter(|_| self.conventional_format)
+            version.filter(|_| self.projection != HeadProjection::Recorded)
         else {
             return Err(SazError::InvalidArchive);
         };
         let framing_overhead = conventional_framing_overhead(fields);
-        if captured_fields.saturating_sub(usize::from(framing_overhead > 0))
+        let (websocket_fields, websocket_overhead) = if self.projection == HeadProjection::WebSocket
+        {
+            websocket_projection_overhead(fields, self.request)
+        } else {
+            (0, 0)
+        };
+        if captured_fields.saturating_sub(usize::from(framing_overhead > 0) + websocket_fields)
             > MAX_CAPTURED_HEADER_FIELDS
         {
             return Err(SazError::InvalidArchive);
@@ -1101,13 +1293,57 @@ impl<'a> HeadSizePolicy<'a> {
             self.projected_protocol,
             self.generated_host,
         );
-        if base_size.saturating_sub(formatting_overhead + target_overhead + framing_overhead)
-            > self.captured_bound
+        let websocket_reason =
+            if websocket_fields != 0 && !self.request && line == "HTTP/1.1 101 Switching Protocols"
+            {
+                "Switching Protocols".len()
+            } else {
+                0
+            };
+        if base_size.saturating_sub(
+            formatting_overhead
+                + target_overhead
+                + framing_overhead
+                + websocket_overhead
+                + websocket_reason,
+        ) > self.captured_bound
         {
             return Err(SazError::InvalidArchive);
         }
         Ok(())
     }
+}
+
+fn websocket_projection_overhead(fields: &[httparse::Header<'_>], request: bool) -> (usize, usize) {
+    // Only the fixed trailing fields emitted by WebSocket projection receive a
+    // credit. Account for the canonical ':' and newline here; the conventional
+    // formatting allowance already credits the space and carriage return.
+    let mut suffix = fields.iter().rev().peekable();
+    let (name, value) = if request {
+        ("Sec-WebSocket-Key", b"dGhlIHNhbXBsZSBub25jZQ==".as_slice())
+    } else {
+        (
+            "Sec-WebSocket-Accept",
+            b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".as_slice(),
+        )
+    };
+    let key = suffix.next_if(|field| field.name == name && field.value == value);
+    let Some(upgrade) =
+        suffix.next_if(|field| field.name == "Upgrade" && field.value == b"websocket")
+    else {
+        return (0, 0);
+    };
+    let Some(connection) =
+        suffix.next_if(|field| field.name == "Connection" && field.value == b"Upgrade")
+    else {
+        return (0, 0);
+    };
+    let bytes = [Some(connection), Some(upgrade), key]
+        .into_iter()
+        .flatten()
+        .map(|field| field.name.len() + field.value.len() + 2)
+        .sum();
+    (2 + usize::from(key.is_some()), bytes)
 }
 
 pub(crate) fn check_rendered_response_head(
@@ -1294,7 +1530,7 @@ fn split_pseudo_headers(
     request: bool,
 ) -> Result<(BTreeMap<String, String>, &[u8]), SazError> {
     let allowed: &[&str] = if request {
-        &[":method", ":scheme", ":authority", ":path"]
+        &[":method", ":scheme", ":authority", ":path", ":protocol"]
     } else {
         &[":status"]
     };
@@ -1422,6 +1658,7 @@ fn session_member(name: &str) -> Option<(u64, char)> {
     let kind = match suffix {
         "c.txt" => 'c',
         "s.txt" => 's',
+        "w.txt" => 'w',
         "m.xml" => 'm',
         _ => return None,
     };
@@ -1791,6 +2028,9 @@ fn apply_metadata_attributes(
 ) -> Result<(), SazError> {
     match name {
         "Session" => {
+            result.aborted = attributes
+                .get("Aborted")
+                .is_some_and(|value| value.eq_ignore_ascii_case("true") || value == "1");
             result.certificate_policy_errors = attributes
                 .remove("ServerCertificatePolicyErrors")
                 .filter(|value| !value.is_empty() && value.len() <= 512);
@@ -1822,37 +2062,100 @@ fn apply_metadata_attributes(
     Ok(())
 }
 
-fn chunked(headers: &HeaderBlock) -> Result<bool, SazError> {
-    let values = headers.values("transfer-encoding").collect::<Vec<_>>();
-    if values.is_empty() {
-        return Ok(false);
+fn transfer_codings(
+    headers: &HeaderBlock,
+    request: bool,
+) -> Result<(bool, Vec<&'static str>), SazError> {
+    let mut fields = headers.values("transfer-encoding");
+    let Some(first) = fields.next() else {
+        return Ok((false, Vec::new()));
+    };
+    if first.eq_ignore_ascii_case(b"identity") && fields.next().is_none() {
+        return Ok((false, Vec::new()));
     }
-    if values.len() != 1 || !values[0].eq_ignore_ascii_case(b"chunked") {
+    let mut chunked = false;
+    let mut codings = Vec::new();
+    for token in headers
+        .values("transfer-encoding")
+        .flat_map(|value| value.split(|&byte| byte == b','))
+    {
+        if chunked {
+            return Err(SazError::InvalidArchive);
+        }
+        let name = std::str::from_utf8(token.trim_ascii()).map_err(|_| SazError::InvalidArchive)?;
+        match name.to_ascii_lowercase().as_str() {
+            "chunked" => chunked = true,
+            "gzip" | "x-gzip" => codings.push("gzip"),
+            "deflate" => codings.push("deflate"),
+            "br" => codings.push("br"),
+            "zstd" => codings.push("zstd"),
+            _ => return Err(SazError::InvalidArchive),
+        }
+    }
+    if request && !chunked {
         return Err(SazError::InvalidArchive);
     }
-    Ok(true)
+    if !codings.is_empty() {
+        let existing = headers
+            .values("content-encoding")
+            .flat_map(|value| value.split(|&byte| byte == b','))
+            .map(<[u8]>::trim_ascii)
+            .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case(b"identity"))
+            .count();
+        if headers
+            .values("content-encoding")
+            .any(|value| std::str::from_utf8(value).is_err())
+            || existing.saturating_add(codings.len())
+                > transmog_capture::MAX_SAVED_BODY_CONTENT_CODINGS
+        {
+            return Err(SazError::InvalidArchive);
+        }
+    }
+    Ok((chunked, codings))
+}
+
+/// Compression still applied to an entity after its saved transfer framing is removed.
+#[must_use]
+pub fn retained_transfer_codings(
+    headers: &HeaderBlock,
+    request: bool,
+) -> Option<Vec<&'static str>> {
+    let (_, codings) = transfer_codings(headers, request).ok()?;
+    (!codings.is_empty()).then_some(codings)
+}
+
+fn declared_content_length(headers: &HeaderBlock) -> Result<Option<u64>, SazError> {
+    let mut lengths = headers.values("content-length");
+    let Some(first) = lengths.next() else {
+        return Ok(None);
+    };
+    let parse = |value: &[u8]| {
+        if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(value)
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+    };
+    let first = parse(first).ok_or(SazError::InvalidArchive)?;
+    if lengths.any(|value| parse(value) != Some(first)) {
+        return Err(SazError::InvalidArchive);
+    }
+    Ok(Some(first))
 }
 
 fn declared_body_mismatch(
-    headers: &HeaderBlock,
+    length: &Result<Option<u64>, SazError>,
     bytes: u64,
     chunked: bool,
     line: &str,
     request: bool,
 ) -> bool {
-    let lengths = headers
-        .values("content-length")
-        .map(|value| {
-            std::str::from_utf8(value)
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-        })
-        .collect::<Vec<_>>();
-    if lengths.iter().any(Option::is_none) || lengths.windows(2).any(|pair| pair[0] != pair[1]) {
+    let Ok(length) = length else {
         return true;
-    }
+    };
     if chunked {
-        return !lengths.is_empty();
+        return length.is_some();
     }
     // 304 and bodyless statuses may describe a cached entity's length.
     let status = line
@@ -1865,7 +2168,7 @@ fn declared_body_mismatch(
     {
         return false;
     }
-    lengths.first().is_some_and(|length| *length != Some(bytes))
+    length.is_some_and(|length| length != bytes)
 }
 
 fn copy_bounded(

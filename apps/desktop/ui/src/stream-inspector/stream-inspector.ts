@@ -219,9 +219,11 @@ export class StreamInspector extends WorkspaceElement {
             ? 0
             : -1,
         time:
-          new Date(row.message.atMillis).toLocaleTimeString(undefined, { hour12: false }) +
-          "." +
-          String(row.message.atMillis % 1000).padStart(3, "0"),
+          row.message.atMillis === 0
+            ? "Unavailable"
+            : new Date(row.message.atMillis).toLocaleTimeString(undefined, { hour12: false }) +
+              "." +
+              String(row.message.atMillis % 1000).padStart(3, "0"),
         size: formatBytes(row.message.byteCount),
         label: row.message.event ?? row.message.kind,
       }));
@@ -448,7 +450,10 @@ export class StreamInspector extends WorkspaceElement {
               children: [
                 { name: "Sender", value: message.sender },
                 { name: "Kind", value: message.kind },
-                { name: "Recorded time (Unix ms)", value: String(message.atMillis) },
+                {
+                  name: "Recorded time (Unix ms)",
+                  value: message.atMillis === 0 ? "Unavailable" : String(message.atMillis),
+                },
                 { name: "Observed bytes", value: String(message.byteCount) },
                 {
                   name: "Coverage",

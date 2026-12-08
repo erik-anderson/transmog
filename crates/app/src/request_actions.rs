@@ -1,6 +1,7 @@
 //! Full-fidelity request actions. Generators return text and never execute it.
 
 use std::{
+    borrow::Cow,
     fmt::Write as _,
     io::{Read, Write},
     path::PathBuf,
@@ -13,6 +14,8 @@ use transmog_core::{
     observe::ExchangeBoundary,
 };
 use transmog_session::{ApplicationSessionService, SessionSnapshot, SessionTerminal};
+
+const TRANSFER_CODING_NOTICE: &str = "Replay sends the saved transfer compression as Content-Encoding. The destination must support that coding.";
 
 use crate::{
     AppError, BodyAvailability, BodyStore, ComposerHeader, ErrorCategory,
@@ -229,8 +232,10 @@ pub(crate) fn prepare_snapshot_file(
     snapshot: &SessionSnapshot,
     store: Option<&BodyStore>,
 ) -> Result<RequestFile, AppError> {
-    let head = request_head(snapshot)?.clone();
+    let head = request_head(snapshot)?;
+    validate_http_replay(snapshot, head)?;
     let body = original_body(snapshot, store)?;
+    let head = body.replay_head(head)?.into_owned();
     Ok(RequestFile {
         version: request_protocol(snapshot).into(),
         head,
@@ -248,6 +253,7 @@ pub(crate) fn command(
 ) -> Result<RequestCommand, AppError> {
     let snapshot = snapshot(service, id)?;
     let head = request_head(&snapshot)?;
+    validate_http_replay(&snapshot, head)?;
     let version = request_protocol(&snapshot);
     let Ok(body) = original_body(&snapshot, store) else {
         let mut command = generate_version(
@@ -260,6 +266,8 @@ pub(crate) fn command(
         command.notices.push("The complete request body is unavailable. Supply your own file before running this command.".into());
         return Ok(command);
     };
+    let head = body.replay_head(head)?;
+    let head = head.as_ref();
     if body.bytes == 0 && body.length_known {
         return generate_version(head, version, format, CommandBody::Empty, true);
     }
@@ -327,6 +335,24 @@ pub(crate) fn validate_replay_target(head: &RequestHead) -> Result<(), AppError>
     Ok(())
 }
 
+pub(crate) fn validate_http_replay(
+    snapshot: &SessionSnapshot,
+    head: &RequestHead,
+) -> Result<(), AppError> {
+    if head.method == "CONNECT"
+        && head.source_version != HttpLegVersion::Http1
+        && (snapshot.metadata.websocket_requested
+            || snapshot.stream.as_ref().is_some_and(|stream| {
+                stream.protocol == transmog_core::stream::StreamProtocol::WebSocket
+            }))
+    {
+        return Err(unavailable(
+            "WebSocket extended CONNECT requires a WebSocket client.",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn composer_source(
     service: &ApplicationSessionService,
     store: Option<&BodyStore>,
@@ -334,7 +360,13 @@ pub(crate) fn composer_source(
 ) -> Result<ComposerSource, AppError> {
     let snapshot = snapshot(service, id)?;
     let head = request_head(&snapshot)?;
+    validate_http_replay(&snapshot, head)?;
     validate_replay_target(head)?;
+    let body = original_body(&snapshot, store);
+    let head = match &body {
+        Ok(body) => body.replay_head(head)?,
+        Err(_) => Cow::Borrowed(head),
+    };
     let mut notices = Vec::new();
     let mut headers = Vec::new();
     for field in head.headers.iter() {
@@ -357,7 +389,7 @@ pub(crate) fn composer_source(
     let mut streamed = false;
     let mut body_bytes = None;
     let mut bytes = Vec::new();
-    match original_body(&snapshot, store) {
+    match body {
         Ok(body) if body.bytes <= COMPOSER_BYTES && body.length_known => {
             body_bytes = Some(body.bytes);
             body.reader
@@ -383,6 +415,8 @@ pub(crate) fn composer_source(
     }
     if !available {
         bytes.clear();
+    } else if snapshot.imported && has_transfer_compression(&head.headers) {
+        notices.push(TRANSFER_CODING_NOTICE.into());
     }
     let body = bytes.iter().fold(String::new(), |mut out, byte| {
         let _ = write!(out, "{byte:02x}");
@@ -390,7 +424,7 @@ pub(crate) fn composer_source(
     });
     Ok(ComposerSource {
         method: head.method.clone(),
-        url: url(head),
+        url: url(&head),
         headers,
         body,
         body_available: available,
@@ -491,6 +525,103 @@ struct OriginalBody {
     reader: Box<dyn Read + Send>,
     bytes: u64,
     length_known: bool,
+    content_codings: Vec<String>,
+    project_transfer_codings: bool,
+}
+
+impl OriginalBody {
+    fn replay_head<'a>(&self, head: &'a RequestHead) -> Result<Cow<'a, RequestHead>, AppError> {
+        validate_replay_codings(&head.headers, &self.content_codings)?;
+        if !self.project_transfer_codings {
+            return Ok(Cow::Borrowed(head));
+        }
+        let Some(headers) = label_retained_codings(&head.headers, &self.content_codings)? else {
+            return Ok(Cow::Borrowed(head));
+        };
+        let mut head = head.clone();
+        head.headers = headers;
+        Ok(Cow::Owned(head))
+    }
+}
+
+pub(crate) fn validate_replay_codings(
+    headers: &HeaderBlock,
+    codings: &[String],
+) -> Result<(), AppError> {
+    if !codings.is_empty()
+        && headers
+            .values("connection")
+            .flat_map(|value| value.split(|&byte| byte == b','))
+            .any(|name| name.trim_ascii().eq_ignore_ascii_case(b"content-encoding"))
+    {
+        return Err(unavailable(
+            "The captured Connection field prevents forwarding the saved content coding with this body.",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn label_retained_codings(
+    headers: &HeaderBlock,
+    codings: &[String],
+) -> Result<Option<HeaderBlock>, AppError> {
+    // The retained entity can still carry compression originally recorded
+    // under Transfer-Encoding. Preserve the wire head and label its saved bytes.
+    let original = headers
+        .values("content-encoding")
+        .flat_map(|value| value.split(|&byte| byte == b','))
+        .map(<[u8]>::trim_ascii);
+    if original.eq(codings.iter().map(String::as_bytes)) {
+        return Ok(None);
+    }
+    if headers.iter().any(|field| {
+        field.name_eq("content-encoding")
+            && (field.is_redacted() || std::str::from_utf8(field.value()).is_err())
+    }) {
+        return Err(unavailable(
+            "The captured content coding cannot be represented as a replay header.",
+        ));
+    }
+    let mut headers = headers.clone();
+    headers.remove_all("content-encoding");
+    if !codings.is_empty() {
+        headers.push(
+            transmog_core::HeaderField::try_new("Content-Encoding", codings.join(", "))
+                .map_err(|_| unavailable("The retained body's content coding is invalid"))?,
+        );
+    }
+    Ok(Some(headers))
+}
+
+pub(crate) fn projected_transfer_headers(
+    headers: &HeaderBlock,
+    stored: &[String],
+    request: bool,
+) -> Result<Option<HeaderBlock>, AppError> {
+    if headers.iter().any(|field| {
+        field.is_redacted()
+            && (field.name_eq("content-encoding") || field.name_eq("transfer-encoding"))
+    }) || transmog_content::ContentCodingStack::from_headers(
+        headers,
+        transmog_content::ContentLimits::default().max_coding_layers(),
+    )
+    .is_err()
+    {
+        return Ok(None);
+    }
+    let Some(transfer) = transmog_saz::retained_transfer_codings(headers, request) else {
+        return Ok(None);
+    };
+    let original = crate::response_assets::asset_codings(headers);
+    if !original
+        .iter()
+        .map(String::as_str)
+        .chain(transfer)
+        .eq(stored.iter().map(String::as_str))
+    {
+        return Ok(None);
+    }
+    label_retained_codings(headers, stored)
 }
 
 fn original_body(
@@ -543,6 +674,9 @@ fn original_body(
                 reader,
                 bytes: metadata.retained_bytes,
                 length_known: metadata.length_known,
+                project_transfer_codings: snapshot.imported
+                    && transmog_saz::retained_transfer_codings(&head.headers, true).is_some(),
+                content_codings: metadata.content_codings,
             });
         }
     }
@@ -557,6 +691,8 @@ fn empty_body() -> OriginalBody {
         reader: Box::new(std::io::Cursor::new(Vec::<u8>::new())),
         bytes: 0,
         length_known: true,
+        content_codings: Vec::new(),
+        project_transfer_codings: false,
     }
 }
 
@@ -612,6 +748,9 @@ fn generate_version(
     }
     if head.headers.iter().any(framing) {
         notices.push("Content-Length and Transfer-Encoding are regenerated by the HTTP client for the supplied body.".into());
+    }
+    if available && has_transfer_compression(&head.headers) {
+        notices.push(TRANSFER_CODING_NOTICE.into());
     }
     if head
         .headers
@@ -670,7 +809,22 @@ fn command_headers(block: &HeaderBlock) -> Result<Vec<(String, String)>, AppErro
 }
 
 fn framing(field: &transmog_core::HeaderField) -> bool {
-    field.name_eq("content-length") || field.name_eq("transfer-encoding")
+    field.name_eq("content-length")
+        || field.name_eq("transfer-encoding")
+        || field.name_eq("trailer")
+}
+
+fn has_transfer_compression(headers: &HeaderBlock) -> bool {
+    headers
+        .values("transfer-encoding")
+        .flat_map(|value| value.split(|&byte| byte == b','))
+        .any(|token| {
+            let token = token.trim_ascii();
+            !token.is_empty()
+                && !token.eq_ignore_ascii_case(b"identity")
+                && !token.eq_ignore_ascii_case(b"chunked")
+        })
+        && headers.values("content-encoding").next().is_some()
 }
 fn request_protocol(snapshot: &SessionSnapshot) -> &str {
     if crate::composer_response::is_prepared_request(snapshot) {

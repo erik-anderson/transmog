@@ -412,6 +412,14 @@ pub(crate) struct SazSource {
     pub(crate) blind_connect: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) metrics: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    annotations: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    websocket_omitted: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    websocket_history_unavailable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    websocket_archive_evidence: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) metrics_only: bool,
 }
@@ -1513,6 +1521,7 @@ fn import_saz(
             .push(format!("{} additional issues", index.additional_issues));
     }
     let mut head_bytes = 0_usize;
+    let mut websocket_bytes = 0_usize;
     let mut omitted_body_issues = 0_usize;
     let mut request_order = HashMap::new();
     for source in index.trace_sources {
@@ -1660,35 +1669,67 @@ fn import_saz(
                 }
             }
         }
-        let extended_websocket = if let (Some(request), Some(response), Some(status)) = (
-            request.as_mut(),
-            response.as_mut(),
-            session
-                .metadata
-                .flags
-                .get("x-transmog-websocket-original-status")
-                .and_then(|status| status.parse::<u16>().ok())
-                .filter(|status| (200..300).contains(status)),
-        ) && session.metadata.bit_flags & (0x40000 | 0x1000) == 0x40000
+        let original_websocket_status = session
+            .metadata
+            .flag("x-transmog-websocket-original-status", 3)
+            .and_then(|status| status.parse::<u16>().ok())
+            .filter(|status| (200..300).contains(status));
+        let explicit_websocket_projection = session
+            .metadata
+            .flag(transmog_saz::WEBSOCKET_REQUEST_PROJECTION_FLAG, 4)
+            == Some("true");
+        let projected_websocket = (explicit_websocket_projection
+            || session.metadata.bit_flags & (0x40000 | 0x1000) == 0x40000)
             && session.metadata.flags.contains_key("x-transmog-terminal")
             && session
                 .metadata
-                .flags
-                .get("x-transmog-websocket-original-method")
-                .is_some_and(|method| method == "CONNECT")
-            && request.source_version == HttpLegVersion::Http2
-            && request.method == "GET"
+                .flag("x-transmog-websocket-original-method", 7)
+                == Some("CONNECT")
+            && request.as_ref().is_some_and(|request| {
+                matches!(
+                    request.source_version,
+                    HttpLegVersion::Http2 | HttpLegVersion::Http3
+                ) && request.method == "GET"
+            })
             && session.request.as_ref().is_some_and(|message| {
                 transmog_core::stream::is_websocket_upgrade_candidate(&message.headers)
             })
-            && response.status == 101
-        {
+            && match response.as_ref() {
+                Some(head) if head.status == 101 => original_websocket_status.is_some(),
+                Some(_) => explicit_websocket_projection,
+                None => {
+                    missing_response
+                        && (explicit_websocket_projection || session.websocket_member.is_some())
+                }
+            };
+        if projected_websocket && let Some(request) = request.as_mut() {
             request.method = "CONNECT".into();
+        }
+        if let (Some(response), Some(status)) = (response.as_mut(), original_websocket_status)
+            && response.status == 101
+            && (projected_websocket
+                || missing_request
+                    && session.metadata.bit_flags & 0x40000 != 0
+                    && session
+                        .metadata
+                        .flag("x-transmog-websocket-framing", 512)
+                        .is_some()
+                    && matches!(
+                        response.source_version,
+                        HttpLegVersion::Http2 | HttpLegVersion::Http3
+                    ))
+        {
             response.status = status;
-            true
-        } else {
-            false
-        };
+        }
+        let extended_websocket = projected_websocket
+            || (session.request.as_ref().is_some_and(|request| {
+                request
+                    .pseudo_headers
+                    .get(":protocol")
+                    .is_some_and(|protocol| protocol == "websocket")
+            }) && request
+                .as_ref()
+                .is_some_and(|head| head.method == "CONNECT"));
         let target = request
             .as_ref()
             .map_or_else(unknown_target, |request| request.target.clone());
@@ -1812,14 +1853,10 @@ fn import_saz(
                 snapshot.performance.transports.extend(transports);
             }
         }
-        if matches!(
-            session
-                .metadata
-                .flags
-                .get("x-transmog-terminal")
-                .map(String::as_str),
-            Some("failed" | "active")
-        ) {
+        let recorded_terminal = session.metadata.flag("x-transmog-terminal", 9);
+        if matches!(recorded_terminal, Some("failed" | "active"))
+            || (recorded_terminal != Some("completed") && session.metadata.aborted)
+        {
             let failure = evidence
                 .as_ref()
                 .and_then(|evidence| evidence.failure.as_ref());
@@ -1839,6 +1876,12 @@ fn import_saz(
                     .get("x-transmog-failure-message")
                     .map(String::as_str)
             });
+            let message = message.or_else(|| {
+                session
+                    .metadata
+                    .aborted
+                    .then_some("The source archive marked this exchange as aborted.")
+            });
             snapshot.terminal = Some(saved_failure(snapshot.metadata.clone(), category, message));
         }
         if matches!(
@@ -1854,6 +1897,128 @@ fn import_saz(
             ));
         }
         let mut diagnostics = Vec::new();
+        let mut websocket_omitted = None;
+        let mut websocket_history_unavailable = false;
+        let websocket_headers = session.response.as_ref().map(|response| &response.headers);
+        let recorded_websocket = session.metadata.bit_flags & 0x40000 != 0;
+        let upgrade_recorded = recorded_websocket
+            || websocket_headers.is_some_and(transmog_core::stream::is_websocket_upgrade_candidate)
+            || request.as_ref().is_some_and(|request| {
+                transmog_core::stream::is_websocket_upgrade_candidate(&request.headers)
+            });
+        let websocket_handshake = match response.as_ref().map(|response| response.status) {
+            None => {
+                recorded_websocket
+                    || (upgrade_recorded || extended_websocket)
+                        && session.websocket_member.is_some()
+            }
+            Some(101) => websocket_headers
+                .filter(|headers| headers.values("upgrade").next().is_some())
+                .map_or(
+                    upgrade_recorded,
+                    transmog_core::stream::is_websocket_upgrade_candidate,
+                ),
+            Some(200..=299) => {
+                extended_websocket
+                    || (request.is_none()
+                        && recorded_websocket
+                        && response.as_ref().is_some_and(|head| {
+                            matches!(
+                                head.source_version,
+                                HttpLegVersion::Http2 | HttpLegVersion::Http3
+                            )
+                        }))
+            }
+            _ => false,
+        };
+        if websocket_handshake || session.websocket_member.is_some() {
+            use transmog_core::stream::{StreamProtocol, StreamState, StreamStatus};
+
+            let note = if websocket_handshake {
+                websocket_history_unavailable = session.websocket_member.is_none()
+                    || session
+                        .metadata
+                        .flag(transmog_saz::WEBSOCKET_HISTORY_UNAVAILABLE_FLAG, 4)
+                        == Some("true");
+                websocket_omitted = session
+                    .metadata
+                    .flag(transmog_saz::WEBSOCKET_OMITTED_FLAG, 20)
+                    .and_then(|count| count.parse::<u64>().ok())
+                    .filter(|&count| count != 0);
+                let note = match session.websocket_member.map(|member| {
+                    archive.read_websocket(
+                        member,
+                        websocket_headers,
+                        MAX_HEAD_BYTES.saturating_sub(websocket_bytes),
+                        || canceled.load(Ordering::Acquire),
+                    )
+                }) {
+                    None => None,
+                    Some(Ok(archived)) => {
+                        websocket_bytes =
+                            websocket_bytes.saturating_add(archived.history.retained_bytes);
+                        snapshot.stream_history = archived.history;
+                        if archived.unfinished_messages != 0 {
+                            websocket_omitted = Some(
+                                websocket_omitted
+                                    .unwrap_or_default()
+                                    .saturating_add(archived.unfinished_messages),
+                            );
+                        }
+                        (archived.unfinished_messages != 0)
+                            .then_some("The archive ends with an unfinished WebSocket message.")
+                    }
+                    Some(Err(transmog_saz::SazError::Canceled)) => {
+                        return Err(unavailable("Trace import canceled"));
+                    }
+                    Some(Err(error)) => {
+                        websocket_history_unavailable = true;
+                        Some(
+                            if matches!(error, transmog_saz::SazError::ImportLimitExceeded) {
+                                "WebSocket history exceeded the archive viewer limits."
+                            } else {
+                                "WebSocket history could not be read from the archive."
+                            },
+                        )
+                    }
+                };
+                let coverage = websocket_omitted.map(|count| format!("WebSocket archive coverage is incomplete. {count} observations were unavailable."));
+                if let Some(coverage) = &coverage {
+                    diagnostics.push(coverage.clone());
+                }
+                let missing = websocket_history_unavailable
+                    .then_some("The original WebSocket history was unavailable.");
+                if let Some(missing) = missing {
+                    diagnostics.push(missing.into());
+                }
+                snapshot.stream = Some(StreamState {
+                    protocol: StreamProtocol::WebSocket,
+                    status: StreamStatus::Unknown,
+                    at_millis: 0,
+                    reason: Some(
+                        note.or(missing)
+                            .map(str::to_owned)
+                            .or(coverage)
+                            .unwrap_or_else(|| {
+                                "The archive does not record the WebSocket lifetime.".into()
+                            }),
+                    ),
+                });
+                note
+            } else {
+                Some("The WebSocket history does not match the saved HTTP handshake.")
+            };
+            if let Some(note) = note {
+                if result.issues.len() < 512 {
+                    result
+                        .issues
+                        .push(format!("Session {}: {note}", session.source_id));
+                } else {
+                    omitted_body_issues += 1;
+                }
+                diagnostics.push(note.into());
+            }
+        }
         if evidence.is_none()
             && let Some(diagnostic) = session
                 .metadata
@@ -2015,6 +2180,20 @@ fn import_saz(
             } else {
                 (message.body.wire_bytes, None, !message.body.dropped)
             };
+            let retained_prefix =
+                if message.body.stored_prefix_bytes.is_some() && !has_connect_diagnostic {
+                    match archive.copy_retained_prefix(&message.body, &mut std::io::sink(), || {
+                        canceled.load(Ordering::Acquire)
+                    }) {
+                        Ok(length) => Some(length),
+                        Err(transmog_saz::SazError::Canceled) => {
+                            return Err(unavailable("Trace import canceled"));
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
             if let Some(evidence) = &evidence {
                 let fields = if boundary == ExchangeBoundary::ClientRequest {
                     &evidence.request_trailers
@@ -2039,6 +2218,27 @@ fn import_saz(
             let mut body_headers = message.headers;
             if missing_head {
                 body_headers = HeaderBlock::default();
+            } else if !message.body.transfer_codings.is_empty() {
+                // Framing is removed by the archive reader. The rest of the
+                // compression stack can use the existing body representation.
+                let identity_only = {
+                    let mut encodings = body_headers.values("content-encoding");
+                    encodings
+                        .next()
+                        .is_some_and(|value| value.eq_ignore_ascii_case(b"identity"))
+                        && encodings.next().is_none()
+                };
+                if identity_only {
+                    body_headers.remove_all("content-encoding");
+                }
+                body_headers.remove_all("transfer-encoding");
+                body_headers.push(
+                    HeaderField::try_new(
+                        "Content-Encoding",
+                        message.body.transfer_codings.join(", "),
+                    )
+                    .expect("known coding tokens"),
+                );
             }
             let storage_response = response_head.map(|mut head| {
                 head.headers = body_headers.clone();
@@ -2051,13 +2251,13 @@ fn import_saz(
                 response: storage_response,
                 observed,
                 complete,
-                source: if has_connect_diagnostic {
+                source: if has_connect_diagnostic || !complete && retained_prefix.is_none() {
                     Arc::new(EmptySavedBody)
                 } else {
                     Arc::new(SazBodySource::new(
                         archive.clone(),
                         message.body,
-                        complete.then_some(observed),
+                        complete.then_some(observed).or(retained_prefix),
                     ))
                 },
             });
@@ -2156,6 +2356,7 @@ fn import_saz(
             .flag(transmog_saz::ORIGINAL_SAZ_SESSION_FLAG, 20)
             .and_then(|number| number.parse::<u64>().ok())
             .or_else(|| saz_source.as_ref().and_then(|source| source.session));
+        let annotations = session.metadata.annotations();
         let mut timings = session.metadata.timers;
         let omitted_timers = bound_saz_evidence(
             &mut timings,
@@ -2284,16 +2485,15 @@ fn import_saz(
             }
         };
         entry.client_ip = recorded_client_ip;
-        let diagnostic_slots = MAX_SAVED_DIAGNOSTICS.saturating_sub(entry.diagnostics.len());
-        entry.diagnostics.extend(
-            diagnostics
-                .into_iter()
-                .take(diagnostic_slots)
-                .map(|mut note| {
-                    note.truncate(note.floor_char_boundary(MAX_SAVED_EVIDENCE_VALUE_BYTES));
-                    note
-                }),
-        );
+        for mut note in diagnostics {
+            if entry.diagnostics.len() >= MAX_SAVED_DIAGNOSTICS {
+                break;
+            }
+            note.truncate(note.floor_char_boundary(MAX_SAVED_EVIDENCE_VALUE_BYTES));
+            if !entry.diagnostics.contains(&note) {
+                entry.diagnostics.push(note);
+            }
+        }
         entry.request_head_gaps = RequestHeadGaps {
             method: session
                 .metadata
@@ -2306,6 +2506,38 @@ fn import_saz(
                 .get("x-transmog-missing-request-headers")
                 .is_some_and(|value| value == "true"),
         };
+        if !annotations.is_empty() {
+            let source = entry.saz_source.get_or_insert_with(|| SazSource {
+                metrics_only: true,
+                ..SazSource::default()
+            });
+            for (name, value) in annotations {
+                if let std::collections::btree_map::Entry::Vacant(field) =
+                    source.annotations.entry(name)
+                {
+                    head_bytes = head_bytes.saturating_add(
+                        serde_json::to_vec(&(field.key(), &value))
+                            .map_err(|_| invalid("Invalid SAZ annotations"))?
+                            .len(),
+                    );
+                    if head_bytes > MAX_HEAD_BYTES {
+                        return Err(invalid(
+                            "Saved trace metadata exceeds the viewer index limit",
+                        ));
+                    }
+                    field.insert(value);
+                }
+            }
+        }
+        if snapshot.stream.is_some() {
+            let source = entry.saz_source.get_or_insert_with(|| SazSource {
+                metrics_only: true,
+                ..SazSource::default()
+            });
+            source.websocket_omitted = websocket_omitted;
+            source.websocket_history_unavailable = websocket_history_unavailable;
+            source.websocket_archive_evidence = true;
+        }
         entry.request_body_utf8 = session
             .metadata
             .flags
@@ -2333,10 +2565,12 @@ fn import_saz(
     }
     if omitted_body_issues > 0 {
         result.notes.push(format!(
-            "{omitted_body_issues} additional saved body or CONNECT diagnostic issues omitted."
+            "{omitted_body_issues} additional saved body, CONNECT diagnostic, or WebSocket history issues omitted."
         ));
     }
-    result.index_bytes = head_bytes;
+    // SAZ messages are held in memory. Unlike native lazy stream references,
+    // they count toward the workspace's combined index budget.
+    result.index_bytes = head_bytes.saturating_add(websocket_bytes);
     let orders = result
         .sessions
         .iter()
@@ -2748,6 +2982,11 @@ fn import_native(
             .notes
             .push("Some optional SAZ metrics exceeded the viewer index limit.".into());
     }
+    if saz_evidence.omitted_annotations || saz_publication.omitted_annotations {
+        result
+            .notes
+            .push("Some SAZ annotations exceeded the viewer index limit.".into());
+    }
     Ok(result)
 }
 
@@ -2781,6 +3020,7 @@ struct NativeSazEvidenceBudget {
     remaining: usize,
     omitted_raw_headers: bool,
     omitted_metrics: bool,
+    omitted_annotations: bool,
 }
 
 impl NativeSazEvidenceBudget {
@@ -2789,23 +3029,28 @@ impl NativeSazEvidenceBudget {
             remaining: limit,
             omitted_raw_headers: false,
             omitted_metrics: false,
+            omitted_annotations: false,
         }
     }
 
     fn retain(&mut self, source: &mut TraceEntry) {
         if let Some(saz) = &mut source.saz_source {
-            let bytes = saz
-                .metrics
-                .iter()
-                .map(|(name, value)| {
-                    name.len() + value.len() + std::mem::size_of::<(String, String)>()
-                })
-                .sum::<usize>();
-            if let Some(remaining) = self.remaining.checked_sub(bytes) {
-                self.remaining = remaining;
-            } else {
-                saz.metrics.clear();
-                self.omitted_metrics = true;
+            for (fields, omitted) in [
+                (&mut saz.metrics, &mut self.omitted_metrics),
+                (&mut saz.annotations, &mut self.omitted_annotations),
+            ] {
+                let bytes = fields
+                    .iter()
+                    .map(|(name, value)| {
+                        name.len() + value.len() + std::mem::size_of::<(String, String)>()
+                    })
+                    .sum::<usize>();
+                if let Some(remaining) = self.remaining.checked_sub(bytes) {
+                    self.remaining = remaining;
+                } else {
+                    fields.clear();
+                    *omitted = true;
+                }
             }
         }
         let bytes = source
@@ -2831,10 +3076,12 @@ fn read_native_provenance(
     let raw = payload
         .pointer_mut("/source/rawHeaders")
         .map(std::mem::take);
-    let metrics = payload
+    let (metrics, annotations) = payload
         .pointer_mut("/source/sazSource")
         .and_then(Value::as_object_mut)
-        .and_then(|source| source.remove("metrics"));
+        .map_or((None, None), |source| {
+            (source.remove("metrics"), source.remove("annotations"))
+        });
     let bytes = serde_json::to_vec(&payload)
         .map_err(|_| invalid("Invalid entry provenance"))?
         .len();
@@ -2850,6 +3097,14 @@ fn read_native_provenance(
             .as_mut()
             .expect("decoded SAZ source")
             .metrics = serde_json::from_value(metrics).map_err(invalid_provenance)?;
+    }
+    if let Some(annotations) = annotations {
+        saved
+            .source
+            .saz_source
+            .as_mut()
+            .expect("decoded SAZ source")
+            .annotations = serde_json::from_value(annotations).map_err(invalid_provenance)?;
     }
     if !saved.valid() {
         return Err(invalid("Saved entry provenance exceeds its limits"));
@@ -2923,7 +3178,9 @@ fn apply_native_frame(
             });
             let history = &mut row.stream_history;
             history.observed = history.observed.saturating_add(1);
-            history.last_activity = Some(message.at_millis);
+            if message.at_millis != 0 {
+                history.last_activity = Some(message.at_millis);
+            }
             if matches!(message.kind.as_str(), "unavailable" | "incomplete") {
                 // Match live accounting: diagnostics are not application payload.
             } else if message.sender == "client" {
@@ -2953,8 +3210,14 @@ fn apply_native_frame(
                 history.server_bytes = bytes;
                 history.server_bytes_known = true;
             }
-            history.opened_at = payload["openedAt"].as_u64().or(history.opened_at);
-            history.last_activity = payload["lastActivity"].as_u64().or(history.last_activity);
+            history.opened_at = payload["openedAt"]
+                .as_u64()
+                .filter(|&millis| millis != 0)
+                .or(history.opened_at);
+            history.last_activity = payload["lastActivity"]
+                .as_u64()
+                .filter(|&millis| millis != 0)
+                .or(history.last_activity);
             // Legacy openedAt is first observation, so it cannot establish a lifetime.
             history.established_at = payload["establishedAt"].as_u64().or(history.established_at);
             history.ended_at = payload["endedAt"].as_u64().or(history.ended_at);
@@ -2977,7 +3240,8 @@ fn apply_native_frame(
             if body.representation.is_some()
                 || !payload["contentCodings"].is_array()
                 || payload["contentCodings"].as_array().is_some_and(|codings| {
-                    codings.len() > 16 || codings.iter().any(|value| !value.is_string())
+                    codings.len() > transmog_capture::MAX_SAVED_BODY_CONTENT_CODINGS
+                        || codings.iter().any(|value| !value.is_string())
                 })
                 || payload["observedBytes"].as_u64().is_none()
                 || payload["complete"].as_bool().is_none()
@@ -3636,11 +3900,12 @@ fn append_native(
         .as_ref()
         .is_some_and(|evidence| evidence.extended_websocket_handshake)
         && request.as_ref().is_some_and(|head| {
-            head.method == "CONNECT" && head.source_version == HttpLegVersion::Http2
+            head.method == "CONNECT"
+                && matches!(
+                    head.source_version,
+                    HttpLegVersion::Http2 | HttpLegVersion::Http3
+                )
         })
-        && response
-            .as_ref()
-            .is_some_and(|head| (200..300).contains(&head.status))
     {
         Arc::make_mut(&mut metadata).websocket_requested = true;
     }
@@ -3998,7 +4263,10 @@ fn native_request(
             offset: 0,
             wire_bytes: 0,
             chunked: false,
+            transfer_codings: Vec::new(),
+            unsupported_transfer: false,
             dropped: false,
+            stored_prefix_bytes: None,
         },
     };
     message
@@ -4152,7 +4420,9 @@ fn saved_failure(
         },
         request_committed: false,
         response_committed: false,
-        message: message.unwrap_or("Imported session is incomplete").into(),
+        message: message
+            .unwrap_or(transmog_capture::IMPORTED_INCOMPLETE_MESSAGE)
+            .into(),
     })
 }
 fn unknown_target() -> Target {
@@ -4261,7 +4531,11 @@ impl SavedEntry {
                 name.len() <= 256 && value.len() <= MAX_SAVED_EVIDENCE_VALUE_BYTES
             })
             && source.saz_source.as_ref().is_none_or(|saz| {
-                saz.metrics.len() <= MAX_SAVED_SAZ_METRICS
+                saz.annotations.len() <= 6
+                    && saz.annotations.iter().all(|(name, value)| {
+                        name.starts_with("ui-") && name.len() <= 32 && value.len() <= 4096
+                    })
+                    && saz.metrics.len() <= MAX_SAVED_SAZ_METRICS
                     && saz.metrics.iter().all(|(name, value)| {
                         name.len() <= MAX_SAVED_EVIDENCE_NAME_BYTES
                             && value.len() <= MAX_SAVED_EVIDENCE_VALUE_BYTES
@@ -7211,6 +7485,9 @@ mod tests {
         let metric_bytes =
             "FixtureMetric".len() + value.len() + std::mem::size_of::<(String, String)>();
         payload["source"]["sazSource"]["metrics"] = serde_json::json!({"FixtureMetric": value});
+        let annotation_bytes =
+            "ui-comments".len() + value.len() + std::mem::size_of::<(String, String)>();
+        payload["source"]["sazSource"]["annotations"] = serde_json::json!({"ui-comments": value});
         let mut budget = MAX_HEAD_BYTES - required - 2;
         let mut optional = NativeSazEvidenceBudget::new(MAX_HEAD_BYTES);
         let mut saved = read_native_provenance(payload, &mut budget, &mut optional).unwrap();
@@ -7220,13 +7497,30 @@ mod tests {
             saved.source.saz_source.as_ref().unwrap().metrics["FixtureMetric"],
             value
         );
-        assert_eq!(optional.remaining, MAX_HEAD_BYTES - 4 - metric_bytes);
+        assert_eq!(
+            saved.source.saz_source.as_ref().unwrap().annotations["ui-comments"],
+            value
+        );
+        assert_eq!(
+            optional.remaining,
+            MAX_HEAD_BYTES - 4 - metric_bytes - annotation_bytes
+        );
         let mut available = NativeSazEvidenceBudget::new(MAX_HEAD_BYTES - budget);
         available.retain(&mut saved.source);
         assert!(available.omitted_raw_headers);
         assert!(available.omitted_metrics);
+        assert!(available.omitted_annotations);
         assert!(saved.source.raw_headers.is_none());
         assert!(saved.source.saz_source.as_ref().unwrap().metrics.is_empty());
+        assert!(
+            saved
+                .source
+                .saz_source
+                .as_ref()
+                .unwrap()
+                .annotations
+                .is_empty()
+        );
         assert_eq!(saved.source.saz_source.as_ref().unwrap().session, Some(1));
         assert_eq!(available.remaining, 2);
     }

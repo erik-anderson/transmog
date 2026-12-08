@@ -404,22 +404,29 @@ async fn input(
         input.body_status = "unsupported".into();
         return Ok(input);
     }
+    let boundary = inspector::parse_boundary(&request.boundary)?;
+    let projected = if snapshot.imported {
+        crate::request_actions::projected_transfer_headers(
+            headers,
+            &metadata.content_codings,
+            matches!(
+                boundary,
+                transmog_core::observe::ExchangeBoundary::ClientRequest
+                    | transmog_core::observe::ExchangeBoundary::UpstreamRequest
+            ),
+        )?
+    } else {
+        None
+    };
     let stack = transmog_content::ContentCodingStack::from_headers(
-        headers,
+        projected.as_ref().unwrap_or(headers),
         transmog_content::ContentLimits::default().max_coding_layers(),
     );
-    if stack.as_ref().is_err()
-        || stack.as_ref().is_ok_and(|stack| {
-            !stack
-                .encode_order()
-                .map(transmog_content::ContentCoding::as_str)
-                .eq(metadata.content_codings.iter().map(String::as_str))
-        })
-    {
+    let retained = crate::visualizers::decoding::stored_stack(&metadata.content_codings);
+    if !matches!((stack, retained), (Ok(captured), Ok(retained)) if captured == retained) {
         input.body_status = "unsupported".into();
         return Ok(input);
     }
-    let boundary = inspector::parse_boundary(&request.boundary)?;
     let length = usize::try_from(metadata.retained_bytes).map_err(|_| unavailable())?;
     let bytes = tokio::task::spawn_blocking(move || {
         let mut bytes = Vec::with_capacity(length);

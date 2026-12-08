@@ -7,6 +7,7 @@ ZIP central directory, so it is not the streaming persistence format.
 The strict exporter follows the documented Fiddler archive structure:
 
 - `[Content_Types].xml`;
+- `_index.htm`, an HTML session list with links to the archived members;
 - an explicit `raw/` ZIP directory entry;
 - `raw/<number>_c.txt` containing the raw client-view HTTP request;
 - `raw/<number>_s.txt` containing the raw client-view HTTP response;
@@ -18,6 +19,9 @@ This structure is described by Telerik's
 The ZIP implementation writes Deflate-compressed entries with ZIP64-capable
 file options. The selected `zip` crate enables only its existing `flate2`
 backend and its AES support. Additional compression codecs remain disabled.
+The HTML index contains escaped text and is encrypted along with the HTTP files
+in password-protected exports. An explicit archive entry cap can omit the index
+when every available entry is needed for session data.
 
 Both export profiles include complete retained WebSocket text, binary, ping,
 pong and close messages. The `_w.txt` member uses Fiddler's length-delimited
@@ -39,6 +43,15 @@ fragmentation, compression or remote delivery times. Parsed SSE events and full
 stream lifecycle/diagnostics remain TMCap evidence; retained SSE HTTP body bytes
 are still exported normally.
 
+Opening a SAZ restores decoded WebSocket messages from the frame list, including
+direction, available observation timestamps and control frames. The archive
+reader assembles fragmented messages and uses recorded per-message compression
+parameters. The viewer checks that the frame list matches the saved handshake.
+It bounds each frame and decoded message to 64 MiB and charges retained messages
+against a separate aggregate history budget. If a verified archive ends between
+fragments, complete messages remain available and the viewer reports incomplete
+coverage. The archive can record stream activity without recording its lifetime.
+
 The import adapter accepts stored and Deflate-compressed ZIP/ZIP64 archives.
 It bounds compressed input, central-directory size and counts before the ZIP
 index allocates, plus individual and aggregate declared uncompressed sizes,
@@ -55,6 +68,14 @@ through a sink to retain validated trailers and exact entity sizes, without
 allocating their bodies. Other bodies stay lazy; reads remove chunk framing and
 verify ZIP CRC.
 Content-Encoding and original body bytes are preserved.
+For a stacked HTTP Transfer-Encoding, inspection removes chunk framing and
+uses the remaining supported compression layers as the stored body's content
+codings. The original head stays available, and the conventional export labels
+the stored compression explicitly. The viewer applies its usual decoding limits.
+HTTP replay uses the retained bytes with that Content-Encoding, which the
+destination needs to support.
+Unsupported transfer framing leaves the
+HTTP head available and reports that the body could not be interpreted.
 
 The application import API publishes a complete indexed batch with per-file
 trace metadata and a unique namespace, so importing the same file twice cannot
@@ -79,16 +100,27 @@ comparison retain the asterisk target, and Copy as cURL includes it. Traffic
 Filter and Search both match the origin URL and `OPTIONS *`. Composer and MCP replay,
 captured rule tests, script sandbox input, page previews and automatic exact-rule
 creation require a URL path.
-The importer reports external extended CONNECT requests as unsupported.
+The importer supports WebSocket extended CONNECT over HTTP/2 and HTTP/3 when
+the saved request includes its scheme, authority and path. Replaying an
+extended CONNECT handshake requires a WebSocket client. The importer reports
+other extended CONNECT protocols as unsupported.
 Incomplete or malformed sessions are reported individually without discarding
 usable neighbors. Dropped-body flags and Content-Length mismatches prevent a
 partial body from being presented as complete. Progress and cancellation are
 available to the consuming application. Session flag meanings follow the
 [FiddlerCore enumeration](https://www.telerik.com/fiddler/fiddlercore/documentation/api/fiddler.sessionflags).
+Zero-byte HTTP members are treated as uncaptured messages. A conventional
+`Aborted` attribute preserves the exchange failure even when both heads and
+complete bodies were saved. Exports write the attribute for failed exchanges.
+An explicitly aborted session can survive import with both HTTP heads absent.
 
 Fiddler Everywhere's TLS protocol and cipher fields, socket reuse and CONNECT
 references appear in the connection evidence. Timings distinguishes unset and
-explicitly recorded pipe reuse. SAZ exports preserve the recorded CONNECT mode,
+explicitly recorded pipe reuse. Explicit `PipeInfo` values take precedence
+over the reuse bits, and positive reuse is exported in both places. SAZ and
+TMCap preserve conventional comments, hide hints, colors and emphasis as
+inert annotations. Exported comments also show any compatibility notes generated
+for the session. SAZ exports preserve the recorded CONNECT mode,
 including an unspecified mode when the connection to the proxy used TLS.
 Transmog HAR also retains recorded pipe reuse, explicit CONNECT modes and
 failed DNS tunnel classification. SAZ and TMCap retain the original CONNECT

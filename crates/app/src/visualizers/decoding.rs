@@ -49,7 +49,7 @@ fn stack(headers: &HeaderBlock) -> Result<ContentCodingStack, DecodeFailure> {
         },
     )
 }
-fn stored_stack(codings: &[String]) -> Result<ContentCodingStack, DecodeFailure> {
+pub(crate) fn stored_stack(codings: &[String]) -> Result<ContentCodingStack, DecodeFailure> {
     if codings.is_empty() {
         return stack(&HeaderBlock::default());
     }

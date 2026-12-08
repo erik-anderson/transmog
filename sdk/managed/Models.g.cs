@@ -902,6 +902,7 @@ public enum StreamStatus : uint
     Closed = 3,
     Failed = 4,
     Interrupted = 5,
+    Unknown = 6,
 }
 // Timestamped stream state retained and saved with its originating exchange.
 public sealed record StreamState(

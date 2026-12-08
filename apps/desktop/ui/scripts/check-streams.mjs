@@ -30,7 +30,7 @@ export async function checkStreams(page, root) {
     state.streamItems = Array.from({ length: 1200 }, (_, i) => ({
       sequence: i + 1,
       message: {
-        atMillis: 1000 + i,
+        atMillis: i === 1199 ? 0 : 1000 + i,
         sender: i % 2 ? "server" : "client",
         kind: i % 10 === 0 ? "ping" : "text",
         payload: [
@@ -98,19 +98,29 @@ export async function checkStreams(page, root) {
     const summary = globalThis.__workspaceFixture.streams.socket;
     summary.clientBytes = null;
     summary.serverBytes = 0;
+    summary.lifetime = { boundary: "incomplete", durationMs: null, establishedAt: null };
     await document.querySelector("app-shell").traffic.refreshInspection();
   });
   await inspector
     .locator(".stream-status")
     .filter({ hasText: /Sent Unavailable · Received 0 B/ })
     .waitFor();
+  assert.match(
+    await inspector.evaluate((element) => element.streamTimingNote),
+    /The archive records the stream without its timing boundaries/,
+  );
   await page.evaluate(async () => {
     const summary = globalThis.__workspaceFixture.streams.socket;
     summary.clientBytes = 600;
     summary.serverBytes = 20000;
+    delete summary.lifetime;
     await document.querySelector("app-shell").traffic.refreshInspection();
   });
   assert.match(await inspector.locator(".stream-notice").first().textContent(), /5 older/);
+  assert.equal(
+    await inspector.locator("#stream-item-1200 span").first().textContent(),
+    "Unavailable",
+  );
   await inspector.locator(".stream-row").last().click();
   await page.waitForFunction(
     () =>

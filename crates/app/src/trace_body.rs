@@ -218,6 +218,19 @@ impl SazBodySource {
             range_cache: Mutex::new(None),
         }
     }
+
+    fn copy_retained(
+        archive: &mut SazArchive<SourceReader>,
+        body: &ArchiveBody,
+        writer: &mut impl Write,
+    ) -> io::Result<u64> {
+        let result = if body.dropped {
+            archive.copy_retained_prefix(body, writer, || false)
+        } else {
+            archive.copy_body(body, writer, || false)
+        };
+        result.map_err(|_| io::Error::other("Saved body is changed or corrupt"))
+    }
 }
 impl SavedBodySource for SazBodySource {
     fn open(&self) -> io::Result<Box<dyn Read + Send>> {
@@ -231,9 +244,7 @@ impl SavedBodySource for SazBodySource {
                 let mut writer = ChunkWriter {
                     sender: sender.clone(),
                 };
-                let outcome = archive
-                    .copy_body(&body, &mut writer, || false)
-                    .map_err(|_| io::Error::other("Saved body is incomplete, changed or corrupt"));
+                let outcome = Self::copy_retained(&mut archive, &body, &mut writer);
                 if let Ok(bytes) = outcome {
                     length.store(bytes, Ordering::Release);
                 }
@@ -258,11 +269,7 @@ impl SavedBodySource for SazBodySource {
             return Ok(());
         }
         let mut file = tempfile::NamedTempFile::new()?;
-        let bytes = self
-            .archive
-            .clone()
-            .copy_body(&self.body, &mut file, || false)
-            .map_err(|_| io::Error::other("Saved body is incomplete, changed or corrupt"))?;
+        let bytes = Self::copy_retained(&mut self.archive.clone(), &self.body, &mut file)?;
         file.flush()?;
         self.length.store(bytes, Ordering::Release);
         *cache = Some(Arc::new(file));

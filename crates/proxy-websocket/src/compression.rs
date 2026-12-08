@@ -4,6 +4,7 @@ use thiserror::Error;
 use crate::{Direction, PerMessageDeflate};
 
 const SYNC_FLUSH_TAIL: [u8; 4] = [0x00, 0x00, 0xff, 0xff];
+const WINDOW_BYTES: usize = 32 * 1024;
 
 /// Stateful raw-DEFLATE codec for one negotiated sender direction.
 ///
@@ -12,8 +13,14 @@ const SYNC_FLUSH_TAIL: [u8; 4] = [0x00, 0x00, 0xff, 0xff];
 #[derive(Debug)]
 pub struct PerMessageDeflateCodec {
     compressor: Compress,
+    decoder: PerMessageDeflateDecoder,
+}
+
+#[derive(Debug)]
+pub(crate) struct PerMessageDeflateDecoder {
     decompressor: Decompress,
     no_context_takeover: bool,
+    history: Vec<u8>,
 }
 
 impl PerMessageDeflateCodec {
@@ -36,8 +43,7 @@ impl PerMessageDeflateCodec {
         }
         Ok(Self {
             compressor: Compress::new(Compression::default(), false),
-            decompressor: Decompress::new(false),
-            no_context_takeover: negotiated.no_context_takeover(direction),
+            decoder: PerMessageDeflateDecoder::new(negotiated, direction),
         })
     }
 
@@ -52,55 +58,7 @@ impl PerMessageDeflateCodec {
         compressed: &[u8],
         limit: usize,
     ) -> Result<Vec<u8>, CompressionError> {
-        if limit == 0 {
-            return Err(CompressionError::InvalidLimit);
-        }
-        let mut input = Vec::with_capacity(compressed.len().saturating_add(4));
-        input.extend_from_slice(compressed);
-        input.extend_from_slice(&SYNC_FLUSH_TAIL);
-        let mut offset = 0_usize;
-        let mut output = Vec::new();
-        loop {
-            if output.capacity() == output.len() {
-                let remaining = limit.saturating_add(1).saturating_sub(output.len());
-                if remaining == 0 {
-                    return Err(CompressionError::DecompressedLimitExceeded);
-                }
-                output.reserve(remaining.min(8 * 1024));
-            }
-            let before_input = self.decompressor.total_in();
-            let before_output = self.decompressor.total_out();
-            let status = self
-                .decompressor
-                .decompress_vec(&input[offset..], &mut output, FlushDecompress::Sync)
-                .map_err(|_| CompressionError::InvalidCompressedData)?;
-            let consumed = usize::try_from(self.decompressor.total_in() - before_input)
-                .map_err(|_| CompressionError::InvalidCompressedData)?;
-            let produced = usize::try_from(self.decompressor.total_out() - before_output)
-                .map_err(|_| CompressionError::InvalidCompressedData)?;
-            offset = offset
-                .checked_add(consumed)
-                .ok_or(CompressionError::InvalidCompressedData)?;
-            if output.len() > limit {
-                return Err(CompressionError::DecompressedLimitExceeded);
-            }
-            if offset == input.len() && produced == 0 {
-                break;
-            }
-            if consumed == 0 && produced == 0 {
-                return Err(CompressionError::CodecStalled);
-            }
-            if status == Status::StreamEnd {
-                break;
-            }
-        }
-        if offset != input.len() {
-            return Err(CompressionError::InvalidCompressedData);
-        }
-        if self.no_context_takeover {
-            self.decompressor.reset(false);
-        }
-        Ok(output)
+        self.decoder.decompress(compressed, limit)
     }
 
     /// Deflates one message using RFC 7692 sync-flush framing.
@@ -149,11 +107,93 @@ impl PerMessageDeflateCodec {
             }
         }
         output.truncate(output.len() - SYNC_FLUSH_TAIL.len());
-        if self.no_context_takeover {
+        if self.decoder.no_context_takeover {
             self.compressor.reset();
         }
         Ok(output)
     }
+}
+
+impl PerMessageDeflateDecoder {
+    pub(crate) fn new(negotiated: PerMessageDeflate, direction: Direction) -> Self {
+        Self {
+            // A full DEFLATE receive window also accepts streams compressed
+            // with a smaller window. Only encoding requires the exact size.
+            decompressor: Decompress::new(false),
+            no_context_takeover: negotiated.no_context_takeover(direction),
+            history: Vec::new(),
+        }
+    }
+
+    pub(crate) fn decompress(
+        &mut self,
+        compressed: &[u8],
+        limit: usize,
+    ) -> Result<Vec<u8>, CompressionError> {
+        if limit == 0 {
+            return Err(CompressionError::InvalidLimit);
+        }
+        let mut input = Vec::with_capacity(compressed.len().saturating_add(4));
+        input.extend_from_slice(compressed);
+        input.extend_from_slice(&SYNC_FLUSH_TAIL);
+        let mut offset = 0_usize;
+        let mut output = Vec::new();
+        loop {
+            if output.capacity() == output.len() {
+                let remaining = limit.saturating_add(1).saturating_sub(output.len());
+                if remaining == 0 {
+                    return Err(CompressionError::DecompressedLimitExceeded);
+                }
+                output.reserve(remaining.min(8 * 1024));
+            }
+            let before_input = self.decompressor.total_in();
+            let before_output = self.decompressor.total_out();
+            let status = self
+                .decompressor
+                .decompress_vec(&input[offset..], &mut output, FlushDecompress::Sync)
+                .map_err(|_| CompressionError::InvalidCompressedData)?;
+            let consumed = usize::try_from(self.decompressor.total_in() - before_input)
+                .map_err(|_| CompressionError::InvalidCompressedData)?;
+            let produced = usize::try_from(self.decompressor.total_out() - before_output)
+                .map_err(|_| CompressionError::InvalidCompressedData)?;
+            offset = offset
+                .checked_add(consumed)
+                .ok_or(CompressionError::InvalidCompressedData)?;
+            if output.len() > limit {
+                return Err(CompressionError::DecompressedLimitExceeded);
+            }
+            if status == Status::StreamEnd {
+                // A final DEFLATE block may be followed by other blocks. The
+                // inflater needs a fresh block parser but the same LZ77 window.
+                self.decompressor.reset(false);
+                let mut dictionary = self.history.clone();
+                remember(&mut dictionary, &output);
+                self.decompressor
+                    .set_dictionary(&dictionary)
+                    .map_err(|_| CompressionError::InvalidCompressedData)?;
+            } else if offset == input.len() && produced == 0 {
+                break;
+            } else if consumed == 0 && produced == 0 {
+                return Err(CompressionError::CodecStalled);
+            }
+        }
+        if offset != input.len() {
+            return Err(CompressionError::InvalidCompressedData);
+        }
+        if self.no_context_takeover {
+            self.decompressor.reset(false);
+        } else {
+            remember(&mut self.history, &output);
+        }
+        Ok(output)
+    }
+}
+
+fn remember(history: &mut Vec<u8>, output: &[u8]) {
+    let tail = &output[output.len().saturating_sub(WINDOW_BYTES)..];
+    let keep = (WINDOW_BYTES - tail.len()).min(history.len());
+    history.drain(..history.len() - keep);
+    history.extend_from_slice(tail);
 }
 
 /// `permessage-deflate` processing failure.
@@ -185,6 +225,23 @@ pub enum CompressionError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_deflate_block_preserves_the_window_for_later_blocks() {
+        let mut decoder =
+            PerMessageDeflateCodec::new(PerMessageDeflate::default(), Direction::ServerToClient)
+                .unwrap();
+        assert_eq!(
+            decoder
+                .decompress(b"\xf3\x48\xcd\xc9\xc9\x07\x00\x00", 1024)
+                .unwrap(),
+            b"Hello"
+        );
+        assert_eq!(
+            decoder.decompress(b"\xf2\x00\x11\x00\x00", 1024).unwrap(),
+            b"Hello"
+        );
+    }
 
     #[test]
     fn message_round_trip_and_no_context_reset() {

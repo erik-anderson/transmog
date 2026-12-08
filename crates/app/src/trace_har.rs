@@ -233,7 +233,35 @@ fn entry(
             .find(|p| p.boundary == boundary)
             .map_or("", |p| p.version.as_str())
     };
-    let request_body = bytes(store, snapshot, ExchangeBoundary::ClientRequest);
+    let mut request_body = bytes(store, snapshot, ExchangeBoundary::ClientRequest);
+    let mut normalized_request_headers = None;
+    if snapshot.imported
+        && request_body.is_some()
+        && req_headers.values("transfer-encoding").next().is_some()
+        && let Some(body) = store
+            .metadata(snapshot.exchange_id)
+            .into_iter()
+            .find(|body| body.boundary == "client-request")
+    {
+        let projected = if transmog_saz::retained_transfer_codings(req_headers, true).is_some() {
+            crate::request_actions::label_retained_codings(req_headers, &body.content_codings)
+        } else {
+            Ok(None)
+        };
+        let mut headers = match projected {
+            Ok(Some(headers)) => headers,
+            Ok(None) => req_headers.clone(),
+            Err(_) => {
+                request_body = None;
+                req_headers.clone()
+            }
+        };
+        for name in ["transfer-encoding", "trailer", "content-length"] {
+            headers.remove_all(name);
+        }
+        normalized_request_headers = Some(headers);
+    }
+    let req_headers = normalized_request_headers.as_ref().unwrap_or(req_headers);
     let size = |boundary| {
         snapshot
             .bodies
@@ -251,6 +279,14 @@ fn entry(
     let mut req = json!({"method":request.map_or("GET", |r| r.head.method.as_str()),"url":url,"httpVersion":protocol("client-request"),"cookies":[],"headers":headers(req_headers,redact),"queryString":query,"headersSize":-1,"bodySize":req_size.map_or(-1_i128, i128::from)});
     if request.is_some_and(|request| request.head.method == "OPTIONS" && target.path == "*") {
         req["_transmogRequestTarget"] = json!("*");
+    }
+    if snapshot.metadata.websocket_requested
+        && request.is_some_and(|request| {
+            request.head.method == "CONNECT"
+                && request.head.source_version != transmog_core::HttpLegVersion::Http1
+        })
+    {
+        req["_transmogExtendedWebSocket"] = json!(true);
     }
     if crate::composer_response::is_prepared_request(snapshot) {
         req["_transmogPreparedRequest"] = json!(true);
@@ -284,6 +320,7 @@ fn entry(
     } else {
         *incomplete += 1;
         req["comment"] = json!("Complete request body unavailable.");
+        req["_transmogBodyUnavailable"] = json!(true);
     }
     let normalized_response = application.traces.response_body_utf8(snapshot.exchange_id);
     let mime_type = body_mime_type(
@@ -314,11 +351,13 @@ fn entry(
             *incomplete += 1;
             content["comment"] = json!("Complete decoded response body unavailable.");
             content["size"] = json!(size(ExchangeBoundary::ClientResponse).unwrap_or(0));
+            content["_transmogBodyUnavailable"] = json!(true);
         }
     } else {
         *incomplete += 1;
         content["comment"] = json!("Complete response body unavailable.");
         content["size"] = json!(size(ExchangeBoundary::ClientResponse).unwrap_or(0));
+        content["_transmogBodyUnavailable"] = json!(true);
     }
     let duration = snapshot
         .terminal_at

@@ -11,13 +11,15 @@ pub(super) fn established(session: &Session) -> bool {
         )
     }) || session.response.as_ref().is_some_and(|response| {
         response.status == 101
-            && response.headers.iter().any(|field| {
-                field.name.eq_ignore_ascii_case(b"upgrade")
-                    && field
-                        .value
-                        .as_ref()
-                        .is_some_and(|value| value.eq_ignore_ascii_case(b"websocket"))
-            })
+            && (session.stream == Some(StreamProtocol::WebSocket)
+                || response.headers.iter().any(|field| {
+                    field.name.eq_ignore_ascii_case(b"upgrade")
+                        && field.value.as_ref().is_some_and(|value| {
+                            value
+                                .split(|&byte| byte == b',')
+                                .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"websocket"))
+                        })
+                }))
             || (session.stream == Some(StreamProtocol::WebSocket)
                 || session.extended_websocket_handshake)
                 && (200..300).contains(&response.status)
@@ -26,6 +28,25 @@ pub(super) fn established(session: &Session) -> bool {
                     .as_ref()
                     .is_some_and(|request| request.method == "CONNECT")
     })
+}
+
+pub(super) fn has_frame_list(session: &Session) -> bool {
+    established(session)
+        || session
+            .evidence
+            .provenance
+            .as_ref()
+            .and_then(|entry| entry.pointer("/source/sazSource/websocketArchiveEvidence"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+}
+
+pub(super) fn projects_extended_request(session: &Session) -> bool {
+    session
+        .request
+        .as_ref()
+        .is_some_and(|request| request.method == "CONNECT")
+        && (session.extended_websocket_handshake || has_frame_list(session))
 }
 
 pub(super) fn validate(session: &mut Session) -> Result<(), SazError> {
@@ -68,7 +89,7 @@ fn headers(
 }
 
 pub(super) fn request(session: &Session, original: &CapturedRequest) -> Option<CapturedRequest> {
-    if !established(session) || session.request.is_none() {
+    if !(established(session) || projects_extended_request(session)) || session.request.is_none() {
         return None;
     }
     let extended = original.method == "CONNECT";
@@ -202,7 +223,11 @@ pub(super) fn write_messages(
         } else {
             "Response"
         };
-        let time = crate::metadata::timestamp(message.at_millis).ok_or(SazError::InvalidArchive)?;
+        let time = if message.at_millis == 0 {
+            "0001-01-01T00:00:00".into()
+        } else {
+            crate::metadata::timestamp(message.at_millis).ok_or(SazError::InvalidArchive)?
+        };
         write!(
             output,
             "{direction}-Length: {length}\r\nID: {id}\r\nBitFlags: 0\r\nDoneRead: {time}\r\nBeginSend: 0001-01-01T00:00:00\r\nDoneSend: 0001-01-01T00:00:00\r\n\r\n"

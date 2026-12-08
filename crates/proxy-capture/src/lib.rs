@@ -46,6 +46,12 @@ pub const DEFAULT_REQUEST_BODY_CAPTURE_BYTES: u64 = 25_000_000;
 /// Remains one while experimental layouts have no compatibility requirement.
 pub const CAPTURE_FORMAT_REVISION: u32 = 1;
 
+/// Maximum coding layers representable in a saved body record.
+pub const MAX_SAVED_BODY_CONTENT_CODINGS: usize = 16;
+
+/// Display explanation used when import has missing HTTP evidence and no recorded failure.
+pub const IMPORTED_INCOMPLETE_MESSAGE: &str = "Imported session is incomplete";
+
 /// Optional native evidence for framing known before a complete-message stop.
 pub const MESSAGE_ADMISSION_KIND: &str = "message-admission";
 

@@ -1,7 +1,7 @@
 use bytes::{Buf, Bytes, BytesMut};
 use thiserror::Error;
 
-use crate::{CompressionError, PerMessageDeflate, PerMessageDeflateCodec};
+use crate::{CompressionError, PerMessageDeflate, compression::PerMessageDeflateDecoder};
 
 /// Direction in which a frame or message travels.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -305,7 +305,7 @@ impl FrameDecoder {
 pub struct MessageDecoder {
     frames: FrameDecoder,
     limits: FrameLimits,
-    inflater: Option<PerMessageDeflateCodec>,
+    inflater: Option<PerMessageDeflateDecoder>,
     fragmented: Option<FragmentedMessage>,
     close_seen: bool,
 }
@@ -318,20 +318,24 @@ struct FragmentedMessage {
 }
 
 impl MessageDecoder {
+    /// Whether the decoder has a partial frame or fragmented message at EOF.
+    #[must_use]
+    pub fn has_pending_input(&self) -> bool {
+        !self.frames.buffer.is_empty() || self.fragmented.is_some()
+    }
+
     /// Creates a decoder for one direction and negotiated compression policy.
     ///
     /// # Errors
     ///
-    /// Rejects invalid resource limits or a compression window unsupported by
-    /// the active codec.
+    /// Rejects invalid resource limits.
     pub fn new(
         direction: Direction,
         limits: FrameLimits,
         compression: Option<PerMessageDeflate>,
     ) -> Result<Self, DecodeError> {
-        let inflater = compression
-            .map(|negotiated| PerMessageDeflateCodec::new(negotiated, direction))
-            .transpose()?;
+        let inflater =
+            compression.map(|negotiated| PerMessageDeflateDecoder::new(negotiated, direction));
         Ok(Self {
             frames: FrameDecoder::new(direction, limits, compression.is_some())?,
             limits,
@@ -348,19 +352,36 @@ impl MessageDecoder {
     /// Rejects framing, fragmentation, decompression, UTF-8, close-payload,
     /// and configured resource-limit violations.
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<MessageEvent>, DecodeError> {
-        if self.close_seen && !bytes.is_empty() {
+        self.push_frames(bytes, false)
+    }
+
+    /// Decodes archived frames, including Ping and Pong during the closing handshake.
+    ///
+    /// # Errors
+    /// Rejects invalid frames and data sent after the directional Close.
+    pub fn push_archived(&mut self, bytes: &[u8]) -> Result<Vec<MessageEvent>, DecodeError> {
+        self.push_frames(bytes, true)
+    }
+
+    fn push_frames(
+        &mut self,
+        bytes: &[u8],
+        archived: bool,
+    ) -> Result<Vec<MessageEvent>, DecodeError> {
+        if self.close_seen && !archived && !bytes.is_empty() {
             return Err(DecodeError::DataAfterClose);
         }
         self.frames.push(bytes)?;
         let mut output = Vec::new();
         while let Some(frame) = self.frames.next_frame()? {
-            if self.close_seen {
+            if self.close_seen && !(archived && matches!(frame.opcode, 0x9 | 0xa)) {
                 return Err(DecodeError::DataAfterClose);
             }
             if frame.opcode & 0x08 != 0 {
                 let control = parse_control(frame.opcode, frame.payload)?;
                 if matches!(control, ControlFrame::Close(_)) {
                     self.close_seen = true;
+                    self.fragmented = None;
                 }
                 output.push(MessageEvent::Control(control));
                 continue;
@@ -444,7 +465,7 @@ impl MessageDecoder {
         }
         Ok(Message {
             kind,
-            payload: Bytes::from(payload),
+            payload: Bytes::from(payload.into_boxed_slice()),
             was_compressed: compressed,
         })
     }

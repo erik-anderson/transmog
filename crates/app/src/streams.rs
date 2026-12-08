@@ -44,7 +44,18 @@ impl StreamLifetime {
                 .lifetime_millis()
                 .or_else(|| observed_until?.checked_sub(start))
         });
-        let boundary = if established.is_none() {
+        let archived_establishment = snapshot.imported
+            && state.protocol == transmog_core::stream::StreamProtocol::WebSocket
+            && (history.observed != 0
+                || state.status == transmog_core::stream::StreamStatus::Unknown
+                || snapshot.response_heads.iter().any(|response| {
+                    response.head.status == 101
+                        || snapshot.metadata.websocket_requested
+                            && (200..300).contains(&response.head.status)
+                }));
+        let boundary = if established.is_none() && archived_establishment {
+            "incomplete"
+        } else if established.is_none() {
             "never-established"
         } else if live {
             "live"

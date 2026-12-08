@@ -113,7 +113,6 @@ fn frames(mut bytes: &[u8]) -> Vec<(u64, bool, transmog_websocket::Frame)> {
         .parse()
         .unwrap();
         let id = lines["ID"].parse().unwrap();
-        assert_eq!(lines["DoneRead"], "2023-11-14T22:13:20.123Z");
         assert_eq!(lines["BeginSend"], "0001-01-01T00:00:00");
         let direction = if outbound {
             Direction::ClientToServer
@@ -123,6 +122,14 @@ fn frames(mut bytes: &[u8]) -> Vec<(u64, bool, transmog_websocket::Frame)> {
         let mut decoder = FrameDecoder::new(direction, FrameLimits::default(), false).unwrap();
         decoder.push(&bytes[end + 4..end + 4 + length]).unwrap();
         let frame = decoder.next_frame().unwrap().unwrap();
+        assert_eq!(
+            lines["DoneRead"],
+            if frame.opcode == 8 {
+                "0001-01-01T00:00:00"
+            } else {
+                "2023-11-14T22:13:20.123Z"
+            }
+        );
         assert!(frame.fin && !frame.compressed);
         assert!(decoder.next_frame().unwrap().is_none());
         frames.push((id, outbound, frame));
@@ -137,6 +144,7 @@ fn frames(mut bytes: &[u8]) -> Vec<(u64, bool, transmog_websocket::Frame)> {
 fn websocket_saz_exports_frames_in_both_profiles_and_encrypted_archives() {
     let mut close = message("client", "close", b"bye".to_vec());
     close.close_code = Some(1000);
+    close.at_millis = 0;
     let mut compressed = message("server", "text", "Hello 🌍".as_bytes().to_vec());
     compressed.compressed = true;
     let messages = vec![
@@ -154,8 +162,11 @@ fn websocket_saz_exports_frames_in_both_profiles_and_encrypted_archives() {
                     transmog_capture::CapturePassword::new("Transmog-interop-password".into())
                 });
                 let (bytes, report) = export(&capture(h2, &messages), mode, password.clone());
-                assert_eq!(report.entries, if mode == SazMode::Strict { 6 } else { 8 });
+                assert_eq!(report.entries, if mode == SazMode::Strict { 7 } else { 9 });
                 let decoded = frames(&member(&bytes, "raw/1_w.txt", password.as_ref()));
+                let index =
+                    String::from_utf8(member(&bytes, "_index.htm", password.as_ref())).unwrap();
+                assert!(index.contains("href='raw/1_w.txt'"));
                 assert_eq!(decoded.len(), messages.len());
                 for (index, ((id, outbound, frame), expected)) in
                     decoded.iter().zip(&messages).enumerate()
@@ -325,7 +336,7 @@ fn rejected_handshakes_and_sse_keep_their_http_identity() {
         // Stream records can precede HTTP heads when saving a desktop snapshot.
         capture.records.rotate_right(2);
         let (bytes, report) = export(&capture, SazMode::Strict, None);
-        assert_eq!(report.entries, 5);
+        assert_eq!(report.entries, 6);
         let mut archive = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
         assert!(archive.by_name("raw/1_w.txt").is_err());
         let response = String::from_utf8(member(&bytes, "raw/1_s.txt", None)).unwrap();

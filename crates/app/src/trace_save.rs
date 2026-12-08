@@ -811,8 +811,7 @@ pub(crate) fn write_session<W: Write>(
             payload: serde_json::json!({"version":1,"ip":ip}),
         })?;
     }
-    let extended_websocket_handshake =
-        session.imported && session.metadata.websocket_requested && session.stream.is_none();
+    let extended_websocket_handshake = session.imported && session.metadata.websocket_requested;
     if !entry.request_head_gaps.is_empty()
         || entry.request_body_utf8
         || entry.response_body_utf8
@@ -1013,9 +1012,14 @@ pub(crate) fn write_session<W: Write>(
             })?;
             let expected = body.metadata().retained_bytes;
             let length_known = body.metadata().length_known;
-            // An active body can grow during this write. Save the readable prefix
-            // described by the lease and preserve its incomplete status on reopen.
-            let mut body = body.take(if complete { u64::MAX } else { expected });
+            // Imported prefixes need an EOF read for archive integrity checks.
+            // A growing live body stays bounded by the prefix described by its lease.
+            let limit = if complete || session.imported {
+                expected.saturating_add(1)
+            } else {
+                expected
+            };
+            let mut body = body.take(limit);
             let mut copied = 0u64;
             let mut buffer = vec![0u8; 128 * 1024];
             loop {

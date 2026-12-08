@@ -2287,6 +2287,27 @@ impl Application {
         id: &str,
         boundary: &str,
     ) -> Result<(ComposerRequest, Vec<String>), AppError> {
+        self.captured_request_head_impl(id, boundary, false)
+    }
+
+    /// Reads text headers for replaying the complete retained request body.
+    /// Uses the saved representation for archived transfer compression.
+    /// # Errors
+    /// Returns the same selection and text errors as [`Self::captured_request_head`].
+    pub fn captured_request_replay_head(
+        &self,
+        id: &str,
+        boundary: &str,
+    ) -> Result<(ComposerRequest, Vec<String>), AppError> {
+        self.captured_request_head_impl(id, boundary, true)
+    }
+
+    fn captured_request_head_impl(
+        &self,
+        id: &str,
+        boundary: &str,
+        include_captured_body: bool,
+    ) -> Result<(ComposerRequest, Vec<String>), AppError> {
         let snapshot = if let Some(response) = self.composer.response(id) {
             response.snapshot.clone()
         } else {
@@ -2314,11 +2335,32 @@ impl Application {
                     false,
                 )
             })?;
+        request_actions::validate_http_replay(&snapshot, &head.head)?;
         request_actions::validate_replay_target(&head.head)?;
+        let mut projected = None;
+        if include_captured_body
+            && let Some(store) = &self.body_store
+            && let Some(body) = store
+                .metadata(snapshot.exchange_id)
+                .into_iter()
+                .find(|body| {
+                    body.boundary == boundary && body.availability == BodyAvailability::Complete
+                })
+        {
+            request_actions::validate_replay_codings(&head.head.headers, &body.content_codings)?;
+            if snapshot.imported
+                && transmog_saz::retained_transfer_codings(&head.head.headers, true).is_some()
+            {
+                projected = request_actions::label_retained_codings(
+                    &head.head.headers,
+                    &body.content_codings,
+                )?;
+            }
+        }
         let mut omitted_headers = Vec::new();
-        let headers = head
-            .head
-            .headers
+        let headers = projected
+            .as_ref()
+            .unwrap_or(&head.head.headers)
             .iter()
             .filter(|field| {
                 if field.is_redacted() {

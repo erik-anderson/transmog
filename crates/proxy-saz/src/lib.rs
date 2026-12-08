@@ -2,15 +2,16 @@
 
 //! Bounded Session Archive Zip import and export adapters.
 //!
-//! Strict mode emits only the conventional OPC content-types member, an explicit
-//! `raw/` directory, three `raw/<id>_{c,s,m}` files per HTTP exchange, and
-//! `raw/<id>_w.txt` frame lists for established `WebSockets`.
+//! Strict mode emits the conventional OPC content-types member, a legacy HTML
+//! index, an explicit `raw/` directory, three `raw/<id>_{c,s,m}` files per HTTP
+//! exchange, and `raw/<id>_w.txt` frame lists for established `WebSockets`.
 //! Missing heads use labeled compatibility placeholders without altering evidence.
 //! The native format remains authoritative because SAZ cannot represent every
 //! proxy boundary or hook effect.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
     io::{Seek, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
 };
@@ -32,13 +33,14 @@ mod import;
 mod metadata;
 mod tls;
 mod websocket;
+mod websocket_import;
 #[cfg(test)]
 mod websocket_tests;
 mod xml_text;
 pub use evidence::{FailureEvidence, SessionEvidence};
 pub use import::{
-    ArchiveBody, ArchiveMessage, ArchiveMetadata, ArchiveSession, SazArchive, SazImportLimits,
-    SazIndex, SazIssue, recorded_asterisk_target,
+    ArchiveBody, ArchiveMessage, ArchiveMetadata, ArchiveSession, ArchiveWebSocket, SazArchive,
+    SazImportLimits, SazIndex, SazIssue, recorded_asterisk_target, retained_transfer_codings,
 };
 pub use tls::{tls_alps, tls_http3_alps, tls_negotiation_details, tls_network_profile};
 
@@ -56,12 +58,19 @@ pub const ORIGINAL_SAZ_SESSION_FLAG: &str = "x-transmog-original-saz-session";
 pub const FIDDLER_CONNECT_DIAGNOSTIC: &str = "Fiddler CONNECT diagnostic";
 /// Conventional SAZ flag preserving proxy diagnostic text outside the HTTP entity.
 pub const FIDDLER_CONNECT_DIAGNOSTIC_FLAG: &str = "x-transmog-fiddler-connect-diagnostic";
+/// Count of WebSocket observations that were incomplete or unavailable at export.
+pub const WEBSOCKET_OMITTED_FLAG: &str = "x-transmog-websocket-omitted";
+/// Marker for missing history whose original observation count is unknown.
+pub const WEBSOCKET_HISTORY_UNAVAILABLE_FLAG: &str = "x-transmog-websocket-history-unavailable";
+/// Indicates that the conventional request head is a projected WebSocket CONNECT.
+pub const WEBSOCKET_REQUEST_PROJECTION_FLAG: &str = "x-transmog-websocket-request-projected";
 
 const CONTENT_TYPES: &str = concat!(
     "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
     "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">",
     "<Default Extension=\"txt\" ContentType=\"text/plain\"/>",
     "<Default Extension=\"xml\" ContentType=\"text/xml\"/>",
+    "<Default Extension=\"htm\" ContentType=\"text/html\"/>",
     "</Types>"
 );
 
@@ -284,7 +293,7 @@ impl<W: Write + Seek> SazExporter<W> {
             )?;
             report.sessions += 1;
             report.entries += 3;
-            if websocket::established(session) {
+            if websocket::has_frame_list(session) {
                 if report.entries >= self.limits.max_entries {
                     return Err(SazError::EntryLimitExceeded);
                 }
@@ -330,6 +339,11 @@ impl<W: Write + Seek> SazExporter<W> {
             }
             write_member(&mut writer, "transmog/manifest.json", &manifest, options)?;
             report.entries = report.entries.saturating_add(1);
+        }
+        if report.entries < self.limits.max_entries {
+            writer.start_file("_index.htm", options)?;
+            write_legacy_index(&mut writer, &ordered)?;
+            report.entries += 1;
         }
         let mut output = writer.finish()?;
         output.flush()?;
@@ -831,7 +845,9 @@ fn body_finished(
 }
 
 fn response_has_no_entity(request_method: &str, status: u16) -> bool {
-    request_method == "HEAD" || request_method == "CONNECT" && (200..300).contains(&status)
+    status == 304
+        || request_method == "HEAD"
+        || request_method == "CONNECT" && (200..300).contains(&status)
 }
 
 fn render_request(
@@ -1064,6 +1080,55 @@ fn request_headers_lost(original: &[CapturedHeader], archived: &[CapturedHeader]
             .as_deref()
             .is_none_or(|value| value != value.trim_ascii())
     }) || (original != archived && by_name(original) != by_name(archived))
+}
+
+fn write_legacy_index(
+    output: &mut impl Write,
+    sessions: &[(Option<u128>, Session)],
+) -> std::io::Result<()> {
+    output.write_all(b"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Session archive</title></head><body><table><thead><tr><th>Session</th><th>Files</th><th>Method</th><th>Target</th><th>Status</th></tr></thead><tbody>\n")?;
+    let mut row = String::new();
+    for (position, (_, session)) in sessions.iter().enumerate() {
+        let id = position + 1;
+        row.clear();
+        write!(row, "<tr><td>{id}</td><td><a href='raw/{id}_c.txt'>C</a>&nbsp;<a href='raw/{id}_s.txt'>S</a>&nbsp;<a href='raw/{id}_m.xml'>M</a>").expect("string formatting");
+        if websocket::has_frame_list(session) {
+            write!(row, "&nbsp;<a href='raw/{id}_w.txt'>W</a>").expect("string formatting");
+        }
+        row.push_str("</td><td>");
+        if let Some(request) = &session.request {
+            index_text(&mut row, &request.method);
+        }
+        row.push_str("</td><td>");
+        if let Some(request) = &session.request {
+            index_text(&mut row, &request.target);
+        }
+        row.push_str("</td><td>");
+        if let Some(response) = &session.response {
+            write!(row, "{}", response.status).expect("string formatting");
+        }
+        row.push_str("</td></tr>\n");
+        output.write_all(row.as_bytes())?;
+    }
+    output.write_all(b"</tbody></table></body></html>\n")
+}
+
+fn index_text(output: &mut String, value: &str) {
+    let mut chars = value.chars();
+    for ch in chars.by_ref().take(512) {
+        match ch {
+            '&' => output.push_str("&amp;"),
+            '<' => output.push_str("&lt;"),
+            '>' => output.push_str("&gt;"),
+            '"' => output.push_str("&quot;"),
+            '\'' => output.push_str("&#39;"),
+            ch if ch.is_control() => output.push('\u{fffd}'),
+            ch => output.push(ch),
+        }
+    }
+    if chars.next().is_some() {
+        output.push('…');
+    }
 }
 
 const fn reason_phrase(status: u16) -> &'static str {
@@ -2646,9 +2711,21 @@ mod tests {
         let (second, _) = export(SazMode::Strict, &source);
         assert_eq!(bytes, second, "strict SAZ output must be deterministic");
         assert_eq!(report.sessions, 1);
-        assert_eq!(report.entries, 5);
+        assert_eq!(report.entries, 6);
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
-        assert_eq!(archive.len(), 5);
+        assert_eq!(archive.len(), 6);
+        let index = String::from_utf8(member(&mut archive, "_index.htm")).unwrap();
+        for part in [
+            "raw/1_c.txt",
+            "raw/1_s.txt",
+            "raw/1_m.xml",
+            "https://example.test/upload",
+        ] {
+            assert!(index.contains(part));
+        }
+        let mut escaped = String::new();
+        index_text(&mut escaped, "<b>&\"'");
+        assert_eq!(escaped, "&lt;b&gt;&amp;&quot;&#39;");
         assert_eq!(
             member(&mut archive, "[Content_Types].xml"),
             CONTENT_TYPES.as_bytes()
@@ -2782,7 +2859,7 @@ mod tests {
                 assert_eq!(report.entries, archive.len());
                 assert_eq!(
                     report.entries,
-                    2 + 3 * report.sessions
+                    3 + 3 * report.sessions
                         + usize::from(mode == SazMode::Extended) * (1 + report.sessions)
                 );
             }

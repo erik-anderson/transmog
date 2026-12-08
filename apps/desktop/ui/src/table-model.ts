@@ -250,6 +250,9 @@ export function lifetimeDescription(lifetime: SessionSummary["streamLifetime"]):
   if (!lifetime) {
     return "Stream lifetime unavailable.";
   }
+  if (lifetime.boundary === "incomplete" && lifetime.establishedAt == null) {
+    return "Stream lifetime unavailable. The archive records the stream without its timing boundaries.";
+  }
   const duration = formatDuration(lifetime.durationMs);
   return lifetime.boundary === "never-established"
     ? "Lifetime unavailable: no established stream was observed."

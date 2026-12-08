@@ -530,14 +530,36 @@ impl AgentApplication {
         )
     }
 
+    #[allow(clippy::too_many_lines)] // Keep source selection, permissions and replay header shaping together.
     pub(super) fn prepare_request(&self, grant: &Grant, input: &Value) -> Result<Value, Error> {
         let detail = self.entry(grant, input, "id")?;
         let id = string(input, "id")?;
         let boundary = input["boundary"].as_str().unwrap_or("client-request");
-        let (mut request, omitted_headers) = self
-            .application
-            .captured_request_head(id, boundary)
-            .map_err(app_error)?;
+        let include_body = input["includeBody"].as_bool().unwrap_or(false);
+        if include_body {
+            grant.require(Permission::ReadBodies)?;
+            if boundary != "client-request" {
+                return Err(invalid(
+                    "includeBody uses the captured client-request boundary. Prepare that boundary or supply an explicit replacement body.",
+                ));
+            }
+            let complete = detail.stored_bodies.iter().any(|metadata| {
+                metadata.boundary == "client-request"
+                    && value(metadata).is_ok_and(|metadata| metadata["availability"] == "complete")
+            });
+            if !complete {
+                return Err(Error::new(
+                    "incomplete_body",
+                    "The complete captured client-request body is unavailable. Supply an explicit replacement.",
+                ));
+            }
+        }
+        let (mut request, omitted_headers) = if include_body {
+            self.application.captured_request_replay_head(id, boundary)
+        } else {
+            self.application.captured_request_head(id, boundary)
+        }
+        .map_err(app_error)?;
         if !grant.scope.allows_url(&request.url) {
             return Err(denied(
                 "The replay destination is outside this key's destination scope.",
@@ -547,6 +569,20 @@ impl AgentApplication {
         if include_credentials {
             grant.require(Permission::ReadCredentials)?;
         }
+        let transfer_compression = include_body
+            && request.headers.iter().any(|header| {
+                header.name.eq_ignore_ascii_case("transfer-encoding")
+                    && header.value.split(',').any(|token| {
+                        let token = token.trim();
+                        !token.is_empty()
+                            && !token.eq_ignore_ascii_case("identity")
+                            && !token.eq_ignore_ascii_case("chunked")
+                    })
+            })
+            && request
+                .headers
+                .iter()
+                .any(|header| header.name.eq_ignore_ascii_case("content-encoding"));
         let nominated: HashSet<_> = request
             .headers
             .iter()
@@ -598,23 +634,10 @@ impl AgentApplication {
         if request.headers.iter().any(|header| sensitive(&header.name)) {
             requirements.push("Set acknowledgeCredentials before sending captured credentials.");
         }
-        if input["includeBody"].as_bool().unwrap_or(false) {
-            grant.require(Permission::ReadBodies)?;
-            if boundary != "client-request" {
-                return Err(invalid(
-                    "includeBody uses the captured client-request boundary. Prepare that boundary or supply an explicit replacement body.",
-                ));
-            }
-            let complete = detail.stored_bodies.iter().any(|metadata| {
-                metadata.boundary == "client-request"
-                    && value(metadata).is_ok_and(|metadata| metadata["availability"] == "complete")
-            });
-            if !complete {
-                return Err(Error::new(
-                    "incomplete_body",
-                    "The complete captured client-request body is unavailable. Supply an explicit replacement.",
-                ));
-            }
+        if transfer_compression {
+            requirements.push("Replay sends the saved transfer compression as Content-Encoding. The destination must support that coding.");
+        }
+        if include_body {
             request.body_source = Some(ComposerBodySource::Captured {
                 entry_id: id.into(),
             });

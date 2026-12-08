@@ -195,6 +195,771 @@ async fn import_result(
     .await
 }
 
+fn write_triplets(path: &Path, members: &[(&str, &[u8])]) {
+    let mut zip = ZipWriter::new(File::create(path).unwrap());
+    for &(name, data) in members {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(data).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+async fn save_archive(source: &Application, output: &Path, format: TraceSaveFormat) {
+    source
+        .save_traffic_trace(
+            output.into(),
+            TraceSaveOptions {
+                format,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn conventional_abort_reuse_and_annotations_survive_both_profiles_and_native() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("legacy-metadata.saz");
+    write_triplets(&path, &[
+        ("raw/1_c.txt", b"GET https://fixture.example.test/aborted HTTP/1.1\r\n\r\n"),
+        ("raw/1_s.txt", b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+        ("raw/1_m.xml", br#"<Session BitFlags="19" Aborted="true"><PipeInfo CltReuse="false"/><SessionFlags><SessionFlag N="UI-Comments" V="Fixture &amp; annotation"/><SessionFlag N="ui-hide" V="true"/><SessionFlag N="ui-italic" V="true"/></SessionFlags></Session>"#),
+        ("raw/2_c.txt", b"GET https://fixture.example.test/missing HTTP/1.1\r\n\r\n"),
+        ("raw/2_s.txt", b""),
+        ("raw/2_m.xml", br#"<Session><SessionFlags><SessionFlag N="ui-comments" V="Missing fixture response"/></SessionFlags></Session>"#),
+        ("raw/3_c.txt", b""),
+        ("raw/3_s.txt", b""),
+        ("raw/3_m.xml", br#"<Session Aborted="true"><SessionFlags><SessionFlag N="x-transmog-terminal" V="unknown"/><SessionFlag N="ui-comments" V="Metadata only"/></SessionFlags></Session>"#),
+    ]);
+    let source = app(&root.path().join("legacy-source"));
+    let report = import(&source, &path).await;
+    assert_eq!(
+        report.issues,
+        [
+            "Session 2: Response was not saved",
+            "Session 3: Request was not saved",
+            "Session 3: Response was not saved"
+        ]
+    );
+    let native = root.path().join("metadata.tmcap");
+    save_archive(&source, &native, TraceSaveFormat::Native).await;
+    let reopened = app(&root.path().join("legacy-native"));
+    assert_eq!(import(&reopened, &native).await.issues, [] as [String; 0]);
+    for (suffix, format) in [
+        ("strict", TraceSaveFormat::SazStrict),
+        ("extended", TraceSaveFormat::SazExtended),
+    ] {
+        let output = root.path().join(format!("{suffix}.saz"));
+        save_archive(&reopened, &output, format).await;
+        let mut zip = transmog_saz::SazArchive::open(
+            Cursor::new(std::fs::read(&output).unwrap()),
+            transmog_saz::SazImportLimits::default(),
+        )
+        .unwrap();
+        let index = zip.index(|_, _| {}, || false).unwrap();
+        let metadata = index
+            .sessions
+            .iter()
+            .map(|session| &session.metadata)
+            .find(|metadata| metadata.annotations().contains_key("ui-hide"))
+            .unwrap();
+        assert!(metadata.aborted);
+        assert_eq!(metadata.bit_flags & 0x18, 0x10);
+        assert_eq!(metadata.pipe_reuse("client"), Some(false));
+        assert_eq!(metadata.pipe_reuse("upstream"), Some(true));
+        assert_eq!(
+            metadata.annotations()["ui-comments"],
+            "Fixture & annotation"
+        );
+        assert_eq!(metadata.annotations()["ui-italic"], "true");
+        let missing = index
+            .sessions
+            .iter()
+            .find(|row| {
+                row.metadata
+                    .annotations()
+                    .get("ui-comments")
+                    .is_some_and(|comment| comment == "Missing fixture response")
+            })
+            .unwrap();
+        assert!(!missing.metadata.aborted);
+        assert!(missing.metadata.flags["ui-comments"].contains("Transmog placeholder"));
+        let metadata_only = index
+            .sessions
+            .iter()
+            .find(|row| {
+                row.metadata
+                    .annotations()
+                    .get("ui-comments")
+                    .is_some_and(|comment| comment == "Metadata only")
+            })
+            .unwrap();
+        assert!(metadata_only.metadata.aborted);
+        let destination = app(&root.path().join(suffix));
+        import(&destination, &output).await;
+        let rows = all_sessions(&destination);
+        assert_eq!(
+            rows.len(),
+            3,
+            "saved UI annotations must be inert on import"
+        );
+        let aborted = rows.iter().find(|row| row.path == "/aborted").unwrap();
+        let detail = destination.session_detail(&aborted.id).unwrap();
+        assert_eq!(aborted.status, Some(200));
+        assert_eq!(detail.terminal_state, "failed");
+    }
+}
+
+#[tokio::test]
+async fn stacked_transfer_codings_are_inspectable_and_unsupported_framing_keeps_the_head() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("transfer.saz");
+    let compressed = [
+        31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 75, 203, 172, 40, 41, 45, 74, 85, 40, 41, 74, 204, 43,
+        78, 75, 45, 82, 72, 206, 207, 43, 73, 205, 43, 1, 0, 248, 190, 89, 34, 24, 0, 0, 0,
+    ];
+    let mut chunk = format!("{:X}\r\n", compressed.len()).into_bytes();
+    chunk.extend_from_slice(&compressed);
+    chunk.extend_from_slice(b"\r\n0\r\nX-Fixture: trailer\r\n\r\n");
+    let mut response = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    response.extend_from_slice(&chunk);
+    let mut request = b"POST https://fixture.example.test/stacked HTTP/1.1\r\nContent-Type: text/plain\r\nTransfer-Encoding: gzip, chunked\r\n\r\n".to_vec();
+    request.extend_from_slice(&chunk);
+    let mut opaque = b"POST https://fixture.example.test/opaque-coding HTTP/1.1\r\nContent-Encoding: fixture\r\nTransfer-Encoding: gzip, chunked\r\n\r\n".to_vec();
+    opaque.extend_from_slice(&chunk);
+    let mut nominated = b"POST https://fixture.example.test/nominated-coding HTTP/1.1\r\nConnection: content-encoding\r\nTransfer-Encoding: gzip, chunked\r\n\r\n".to_vec();
+    nominated.extend_from_slice(&chunk);
+    let too_many = format!(
+        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: {}gzip\r\n\r\nsynthetic",
+        "gzip, ".repeat(transmog_capture::MAX_SAVED_BODY_CONTENT_CODINGS - 1)
+    );
+    write_triplets(&path, &[
+        ("raw/1_c.txt", &request),
+        ("raw/1_s.txt", &response),
+        ("raw/2_c.txt", b"GET https://fixture.example.test/unsupported HTTP/1.1\r\n\r\n"),
+        ("raw/2_s.txt", b"HTTP/1.1 202 Accepted\r\nTransfer-Encoding: example, chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"),
+        ("raw/3_c.txt", b"GET https://fixture.example.test/excess-codings HTTP/1.1\r\n\r\n"),
+        ("raw/3_s.txt", too_many.as_bytes()),
+        ("raw/4_c.txt", b"POST https://fixture.example.test/chunked HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTrailer: X-Fixture\r\n\r\n3\r\nabc\r\n0\r\nX-Fixture: example\r\n\r\n"),
+        ("raw/4_s.txt", b"HTTP/1.1 200 OK\r\n\r\n"),
+        ("raw/5_c.txt", b"POST https://fixture.example.test/unavailable-body HTTP/1.1\r\nTransfer-Encoding: fixture, chunked\r\n\r\n"),
+        ("raw/5_s.txt", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: fixture, chunked\r\n\r\n"),
+        ("raw/6_c.txt", &opaque),
+        ("raw/6_s.txt", b"HTTP/1.1 200 OK\r\n\r\n"),
+        ("raw/7_c.txt", b"GET https://fixture.example.test/truncated-chunks HTTP/1.1\r\n\r\n"),
+        ("raw/7_s.txt", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n3\r\nabc\r\n"),
+        ("raw/8_c.txt", &nominated),
+        ("raw/8_s.txt", b"HTTP/1.1 200 OK\r\n\r\n"),
+    ]);
+    let source = app(&root.path().join("transfer-source"));
+    let report = import(&source, &path).await;
+    assert_eq!(
+        report.issues,
+        [
+            "Session 2: Response body uses unsupported transfer framing",
+            "Session 3: Response body uses unsupported transfer framing",
+            "Session 5: Request body uses unsupported transfer framing",
+            "Session 5: Response body uses unsupported transfer framing",
+            "Session 7: chunked body or checksum unavailable"
+        ]
+    );
+    let rows = all_sessions(&source);
+    assert!(
+        rows.iter()
+            .any(|row| row.path == "/unsupported" && row.status == Some(202))
+    );
+    assert_stacked_body(&source).await;
+    assert_stacked_replay_headers(&source, &rows);
+    assert_stacked_round_trips(&source, root.path()).await;
+}
+
+fn assert_stacked_replay_headers(source: &Application, rows: &[transmog_app::SessionSummary]) {
+    let stacked = rows.iter().find(|row| row.path == "/stacked").unwrap();
+    let (captured, _) = source
+        .captured_request_head(&stacked.id, "client-request")
+        .unwrap();
+    let (replay, _) = source
+        .captured_request_replay_head(&stacked.id, "client-request")
+        .unwrap();
+    assert!(
+        !captured
+            .headers
+            .iter()
+            .any(|field| field.name.eq_ignore_ascii_case("content-encoding"))
+    );
+    assert!(
+        replay
+            .headers
+            .iter()
+            .any(|field| field.name.eq_ignore_ascii_case("content-encoding")
+                && field.value == "gzip")
+    );
+    let replay_command = source
+        .request_command(&stacked.id, RequestCommandFormat::Curl)
+        .unwrap();
+    assert!(
+        replay_command
+            .notices
+            .iter()
+            .any(|notice| notice.contains("saved transfer compression as Content-Encoding"))
+    );
+    let opaque = rows
+        .iter()
+        .find(|row| row.path == "/opaque-coding")
+        .unwrap();
+    let (replay, _) = source
+        .captured_request_replay_head(&opaque.id, "client-request")
+        .unwrap();
+    assert!(
+        replay
+            .headers
+            .iter()
+            .any(|field| field.name.eq_ignore_ascii_case("content-encoding")
+                && field.value == "fixture, gzip")
+    );
+    assert_nominated_replay_is_blocked(source);
+}
+
+fn assert_nominated_replay_is_blocked(source: &Application) {
+    let nominated = all_sessions(source)
+        .into_iter()
+        .find(|row| row.path == "/nominated-coding")
+        .unwrap();
+    assert!(
+        source
+            .request_command(&nominated.id, RequestCommandFormat::Curl)
+            .is_err()
+    );
+    assert!(source.composer_source(&nominated.id).is_err());
+    assert!(
+        source
+            .captured_request_replay_head(&nominated.id, "client-request")
+            .is_err()
+    );
+}
+
+async fn assert_stacked_round_trips(source: &Application, root: &Path) {
+    for (name, format) in [
+        ("transfer.tmcap", TraceSaveFormat::Native),
+        ("transfer-strict.saz", TraceSaveFormat::SazStrict),
+        ("transfer-extended.saz", TraceSaveFormat::SazExtended),
+    ] {
+        let output = root.join(name);
+        save_archive(source, &output, format).await;
+        let reopened = app(&root.join(format!("{name}-cache")));
+        import(&reopened, &output).await;
+        assert_stacked_body(&reopened).await;
+        assert_nominated_replay_is_blocked(&reopened);
+    }
+    let workspace = root.join("transfer-workspace.tmcap");
+    let review = source.review_traffic_export(None).unwrap();
+    source
+        .save_workspace_capture(workspace.clone(), review.id)
+        .await
+        .unwrap();
+    let reopened = app(&root.join("transfer-workspace-cache"));
+    import(&reopened, &workspace).await;
+    let rows = all_sessions(&reopened);
+    for path in ["/unsupported", "/truncated-chunks"] {
+        let row = rows.iter().find(|row| row.path == path).unwrap();
+        let detail = reopened.session_detail(&row.id).unwrap();
+        let lost = detail
+            .stored_bodies
+            .iter()
+            .find(|body| body.boundary == "client-response")
+            .unwrap();
+        assert!(lost.observed_bytes > 0);
+        assert_eq!(lost.retained_bytes, 0);
+        assert_ne!(lost.availability, transmog_app::BodyAvailability::Complete);
+    }
+    let har = root.join("transfer.har");
+    save_archive(source, &har, TraceSaveFormat::Har).await;
+    let entries: serde_json::Value = serde_json::from_slice(&std::fs::read(&har).unwrap()).unwrap();
+    let chunked = entries["log"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["request"]["url"] == "https://fixture.example.test/chunked")
+        .unwrap();
+    assert_eq!(chunked["request"]["postData"]["text"], "abc");
+    assert!(
+        !chunked["request"]["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|field| {
+                field["name"].as_str().is_some_and(|name| {
+                    name.eq_ignore_ascii_case("transfer-encoding")
+                        || name.eq_ignore_ascii_case("trailer")
+                })
+            })
+    );
+    let reopened = app(&root.join("transfer-har-cache"));
+    import(&reopened, &har).await;
+    assert_stacked_body(&reopened).await;
+    assert_nominated_replay_is_blocked(&reopened);
+    let unavailable = all_sessions(&reopened)
+        .into_iter()
+        .find(|row| row.path == "/unavailable-body")
+        .unwrap();
+    let detail = reopened.session_detail(&unavailable.id).unwrap();
+    assert_eq!(detail.stored_bodies.len(), 2);
+    for body in &detail.stored_bodies {
+        assert_ne!(body.availability, transmog_app::BodyAvailability::Complete);
+    }
+}
+
+#[tokio::test]
+async fn response_only_304_keeps_advertised_transfer_headers() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("response-only.saz");
+    write_triplets(
+        &path,
+        &[(
+            "raw/1_s.txt",
+            b"HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+        )],
+    );
+    let source = app(&root.path().join("response-only"));
+    assert_eq!(
+        import(&source, &path).await.issues,
+        ["Session 1: Request was not saved"]
+    );
+    let output = root.path().join("response-only-strict.saz");
+    save_archive(&source, &output, TraceSaveFormat::SazStrict).await;
+    let mut archive = transmog_saz::SazArchive::open(
+        Cursor::new(std::fs::read(&output).unwrap()),
+        transmog_saz::SazImportLimits::default(),
+    )
+    .unwrap();
+    let index = archive.index(|_, _| {}, || false).unwrap();
+    let response = index.sessions[0].response.as_ref().unwrap();
+    assert_eq!(response.response_head().unwrap().status, 304);
+    assert_eq!(
+        response.headers.values("transfer-encoding").next(),
+        Some(b"gzip, chunked".as_slice())
+    );
+    assert_eq!(response.body.wire_bytes, 0);
+}
+
+#[tokio::test]
+async fn opaque_content_coding_is_not_removed_from_replay() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("opaque-headers.saz");
+    write_triplets(&path, &[
+        ("raw/1_c.txt", b"POST https://fixture.example.test/opaque HTTP/1.1\r\nContent-Encoding: \x80\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"),
+        ("raw/1_s.txt", b"HTTP/1.1 200 OK\r\n\r\n"),
+        ("raw/2_c.txt", b"POST https://fixture.example.test/opaque-stacked HTTP/1.1\r\nContent-Encoding: \x80\r\nTransfer-Encoding: gzip, chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"),
+        ("raw/2_s.txt", b"HTTP/1.1 200 OK\r\n\r\n"),
+    ]);
+    let source = app(&root.path().join("opaque-headers-cache"));
+    assert_eq!(
+        import(&source, &path).await.issues,
+        ["Session 2: Request body uses unsupported transfer framing"]
+    );
+    for row in all_sessions(&source) {
+        assert!(
+            source
+                .request_command(&row.id, RequestCommandFormat::Curl)
+                .is_err()
+        );
+        assert!(
+            source
+                .captured_request_replay_head(&row.id, "client-request")
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn workspace_save_retains_only_verified_incomplete_entity_prefixes() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("prefix.saz");
+    write_triplets(
+        &path,
+        &[
+            (
+                "raw/1_c.txt",
+                b"GET https://fixture.example.test/retained-prefix HTTP/1.1\r\n\r\n",
+            ),
+            (
+                "raw/1_s.txt",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc",
+            ),
+            (
+                "raw/2_c.txt",
+                b"GET https://fixture.example.test/excess-bytes HTTP/1.1\r\n\r\n",
+            ),
+            (
+                "raw/2_s.txt",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nabc",
+            ),
+            (
+                "raw/3_c.txt",
+                b"GET https://fixture.example.test/invalid-length HTTP/1.1\r\n\r\n",
+            ),
+            (
+                "raw/3_s.txt",
+                b"HTTP/1.1 200 OK\r\nContent-Length: +9\r\n\r\nabc",
+            ),
+            (
+                "raw/4_c.txt",
+                b"GET https://fixture.example.test/conflicting-framing HTTP/1.1\r\n\r\n",
+            ),
+            (
+                "raw/4_s.txt",
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: 9\r\n\r\nabc",
+            ),
+        ],
+    );
+    let source = app(&root.path().join("prefix-cache"));
+    import(&source, &path).await;
+    let review = source.review_traffic_export(None).unwrap();
+    let workspace = root.path().join("prefix.tmcap");
+    source
+        .save_workspace_capture(workspace.clone(), review.id)
+        .await
+        .unwrap();
+    let reopened = app(&root.path().join("prefix-workspace-cache"));
+    import(&reopened, &workspace).await;
+    for application in [&source, &reopened] {
+        for (path, retained) in [
+            ("/retained-prefix", 3),
+            ("/excess-bytes", 0),
+            ("/invalid-length", 0),
+            ("/conflicting-framing", 0),
+        ] {
+            let row = all_sessions(application)
+                .into_iter()
+                .find(|row| row.path == path)
+                .unwrap();
+            let detail = application.session_detail(&row.id).unwrap();
+            let body = detail
+                .stored_bodies
+                .iter()
+                .find(|body| body.boundary == "client-response")
+                .unwrap();
+            assert_eq!(body.retained_bytes, retained);
+            assert_ne!(body.availability, transmog_app::BodyAvailability::Complete);
+        }
+    }
+}
+
+#[tokio::test]
+async fn har_keeps_the_extended_websocket_replay_guard() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("extended-request.saz");
+    write_triplets(&path, &[
+        ("raw/1_c.txt", b"CONNECT /fixture HTTP/3\r\n:scheme: https\r\n:authority: fixture.example.test\r\n:path: /fixture\r\n:protocol: websocket\r\n\r\n"),
+        ("raw/1_s.txt", b"HTTP/3 403\r\n\r\n"),
+    ]);
+    let source = app(&root.path().join("extended-cache"));
+    import(&source, &path).await;
+    let har = root.path().join("extended-request.har");
+    save_archive(&source, &har, TraceSaveFormat::Har).await;
+    let reopened = app(&root.path().join("har-extended-cache"));
+    import(&reopened, &har).await;
+    let row = all_sessions(&reopened).pop().unwrap();
+    let error = reopened
+        .request_command(&row.id, RequestCommandFormat::Curl)
+        .unwrap_err();
+    assert!(error.message.contains("WebSocket extended CONNECT"));
+}
+
+async fn assert_stacked_body(application: &Application) {
+    let row = all_sessions(application)
+        .into_iter()
+        .find(|row| row.path == "/stacked")
+        .unwrap();
+    for boundary in ["client-request", "client-response"] {
+        let body = application
+            .inspect_body(transmog_app::BodyInspectionRequest {
+                session_id: row.id.clone(),
+                boundary: boundary.into(),
+                representation: transmog_app::BodyRepresentation::OriginalText,
+                decode_content: true,
+                offset: 0,
+                max_bytes: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(body.display, "fixture transfer content");
+    }
+    let source = application.composer_source(&row.id).unwrap();
+    assert!(source.body_available);
+    assert!(
+        source
+            .headers
+            .iter()
+            .any(|field| field.name.eq_ignore_ascii_case("content-encoding")
+                && field.value == "gzip")
+    );
+    let command = application
+        .request_command(&row.id, RequestCommandFormat::Curl)
+        .unwrap();
+    assert!(
+        command
+            .text
+            .to_ascii_lowercase()
+            .contains("content-encoding: gzip")
+    );
+}
+
+#[tokio::test]
+async fn websocket_history_is_inspectable_after_native_and_saz_round_trips() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("frames.saz");
+    let mut frames = b"\r\n".to_vec();
+    for (id, direction, frame) in [
+        (1, "Response", b"\x01\x02he".as_slice()),
+        (2, "Request", b"\x82\x82\x01\x02\x03\x04\x01\xfd".as_slice()),
+        (3, "Response", b"\x80\x03llo".as_slice()),
+        (4, "Response", b"\x88\x04\x03\xe8ok".as_slice()),
+    ] {
+        let time = if id == 4 {
+            "0001-01-01T00:00:00"
+        } else {
+            "2025-01-02T03:04:05.1234567+00:00"
+        };
+        write!(
+            frames,
+            "{direction}-Length: {}\r\nID: {id}\r\nDoneRead: {time}\r\n\r\n",
+            frame.len()
+        )
+        .unwrap();
+        frames.extend_from_slice(frame);
+        frames.extend_from_slice(b"\r\n");
+    }
+    let partial = b"Response-Length: 4\r\n\r\n\x81\x02ok\r\nResponse-Length: 3\r\n\r\n\x01\x01x\r\nRequest-Length: 7\r\n\r\n\x01\x81\0\0\0\0y\r\n";
+    let crowded = "X-Fixture: recorded\r\n".repeat(1024);
+    let h2_request = format!(
+        "CONNECT /socket-h2 HTTP/2\r\n:scheme: https\r\n:authority: fixture.example.test\r\n:path: /socket-h2\r\n:protocol: websocket\r\n{crowded}\r\n"
+    );
+    let h2_response = format!("HTTP/2 200\r\n{crowded}\r\n");
+    write_triplets(&path, &[
+        ("raw/1_c.txt", b"GET https://fixture.example.test/socket HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"),
+        ("raw/1_s.txt", b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"),
+        ("raw/1_m.xml", br#"<Session BitFlags="40001"/>"#),
+        ("raw/1_w.txt", &frames),
+        ("raw/2_c.txt", b"GET https://fixture.example.test/ordinary HTTP/1.1\r\n\r\n"),
+        ("raw/2_s.txt", b"HTTP/1.1 200 OK\r\n\r\n"),
+        ("raw/2_w.txt", &frames),
+        ("raw/3_c.txt", h2_request.as_bytes()),
+        ("raw/3_s.txt", h2_response.as_bytes()),
+        ("raw/3_w.txt", &frames),
+        ("raw/4_c.txt", b"GET https://fixture.example.test/partial HTTP/1.1\r\nUpgrade: websocket\r\n\r\n"),
+        ("raw/4_s.txt", b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n"),
+        ("raw/4_w.txt", partial),
+        ("raw/5_c.txt", b"CONNECT /socket-h3 HTTP/3\r\n:scheme: https\r\n:authority: fixture.example.test\r\n:path: /socket-h3\r\n:protocol: websocket\r\n\r\n"),
+        ("raw/5_s.txt", b"HTTP/3 200\r\n\r\n"),
+        ("raw/5_w.txt", b""),
+        ("raw/6_c.txt", b"GET https://fixture.example.test/no-frames HTTP/1.1\r\nUpgrade: websocket\r\n\r\n"),
+        ("raw/6_s.txt", b"HTTP/1.1 101 Switching Protocols\r\n\r\n"),
+        ("raw/6_w.txt", b""),
+        ("raw/7_c.txt", b"GET https://fixture.example.test/unavailable-history HTTP/1.1\r\nUpgrade: websocket\r\n\r\n"),
+        ("raw/7_s.txt", b"HTTP/1.1 101 Switching Protocols\r\n\r\n"),
+        ("raw/7_w.txt", b"Broken frame list\r\n"),
+        ("raw/8_c.txt", b"GET https://fixture.example.test/incomplete-handshake HTTP/1.1\r\nUpgrade: websocket\r\n\r\n"),
+        ("raw/8_w.txt", b"Response-Length: 3\r\n\r\n\x01\x01x\r\n"),
+        ("raw/9_w.txt", &frames),
+        ("raw/9_m.xml", br#"<Session BitFlags="40000"/>"#),
+        ("raw/10_c.txt", b"GET https://fixture.example.test/missing-history HTTP/1.1\r\nUpgrade: websocket\r\n\r\n"),
+        ("raw/10_s.txt", b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n"),
+        ("raw/11_c.txt", b"CONNECT /incomplete-h2 HTTP/2\r\n:scheme: https\r\n:authority: fixture.example.test\r\n:path: /incomplete-h2\r\n:protocol: websocket\r\n\r\n"),
+        ("raw/11_w.txt", &frames),
+        ("raw/12_c.txt", b"CONNECT /rejected-h3?room=fixture HTTP/3\r\n:scheme: https\r\n:authority: fixture.example.test\r\n:path: /rejected-h3?room=fixture\r\n:protocol: websocket\r\n\r\n"),
+        ("raw/12_s.txt", b"HTTP/3 403\r\n\r\n"),
+        ("raw/13_m.xml", br#"<Session BitFlags="40000"/>"#),
+        ("raw/14_s.txt", b"HTTP/2 202\r\n\r\n"),
+        ("raw/14_m.xml", br#"<Session BitFlags="40000"/>"#),
+        ("raw/14_w.txt", &frames),
+        ("raw/15_c.txt", b"GET https://fixture.example.test/other-upgrade HTTP/1.1\r\nUpgrade: websocket, h2c\r\n\r\n"),
+        ("raw/15_s.txt", b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\n\r\n"),
+    ]);
+    let source = app(&root.path().join("stream-source"));
+    assert_eq!(
+        import(&source, &path).await.issues,
+        [
+            "Session 8: Response was not saved",
+            "Session 9: Request was not saved",
+            "Session 9: Response was not saved",
+            "Session 11: Response was not saved",
+            "Session 13: Request was not saved",
+            "Session 13: Response was not saved",
+            "Session 14: Request was not saved",
+            "Session 2: The WebSocket history does not match the saved HTTP handshake.",
+            "Session 4: The archive ends with an unfinished WebSocket message.",
+            "Session 7: WebSocket history could not be read from the archive.",
+            "Session 8: The archive ends with an unfinished WebSocket message."
+        ]
+    );
+    assert_fixture_stream(&source);
+    for (name, format) in [
+        ("stream.tmcap", TraceSaveFormat::Native),
+        ("stream-strict.saz", TraceSaveFormat::SazStrict),
+        ("stream-extended.saz", TraceSaveFormat::SazExtended),
+    ] {
+        let output = root.path().join(name);
+        save_archive(&source, &output, format).await;
+        let reopened = app(&root.path().join(format!("{name}-cache")));
+        assert_eq!(import(&reopened, &output).await.issues, [] as [String; 0]);
+        assert_fixture_stream(&reopened);
+    }
+}
+
+fn assert_fixture_stream(application: &Application) {
+    let rows = all_sessions(application);
+    assert_fixture_stream_coverage(application, &rows);
+    let row = rows.iter().find(|row| row.path == "/socket").unwrap();
+    assert_fixture_stream_messages(application, row);
+}
+
+fn assert_fixture_stream_coverage(
+    application: &Application,
+    rows: &[transmog_app::SessionSummary],
+) {
+    let stream = |id: &str| application.session_detail(id).unwrap().stream.unwrap();
+    let ordinary = rows.iter().find(|row| row.path == "/ordinary").unwrap();
+    assert_eq!(ordinary.status, Some(200));
+    assert!(ordinary.stream_protocol.is_none());
+    let other_upgrade = rows
+        .iter()
+        .find(|row| row.path == "/other-upgrade")
+        .unwrap();
+    assert!(other_upgrade.stream_protocol.is_none());
+    for path in ["/socket-h2", "/socket-h3"] {
+        let socket = rows.iter().find(|row| row.path == path).unwrap();
+        assert_eq!(socket.status, Some(200));
+        assert_eq!(socket.method, "CONNECT");
+        assert!(socket.stream_protocol.is_some());
+        assert_eq!(stream(&socket.id).lifetime.boundary, "incomplete");
+    }
+    for path in ["/no-frames", "/unavailable-history", "/missing-history"] {
+        let socket = rows.iter().find(|row| row.path == path).unwrap();
+        let detail = application.session_detail(&socket.id).unwrap();
+        let summary = detail.stream.unwrap();
+        assert_eq!(summary.retained, 0);
+        assert_eq!(summary.opened_at, None);
+        assert_eq!(
+            detail
+                .diagnostics
+                .iter()
+                .any(|note| note.contains("original WebSocket history was unavailable")),
+            path != "/no-frames"
+        );
+    }
+    let partial = rows.iter().find(|row| row.path == "/partial").unwrap();
+    let detail = application.session_detail(&partial.id).unwrap();
+    assert_eq!(detail.stream.unwrap().retained, 1);
+    assert!(
+        detail
+            .diagnostics
+            .iter()
+            .any(|note| note.contains("2 observations were unavailable"))
+    );
+    let handshake = rows
+        .iter()
+        .find(|row| row.path == "/incomplete-handshake")
+        .unwrap();
+    assert_eq!(handshake.status, None);
+    let history = stream(&handshake.id);
+    assert_eq!(history.retained, 0);
+    assert_eq!(history.lifetime.boundary, "incomplete");
+    let h2 = rows
+        .iter()
+        .find(|row| row.path == "/incomplete-h2")
+        .unwrap();
+    assert_eq!(h2.status, None);
+    assert_eq!(h2.method, "CONNECT");
+    assert_eq!(stream(&h2.id).retained, 3);
+    let rejected = rows
+        .iter()
+        .find(|row| row.url.ends_with("/rejected-h3?room=fixture"))
+        .unwrap();
+    assert_eq!(rejected.method, "CONNECT");
+    assert_eq!(rejected.status, Some(403));
+    assert!(rejected.stream_protocol.is_none());
+    let command = application
+        .request_command(&rejected.id, RequestCommandFormat::Curl)
+        .unwrap_err();
+    assert!(command.message.contains("WebSocket extended CONNECT"));
+    let composer = application.composer_source(&rejected.id).unwrap_err();
+    assert!(composer.message.contains("WebSocket extended CONNECT"));
+    let prepared = application
+        .captured_request_replay_head(&rejected.id, "client-request")
+        .unwrap_err();
+    assert!(prepared.message.contains("WebSocket extended CONNECT"));
+    let mut without_heads = rows
+        .iter()
+        .filter(|row| {
+            row.status.is_none()
+                && !["/incomplete-handshake", "/incomplete-h2"].contains(&row.path.as_str())
+        })
+        .map(|row| stream(&row.id).retained)
+        .collect::<Vec<_>>();
+    without_heads.sort_unstable();
+    assert_eq!(without_heads, [0, 3]);
+    let response_only = rows.iter().find(|row| row.status == Some(202)).unwrap();
+    assert_eq!(stream(&response_only.id).retained, 3);
+    let detail = application.session_detail(&response_only.id).unwrap();
+    let reason = detail
+        .performance
+        .protocols
+        .iter()
+        .find(|protocol| protocol.boundary == "client-response")
+        .unwrap();
+    assert_eq!(reason.reason.as_deref(), Some(""));
+}
+
+fn assert_fixture_stream_messages(application: &Application, row: &transmog_app::SessionSummary) {
+    let page = application
+        .stream_page(&transmog_app::StreamQuery {
+            session_id: row.id.clone(),
+            offset: 0,
+            limit: 10,
+            tail: false,
+            anchor: None,
+            sender: None,
+            controls: true,
+            search: String::new(),
+        })
+        .unwrap();
+    assert_eq!(page.rows.len(), 3);
+    let summary = page.summary.unwrap();
+    assert_eq!(summary.last_activity, Some(1_735_787_045_123));
+    assert_eq!(summary.lifetime.boundary, "incomplete");
+    assert_eq!(summary.lifetime.duration_ms, None);
+    assert_eq!(summary.opened_at, None);
+    assert_eq!(
+        summary.state.status,
+        transmog_core::stream::StreamStatus::Unknown
+    );
+    for (row_data, (sender, kind, payload)) in page.rows.iter().zip([
+        ("client", "binary", b"\0\xff".as_slice()),
+        ("server", "text", b"hello".as_slice()),
+        ("server", "close", b"ok".as_slice()),
+    ]) {
+        let message = application
+            .stream_message(&row.id, row_data.sequence)
+            .unwrap();
+        assert_eq!(
+            (
+                message.sender.as_str(),
+                message.kind.as_str(),
+                message.payload.as_ref()
+            ),
+            (sender, kind, payload)
+        );
+        if kind == "close" {
+            assert_eq!(message.at_millis, 0);
+            assert_eq!(message.close_code, Some(1000));
+        } else {
+            assert_eq!(message.at_millis, 1_735_787_045_123);
+        }
+    }
+}
+
 #[tokio::test]
 async fn asterisk_options_is_distinct_from_options_at_the_origin_root() {
     let root = tempfile::tempdir().unwrap();

@@ -10,7 +10,7 @@ repository.workspace = true
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
-flate2.workspace = true
+flate2 = { workspace = true, features = ["zlib-rs"] }
 futures-util.workspace = true
 getrandom.workspace = true
 sha1.workspace = true

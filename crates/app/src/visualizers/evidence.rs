@@ -377,7 +377,7 @@ pub(super) fn project_input(
             )
             .as_bytes(),
         );
-        let decoding = super::decoding::grant(headers, declaration.inputs.side(side));
+        let captured_headers = headers;
         let mut headers = project_headers(headers, declaration.inputs.side(side), &mut remaining)?;
         for header in &mut headers {
             if let Some(value) = &header.value {
@@ -404,6 +404,24 @@ pub(super) fn project_input(
                     .into_iter()
                     .find(|m| m.boundary == boundary_name(boundary))
                 {
+                    let projected = if snapshot.imported
+                        && declaration
+                            .inputs
+                            .side(side)
+                            .permits_header("transfer-encoding")
+                    {
+                        crate::request_actions::projected_transfer_headers(
+                            captured_headers,
+                            &metadata.content_codings,
+                            side == Direction::Request,
+                        )?
+                    } else {
+                        None
+                    };
+                    let decoding = super::decoding::grant(
+                        projected.as_ref().unwrap_or(captured_headers),
+                        declaration.inputs.side(side),
+                    );
                     if access == BodyAccess::Required
                         && matches!(
                             metadata.availability,

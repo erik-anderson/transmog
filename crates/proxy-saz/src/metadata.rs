@@ -1,6 +1,6 @@
 //! Conventional XML timers are projections of local observations, never remote receipt.
 use crate::{
-    SazImportLimits, SazMode, Session,
+    ArchiveMetadata, SazImportLimits, SazMode, Session,
     evidence::{
         BREAKPOINT_PREVIEW_EFFECTS_FLAG, CLIENT_BODY_LENGTH_FLAG, HEAD_ENDED_RESPONSE_FLAG,
         UPSTREAM_RESPONSE_FLAG,
@@ -9,6 +9,61 @@ use crate::{
 };
 use std::{collections::BTreeMap, fmt::Write};
 use transmog_core::performance::Milestone;
+
+const XML_COMMENT: &str = "Transmog: XML-incompatible characters are shown as Unicode escapes in metadata. Transmog restores the original text on import.";
+const TIMER_SEMANTICS: &str = "Local proxy observations; ClientBeginRequest means complete headers and ClientDoneResponse means processing ended, not peer receipt. Unmeasured required timers use DateTime.MinValue (0001-01-01T00:00:00).";
+const SSE_COMMENT: &str = "Parsed SSE events are omitted; retained HTTP response bytes are included. Save TMCap for parsed stream activity.";
+const WEBSOCKET_NOT_ESTABLISHED_COMMENT: &str =
+    "The WebSocket handshake did not establish a captured connection.";
+
+fn websocket_comment(omitted: u64) -> String {
+    format!(
+        "WebSocket messages are included. Framing and any HTTP/2 handshake are normalized for SAZ. {omitted} incomplete or unavailable observations were omitted; save TMCap for full stream evidence."
+    )
+}
+
+fn missing_heads_comment(missing: &[&str]) -> String {
+    format!(
+        "Transmog placeholder: {} headers were not captured.",
+        missing.join(" and ")
+    )
+}
+
+pub(crate) fn legacy_generated_comment(metadata: &ArchiveMetadata, comment: &str) -> bool {
+    if !matches!(
+        metadata.flag("x-transmog-terminal", 9),
+        Some("active" | "completed" | "failed")
+    ) || metadata.flag("x-transmog-timer-semantics", TIMER_SEMANTICS.len())
+        != Some(TIMER_SEMANTICS)
+        || comment.is_empty()
+    {
+        return false;
+    }
+    let missing = ["request", "response"]
+        .into_iter()
+        .filter(|leg| metadata.flag(&format!("x-transmog-missing-{leg}-head"), 4) == Some("true"))
+        .collect::<Vec<_>>();
+    let placeholder = (!missing.is_empty()).then(|| missing_heads_comment(&missing));
+    let xml = (metadata.flag(xml_text::FLAG, 32) == Some(xml_text::MODE)).then_some(XML_COMMENT);
+    let websocket = metadata
+        .flag(crate::WEBSOCKET_OMITTED_FLAG, 20)
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(websocket_comment);
+    [
+        None,
+        websocket.as_deref(),
+        Some(SSE_COMMENT),
+        Some(WEBSOCKET_NOT_ESTABLISHED_COMMENT),
+    ]
+    .into_iter()
+    .any(|stream| {
+        let notes = [placeholder.as_deref(), stream, xml]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        comment == notes.join(" ")
+    })
+}
 
 pub(crate) fn protocol(session: &Session, boundary: &str) -> String {
     let original = session
@@ -121,6 +176,20 @@ pub(crate) fn timestamp(millis: u64) -> Option<String> {
 }
 pub(crate) const GENERATED_HOST: &str = "x-transmog-generated-request-host";
 pub(crate) const ASTERISK_AUTHORITY: &str = "x-transmog-asterisk-authority";
+
+fn saz_source_annotations(source: Option<&serde_json::Value>) -> BTreeMap<&'static str, &str> {
+    let Some(annotations) = source.and_then(|source| source.pointer("/sazSource/annotations"))
+    else {
+        return BTreeMap::new();
+    };
+    crate::import::ANNOTATION_FLAGS
+        .into_iter()
+        .filter_map(|name| {
+            let value = annotations.get(name)?.as_str()?;
+            (value.len() <= 4096).then_some((name, value))
+        })
+        .collect()
+}
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RequestProjection<'a> {
@@ -297,11 +366,14 @@ pub(crate) fn render(
         flags.insert("x-transmog-failure-category", failure.category.clone());
         flags.insert("x-transmog-failure-message", failure.message.clone());
     }
-    if let Some(reason) = reason(session)
-        && session
-            .request
-            .as_ref()
-            .is_some_and(|request| request.method == "CONNECT")
+    let projected_websocket_response =
+        session.response.is_some() && crate::websocket::established(session);
+    if let Some(reason) = reason(session).or(projected_websocket_response.then_some(""))
+        && (projected_websocket_response
+            || session
+                .request
+                .as_ref()
+                .is_some_and(|request| request.method == "CONNECT"))
     {
         flags.insert("x-transmog-original-connect-response-reason", reason.into());
     }
@@ -380,16 +452,14 @@ pub(crate) fn render(
         missing.push("response");
     }
     if !missing.is_empty() {
-        flags.insert(
-            "ui-comments",
-            format!(
-                "Transmog placeholder: {} headers were not captured.",
-                missing.join(" and ")
-            ),
-        );
+        flags.insert("ui-comments", missing_heads_comment(&missing));
     }
-    if session.stream.is_some() || crate::websocket::established(session) {
-        let note = if crate::websocket::established(session) {
+    if crate::websocket::projects_extended_request(session) {
+        flags.insert(crate::WEBSOCKET_REQUEST_PROJECTION_FLAG, "true".into());
+        flags.insert("x-transmog-websocket-original-method", "CONNECT".into());
+    }
+    if session.stream.is_some() || crate::websocket::has_frame_list(session) {
+        let note = if crate::websocket::has_frame_list(session) {
             if let Some(request) = &session.request {
                 flags.insert(
                     "x-transmog-websocket-original-method",
@@ -403,18 +473,26 @@ pub(crate) fn render(
                 );
             }
             flags.insert("x-transmog-websocket-framing", "Decoded messages reconstructed as uncompressed frames with archive-only zero client masks. Original fragmentation and compression are not retained. DoneRead is the local observation time; send times are unavailable.".into());
-            flags.insert(
-                "x-transmog-websocket-omitted",
-                session.websocket_omitted.to_string(),
-            );
-            format!(
-                "WebSocket messages are included. Framing and any HTTP/2 handshake are normalized for SAZ. {} incomplete or unavailable observations were omitted; save TMCap for full stream evidence.",
-                session.websocket_omitted
-            )
+            let omitted = source
+                .and_then(|source| source.pointer("/sazSource/websocketOmitted"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+                .saturating_add(session.websocket_omitted as u64);
+            flags.insert(crate::WEBSOCKET_OMITTED_FLAG, omitted.to_string());
+            let mut comment = websocket_comment(omitted);
+            if source
+                .and_then(|source| source.pointer("/sazSource/websocketHistoryUnavailable"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                flags.insert(crate::WEBSOCKET_HISTORY_UNAVAILABLE_FLAG, "true".into());
+                comment.push_str(" The original WebSocket history was unavailable.");
+            }
+            comment
         } else if session.stream == Some(transmog_core::stream::StreamProtocol::Sse) {
-            "Parsed SSE events are omitted; retained HTTP response bytes are included. Save TMCap for parsed stream activity.".into()
+            SSE_COMMENT.into()
         } else {
-            "The WebSocket handshake did not establish a captured connection.".into()
+            WEBSOCKET_NOT_ESTABLISHED_COMMENT.into()
         };
         flags
             .entry("ui-comments")
@@ -434,7 +512,7 @@ pub(crate) fn render(
         }
         .into(),
     );
-    flags.insert("x-transmog-timer-semantics", "Local proxy observations; ClientBeginRequest means complete headers and ClientDoneResponse means processing ended, not peer receipt. Unmeasured required timers use DateTime.MinValue (0001-01-01T00:00:00).".into());
+    flags.insert("x-transmog-timer-semantics", TIMER_SEMANTICS.into());
     if let Some(addr) = session
         .evidence
         .client_addr
@@ -476,17 +554,20 @@ pub(crate) fn render(
     if let Some(parent) = timers.remove(crate::FIDDLER_CONNECT_SESSION_EVIDENCE) {
         flags.insert(crate::ORIGINAL_FIDDLER_CONNECT_FLAG, parent);
     }
-    for (leg, reuse_attribute, reuse_field, names) in [
+    let mut reuse_bits = 0;
+    for (leg, reuse_attribute, reuse_field, bit, names) in [
         (
             "client",
             "CltReuse",
             "clientPipeReused",
+            0x8,
             ["https-client-protocol", "https-client-cipher"],
         ),
         (
             "upstream",
             "Reused",
             "serverPipeReused",
+            0x10,
             ["https-server-protocol", "https-server-cipher"],
         ),
     ] {
@@ -506,6 +587,9 @@ pub(crate) fn render(
             })
         {
             let _ = write!(pipe_info, " {reuse_attribute}=\"{reused}\"");
+            if reused {
+                reuse_bits |= bit;
+            }
         }
         if let Some(transport) = transport {
             if leg == "upstream"
@@ -649,12 +733,21 @@ pub(crate) fn render(
     {
         flags.insert(crate::FIDDLER_CONNECT_DIAGNOSTIC_FLAG, diagnostic.into());
     }
+    let source_annotations = saz_source_annotations(source);
+    for (&name, &value) in &source_annotations {
+        if name != "ui-comments" {
+            flags.insert(name, value.into());
+        }
+    }
     let projected = timers
         .values()
         .any(|value| xml_text::needs_projection(value))
         || flags
             .values()
             .any(|value| xml_text::needs_projection(value))
+        || source_annotations
+            .get("ui-comments")
+            .is_some_and(|value| xml_text::needs_projection(value))
         || negotiation_flags
             .values()
             .any(|value| xml_text::needs_projection(value))
@@ -672,14 +765,22 @@ pub(crate) fn render(
         });
     if projected {
         flags.insert(xml_text::FLAG, xml_text::MODE.into());
-        let note = "Transmog: XML-incompatible characters are shown as Unicode escapes in metadata. Transmog restores the original text on import.";
         flags
             .entry("ui-comments")
             .and_modify(|comments| {
                 comments.push(' ');
-                comments.push_str(note);
+                comments.push_str(XML_COMMENT);
             })
-            .or_insert_with(|| note.into());
+            .or_insert_with(|| XML_COMMENT.into());
+    }
+    if let Some(note) = flags.remove("ui-comments") {
+        let display = source_annotations
+            .get("ui-comments")
+            .map_or_else(|| note.clone(), |comment| format!("{comment} {note}"));
+        flags.insert("ui-comments", display);
+        flags.insert(crate::import::GENERATED_UI_COMMENT_FLAG, note);
+    } else if let Some(&comment) = source_annotations.get("ui-comments") {
+        flags.insert("ui-comments", comment.into());
     }
     let projection_attribute = if projected {
         format!(" {}=\"{}\"", xml_text::ATTRIBUTE, xml_text::MODE)
@@ -698,7 +799,7 @@ pub(crate) fn render(
             xml(value, projected)
         );
     }
-    let websocket = crate::websocket::established(session);
+    let websocket = crate::websocket::has_frame_list(session);
     let connect = !websocket
         && session
             .request
@@ -711,6 +812,7 @@ pub(crate) fn render(
             .is_some_and(|request| request.target.starts_with("https://"));
     let bit_flags = u32::from(https)
         | 0x400
+        | reuse_bits
         | if websocket { 0x40000 } else { 0 }
         | if connect && let Some(blind) = session.evidence.recorded_blind_connect() {
             if blind { 0x1000 } else { 0x2000 }
@@ -794,8 +896,21 @@ pub(crate) fn render(
     } else {
         format!("<PipeInfo{pipe_info}/>")
     };
+    let missing_only = (session.request.is_none() || session.response.is_none())
+        && session.evidence.failure.as_ref().is_some_and(|failure| {
+            failure.category == "Body"
+                && failure.message == transmog_capture::IMPORTED_INCOMPLETE_MESSAGE
+        });
+    let aborted = if session.terminal == crate::TerminalState::Failed
+        && !missing_only
+        && !crate::pending_at_save(session)
+    {
+        " Aborted=\"true\""
+    } else {
+        ""
+    };
     let mut metadata = format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?><Session SID=\"{id}\" BitFlags=\"{bit_flags:x}\"{projection_attribute}{policy_attribute}>"
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><Session SID=\"{id}\" BitFlags=\"{bit_flags:x}\"{aborted}{projection_attribute}{policy_attribute}>"
     );
     let reserved = metadata.len()
         + pipe_info.len()
@@ -949,6 +1064,29 @@ fn compact_xml_attribute(value: &str, projected: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_legacy_generated_comments_from_source_annotations() {
+        let placeholder = missing_heads_comment(&["response"]);
+        let mut metadata = ArchiveMetadata::default();
+        metadata.flags.extend([
+            ("x-transmog-terminal".into(), "failed".into()),
+            ("x-transmog-timer-semantics".into(), TIMER_SEMANTICS.into()),
+            ("x-transmog-missing-response-head".into(), "true".into()),
+            ("ui-comments".into(), placeholder.clone()),
+        ]);
+        assert!(metadata.annotations().is_empty());
+        let edited = format!("{placeholder} Fixture note");
+        metadata.flags.insert("ui-comments".into(), edited.clone());
+        assert_eq!(metadata.annotations()["ui-comments"], edited);
+
+        let display = format!("Fixture note {placeholder}");
+        metadata.flags.insert("ui-comments".into(), display);
+        metadata
+            .flags
+            .insert(crate::import::GENERATED_UI_COMMENT_FLAG.into(), placeholder);
+        assert_eq!(metadata.annotations()["ui-comments"], "Fixture note");
+    }
 
     #[test]
     fn splits_timer_overflow_without_losing_recorded_timing_fields() {

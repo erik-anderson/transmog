@@ -1753,6 +1753,7 @@ pub fn stream_status_number(value: &transmog_core::stream::StreamStatus) -> u32 
         transmog_core::stream::StreamStatus::Closed => 3,
         transmog_core::stream::StreamStatus::Failed => 4,
         transmog_core::stream::StreamStatus::Interrupted => 5,
+        transmog_core::stream::StreamStatus::Unknown => 6,
     }
 }
 impl Project for transmog_core::stream::StreamStatus {
