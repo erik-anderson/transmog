@@ -2,7 +2,7 @@
 import argparse
 import json
 from pathlib import Path
-from build_cache import maintain, registered_targets, related_profiles
+from build_cache import PROFILES, maintain, registered_targets, related_profiles
 from repo_tools import ROOT, main_guard
 
 
@@ -18,7 +18,7 @@ def main():
     parser.add_argument("--target-dir", type=Path,
                         help="A Cargo target directory inside this repository.")
     parser.add_argument("--registered", action="store_true", help="Inspect workspace, SDK and fuzz caches, independent Cargo caches inside target/, and cross-target profiles.")
-    parser.add_argument("--profile", choices=("debug", "release"), default="debug",
+    parser.add_argument("--profile", choices=PROFILES, default="debug",
                         help="Release cleanup requires this explicit selection.")
     parser.add_argument("--target-triple", help="Select a cross-target profile within --target-dir.")
     parser.add_argument("--purge-incremental", action="store_true",

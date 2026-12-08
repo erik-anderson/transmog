@@ -39,7 +39,7 @@ def clean_cargo_caches(root: Path, *, apply=False, deep=True, include_release=Fa
             result = maintain(root, target, apply=apply, keep=1 if deep else 3,
                               min_age_hours=0 if deep else 24,
                               target_triple=triple, profile_name=profile.name,
-                              purge_incremental=True, build_scripts=deep)
+                              purge_incremental=True, build_scripts=deep, purge_interrupted=True)
             report["profiles"].append(result)
     add_results(report, *report["profiles"])
     return report

@@ -441,6 +441,41 @@ class UnitLayoutTests(unittest.TestCase):
         self.assertTrue(all(p.exists() for p in scripts))
         self.assertTrue(any(row["reason"] == "incomplete fingerprint graph" for row in result["retained"]))
 
+    def test_native_graph_accepts_cargo_placeholders_and_retains_truncated_dependencies(self):
+        stem = "run-build-script-build-script-build"
+        retained, stale, recent = [self.unit(i, stem=stem, package="native") for i in (1, 2, 3)]
+        truncated = self.unit(4, stem=stem, deps=[1], package="truncated")
+        (truncated / "fingerprint" / stem).write_bytes(b"")
+        scaffold = self.profile / "build/scaffold/0000000000000001/out"
+        scaffold.mkdir(parents=True)
+        stopped = self.profile / "build/stopped/0000000000000002"
+        (stopped / "fingerprint").mkdir(parents=True)
+        (stopped / "out").mkdir()
+        (stopped / "fingerprint/invoked.timestamp").write_bytes(build_cache.CARGO_INVOCATION_STAMP)
+        (stopped / "out/stopped-0000000000000002.d").touch()
+        stopped_script = self.profile / "build/stopped/0000000000000003"
+        for name in ("fingerprint", "out", "run"):
+            (stopped_script / name).mkdir(parents=True)
+        (stopped_script / "run/invoked.timestamp").write_bytes(build_cache.CARGO_INVOCATION_STAMP)
+        lock_sidecar = self.profile / "build/v8.fslock"
+        lock_sidecar.write_text("fixture lease")
+
+        result = self.maintain(apply=True, keep=1, min_age_hours=0, build_scripts=True)
+        self.assertFalse(result["errors"])
+        self.assertFalse(stale.exists())
+        self.assertTrue(all(path.exists() for path in (retained, recent, truncated, scaffold, stopped, stopped_script)))
+        self.assertEqual(lock_sidecar.read_text(), "fixture lease")
+
+    def test_empty_fingerprint_with_unknown_output_blocks_native_pruning(self):
+        stale, recent = [self.unit(i, stem="run-build-script-build-script-build") for i in (1, 2)]
+        unit = self.profile / "build/unknown/0000000000000003"
+        (unit / "fingerprint").mkdir(parents=True)
+        (unit / "out").mkdir()
+        (unit / "out/unknown.lib").touch()
+        result = self.maintain(apply=True, keep=1, min_age_hours=0, build_scripts=True)
+        self.assertTrue(any(row["reason"] == "incomplete fingerprint graph" for row in result["retained"]))
+        self.assertTrue(all(path.exists() for path in (stale, recent, unit)))
+
     def test_build_and_package_parent_pins_protect_nested_units(self):
         units = [self.unit(i) for i in range(1, 4)]
         units += [self.unit(i, stem="build-script-build-script-build") for i in range(4, 7)]
@@ -461,6 +496,21 @@ class UnitLayoutTests(unittest.TestCase):
         (self.profile.parent / build_cache.PIN).touch()
         result = self.maintain(apply=True, keep=1, min_age_hours=0, target_triple="x86_64-pc-windows-msvc")
         self.assertEqual(result["status"], "pinned")
+        self.assertTrue(all(unit.exists() for unit in units))
+
+    def test_explicit_triple_locks_a_same_named_independent_cache(self):
+        triple = "x86_64-pc-windows-msvc"
+        independent = self.root / "target" / triple
+        self.profile = independent / "test-light"
+        units = [self.unit(i) for i in (1, 2)]
+        (independent / "CACHEDIR.TAG").write_bytes(b"Signature: 8a477f597d28d172789f06886806bc55\n")
+        (independent / ".rustc_info.json").write_text("{}")
+
+        with build_cache.cargo_locks(self.profile, self.root) as acquired:
+            self.assertTrue(acquired)
+            result = self.maintain(apply=True, keep=1, min_age_hours=0, target_triple=triple,
+                                   profile_name="test-light")
+        self.assertEqual(result["status"], "busy")
         self.assertTrue(all(unit.exists() for unit in units))
 
     def test_package_pin_does_not_disable_other_packages_native_cleanup(self):
@@ -499,6 +549,117 @@ class UnitLayoutTests(unittest.TestCase):
         self.assertTrue(unit.exists())
         self.assertFalse(complete[0].exists())
         self.assertTrue(complete[1].exists())
+
+    def test_stale_compiled_variant_can_contain_rustc_scratch_directories(self):
+        older, unknown, recent = [self.unit(i) for i in (1, 2, 3)]
+        for unit, contents in ((older, "symbols.o"), (unknown, "notes.txt")):
+            scratch = unit / "out/rustcAb12cd"
+            scratch.mkdir()
+            file = scratch / contents
+            file.write_bytes(b"compiler output")
+            os.utime(file, (self.now - 3 * build_cache.DAY, self.now - 3 * build_cache.DAY))
+        (older / "out/rmetaAb12cd").mkdir()
+        result = self.maintain(apply=True, keep=1, min_age_hours=0)
+        self.assertFalse(result["errors"])
+        self.assertEqual(result["variants"], 1)
+        self.assertFalse(older.exists())
+        self.assertTrue(unknown.exists())
+        self.assertTrue(recent.exists())
+
+    def test_failed_rebuilds_do_not_displace_a_successful_variant(self):
+        good = self.unit(1, age=4)
+        stale, recent = self.unit(2, age=2), self.unit(3, age=0.5)
+        for unit, age in ((stale, 2), (recent, 0.5)):
+            fingerprint = unit / "fingerprint"
+            (fingerprint / "lib-example").write_bytes(b"")
+            (fingerprint / "invoked.timestamp").write_bytes(build_cache.CARGO_INVOCATION_STAMP)
+            for name in ("dep-lib-example", "output-lib-example"):
+                (fingerprint / name).write_text("fixture")
+            output = unit / "out"
+            (output / "libexample.rlib").rename(output / f"libexample-{unit.name}.rlib")
+            timestamp = self.now - age * build_cache.DAY
+            for path in [*build_cache.tree_files(unit, self.root), unit, fingerprint, output]:
+                os.utime(path, (timestamp, timestamp))
+
+        self.assertEqual(self.maintain(keep=1, min_age_hours=0)["candidates"], [])
+        result = self.maintain(apply=True, keep=1, min_age_hours=0, purge_interrupted=True)
+        self.assertFalse(result["errors"])
+        self.assertEqual([row["category"] for row in result["details"]], ["interrupted build"])
+        self.assertFalse(stale.exists())
+        self.assertTrue(good.exists())
+        self.assertTrue(recent.exists())
+
+    def test_failed_removal_does_not_block_independent_units(self):
+        blocked = self.unit(1)
+        other = self.unit(2, package="other")
+        self.unit(3)
+        self.unit(4, package="other")
+        native = [self.unit(i, stem="run-build-script-build-script-build", package="native")
+                  for i in (5, 6)]
+        remove = build_cache.remove_variant
+
+        def refuse_one(paths, profile, root):
+            if paths == [blocked]:
+                raise PermissionError("fixture loaded unit")
+            return remove(paths, profile, root)
+
+        with patch.object(build_cache, "remove_variant", side_effect=refuse_one):
+            result = self.maintain(apply=True, keep=1, min_age_hours=0, build_scripts=True)
+        self.assertEqual(result["errors"], ["fixture loaded unit"])
+        self.assertTrue(blocked.exists())
+        self.assertFalse(other.exists())
+        self.assertTrue(all(unit.exists() for unit in native))
+
+    def test_failed_native_removal_keeps_its_dependencies(self):
+        dependency = self.unit(1, stem="build-script-build-script-build")
+        consumer = self.unit(2, stem="run-build-script-build-script-build", deps=[1])
+        self.unit(3, stem="build-script-build-script-build")
+        self.unit(4, stem="run-build-script-build-script-build", deps=[3])
+        remove = build_cache.remove_variant
+
+        def refuse_consumer(paths, profile, root):
+            if paths == [consumer]:
+                raise PermissionError("fixture loaded consumer")
+            return remove(paths, profile, root)
+
+        with patch.object(build_cache, "remove_variant", side_effect=refuse_consumer):
+            result = self.maintain(apply=True, keep=1, min_age_hours=0, build_scripts=True)
+        self.assertEqual(result["errors"], ["fixture loaded consumer"])
+        self.assertTrue(consumer.exists())
+        self.assertTrue(dependency.exists())
+
+    def test_ambiguous_native_dependency_cycle_does_not_block_independent_cleanup(self):
+        cyclic = [self.unit(1, stem="build-script-build-script-build", deps=[2]),
+                  self.unit(2, stem="run-build-script-build-script-build", deps=[1])]
+        removable = self.unit(3, stem="build-script-build-script-build", package="other")
+        self.unit(4, stem="build-script-build-script-build")
+        self.unit(5, stem="run-build-script-build-script-build")
+        self.unit(6, stem="build-script-build-script-build", package="other")
+
+        result = self.maintain(apply=True, keep=1, min_age_hours=0, build_scripts=True)
+        self.assertFalse(result["errors"])
+        self.assertFalse(removable.exists())
+        self.assertTrue(all(unit.exists() for unit in cyclic))
+        self.assertEqual(sum(row["reason"] == "unresolved native dependency order"
+                             for row in result["retained"]), 2)
+
+    def test_unreadable_unit_does_not_stop_cleanup_of_other_units(self):
+        older, newest = self.unit(1), self.unit(2)
+        unsupported = self.unit(3, package="unsupported")
+        checked = build_cache.checked
+
+        def reject_link(path, root):
+            if path == unsupported:
+                raise ValueError("fixture reparse point")
+            return checked(path, root)
+
+        with patch.object(build_cache, "checked", side_effect=reject_link):
+            result = self.maintain(apply=True, keep=1, min_age_hours=0, build_scripts=True)
+        self.assertFalse(result["errors"])
+        self.assertFalse(older.exists())
+        self.assertTrue(newest.exists())
+        self.assertTrue(unsupported.exists())
+        self.assertTrue(any(row["reason"] == "incomplete fingerprint graph" for row in result["retained"]))
 
     def test_package_names_may_end_in_hex(self):
         units = [self.unit(i, package="example-0123456789abcdef") for i in range(1, 4)]

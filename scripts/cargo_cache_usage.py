@@ -5,7 +5,7 @@ import subprocess
 import sys
 import time
 
-from build_cache import (USAGE, cargo_locks, checked,
+from build_cache import (PROFILES, USAGE, cargo_locks, checked,
                          successful_uses, unit_identity, unit_key, write_json)
 
 
@@ -30,7 +30,7 @@ def record(root, messages):
             # Primary binaries and examples are reported at their final path.
             # Only a matching hardlink may identify their intermediate unit.
             profile = path.parent.parent if path.parent.name == "examples" else path.parent
-            if profile.name in {"debug", "release"} and path.is_file():
+            if profile.name in PROFILES and path.is_file():
                 for stem in {path.stem, path.stem.replace("-", "_")}:
                     # Cargo 1.100 hardlinks final artifacts from a per-unit out/.
                     for artifact in (profile / "build").glob("*/*/out/" + stem + "*" + path.suffix):

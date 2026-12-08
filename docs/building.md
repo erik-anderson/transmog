@@ -98,7 +98,20 @@ The default policy retains one build variant, removes eligible older variants
 without an age delay, and clears unpinned incremental caches and completed-run
 captures/profiles. It removes obsolete native build outputs only when their
 fingerprint dependency graph proves they are unused. Reports, logs, screenshots
-and diagnostic JSON remain, including failure evidence.
+and diagnostic JSON from test runs remain, including failure evidence.
+
+Both policies clear recognized interrupted Rust compilation units after at
+least 24 hours of inactivity. This includes leftover object files and Cargo's
+cached compiler diagnostics for those attempts. For binaries and examples whose
+object and dep-info filenames omit a hash, cleanup matches the crate name
+against Cargo's diagnostic filename. For completed variants, known rustc
+scratch directories are removed with their owning unit when it is selected for
+cleanup.
+
+The native dependency scan skips empty Cargo scaffolds and the V8 lock sidecar.
+When Cargo truncates a completion marker, any dependencies recorded in its
+readable fingerprint remain protected. Unrecognized layouts and unreadable
+dependency records still prevent native pruning.
 
 Cleanup also covers Cargo caches in the existing `transmog-linux-target` and
 `transmog-sdk-linux-local` Docker volumes. Use `--exclude-docker` for a host-only
@@ -186,6 +199,19 @@ and discovers independent Cargo caches immediately inside workspace `target/`
 using their cache signature, compiler metadata and profile layout. Experiments
 elsewhere need an explicit `--target-dir`. Targeted release cleanup also requires
 `--profile release`. Add `--apply` to any preview command to perform deletion.
+
+### Smaller test debug symbols
+
+Select the `test-light` profile for development test runs that need file and line
+backtraces:
+
+```text
+python scripts/dev-env.py --run cargo test --locked --profile test-light
+```
+
+The profile emits line tables and omits variable and parameter debug info.
+Its artifacts live under `target/test-light` and participate in disk cleanup.
+Release builds continue to use full debug information with `strip = "none"`.
 
 ### Test output retention
 

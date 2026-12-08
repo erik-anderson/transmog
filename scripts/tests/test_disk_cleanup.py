@@ -101,6 +101,50 @@ class DiskCleanupTests(unittest.TestCase):
         self.assertTrue(bulk.exists())
         self.assertTrue(all(path.exists() for group in groups for path in group))
 
+    def test_cleanup_removes_only_stale_recognized_interrupted_compiles(self):
+        target = self.target("target")
+        complete = self.variants(target)
+
+        def interrupted(number, *, age=2, sidecar=None, pinned=False, unhashed=False,
+                        invocation=build_cache.CARGO_INVOCATION_STAMP):
+            digest = f"{number:016x}"
+            unit = target / "debug/build/example" / digest
+            fingerprint, output = unit / "fingerprint", unit / "out"
+            fingerprint.mkdir(parents=True)
+            scratch = output / "rmetaAb12cd"
+            scratch.mkdir(parents=True)
+            stem = "bin-example-app" if unhashed else "test-lib-example"
+            basename = "example_app" if unhashed else f"example-{digest}"
+            paths = [fingerprint / "invoked.timestamp", fingerprint / f"output-{stem}",
+                     output / f"{basename}.abc.123.rcgu.o", output / f"{basename}.d", scratch / "full.rmeta"]
+            if sidecar:
+                paths.append(output / sidecar)
+            if pinned:
+                paths.append(scratch / build_cache.PIN)
+            timestamp = time.time() - age * build_cache.DAY
+            for path in paths:
+                path.write_bytes(invocation if path.name == "invoked.timestamp" else b"leftover")
+            for path in [*paths, fingerprint, scratch, output, unit]:
+                os.utime(path, (timestamp, timestamp))
+            return unit
+
+        stale = [interrupted(10), interrupted(14, unhashed=True)]
+        protected = [interrupted(11, age=0.5), interrupted(12, sidecar="other.rlib"),
+                     interrupted(13, pinned=True),
+                     interrupted(15, unhashed=True, sidecar="other.abc.123.rcgu.o"),
+                     interrupted(16, unhashed=True, invocation=b"unrecognized contents")]
+        preview = self.cli("--exclude-docker")
+        candidates = [detail for profile in preview["profiles"] for detail in profile["details"]
+                      if detail["category"] == "interrupted build"]
+        self.assertCountEqual([detail["paths"] for detail in candidates],
+                              [[str(unit.relative_to(self.root))] for unit in stale])
+        self.assertTrue(all(unit.exists() for unit in stale))
+        result = self.cli("--exclude-docker", "--apply")
+        self.assertFalse(result["errors"])
+        self.assertTrue(all(not unit.exists() for unit in stale))
+        self.assertTrue(all(unit.exists() for unit in protected))
+        self.assertTrue(all(path.exists() for path in complete[-1]))
+
     def test_cli_defaults_to_aggressive_preview_and_supports_explicit_policies(self):
         groups = self.variants(self.target("target"))
         _, bulk = self.completed_run()
@@ -215,6 +259,15 @@ class DiskCleanupTests(unittest.TestCase):
         self.assertFalse(result["errors"])
         self.assertTrue(all(not path.exists() for group in groups[:2] for path in group))
         self.assertTrue(all(path.exists() for path in groups[2]))
+
+    def test_cleanup_includes_test_light_and_preserves_release_by_default(self):
+        target = self.target("target")
+        tests = self.variants(target, "test-light")
+        release = self.variants(target, "release")
+        result = clean_disk(self.root, apply=True)
+        self.assertFalse(result["errors"])
+        self.assertTrue(all(not path.exists() for group in tests[:2] for path in group))
+        self.assertTrue(all(path.exists() for group in [tests[-1], *release] for path in group))
 
     def test_containing_target_pin_protects_discovered_and_explicit_experiments(self):
         target = self.target("target/debugger-qualification")
