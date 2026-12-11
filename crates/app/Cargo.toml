@@ -27,7 +27,7 @@ percent-encoding.workspace = true
 regex.workspace = true
 unicode-normalization.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sourcemap.workspace = true
 transmog-script-diagnostics = { version = "=0.1.35", path = "../script-diagnostics" }
 transmog-extension-supervisor = { version = "=0.1.35", path = "../extension-supervisor" }

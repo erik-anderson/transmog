@@ -170,7 +170,7 @@ impl Application {
     }
     /// Number of owned imported-source index bytes, excluding shared live evidence.
     pub fn imported_index_bytes(&self) -> u64 {
-        self.traces.retained_index_bytes()
+        self.traces.inspection_index_bytes()
     }
     /// Unloads one complete imported file group without deleting its source file.
     /// # Errors

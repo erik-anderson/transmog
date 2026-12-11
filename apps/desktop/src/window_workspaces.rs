@@ -196,6 +196,8 @@ pub(super) fn viewer_command_allowed(command: &str) -> bool {
             | "composer_history_result"
             | "composer_history"
             | "remove_traffic_entries"
+            | "undo_traffic_removal"
+            | "redo_traffic_clear"
             | "clear_traffic"
             | "remove_unselected_traffic_entries"
             | "search_traffic"
@@ -208,6 +210,8 @@ pub(super) fn viewer_command_allowed(command: &str) -> bool {
             | "netlog_events"
             | "netlog_raw_event"
             | "netlog_request_link"
+            | "netlog_cancel_search"
+            | "netlog_request_context"
             | "cancel_trace_import"
             | "trace_metadata_list"
             | "trace_metadata"
@@ -840,6 +844,8 @@ mod tests {
             "netlog_events",
             "netlog_raw_event",
             "netlog_request_link",
+            "netlog_cancel_search",
+            "netlog_request_context",
             "traffic_favorites",
             "change_traffic_favorites",
             "execute_composer",

@@ -1,16 +1,19 @@
-import { WebUIElement, observable } from "@microsoft/webui-framework";
+import { WebUIElement, attr, observable } from "@microsoft/webui-framework";
 import { invoke } from "@tauri-apps/api/core";
-import { captureFocus } from "../rendering.js";
+import { captureFocus, captureFocusReturn } from "../rendering.js";
 import { describeError } from "../utilities.js";
 import type {
   NetlogEvent,
   NetlogEventPage,
+  NetlogNavigation,
   NetlogRawEvent,
   NetlogRequestLink,
+  NetlogSourceId,
   NetlogSummary,
 } from "./models.js";
 
 const pageSize = 50;
+type PageCursor = { after?: number; before?: number };
 
 const quantity = (count: number, unit: string): string =>
   `${count.toLocaleString()} ${unit}${count === 1 ? "" : "s"}`;
@@ -49,12 +52,17 @@ export class NetlogDiagnostics extends WebUIElement {
   @observable traceId = "";
   @observable summary: NetlogSummary | null = null;
   @observable category = "";
+  @attr({ mode: "boolean" }) eventsOnly = false;
+  @observable navigation: NetlogNavigation | null = null;
+  @observable navigationLabel = "";
+  @observable summaryDrillDown = false;
+  @observable summaryEventHeight: string | null = null;
   @observable search = "";
   @observable events: Array<NetlogEvent & { heading: string; expanded: string }> = [];
   @observable eventStatus = "";
   @observable eventError = "";
   @observable eventBusy = false;
-  @observable offset = 0;
+  @observable hasPrevious = false;
   @observable hasNext = false;
   @observable rawIndex: number | null = null;
   @observable rawJson = "";
@@ -62,16 +70,164 @@ export class NetlogDiagnostics extends WebUIElement {
   @observable lookupCount = "";
   @observable dnsFailureCount = "";
   @observable socketCount = "";
+  @observable failureCount = "";
   @observable secureConnectionCount = "";
   @observable tlsFailureCount = "";
+  eventBrowser!: HTMLElement;
   searchInput!: HTMLInputElement;
   private eventsGeneration = 0;
   private rawGeneration = 0;
-  private requestedOffset = 0;
+  private nextCursor: number | null = null;
+  private previousCursor: number | null = null;
+  private requestedPage: PageCursor = {};
+  private previousPages: PageCursor[] = [];
+  private pendingRawRestore: number | null | undefined;
+  private activeSearch: { traceId: string; searchId: string } | null = null;
+  private activeRawRead: { traceId: string; searchId: string } | null = null;
+  private summaryReturn: {
+    button: HTMLButtonElement;
+    restoreFocus: () => void;
+    eventHeight: string;
+    search: string;
+    searchText: string;
+    category: string;
+    rawIndex: number | null;
+    page: PageCursor;
+    previousPages: PageCursor[];
+  } | null = null;
+
+  disconnectedCallback(): void {
+    this.eventsGeneration++;
+    this.rawGeneration++;
+    this.pendingRawRestore = undefined;
+    this.cancelSearch();
+    this.cancelRawRead();
+    super.disconnectedCallback();
+  }
+
+  private cancelSearch(): void {
+    const active = this.activeSearch;
+    this.activeSearch = null;
+    if (active) {
+      void invoke("netlog_cancel_search", active).catch(() => undefined);
+    }
+  }
+
+  private cancelRawRead(): void {
+    const active = this.activeRawRead;
+    this.activeRawRead = null;
+    if (active) {
+      void invoke("netlog_cancel_search", active).catch(() => undefined);
+    }
+  }
+
+  navigationChanged(): void {
+    this.navigationLabel = this.navigation?.records?.length
+      ? "Records supporting this finding"
+      : this.navigation?.originalRequestId
+        ? "This request and related sources"
+        : this.navigation?.sourceId !== undefined
+          ? `Source ${this.navigation.sourceId}`
+          : "";
+    if (this.navigation) {
+      this.resetNavigationSearch();
+    }
+  }
+
+  private resetNavigationSearch(): void {
+    const origin = this.summaryDrillDown ? null : this.summaryReturn;
+    this.search = origin?.search ?? "";
+    this.category = origin?.category ?? "";
+    if (this.searchInput) {
+      this.searchInput.value = origin?.searchText ?? "";
+    }
+    if (origin) {
+      this.previousPages = origin.previousPages;
+    }
+    void this.loadEvents(origin?.page, origin !== null, origin?.rawIndex);
+  }
+
+  showSourceRecords(records: number[] | undefined, firstRecord: number, event: MouseEvent): void {
+    this.openSummaryEvents({ records: records?.length ? records : [firstRecord] }, event);
+  }
+
+  showSourceEvents(sourceId: NetlogSourceId, event: MouseEvent): void {
+    this.openSummaryEvents({ sourceId }, event);
+  }
+
+  private openSummaryEvents(navigation: NetlogNavigation, event: MouseEvent): void {
+    const focus = this.startSummaryDrillDown(event);
+    this.navigation = navigation;
+    void this.$whenRendered().then(() => {
+      if (this.isConnected && this.summaryDrillDown && focus()) {
+        this.focusSearch();
+      }
+    });
+  }
+
+  private startSummaryDrillDown(event: MouseEvent): () => boolean {
+    const focus = captureFocus(this);
+    const button = event.currentTarget as HTMLButtonElement;
+    const scroller = this.closest<HTMLElement>(".capture-details-scroll");
+    const origin = {
+      button,
+      restoreFocus: captureFocusReturn(button, scroller),
+      eventHeight: this.summaryEventHeight ?? `${this.eventBrowser.offsetHeight}px`,
+      search: this.search,
+      searchText: this.searchInput.value,
+      category: this.category,
+      rawIndex: this.rawIndex ?? this.pendingRawRestore ?? null,
+      page: this.requestedPage,
+      previousPages: [...this.previousPages],
+    };
+    this.summaryReturn = origin;
+    this.summaryEventHeight = null;
+    this.summaryDrillDown = true;
+    return () => this.summaryReturn === origin && focus();
+  }
+
+  async backToSummary(): Promise<void> {
+    if (!this.summaryDrillDown) {
+      return;
+    }
+    const origin = this.summaryReturn;
+    const focus = captureFocus(this);
+    // Keep the scroller from clamping the old position while the event page reloads.
+    this.summaryEventHeight = origin?.eventHeight ?? null;
+    this.summaryDrillDown = false;
+    this.navigation = null;
+    this.resetNavigationSearch();
+    await this.$whenRendered();
+    if (!this.isConnected || this.summaryReturn !== origin || this.summaryDrillDown) {
+      return;
+    }
+    this.summaryReturn = null;
+    if (origin?.button.isConnected && focus()) {
+      origin.restoreFocus();
+    }
+  }
+
+  focusSearch(): void {
+    this.searchInput?.focus();
+  }
+
+  clearNavigation(): void {
+    this.navigation = null;
+    this.search = this.searchInput.value.trim();
+    this.focusSearch();
+    void this.loadEvents();
+  }
 
   summaryChanged(): void {
+    this.summaryReturn = null;
+    this.summaryEventHeight = null;
+    this.summaryDrillDown = false;
+    if (!this.eventsOnly) {
+      this.navigation = null;
+    }
     const summary = this.summary;
     if (summary) {
+      this.failureCount = quantity(summary.failedEventCount, "failure event");
       this.lookupCount = summary.dnsLookups
         ? `${quantity(summary.dnsLookups, "lookup start")} recorded`
         : "No lookup starts recorded";
@@ -83,8 +239,8 @@ export class NetlogDiagnostics extends WebUIElement {
     this.category = "";
     this.search = "";
     this.events = [];
-    this.offset = 0;
-    this.hasNext = false;
+    this.nextCursor = this.previousCursor = null;
+    this.hasPrevious = this.hasNext = false;
     if (this.searchInput) {
       this.searchInput.value = "";
     }
@@ -103,26 +259,34 @@ export class NetlogDiagnostics extends WebUIElement {
     void this.loadEvents();
   }
 
-  async showFailures(category: string): Promise<void> {
+  async showFailures(category: string, event: MouseEvent): Promise<void> {
+    const focus = this.startSummaryDrillDown(event);
+    this.navigation = null;
     this.category = category;
     this.search = "";
     this.searchInput.value = "";
-    const focus = captureFocus(this);
     void this.loadEvents();
     await this.$whenRendered();
-    if (this.isConnected && this.category === category && focus()) {
+    if (this.isConnected && this.summaryDrillDown && this.category === category && focus()) {
       this.searchInput.focus();
     }
   }
 
   async movePage(direction: number, event: MouseEvent): Promise<void> {
-    const offset = this.offset + direction * pageSize;
-    if (this.eventBusy || offset < 0 || (direction > 0 && !this.hasNext)) {
+    const cursor = direction < 0 ? this.previousCursor : this.nextCursor;
+    if (this.eventBusy || cursor == null) {
       return;
     }
     const button = event.currentTarget as HTMLButtonElement;
     const focus = captureFocus(this);
-    const loading = this.loadEvents(offset);
+    let page: PageCursor;
+    if (direction < 0) {
+      page = this.previousPages.pop() ?? { before: cursor };
+    } else {
+      this.previousPages.push(this.requestedPage);
+      page = { after: cursor };
+    }
+    const loading = this.loadEvents(page, true);
     const generation = this.eventsGeneration;
     const current = () => this.isConnected && generation === this.eventsGeneration;
     await loading;
@@ -136,47 +300,60 @@ export class NetlogDiagnostics extends WebUIElement {
   }
 
   retryEvents(): void {
-    void this.loadEvents(this.requestedOffset);
+    this.searchInput?.focus({ preventScroll: true });
+    void this.loadEvents(this.requestedPage, true, this.pendingRawRestore);
   }
 
-  async loadEvents(offset = 0): Promise<void> {
+  async loadEvents(
+    cursors: PageCursor = {},
+    keepPageHistory = false,
+    restoreRawIndex?: number | null,
+  ): Promise<void> {
+    if (!keepPageHistory) {
+      this.previousPages = [];
+    }
+    this.pendingRawRestore = restoreRawIndex;
+    if (restoreRawIndex === undefined) {
+      this.summaryEventHeight = null;
+    }
+    this.cancelSearch();
     const generation = ++this.eventsGeneration;
     this.rawGeneration++;
+    this.cancelRawRead();
     this.rawIndex = null;
     this.rawJson = "";
     this.rawStatus = "";
     if (!this.summary?.originalEventsAvailable || !this.traceId) {
+      this.pendingRawRestore = undefined;
+      this.summaryEventHeight = null;
       this.eventBusy = false;
       this.eventError = "";
       this.eventStatus = "";
       return;
     }
     const current = () => this.isConnected && generation === this.eventsGeneration;
-    this.requestedOffset = offset;
+    this.requestedPage = cursors;
     this.events = [];
     this.eventBusy = true;
     this.eventError = "";
     this.eventStatus = "Loading recorded events…";
     const [category, failure] = this.category.split(":");
     const traceId = this.traceId;
-    const query = {
-      search: this.search,
-      category: category || null,
-      failuresOnly: !!failure,
-      limit: pageSize,
-    };
-    const readPage = (offset: number) =>
-      invoke<NetlogEventPage>("netlog_events", {
-        traceId,
-        query: { ...query, offset },
-      });
+    const searchId = crypto.randomUUID();
+    this.activeSearch = { traceId, searchId };
     try {
-      let page = await readPage(offset);
-      while (current() && page.total > 0 && offset >= page.total) {
-        offset = Math.floor((page.total - 1) / pageSize) * pageSize;
-        this.requestedOffset = offset;
-        page = await readPage(offset);
-      }
+      const page = await invoke<NetlogEventPage>("netlog_events", {
+        traceId,
+        query: {
+          search: this.search,
+          category: category || null,
+          failuresOnly: !!failure,
+          limit: pageSize,
+          searchId,
+          ...cursors,
+          ...this.navigation,
+        },
+      });
       if (!current()) {
         return;
       }
@@ -185,26 +362,40 @@ export class NetlogDiagnostics extends WebUIElement {
         heading: eventHeading(event),
         expanded: "false",
       }));
-      this.offset = page.total ? offset : 0;
-      this.hasNext = offset + page.events.length < page.total;
-      this.eventStatus =
-        page.total === 1
-          ? "1 event"
-          : page.total
-            ? `${offset + 1}–${offset + page.events.length} of ${quantity(page.total, "event")}`
-            : "No matching events.";
+      this.nextCursor = page.nextCursor;
+      this.previousCursor = page.previousCursor;
+      this.hasNext = page.nextCursor != null;
+      this.hasPrevious = page.previousCursor != null;
+      this.eventStatus = page.events.length
+        ? quantity(page.events.length, "event") + (this.hasPrevious || this.hasNext ? " shown" : "")
+        : "No matching events.";
     } catch (error: unknown) {
       if (current()) {
         this.events = [];
-        this.offset = 0;
-        this.hasNext = false;
+        this.nextCursor = this.previousCursor = null;
+        this.hasPrevious = this.hasNext = false;
         this.eventStatus = "";
         this.eventError = describeError(error);
       }
+      return;
     } finally {
       if (current()) {
         this.eventBusy = false;
+        this.activeSearch = null;
       }
+    }
+    if (!current()) {
+      return;
+    }
+    this.pendingRawRestore = undefined;
+    if (
+      restoreRawIndex != null &&
+      this.events.some((event) => event.index === restoreRawIndex && event.rawAvailable)
+    ) {
+      await this.showRaw(restoreRawIndex);
+    }
+    if (current()) {
+      this.summaryEventHeight = null;
     }
   }
 
@@ -212,23 +403,28 @@ export class NetlogDiagnostics extends WebUIElement {
     if (this.eventBusy) {
       return;
     }
+    this.summaryEventHeight = null;
+    await this.showRaw(this.rawIndex === index ? null : index);
+  }
+
+  private async showRaw(index: number | null): Promise<void> {
     const generation = ++this.rawGeneration;
-    this.rawIndex = this.rawIndex === index ? null : index;
+    this.cancelRawRead();
+    this.rawIndex = index;
     this.events = this.events.map((event) => {
       const expanded = String(event.index === this.rawIndex);
       return expanded === event.expanded ? event : { ...event, expanded };
     });
     this.rawJson = "";
     this.rawStatus = this.rawIndex == null ? "" : "Loading original event…";
-    if (this.rawIndex == null) {
+    if (index == null) {
       return;
     }
     const current = () => this.isConnected && generation === this.rawGeneration;
+    const read = { traceId: this.traceId, searchId: crypto.randomUUID() };
+    this.activeRawRead = read;
     try {
-      const original = await invoke<NetlogRawEvent>("netlog_raw_event", {
-        traceId: this.traceId,
-        index,
-      });
+      const original = await invoke<NetlogRawEvent>("netlog_raw_event", { ...read, index });
       if (current()) {
         this.rawJson = original.json;
         this.rawStatus = original.truncated ? "This original event preview is truncated." : "";
@@ -236,6 +432,10 @@ export class NetlogDiagnostics extends WebUIElement {
     } catch (error: unknown) {
       if (current()) {
         this.rawStatus = "Original event unavailable. " + describeError(error);
+      }
+    } finally {
+      if (this.activeRawRead === read) {
+        this.activeRawRead = null;
       }
     }
   }

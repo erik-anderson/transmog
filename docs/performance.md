@@ -180,6 +180,88 @@ capture with more than 2 GiB of payloads and 10,000 exchanges per target. It
 includes retained traffic, native trace integrity, memory sampling and desktop
 virtualization/save/clear checks using a synthetic loopback website.
 
+## Chromium NetLog import
+
+Close any running Transmog instance before benchmarking. Run the same synthetic
+fixtures against two Windows desktop builds on an idle host. Supply the native
+executable from each build and use a separate output file for each result. Omit
+`--gate` when measuring a build that predates the full-capture event index.
+
+```powershell
+npm ci --prefix e2e/playwright
+python scripts/benchmark-netlog.py --fixtures-only
+python scripts/benchmark-netlog.py --executable target/release/transmog.exe --viewer --gate --output artifacts/performance/netlog-memory.json
+python scripts/benchmark-netlog.py --executable target/release/transmog.exe --viewer --gate --storage temporary --output artifacts/performance/netlog-temporary.json
+python scripts/benchmark-netlog.py --executable target/release/transmog.exe --viewer --cases trace-single-100k trace-single-1m --output artifacts/performance/netlog-chromium-trace.json
+```
+
+The fixed-footprint cases keep eight requests with either 100,000 or one million
+events. Both the many-source and repeated-source cases put a known socket
+failure just before the associated response near the end. Desktop imports use
+memory. The benchmark can explicitly exercise temporary storage and pads those
+fixtures to its 500 MB eligibility threshold with trailing JSON whitespace.
+It verifies that each temporary-mode import uses NetLog storage files and saves
+the measurements before reporting a build that did not use them.
+Separate cases recover a 48 MiB body and retain
+8,000 requests. The probe samples native private bytes and temporary disk usage,
+then records post-import memory, WebView heap after collection, and first-page,
+rare-term, absent-term and scoped-search latency. It opens the late event from
+search and from the associated request finding. The disk samples include temporary
+record, body and index files, including intermediate runs used to order sources.
+
+Plain imports keep 24 bytes of event metadata and reserve up to four bytes
+per record for source order, plus one byte per record for the substring prefilter.
+Search projects candidate rows from the original bytes and checks the complete
+substring. Compressed inputs also retain decoded records in memory mode.
+
+Use `--cycles` for repeated import, search, preview and Clear in one workbench.
+The benchmark samples memory during Clear and after Traffic is empty. Use
+`--lifecycle` for cancellation and two simultaneously loaded captures.
+Use `--viewer` to exercise file release when the capture viewer closes.
+`--gate` checks accepted and indexed event counts, original records across the
+capture, rare and absent search results, request and source filters, and
+temporary-file release. It checks the proposed 32 MiB peak-memory delta for
+the plain NetLog pairs. Compare the memory and temporary-file modes separately.
+
+The Windows 11 reference run below used the same fixture files with eight
+retained requests and compared the bundled SQLite build with the Rust index.
+All memory figures are peak native private MiB during import.
+
+| Mode and source layout | SQLite, 100k → 1m | Rust index, 100k → 1m | Rust index growth |
+| --- | ---: | ---: | ---: |
+| Memory, many sources | 48.7 → 311.4 | 25.4 → 53.8 | 28.4 |
+| Memory, one heavily used source | 45.5 → 271.4 | 25.8 → 54.1 | 28.3 |
+| Temporary files, many sources | 34.8 → 35.3 | 22.3 → 22.0 | −0.3 |
+| Temporary files, one heavily used source | 34.7 → 35.5 | 22.1 → 21.9 | −0.2 |
+
+The million-event plain NetLog imports took 3.70–3.75 seconds and retained
+about 50 MiB after import, down from 263–303 MiB. The WebView heap after
+import was 7.2–7.3 MiB. The many-source temporary-file peak dropped from 348 MiB
+to 174 MiB and released all temporary files when the viewer closed. On the
+million-event fixtures, scanning original records without the prefilter took
+about 1.5 seconds for rare and absent terms. With the prefilter, those queries
+took 3–6 ms in memory and 4–12 ms with temporary files. Queries shorter than
+three bytes still scan the applicable records. A follow-up measured 2.2–7.9 ms
+for the first page filtered by request or source on the million-event fixtures.
+In memory, the 48 MiB body case peaked at 96.3 MiB, down from 119.8 MiB, and
+the 8,000-request case peaked at 100.7 MiB, down from 127.1 MiB. Both normal
+import cases used zero temporary disk space.
+
+After reserving the validated response length before decoding, the 48 MiB
+body case peaked at 72.3 MiB. A separate 400 MiB response from a 534.9 MiB plain
+log imported at a 423.0 MiB peak with eight requests and zero temporary disk use.
+
+The Chromium `traceEvents` benchmark exercises track grouping and event phase
+processing. With eight retained requests, peak native private memory was 33.8 MiB
+for 100,000 events and 170.1 MiB for one million events. After the million-event
+import, native private memory was 66.6 MiB. Both runs used zero temporary disk.
+
+Four-cycle runs exercised import and search cancellation and two open captures
+with overlapping source IDs. The temporary files returned to baseline when the
+viewer closed with timed Undo pending. In the earlier 12-cycle memory run, the
+phase covering Clear stabilized at 28.6 MiB of peak native private bytes by the
+sixth cycle. The WebView heap after Clear stayed under 7.8 MiB.
+
 ## Portable archive composition
 
 Build and run the synthetic local codec harness with the configured tools:

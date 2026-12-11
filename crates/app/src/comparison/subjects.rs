@@ -294,6 +294,9 @@ pub(super) async fn acquire(
             }
             evidence.outcome = snapshot.terminal.as_ref().map(|t| match t {
                 SessionTerminal::Completed(_) => "Completed (local observation)".into(),
+                SessionTerminal::BrowserLocalRedirect => {
+                    "The browser followed a local redirect.".into()
+                }
                 SessionTerminal::Failed(f) => format!(
                     "Transport failure {:?} at {:?}; request committed={}, response committed={}",
                     f.kind, f.stage, f.request_committed, f.response_committed

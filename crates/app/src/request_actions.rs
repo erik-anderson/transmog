@@ -1419,8 +1419,9 @@ mod tests {
     #[allow(clippy::too_many_lines)] // Qualifies generated commands against raw local HTTP evidence.
     fn generated_commands_reach_only_a_controlled_echo_with_original_bytes() {
         use std::{
-            io::{Read, Write},
+            io::{self, Read, Write},
             net::TcpListener,
+            sync::mpsc::{self, RecvTimeoutError},
             time::{Duration, Instant},
         };
         let directory = tempfile::tempdir().unwrap();
@@ -1442,29 +1443,43 @@ mod tests {
                 let listener = TcpListener::bind("127.0.0.1:0").unwrap();
                 let address = listener.local_addr().unwrap();
                 listener.set_nonblocking(true).unwrap();
-                let server = std::thread::spawn(move || {
+                let (command_running, command_finished) = mpsc::channel::<()>();
+                let server = std::thread::spawn(move || -> io::Result<Vec<u8>> {
                     let deadline = Instant::now() + Duration::from_secs(15);
                     let mut socket = loop {
                         match listener.accept() {
                             Ok((socket, _)) => break socket,
-                            Err(error)
-                                if error.kind() == std::io::ErrorKind::WouldBlock
-                                    && Instant::now() < deadline =>
-                            {
-                                std::thread::sleep(Duration::from_millis(10));
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                                if Instant::now() >= deadline {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::TimedOut,
+                                        "timed out waiting for the command to connect",
+                                    ));
+                                }
+                                if let Err(RecvTimeoutError::Disconnected) =
+                                    command_finished.recv_timeout(Duration::from_millis(10))
+                                {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::ConnectionAborted,
+                                        "command exited without connecting to the fixture",
+                                    ));
+                                }
                             }
-                            Err(error) => panic!("local fixture accept: {error}"),
+                            Err(error) => return Err(error),
                         }
                     };
-                    socket.set_nonblocking(false).unwrap();
-                    socket
-                        .set_read_timeout(Some(Duration::from_secs(10)))
-                        .unwrap();
+                    socket.set_nonblocking(false)?;
+                    socket.set_read_timeout(Some(Duration::from_secs(10)))?;
                     let mut captured = Vec::new();
                     let mut buf = [0_u8; 4096];
                     loop {
-                        let count = socket.read(&mut buf).unwrap();
-                        assert_ne!(count, 0, "request ended early");
+                        let count = socket.read(&mut buf)?;
+                        if count == 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "request ended early",
+                            ));
+                        }
                         captured.extend_from_slice(&buf[..count]);
                         if let Some(offset) =
                             captured.windows(4).position(|bytes| bytes == b"\r\n\r\n")
@@ -1487,16 +1502,14 @@ mod tests {
                                 .lines()
                                 .any(|line| line.eq_ignore_ascii_case("Expect: 100-continue"))
                             {
-                                socket.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+                                socket.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
                             }
                         }
                     }
-                    socket
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
-                        )
-                        .unwrap();
-                    captured
+                    socket.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                    )?;
+                    Ok(captured)
                 });
                 let mut request = head();
                 request.target.scheme = "http".into();
@@ -1580,15 +1593,19 @@ mod tests {
                     .env_remove("HTTP_PROXY")
                     .env_remove("HTTPS_PROXY")
                     .env_remove("ALL_PROXY")
-                    .output()
-                    .unwrap();
-                let captured = server.join().unwrap();
+                    .output();
+                drop(command_running);
+                let captured = server.join();
+                let output = output.unwrap_or_else(|error| panic!("{scenario}/{shell}: {error}"));
                 assert!(
                     output.status.success(),
                     "{scenario}/{shell}: {} {}",
                     String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr)
                 );
+                let captured = captured
+                    .expect("local fixture thread panicked")
+                    .unwrap_or_else(|error| panic!("{scenario}/{shell} local fixture: {error}"));
                 let offset = captured
                     .windows(4)
                     .position(|part| part == b"\r\n\r\n")

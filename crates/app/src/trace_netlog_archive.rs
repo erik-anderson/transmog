@@ -13,6 +13,7 @@ use std::{
 };
 use zip::{CompressionMethod, ZipArchive};
 
+const TEMPORARY_STORAGE_MIN_BYTES: u64 = 500_000_000;
 const MAX_DECODED_LOG: u64 = 256 * 1024 * 1024;
 const MAX_COMPRESSED_LOG: u64 = MAX_DECODED_LOG + 1024 * 1024;
 const MAX_ZIP_SCAN: u64 = 2 * MAX_DECODED_LOG;
@@ -53,10 +54,11 @@ fn container_magic(reader: &SourceReader, canceled: &AtomicBool) -> Result<Vec<u
 
 pub(super) fn read(
     reader: SourceReader,
-    selection: ArchiveSelection<'_>,
+    mut selection: ArchiveSelection<'_>,
     canceled: &AtomicBool,
 ) -> Result<(NetlogDocument, Container), AppError> {
     let magic = container_magic(&reader, canceled)?;
+    selection.netlog_disk_allowed &= reader.length() >= TEMPORARY_STORAGE_MIN_BYTES;
     if is_zip(&magic) {
         let compressed = Cell::new(MAX_ZIP_METADATA);
         let mut archive = BrowserZip::open(reader, canceled, &compressed)?;
@@ -66,7 +68,22 @@ pub(super) fn read(
         return Err(invalid("The selected browser log requires a ZIP archive"));
     }
     if !is_gzip(&magic) {
-        return Ok((decode_netlog(reader, canceled)?, Container::Plain));
+        use super::netlog_store::{OriginalInput, Records};
+        if selection.netlog_disk_allowed {
+            let records = Records::disk()?;
+            return Ok((
+                decode_netlog(reader, canceled, Some(records))?,
+                Container::Plain,
+            ));
+        }
+        let records = Records::original(
+            reader.clone(),
+            u64::from(magic.starts_with(&[0xef, 0xbb, 0xbf])) * 3,
+        );
+        let mut input = OriginalInput::new(reader)?;
+        let mut decoded = decode_netlog(&mut input, canceled, Some(records))?;
+        input.finish(decoded.records.as_mut().expect("plain log records"));
+        return Ok((decoded, Container::Plain));
     }
     if reader.length() > MAX_COMPRESSED_LOG {
         return Err(invalid("The compressed browser log exceeds its byte limit"));
@@ -74,7 +91,8 @@ pub(super) fn read(
     let gzip = MultiGzDecoder::new(CancelReader { reader, canceled });
     let remaining = Cell::new(MAX_DECODED_LOG);
     let mut bounded = OutputReader::new(gzip, MAX_DECODED_LOG, &remaining);
-    let decoded = decode_netlog(&mut bounded, canceled);
+    let records = super::netlog_store::Records::select(selection.netlog_disk_allowed)?;
+    let decoded = decode_netlog(&mut bounded, canceled, Some(records));
     if bounded.overflow {
         return Err(invalid(
             "The decompressed browser log exceeds its byte limit",
@@ -176,7 +194,7 @@ impl<'a> BrowserZip<'a> {
                 check_canceled(self.canceled)?;
                 continue;
             }
-            let decoded = self.decode(*index, *size);
+            let decoded = self.decode(*index, *size, None);
             check_canceled(self.canceled)?;
             if let Ok((_, digest)) = decoded {
                 candidates.push(ValidatedArchiveMember {
@@ -223,7 +241,13 @@ impl<'a> BrowserZip<'a> {
             .ok_or_else(|| invalid("The selected browser log is unavailable in this ZIP"))?;
         self.compressed.set(MAX_COMPRESSED_LOG);
         self.remaining.set(MAX_DECODED_LOG);
-        let (decoded, digest) = self.decode(index, size)?;
+        let (decoded, digest) = self.decode(
+            index,
+            size,
+            Some(super::netlog_store::Records::select(
+                selection.netlog_disk_allowed,
+            )?),
+        )?;
         if expected_digest.is_some_and(|expected| expected != digest) {
             return Err(super::unavailable(
                 "The browser ZIP member changed. Open the archive again.",
@@ -232,7 +256,12 @@ impl<'a> BrowserZip<'a> {
         Ok((decoded, Container::Zip(selected)))
     }
 
-    fn decode(&mut self, index: usize, size: u64) -> Result<(NetlogDocument, [u8; 32]), AppError> {
+    fn decode(
+        &mut self,
+        index: usize,
+        size: u64,
+        records: Option<super::netlog_store::Records>,
+    ) -> Result<(NetlogDocument, [u8; 32]), AppError> {
         check_canceled(self.canceled)?;
         let entry = self
             .archive
@@ -242,13 +271,13 @@ impl<'a> BrowserZip<'a> {
             inner: OutputReader::new(entry, size, &self.remaining),
             digest: Sha256::new(),
         };
-        let document = decode_netlog(&mut reader, self.canceled)?;
+        let document = decode_netlog(&mut reader, self.canceled, records)?;
         if reader.inner.remaining != 0 || reader.inner.overflow {
             return Err(invalid(
                 "The browser ZIP member does not match its stored length",
             ));
         }
-        if !is_netlog_document(&document.document, self.canceled) {
+        if !document.document.candidate {
             return Err(json_error(
                 self.canceled,
                 "The ZIP member is not a Chromium NetLog",
@@ -284,32 +313,6 @@ fn safe_member_name(name: &str) -> bool {
         && !name.contains(['\\', ':'])
         && !name.chars().any(char::is_control)
         && name.split('/').all(|part| !matches!(part, "" | "." | ".."))
-}
-
-fn is_netlog_document(document: &Value, canceled: &AtomicBool) -> bool {
-    let constants = &document["constants"];
-    let Some(events) = document["events"]
-        .as_array()
-        .filter(|_| constants.is_object())
-    else {
-        return false;
-    };
-    if events.is_empty() {
-        return constants["logFormatVersion"].is_number()
-            || constants["logEventTypes"].is_object()
-            || constants["logSourceType"].is_object();
-    }
-    events
-        .iter()
-        .take_while(|_| !canceled.load(std::sync::atomic::Ordering::Acquire))
-        .any(|event| {
-            (event["source"]["id"].is_u64()
-                || event["source"]["id"]
-                    .as_str()
-                    .is_some_and(|id| id.parse::<u64>().is_ok()))
-                && (event["source"]["type"].is_number() || event["source"]["type"].is_string())
-                && (event["type"].is_number() || event["type"].is_string())
-        })
 }
 
 struct OutputReader<'a, R> {
@@ -411,22 +414,45 @@ mod tests {
     }
 
     #[test]
+    fn netlog_small_sources_stay_in_memory_even_with_the_disk_option() {
+        let canceled = AtomicBool::new(false);
+        let archives = [
+            LOG.as_bytes().to_vec(),
+            gzip(LOG.as_bytes()),
+            zip(&[("capture.json", CompressionMethod::Stored, LOG)]),
+        ];
+        for archive in archives {
+            let (document, _) = read(
+                source(&archive),
+                ArchiveSelection {
+                    netlog_disk_allowed: true,
+                    ..ArchiveSelection::default()
+                },
+                &canceled,
+            )
+            .unwrap();
+            let index = document.records.unwrap().finish(&canceled).unwrap();
+            assert!(index.directory().is_none());
+        }
+    }
+
+    #[test]
     fn netlog_gzip_checks_integrity_and_recovers_only_valid_uncompressed_prefixes() {
         let canceled = AtomicBool::new(false);
         let mut bytes = gzip(format!("\u{feff}{JSONL}").as_bytes());
         let (decoded, container) =
             read(source(&bytes), ArchiveSelection::default(), &canceled).unwrap();
         assert!(matches!(container, Container::Gzip));
-        assert_eq!(decoded.notes, [] as [String; 0]);
-        assert_eq!(decoded.document["events"][0]["source"]["id"], 9);
+        assert_eq!(decoded.document.notes, [] as [String; 0]);
+        assert_eq!(decoded.records.unwrap().test_first()["source"]["id"], 9);
         let checksum = bytes.len() - 8;
         bytes[checksum] ^= 1;
         assert!(read(source(&bytes), ArchiveSelection::default(), &canceled).is_err());
 
         let mut bytes = gzip(legacy_prefix().as_bytes());
         let (decoded, _) = read(source(&bytes), ArchiveSelection::default(), &canceled).unwrap();
-        assert_eq!(decoded.document["events"].as_array().unwrap().len(), 1);
-        assert_eq!(decoded.notes.len(), 1);
+        assert_eq!(decoded.records.unwrap().test_count(), 1);
+        assert_eq!(decoded.document.notes.len(), 1);
         let checksum = bytes.len() - 8;
         bytes[checksum] ^= 1;
         assert!(read(source(&bytes), ArchiveSelection::default(), &canceled).is_err());
@@ -489,7 +515,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(container, Container::Zip(ref name) if name == "z/log.txt"));
-        assert_eq!(decoded.document["events"][0]["source"]["id"], 7);
+        assert_eq!(decoded.records.unwrap().test_first()["source"]["id"], 7);
         let changed = source(&zip(&[("z/log.txt", Deflated, JSONL)]));
         assert!(
             read(
@@ -520,7 +546,7 @@ mod tests {
         let (decoded, container) =
             read(source(&bytes), ArchiveSelection::default(), &canceled).unwrap();
         assert!(matches!(container, Container::Zip(ref name) if name == "logs/capture.json"));
-        assert_eq!(decoded.notes.len(), 1);
+        assert_eq!(decoded.document.notes.len(), 1);
         let offset = bytes
             .windows(prefix.len())
             .position(|bytes| bytes == prefix.as_bytes())
@@ -561,7 +587,7 @@ mod tests {
         );
         let remaining = Cell::new(bytes.len() as u64 - 1);
         let mut limited = OutputReader::new(bytes.as_bytes(), u64::MAX, &remaining);
-        assert!(decode_netlog(&mut limited, &AtomicBool::new(false)).is_err());
+        assert!(decode_netlog(&mut limited, &AtomicBool::new(false), None).is_err());
         assert!(limited.overflow);
     }
 }

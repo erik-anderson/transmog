@@ -102,6 +102,8 @@ pub struct BodySnapshot {
 pub enum SessionTerminal {
     /// The response completed successfully.
     Completed(CompletedExchange),
+    /// The browser followed a local redirect without a network response.
+    BrowserLocalRedirect,
     /// The exchange failed with a redaction-safe error.
     Failed(ExchangeFailure),
 }
@@ -401,7 +403,9 @@ impl SessionSnapshot {
             };
         }
         match self.terminal {
-            Some(SessionTerminal::Completed(_)) => "completed",
+            Some(SessionTerminal::Completed(_) | SessionTerminal::BrowserLocalRedirect) => {
+                "completed"
+            }
             Some(SessionTerminal::Failed(_)) => "failed",
             None => {
                 if self.imported {
@@ -1032,6 +1036,15 @@ impl SessionCatalog {
         ids: &[ExchangeId],
         terminated_websockets: &[ExchangeId],
     ) -> Vec<ExchangeId> {
+        self.dismiss_with_version(ids, terminated_websockets).0
+    }
+
+    /// Dismisses entries and returns the version of this batch for timed Undo.
+    pub fn dismiss_with_version(
+        &self,
+        ids: &[ExchangeId],
+        terminated_websockets: &[ExchangeId],
+    ) -> (Vec<ExchangeId>, Option<u64>) {
         let mut state = self.lock_state();
         let terminated = terminated_websockets
             .iter()
@@ -1052,10 +1065,10 @@ impl SessionCatalog {
             .into_iter()
             .filter(|id| state.dismissed.insert(*id))
             .collect::<Vec<_>>();
-        track_dismissal(&mut state, &changed);
+        let version = track_dismissal(&mut state, &changed);
         drop(state);
         self.notify_view_change(&changed);
-        changed
+        (changed, version)
     }
 
     /// Removes every currently visible entry outside a selected ID set. This
@@ -1087,7 +1100,7 @@ impl SessionCatalog {
             .filter(|id| !selected.contains(id) && !state.dismissed.contains(id))
             .collect::<Vec<_>>();
         state.dismissed.extend(changed.iter().copied());
-        track_dismissal(&mut state, &changed);
+        let _ = track_dismissal(&mut state, &changed);
         drop(state);
         self.notify_view_change(&changed);
         changed
@@ -1096,10 +1109,14 @@ impl SessionCatalog {
     /// Clears every retained entry, including evidence from earlier removals.
     /// Renew dismissal identities so earlier expiry tasks cannot delete this Undo.
     pub fn dismiss_all(&self, terminated_websockets: &[ExchangeId]) -> Vec<ExchangeId> {
-        if self.has_references() {
-            let ids = self.retained_ids();
-            return self.dismiss(&ids, terminated_websockets);
-        }
+        self.dismiss_all_with_version(terminated_websockets).0
+    }
+
+    /// Clears Traffic and returns the version assigned to this batch.
+    pub fn dismiss_all_with_version(
+        &self,
+        terminated_websockets: &[ExchangeId],
+    ) -> (Vec<ExchangeId>, Option<u64>) {
         let mut state = self.lock_state();
         let terminated = terminated_websockets
             .iter()
@@ -1109,16 +1126,16 @@ impl SessionCatalog {
             .by_id
             .iter()
             .filter(|(id, session)| !session.live_websocket() || terminated.contains(id))
-            .filter(|(id, _)| {
-                !state.dismissed.contains(id) || state.dismissal_versions.contains_key(id)
-            })
-            .map(|(id, _)| *id)
+            .map(|(id, _)| id)
+            .chain(state.borrowed.keys())
+            .filter(|id| !state.dismissed.contains(id) || state.dismissal_versions.contains_key(id))
+            .copied()
             .collect::<Vec<_>>();
         state.dismissed.extend(ids.iter().copied());
-        track_dismissal(&mut state, &ids);
+        let version = track_dismissal(&mut state, &ids);
         drop(state);
         self.notify_view_change(&ids);
-        ids
+        (ids, version)
     }
 
     /// Permanently releases dismissed evidence after Undo expires.
@@ -1179,6 +1196,25 @@ impl SessionCatalog {
             .filter_map(|(id, version)| {
                 (state.dismissal_versions.get(id) == Some(version)).then_some(*id)
             })
+            .collect::<Vec<_>>();
+        forget_dismissed(&mut state, &ids)
+    }
+
+    /// Whether any retained dismissal still belongs to this Undo batch.
+    pub fn has_dismissal_version(&self, version: u64) -> bool {
+        self.lock_state()
+            .dismissal_versions
+            .values()
+            .any(|value| *value == version)
+    }
+
+    /// Releases the remaining entries from one timed Undo batch.
+    pub fn forget_dismissal_version(&self, version: u64) -> Vec<ExchangeId> {
+        let mut state = self.lock_state();
+        let ids = state
+            .dismissal_versions
+            .iter()
+            .filter_map(|(id, current)| (*current == version).then_some(*id))
             .collect::<Vec<_>>();
         forget_dismissed(&mut state, &ids)
     }
@@ -1928,14 +1964,15 @@ fn matches_filter(session: &MutableSession, filter: &SessionFilter) -> bool {
     true
 }
 
-fn track_dismissal(state: &mut CatalogState, ids: &[ExchangeId]) {
+fn track_dismissal(state: &mut CatalogState, ids: &[ExchangeId]) -> Option<u64> {
     if ids.is_empty() {
-        return;
+        return None;
     }
     state.next_dismissal = state.next_dismissal.wrapping_add(1).max(1);
     for id in ids {
         state.dismissal_versions.insert(*id, state.next_dismissal);
     }
+    Some(state.next_dismissal)
 }
 fn forget_dismissed(state: &mut CatalogState, ids: &[ExchangeId]) -> Vec<ExchangeId> {
     let removed = ids
@@ -2298,24 +2335,53 @@ mod tests {
         let catalog = SessionCatalog::new(limits(3));
         start(&catalog, 1, "placeholder.invalid");
         start(&catalog, 2, "placeholder.invalid");
-        catalog.dismiss(&[ExchangeId(1)], &[]);
-        let old = catalog.dismissal_versions(&[ExchangeId(1)]);
-        assert_eq!(catalog.dismiss_all(&[]).len(), 2);
+        let (_, old) = catalog.dismiss_with_version(&[ExchangeId(1)], &[]);
+        let (cleared, clear) = catalog.dismiss_all_with_version(&[]);
+        assert_eq!(cleared.len(), 2);
+        let old = old.unwrap();
+        let clear = clear.unwrap();
+        assert!(!catalog.has_dismissal_version(old));
         assert_eq!(
-            catalog.forget_dismissed_versions(&old),
+            catalog.forget_dismissal_version(old),
             [] as [transmog_core::intercept::ExchangeId; 0]
         );
-        let clear = catalog.dismissal_versions(&[ExchangeId(1), ExchangeId(2)]);
         catalog.restore_dismissed(&[ExchangeId(1)]);
+        assert!(catalog.has_dismissal_version(clear));
         catalog.dismiss(&[ExchangeId(1)], &[]);
-        assert_eq!(
-            catalog.forget_dismissed_versions(&clear),
-            vec![ExchangeId(2)]
-        );
+        assert_eq!(catalog.forget_dismissal_version(clear), vec![ExchangeId(2)]);
         catalog.restore_dismissed(&[ExchangeId(1)]);
         assert!(catalog.get(ExchangeId(1)).is_some());
         assert!(catalog.get(ExchangeId(2)).is_none());
     }
+
+    #[test]
+    fn clear_includes_previous_local_and_borrowed_removals_in_private_catalogs() {
+        let source = SessionCatalog::new(limits(8));
+        let catalog = SessionCatalog::new(limits(8));
+        let local = ExchangeId(1);
+        let borrowed = ExchangeId(2);
+        start(&catalog, 1, "local.test");
+        start(&source, 2, "borrowed.test");
+        catalog
+            .reference_exchanges(&source, &[borrowed], Arc::new(|_| {}))
+            .unwrap();
+        catalog.dismiss(&[local, borrowed], &[]);
+        let old = catalog.dismissal_versions(&[local, borrowed]);
+
+        let cleared = catalog.dismiss_all(&[]);
+        assert_eq!(cleared.len(), 2);
+        assert_eq!(
+            catalog.forget_dismissed_versions(&old),
+            [] as [ExchangeId; 0]
+        );
+        assert_eq!(catalog.restore_dismissed(&cleared).len(), 2);
+
+        let cleared = catalog.dismiss_all(&[]);
+        assert_eq!(catalog.forget_dismissed(&cleared).len(), 2);
+        assert_eq!(catalog.retained_ids(), [] as [ExchangeId; 0]);
+        assert!(source.get(borrowed).is_some());
+    }
+
     use std::{net::SocketAddr, sync::Arc, time::SystemTime};
 
     use transmog_core::{

@@ -40,7 +40,7 @@ use crate::{
 };
 
 #[path = "trace_json.rs"]
-mod json;
+pub(crate) mod json;
 
 #[path = "trace_netlog_access.rs"]
 mod netlog_access;
@@ -324,6 +324,14 @@ pub(crate) struct TraceEntry {
     pub diagnostics: Vec<String>,
 }
 
+impl TraceEntry {
+    pub(crate) fn followed_browser_redirect(&self) -> bool {
+        self.timings
+            .get("NetLog completion")
+            .is_some_and(|value| value == crate::netlog_evidence::FOLLOWED_BROWSER_REDIRECT)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub(crate) enum SazRawHeaders {
@@ -459,6 +467,7 @@ fn bound_saz_evidence(
 
 #[derive(Default)]
 struct State {
+    viewer_closed: bool,
     keep_group_sources: bool,
     groups: HashMap<String, (Vec<ExchangeId>, Vec<String>)>,
     marker_reviews: BTreeMap<String, crate::incidents::MarkerReviewState>,
@@ -476,6 +485,15 @@ struct State {
     archive_choices: HashMap<String, archive_picker::ArchiveChoice>,
     artifacts: HashMap<String, ArtifactOrigin>,
     occurrences: HashMap<String, u64>,
+}
+
+impl State {
+    fn cancel_imports(&mut self) {
+        for canceled in self.operations.values() {
+            canceled.store(true, Ordering::Release);
+        }
+        self.archive_choices.clear();
+    }
 }
 
 struct ImportCharge {
@@ -553,7 +571,11 @@ impl TraceRegistry {
         if let Some((_, sources)) = state.groups.remove(id) {
             for source in sources {
                 state.metadata.remove(&source);
-                state.artifacts.remove(&source);
+                if let Some(origin) = state.artifacts.remove(&source)
+                    && let Some(evidence) = origin.netlog_evidence
+                {
+                    evidence.suspend(true);
+                }
                 state.marker_reviews.remove(&source);
                 state.marker_undo.retain(|(id, _)| id != &source);
             }
@@ -564,10 +586,57 @@ impl TraceRegistry {
         let state = self.lock();
         u64::try_from(state.index_bytes.saturating_add(state.metadata_bytes)).unwrap_or(u64::MAX)
     }
+    pub(crate) fn netlog_metadata_ids(&self) -> Vec<String> {
+        self.lock()
+            .metadata
+            .values()
+            .filter(|source| source.format == "netlog" || source.context["netlog"].is_object())
+            .map(|source| source.id.clone())
+            .collect()
+    }
+    pub(crate) fn removed_netlog_metadata(&self, mut sources: Vec<String>) -> Vec<String> {
+        let state = self.lock();
+        sources.retain(|id| !state.metadata.contains_key(id));
+        sources.sort_unstable();
+        sources
+    }
+    pub(crate) fn inspection_index_bytes(&self) -> u64 {
+        let state = self.lock();
+        u64::try_from(state.index_bytes.saturating_add(state.metadata_bytes))
+            .unwrap_or(u64::MAX)
+            .saturating_add(netlog_memory_bytes(&state))
+    }
     pub(crate) fn forget_entries(&self, ids: &[ExchangeId]) {
         Self::forget_entries_locked(&mut self.lock(), ids, false);
     }
-    pub(crate) fn clear_requestless_netlogs(&self) -> usize {
+
+    /// Runs deferred catalog and body cleanup in the same publication as trace cleanup.
+    pub(crate) fn deferred_release_entries<R>(
+        &self,
+        release: R,
+    ) -> impl FnOnce() + Send + 'static + use<R>
+    where
+        R: FnOnce() -> Vec<ExchangeId> + Send + 'static,
+    {
+        let publication = Arc::downgrade(&self.publication);
+        let state = Arc::downgrade(&self.state);
+        move || {
+            let Some(publication) = publication.upgrade() else {
+                return;
+            };
+            let _publication = publication
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(state) = state.upgrade() {
+                let ids = release();
+                let mut state = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Self::forget_entries_locked(&mut state, &ids, false);
+            }
+        }
+    }
+    pub(crate) fn clear_requestless_netlogs(&self) -> Vec<String> {
         let mut state = self.lock();
         let sources_with_requests: HashSet<_> = state
             .entries
@@ -584,7 +653,7 @@ impl TraceRegistry {
             .map(|source| source.id.clone())
             .collect();
         if cleared.is_empty() {
-            return 0;
+            return Vec::new();
         }
         for id in &cleared {
             state.artifacts.remove(id);
@@ -598,16 +667,11 @@ impl TraceRegistry {
             }
         }
         Self::forget_entries_locked(&mut state, &[], false);
-        let State {
-            metadata, groups, ..
-        } = &mut *state;
-        groups.retain(|_, (_, sources)| {
-            !sources.iter().any(|id| cleared.contains(id))
-                || sources.iter().any(|id| metadata.contains_key(id))
-        });
         drop(state);
         self.source_changes.send_replace(());
-        cleared.len()
+        let mut cleared: Vec<_> = cleared.into_iter().collect();
+        cleared.sort_unstable();
+        cleared
     }
 
     fn forget_entries_locked(state: &mut State, ids: &[ExchangeId], preserve_other_groups: bool) {
@@ -619,11 +683,12 @@ impl TraceRegistry {
             state.entries.remove(&format!("{:032x}", id.0));
             state.occurrences.remove(&format!("{:032x}", id.0));
         }
-        let mut sources = state
+        let sources_with_requests = state
             .entries
             .values()
             .map(|entry| entry.trace_id.clone())
             .collect::<std::collections::HashSet<_>>();
+        let mut sources = sources_with_requests.clone();
         // An older Undo can expire while a newer log with no requests is open.
         sources.extend(
             state
@@ -653,14 +718,43 @@ impl TraceRegistry {
         state
             .metadata
             .retain(|id, _| sources.contains(id) || annotated.contains(id));
-        state.artifacts.retain(|id, _| sources.contains(id));
+        if !state.keep_group_sources && !preserve_other_groups {
+            let removed_ids = ids.iter().copied().collect::<HashSet<_>>();
+            state.groups.retain(|_, (entries, sources)| {
+                if !removed_ids.is_empty() {
+                    entries.retain(|id| !removed_ids.contains(id));
+                }
+                if !entries.is_empty() {
+                    return true;
+                }
+                *entries = Vec::new();
+                sources.iter().any(|id| state.metadata.contains_key(id))
+            });
+        }
+        state.artifacts.retain(|id, origin| {
+            let keep = sources.contains(id);
+            if let Some(evidence) = &origin.netlog_evidence {
+                if !keep {
+                    evidence.suspend(true);
+                } else if !sources_with_requests.contains(id)
+                    && evidence.active_revision().is_none()
+                {
+                    // The viewer may keep the capture's metadata after Clear.
+                    // Once Undo expires, the original-event lease can be released.
+                    origin.netlog_evidence = None;
+                }
+            }
+            keep
+        });
         state.index_batches.retain_mut(|batch| {
             batch.entries.retain(|id| !removed.contains(id));
             !batch.entries.is_empty()
-                || batch
-                    .evidence_owner
-                    .as_ref()
-                    .is_some_and(|id| state.artifacts.contains_key(id))
+                || batch.evidence_owner.as_ref().is_some_and(|id| {
+                    state
+                        .artifacts
+                        .get(id)
+                        .is_some_and(|origin| origin.netlog_evidence.is_some())
+                })
         });
         state.index_bytes = state.index_batches.iter().map(|batch| batch.bytes).sum();
         state.stream_index_bytes = state
@@ -756,10 +850,33 @@ impl TraceRegistry {
         self.lock().occurrences.get(id).copied()
     }
     pub(crate) fn metadata(&self, id: &str) -> Option<TraceMetadataView> {
-        self.lock().metadata.get(id).cloned()
+        let state = self.lock();
+        Some(Self::metadata_view(&state, state.metadata.get(id)?))
     }
     pub(crate) fn list(&self) -> Vec<TraceMetadataView> {
-        self.lock().metadata.values().cloned().collect()
+        let state = self.lock();
+        state
+            .metadata
+            .values()
+            .map(|metadata| Self::metadata_view(&state, metadata))
+            .collect()
+    }
+    fn metadata_view(state: &State, metadata: &TraceMetadataView) -> TraceMetadataView {
+        let mut view = metadata.clone();
+        if let Some(summary) = view
+            .context
+            .get_mut("netlog")
+            .and_then(Value::as_object_mut)
+            && summary.contains_key("originalEventsAvailable")
+        {
+            let available = state
+                .artifacts
+                .get(&view.id)
+                .and_then(|origin| origin.netlog_evidence.as_ref())
+                .is_some_and(|evidence| evidence.active_revision().is_some());
+            summary.insert("originalEventsAvailable".into(), available.into());
+        }
+        view
     }
     pub(crate) fn frozen_origin(&self, id: &str) -> Option<ArtifactOrigin> {
         self.lock().artifacts.get(id).cloned()
@@ -781,6 +898,22 @@ impl TraceRegistry {
         }
         state.archive_choices.remove(operation_id);
     }
+
+    pub(crate) fn cancel_pending_imports(&self) {
+        self.lock().cancel_imports();
+    }
+
+    pub(crate) fn close_viewer(&self) {
+        let mut state = self.lock();
+        state.viewer_closed = true;
+        state.cancel_imports();
+        for origin in state.artifacts.values() {
+            if let Some(evidence) = &origin.netlog_evidence {
+                evidence.suspend(true);
+            }
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state
             .lock()
@@ -834,6 +967,9 @@ impl TraceRegistry {
         let canceled = Arc::new(AtomicBool::new(false));
         {
             let mut state = self.lock();
+            if state.viewer_closed {
+                return Err(unavailable("The capture viewer is closed"));
+            }
             if state.operations.len() >= 4 || state.operations.contains_key(&request.operation_id) {
                 return Err(invalid("Another import already uses this operation"));
             }
@@ -868,10 +1004,13 @@ impl TraceRegistry {
                 }
                 if let Some(limit) = options.index_limit {
                     let metadata = import_metadata_bytes(&imported, &trace)?;
-                    if u64::try_from(imported.index_bytes.saturating_add(metadata))
-                        .unwrap_or(u64::MAX)
-                        > limit
-                    {
+                    let index_bytes = u64::try_from(imported.index_bytes.saturating_add(metadata))
+                        .unwrap_or(u64::MAX);
+                    let netlog_bytes = imported.netlog_evidence.as_ref().map_or(
+                        0,
+                        crate::netlog_evidence::NetlogEvidence::retained_memory_bytes,
+                    );
+                    if index_bytes.saturating_add(netlog_bytes) > limit {
                         return Err(AppError::new(
                             ErrorCategory::Limit,
                             "The shared capture index budget is full. Unload a capture and retry.",
@@ -923,7 +1062,9 @@ impl TraceRegistry {
             request,
             reader,
             path,
-            json::ArchiveSelection::default(),
+            json::ArchiveSelection {
+                ..Default::default()
+            },
             canceled,
             progress,
         )
@@ -1065,6 +1206,9 @@ impl TraceRegistry {
     ) -> Result<TraceImportResult, AppError> {
         {
             let mut state = self.lock();
+            if state.viewer_closed {
+                return Err(unavailable("The capture viewer is closed"));
+            }
             if state.operations.len() >= 4 || state.operations.contains_key(&request.operation_id) {
                 return Err(invalid(
                     "Another import already uses this operation or the import limit was reached",
@@ -1141,12 +1285,14 @@ impl TraceRegistry {
     )]
     fn publish_import(
         &self,
-        imported: ImportData,
+        mut staged: ImportData,
         service: &ApplicationSessionService,
         store: &BodyStore,
         trace: TraceMetadataView,
         canceled: &AtomicBool,
     ) -> Result<TraceImportResult, AppError> {
+        let _staging = staged.netlog_import_slot.take();
+        let imported = staged;
         let trace_id = trace.id.clone();
         let _publication = self
             .publication
@@ -1197,9 +1343,10 @@ impl TraceRegistry {
         service
             .catalog()
             .try_import_sessions_with(imported.sessions, || {
+                let mut state = self.lock();
                 // Recheck after acquiring the catalog lock. This is the commit
                 // point: once preparation starts, publish the whole batch.
-                if canceled.load(Ordering::Acquire) {
+                if state.viewer_closed || canceled.load(Ordering::Acquire) {
                     return Err(transmog_session::CatalogError::ImportCanceled);
                 }
                 for body in imported.bodies {
@@ -1214,7 +1361,6 @@ impl TraceRegistry {
                     );
                 }
                 store.mark_prepared_requests(&prepared_requests);
-                let mut state = self.lock();
                 state.index_bytes = state.index_bytes.saturating_add(imported.index_bytes);
                 state.stream_index_bytes = state
                     .stream_index_bytes
@@ -1405,6 +1551,8 @@ struct ImportData {
     context: Value,
     notes: Vec<String>,
     issues: Vec<String>,
+    // A decoded NetLog still owns staging memory until publication or discard.
+    netlog_import_slot: Option<tokio::sync::SemaphorePermit<'static>>,
 }
 
 impl ImportData {
@@ -1431,11 +1579,26 @@ fn import_metadata_bytes(
         .map_err(|_| invalid("Invalid trace source metadata"))
 }
 
+fn netlog_memory_bytes(state: &State) -> u64 {
+    state
+        .artifacts
+        .values()
+        .filter_map(|origin| origin.netlog_evidence.as_ref())
+        .map(|evidence| evidence.retained_memory_bytes())
+        .fold(0, u64::saturating_add)
+}
+
 fn check_import_capacity(
     state: &State,
     imported: &ImportData,
     extra_metadata: usize,
 ) -> Result<(), AppError> {
+    let netlog_memory =
+        netlog_memory_bytes(state).saturating_add(imported.netlog_evidence.as_ref().map_or(
+            0,
+            crate::netlog_evidence::NetlogEvidence::retained_memory_bytes,
+        ));
+    let netlog_memory = usize::try_from(netlog_memory).unwrap_or(usize::MAX);
     if state
         .index_bytes
         .saturating_sub(state.stream_index_bytes)
@@ -1444,6 +1607,7 @@ fn check_import_capacity(
                 .index_bytes
                 .saturating_sub(imported.stream_index_bytes),
         )
+        .saturating_add(netlog_memory)
         > MAX_HEAD_BYTES * 2
         || state.metadata_bytes.saturating_add(extra_metadata) > MAX_HEAD_BYTES
         || state
@@ -1488,6 +1652,7 @@ fn import_saz(
     let mut result = ImportData {
         sealed_native: false,
         netlog_evidence: None,
+        netlog_import_slot: None,
         source_keys: HashMap::new(),
         artifact: None,
         format: "saz",
@@ -2922,6 +3087,7 @@ fn import_native(
     let mut result = ImportData {
         sealed_native: capture.sealed(),
         netlog_evidence: None,
+        netlog_import_slot: None,
         source_keys,
         artifact: None,
         format: "native",
@@ -3954,6 +4120,17 @@ fn append_native(
             row.failure.as_ref().map(|failure| failure.1.as_str()),
         ));
     }
+    if row.completed
+        && !row.failed
+        && response.is_none()
+        && row
+            .provenance
+            .as_ref()
+            .is_some_and(|saved| saved.source.followed_browser_redirect())
+    {
+        // The browser completed a local redirect without recording a network response.
+        snapshot.terminal = Some(SessionTerminal::BrowserLocalRedirect);
+    }
     let incomplete_stream = !row.completed && !row.failed
         || row
             .failure
@@ -4465,7 +4642,7 @@ fn millis(time: SystemTime) -> u64 {
             u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
         })
 }
-fn invalid(message: &str) -> AppError {
+pub(crate) fn invalid(message: &str) -> AppError {
     AppError::new(ErrorCategory::InvalidInput, message, false)
 }
 fn bounded_source_notes(notes: impl Iterator<Item = String>) -> Vec<String> {
@@ -4633,6 +4810,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn netlog_viewer_close_cancels_operations_and_releases_archive_choices() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("capture.zip");
+        browser_picker_fixture(&path, "Original", "second.json");
+        let workspace = app(root.path());
+        let import = |operation| request(path.clone(), operation);
+        workspace
+            .import_trace_with_archive_picker(import("chooser"), None, Arc::new(|_| {}))
+            .await
+            .unwrap_err();
+        assert!(workspace.netlog_archive_choice_pending("chooser"));
+        let worker = Arc::new(AtomicBool::default());
+        workspace
+            .traces
+            .lock()
+            .operations
+            .insert("importing".into(), worker.clone());
+
+        workspace.close_trace_viewer();
+
+        assert!(worker.load(Ordering::Acquire));
+        assert!(!workspace.netlog_archive_choice_pending("chooser"));
+        let error = workspace
+            .import_trace_with_archive_picker(import("late"), None, Arc::new(|_| {}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.category, ErrorCategory::Unavailable);
+        assert_eq!(workspace.loaded_capture_ids(), [] as [String; 0]);
+    }
+
+    #[tokio::test]
     async fn browser_archive_picker_keeps_the_validated_source_when_the_path_is_replaced() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("capture.zip");
@@ -4712,6 +4920,70 @@ mod tests {
             .await
             .unwrap_err();
         assert!(prepared.archive_member_required());
+    }
+
+    #[tokio::test]
+    async fn large_netlog_reports_malformed_input_and_allows_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("capture.netlog");
+        let body = br#"{"constants":{"logFormatVersion":1},"events":[]}"#;
+        let mut file = File::create(&path).unwrap();
+        file.write_all(body).unwrap();
+        // NUL padding makes the root invalid at the former prompt threshold.
+        file.set_len(500_000_000).unwrap();
+        drop(file);
+        let workspace = app(root.path());
+        let import = || request(path.clone(), "large-netlog");
+        let error = workspace
+            .import_trace_with_archive_picker(import(), None, Arc::new(|_| {}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.category, ErrorCategory::InvalidInput);
+        assert_eq!(workspace.loaded_capture_ids(), Vec::<String>::new());
+        assert!(!workspace.netlog_archive_choice_pending("large-netlog"));
+
+        std::fs::write(&path, body).unwrap();
+        workspace
+            .import_trace_with_archive_picker(import(), None, Arc::new(|_| {}))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn netlog_prepared_import_charges_the_event_store_to_the_shared_index_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("budget.netlog");
+        let events = (0..1_000)
+            .map(|id| serde_json::json!({"source": {"id": id, "type": "SOCKET"}, "type": "SOCKET_ALIVE"}))
+            .collect::<Vec<_>>();
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "constants": {"logFormatVersion": 1},
+                "events": events,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let workspace = app(root.path());
+        let prepared = workspace
+            .prepare_trace_import(request(path, "netlog-budget"))
+            .unwrap();
+        let error = workspace
+            .import_prepared_trace(
+                prepared.clone().with_index_limit(16 * 1024),
+                None,
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.category, ErrorCategory::Limit);
+        assert_eq!(workspace.imported_index_bytes(), 0);
+        workspace
+            .import_prepared_trace(prepared, None, Arc::new(|_| {}))
+            .await
+            .unwrap();
+        assert!(workspace.imported_index_bytes() > 16 * 1024);
     }
 
     #[tokio::test]

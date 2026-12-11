@@ -3,23 +3,28 @@ export interface NetlogField {
   value: string;
 }
 
+export type NetlogSourceId = number | string;
+
 export interface NetlogSummarySource {
-  sourceId: number;
+  sourceId: NetlogSourceId;
   sourceType: string;
   eventIndex: number;
+  supportingRecords?: number[];
   fields: NetlogField[];
   originalRequestIds: string[];
 }
 
 export interface NetlogRequestEvidence {
   hop: number;
-  cookies: Array<{ eventIndex: number; operation: string; reasons: string[] }>;
+  cookies: Array<{ eventIndex: number; operation: string; reasons: string[]; included?: true }>;
   redirects: Array<{ eventIndex: number; kind: string; status?: number; reason?: string }>;
   earlyHints: Array<{ eventIndex: number; status: number; headerNames: string[] }>;
+  outcome?: { eventIndex: number; status?: number; networkError?: number; cancelled?: boolean };
 }
 
 export interface NetlogSummary {
   eventCount: number;
+  failedEventCount: number;
   indexedEventCount: number;
   requestCount: number;
   dnsLookups: number;
@@ -40,7 +45,7 @@ export interface NetlogEvent {
   index: number;
   eventType: string;
   sourceType: string;
-  sourceId?: number;
+  sourceId?: NetlogSourceId;
   sourceOriginalId?: string;
   sourceScope?: string;
   originalRecordIndex?: number;
@@ -49,14 +54,15 @@ export interface NetlogEvent {
   category: string;
   fields: NetlogField[];
   requests: Array<{ id: string; originalId: string }>;
-  dependencies: Array<{ sourceId: number; sourceType: string }>;
+  dependencies: Array<{ sourceId: NetlogSourceId; sourceType: string }>;
   failed: boolean;
   requestsLimited: boolean;
   rawAvailable: boolean;
 }
 
 export interface NetlogEventPage {
-  total: number;
+  nextCursor: number | null;
+  previousCursor: number | null;
   events: NetlogEvent[];
 }
 
@@ -70,4 +76,25 @@ export interface NetlogRequestLink {
   originalId: string;
   id: string | null;
   button: HTMLButtonElement;
+}
+
+export interface NetlogFinding {
+  title: string;
+  detail: string;
+  records: number[];
+}
+
+export interface NetlogRequestContext {
+  outcome: NetlogFinding | null;
+  timings: NetlogFinding[];
+  connections: NetlogFinding[];
+  certificates: NetlogFinding[];
+  hop: number;
+  observations: NetlogRequestEvidence;
+}
+
+export interface NetlogNavigation {
+  originalRequestId?: string;
+  sourceId?: NetlogSourceId;
+  records?: number[];
 }

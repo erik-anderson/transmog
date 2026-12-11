@@ -155,11 +155,15 @@ export async function checkTrafficFailures(page, artifacts) {
     await page.screenshot({ path: resolve(artifacts, "caller-cancelled-timeline.png") });
     await timelineToggle.click();
     await page.setViewportSize(viewport);
-    for (const [id, label] of [
-      ["active-post", "Pending"],
-      ["failed-post", "Failed"],
-      ["missing-status", "Unavailable"],
-      ["http-failure", "503"],
+    const saveResponse = page
+      .locator("#selected-request-actions button")
+      .filter({ hasText: "Serve a saved response…" });
+    const failedReason = "This request failed; its response cannot be saved as a saved response.";
+    for (const [id, label, reason] of [
+      ["active-post", "Pending", "Wait for this request to complete before saving its response."],
+      ["failed-post", "Failed", failedReason],
+      ["missing-status", "Unavailable", "The client-visible response is unavailable."],
+      ["http-failure", "503", failedReason],
     ]) {
       const row = page.locator(`tr[data-session-id="${id}"]`);
       await row.getByText(label, { exact: true }).waitFor({ state: "visible" });
@@ -169,6 +173,7 @@ export async function checkTrafficFailures(page, artifacts) {
         id,
       );
       assert.equal(await page.locator(".selection-bar .status-badge").textContent(), label);
+      assert.equal(await saveResponse.getAttribute("title"), reason);
       if (id === "failed-post")
         assert.equal(
           await page.locator(".selection-bar .status-badge").getAttribute("data-tone"),
@@ -176,13 +181,6 @@ export async function checkTrafficFailures(page, artifacts) {
         );
     }
     await page.locator('tr[data-session-id="failed-post"]').click();
-    assert.equal(
-      await page
-        .locator("#selected-request-actions button")
-        .filter({ hasText: "Serve a saved response…" })
-        .getAttribute("title"),
-      "This request failed; its response cannot be saved as a saved response.",
-    );
     const request = page.locator('message-inspector[side="request"]');
     await request.getByRole("button", { name: "Body", exact: true }).click();
     await request.getByLabel("Body viewer", { exact: true }).selectOption("metadata");

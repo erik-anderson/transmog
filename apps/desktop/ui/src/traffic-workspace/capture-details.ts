@@ -73,6 +73,32 @@ export function captureDetails(trace?: TraceMetadata): CaptureDetails {
   };
 }
 
+export function withOriginalNetlogAvailability(
+  trace: TraceMetadata,
+  available: boolean,
+): TraceMetadata {
+  const context = record(trace.context);
+  const netlog = record(context?.netlog);
+  return netlog && netlog.originalEventsAvailable !== available
+    ? {
+        ...trace,
+        context: { ...context, netlog: { ...netlog, originalEventsAvailable: available } },
+      }
+    : trace;
+}
+
+export function withoutNetlogDiagnostics(trace: TraceMetadata): TraceMetadata {
+  const context = record(trace.context);
+  if (!context) {
+    return trace;
+  }
+  const remaining = { ...context };
+  for (const key of ["netlog", "constants", "polledData", "userComments"]) {
+    delete remaining[key];
+  }
+  return { ...trace, context: remaining };
+}
+
 function record(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -85,13 +111,25 @@ const records = (value: unknown): Array<Record<string, unknown>> =>
   Array.isArray(value) ? value.map(record).filter((row) => row != null) : [];
 const strings = (value: unknown): string[] =>
   Array.isArray(value) ? value.filter((item) => typeof item === "string") : [];
+const eventIndices = (value: unknown, first: number): number[] => {
+  const indices = Array.isArray(value)
+    ? value
+        .filter(
+          (item): item is number =>
+            typeof item === "number" && Number.isSafeInteger(item) && item >= 0,
+        )
+        .slice(0, 50)
+    : [];
+  return indices.length ? indices : [first];
+};
 const fields = (value: unknown) =>
   records(value).flatMap(({ label, value }) =>
     typeof label === "string" && typeof value === "string" ? [{ label, value }] : [],
   );
 const sources = (value: unknown) =>
   records(value).flatMap((row) =>
-    typeof row.sourceId === "number" &&
+    (typeof row.sourceId === "number" ||
+      (typeof row.sourceId === "string" && /^[0-9]+$/u.test(row.sourceId))) &&
     typeof row.sourceType === "string" &&
     typeof row.eventIndex === "number"
       ? [
@@ -99,6 +137,7 @@ const sources = (value: unknown) =>
             sourceId: row.sourceId,
             sourceType: row.sourceType,
             eventIndex: row.eventIndex,
+            supportingRecords: eventIndices(row.supportingRecords, row.eventIndex),
             fields: fields(row.fields),
             originalRequestIds: strings(row.originalRequestIds),
           },
@@ -112,6 +151,10 @@ function normalizeNetlog(raw: Record<string, unknown> | null): NetlogSummary | n
   }
   return {
     eventCount: count(raw.eventCount),
+    failedEventCount:
+      raw.failedEventCount == null
+        ? count(raw.dnsFailures) + count(raw.tlsFailures)
+        : count(raw.failedEventCount),
     indexedEventCount: count(raw.indexedEventCount),
     requestCount: count(raw.requestCount),
     dnsLookups: count(raw.dnsLookups),
@@ -140,11 +183,31 @@ export function requestEvidence(
   if (!raw) {
     return;
   }
+  const outcome = record(raw.outcome);
   return {
     hop: count(raw.hop),
-    cookies: records(raw.cookies).flatMap(({ eventIndex, operation, reasons }) =>
+    ...(outcome && typeof outcome.eventIndex === "number"
+      ? {
+          outcome: {
+            eventIndex: outcome.eventIndex,
+            ...(typeof outcome.status === "number" ? { status: outcome.status } : {}),
+            ...(typeof outcome.networkError === "number"
+              ? { networkError: outcome.networkError }
+              : {}),
+            ...(outcome.cancelled === true ? { cancelled: true } : {}),
+          },
+        }
+      : {}),
+    cookies: records(raw.cookies).flatMap(({ eventIndex, operation, reasons, included }) =>
       typeof eventIndex === "number" && typeof operation === "string"
-        ? [{ eventIndex, operation, reasons: strings(reasons) }]
+        ? [
+            {
+              eventIndex,
+              operation,
+              reasons: strings(reasons),
+              ...(included === true ? { included } : {}),
+            },
+          ]
         : [],
     ),
     redirects: records(raw.redirects).flatMap(({ eventIndex, kind, status, reason }) =>
@@ -179,7 +242,10 @@ export function captureSourceOptions(
     names.set(name, (names.get(name) ?? 0) + 1);
     paths.set(path, (paths.get(path) ?? 0) + 1);
   }
-  return traces.map((trace) => {
+  const ordered = [...traces].sort(
+    (a, b) => b.importedAt - a.importedAt || a.id.localeCompare(b.id),
+  );
+  return ordered.map((trace) => {
     const name = captureDisplayName(trace);
     const path = captureDisplayName(trace, true);
     const number = (imports.get(path) ?? 0) + 1;
@@ -219,6 +285,15 @@ const cookieExplanations = new Map([
   ["EXCLUDE_THIRD_PARTY_PHASEOUT", "Blocked as a third-party cookie"],
 ]);
 
+const cookieDecisionLabels = new Map([
+  ["send", { included: "Cookie included in request", excluded: "Cookie excluded from request" }],
+  ["store", { included: "Cookie allowed for storage", excluded: "Cookie excluded from storage" }],
+  [
+    "expire",
+    { included: "Cookie allowed for expiration", excluded: "Cookie exclusion during expiration" },
+  ],
+]);
+
 export function browserActivity(evidence: NetlogRequestEvidence | undefined): Array<{
   eventIndex: number;
   label: string;
@@ -228,23 +303,23 @@ export function browserActivity(evidence: NetlogRequestEvidence | undefined): Ar
     return [];
   }
   return [
-    ...evidence.cookies.map((event) => ({
-      eventIndex: event.eventIndex,
-      label:
-        event.operation === "send"
-          ? "Cookie excluded from request"
-          : event.operation === "store"
-            ? "Cookie excluded from storage"
-            : event.operation === "expire"
-              ? "Cookie exclusion during expiration"
-              : "Cookie excluded",
-      detail: event.reasons
-        .map((reason) => {
-          const explanation = cookieExplanations.get(reason);
-          return explanation ? `${explanation} (${reason})` : reason;
-        })
-        .join(" · "),
-    })),
+    ...evidence.cookies.map((event) => {
+      const labels = cookieDecisionLabels.get(event.operation);
+      return {
+        eventIndex: event.eventIndex,
+        label: event.included
+          ? (labels?.included ?? "Cookie included")
+          : (labels?.excluded ?? "Cookie excluded"),
+        detail: event.included
+          ? "INCLUDE"
+          : event.reasons
+              .map((reason) => {
+                const explanation = cookieExplanations.get(reason);
+                return explanation ? `${explanation} (${reason})` : reason;
+              })
+              .join(" · "),
+      };
+    }),
     ...evidence.redirects.map((event) => ({
       eventIndex: event.eventIndex,
       label:

@@ -543,15 +543,60 @@ fn app(root: &Path) -> crate::Application {
 }
 
 #[tokio::test]
+async fn netlog_raw_preview_rejects_a_pre_canceled_read_token() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = app(root.path());
+    let path = root.path().join("preview.netlog");
+    let document = serde_json::json!({"constants": {}, "events": [
+        {"source":{"type":"SOCKET","id":7},"type":"TCP_CONNECT","phase":"PHASE_END","time":"123","params":{"net_error":-118}},
+        {"source":{"type":"URL_REQUEST","id":8},"type":"URL_REQUEST_START_JOB","phase":"PHASE_BEGIN","time":124,"params":{"url":"https://example.invalid/"}},
+    ]});
+    std::fs::write(&path, document.to_string()).unwrap();
+    let id = workspace
+        .import_trace(request(&path), Arc::new(|_| {}))
+        .await
+        .unwrap()
+        .trace
+        .id;
+
+    // IPC cancellation can arrive before the preview is registered with the worker.
+    workspace.cancel_netlog_search(&id, "old-preview");
+    let canceled = workspace
+        .preview_netlog_event(id.clone(), 0, Some("old-preview".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(canceled.category, crate::ErrorCategory::Unavailable);
+
+    let cleared = workspace.clear_traffic().await.unwrap();
+    assert!(cleared.undoable);
+    workspace.cancel_netlog_search(&id, "preview-during-clear");
+    workspace
+        .remove_traffic_entries(&cleared.ids, true)
+        .await
+        .unwrap();
+    let canceled = workspace
+        .preview_netlog_event(id.clone(), 0, Some("preview-during-clear".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(canceled.category, crate::ErrorCategory::Unavailable);
+
+    let preview = workspace
+        .preview_netlog_event(id, 0, Some("new-preview".into()))
+        .await
+        .unwrap();
+    assert!(preview.json.contains("TCP_CONNECT"));
+}
+
+#[tokio::test]
 async fn netlog_diagnostics_only_save_preserves_summary_and_releases_local_events() {
     let root = tempfile::tempdir().unwrap();
     let workspace = app(root.path());
-    let browser = root.path().join("dns.json");
+    let browser = root.path().join("socket.netlog");
     let document = serde_json::json!({
         "constants": {},
-        "events": [{"source":{"type":"HOST_RESOLVER_MANAGER_REQUEST","id":7},
-            "type":"HOST_RESOLVER_MANAGER_REQUEST","phase":"PHASE_END","time":"123",
-            "params":{"net_error":-105,"privateExample":"original-only-evidence"}}]
+        "events": [{"source":{"type":"SOCKET","id":7},
+            "type":"TCP_CONNECT_ATTEMPT","phase":"PHASE_END","time":"123",
+            "params":{"net_error":-118,"privateExample":"original-only-evidence"}}]
     });
     std::fs::write(&browser, document.to_string()).unwrap();
     let loaded = workspace
@@ -560,6 +605,8 @@ async fn netlog_diagnostics_only_save_preserves_summary_and_releases_local_event
         .unwrap()
         .trace;
     assert_eq!(loaded.sessions, 0);
+    assert_eq!(loaded.context["netlog"]["failedEventCount"], 1);
+    assert_eq!(loaded.context["netlog"]["dnsFailures"], 0);
     assert_eq!(loaded.context["netlog"]["originalEventsAvailable"], true);
     assert!(
         workspace
@@ -580,7 +627,7 @@ async fn netlog_diagnostics_only_save_preserves_summary_and_releases_local_event
     assert_eq!(workspace.imported_index_bytes(), charge);
     let review = workspace.review_traffic_export(None).unwrap();
     assert_eq!(review.source_count, 1);
-    let saved = root.path().join("dns.tmcap");
+    let saved = root.path().join("socket.tmcap");
     let result = workspace
         .save_workspace_capture(saved.clone(), review.id)
         .await
@@ -597,7 +644,8 @@ async fn netlog_diagnostics_only_save_preserves_summary_and_releases_local_event
         .into_iter()
         .find(|trace| trace.context["netlog"].is_object())
         .unwrap();
-    assert_eq!(summary.context["netlog"]["dnsFailures"], 1);
+    assert_eq!(summary.context["netlog"]["failedEventCount"], 1);
+    assert_eq!(summary.context["netlog"]["dnsFailures"], 0);
     assert_ne!(summary.context["netlog"]["originalEventsAvailable"], true);
     assert!(
         !summary
@@ -649,11 +697,16 @@ async fn netlog_checkpoint_respects_clear_and_unrelated_undo_expiry() {
     );
     drop(checkpoint_data);
 
-    import(&requests).await.unwrap();
+    let current = import(&requests).await.unwrap().trace;
     let cleared = workspace.clear_traffic().await.unwrap();
     assert_eq!(cleared.ids.len(), 1);
     assert!(cleared.undoable);
     assert_eq!(cleared.cleared_browser_logs, 1);
+    assert_eq!(cleared.cleared_netlogs, std::slice::from_ref(&log.id));
+    assert_eq!(cleared.removed_netlogs, std::slice::from_ref(&log.id));
+    let mut suspended = [current.id.as_str(), log.id.as_str()];
+    suspended.sort_unstable();
+    assert_eq!(cleared.suspended_netlogs, suspended);
     assert!(workspace.netlog_raw_event(&log.id, 0).is_err());
     assert!(!workspace.loaded_capture_ids().contains(&log.id));
     workspace
@@ -662,10 +715,9 @@ async fn netlog_checkpoint_respects_clear_and_unrelated_undo_expiry() {
         .unwrap();
     assert_eq!(std::fs::metadata(&checkpoint).unwrap().len(), 0);
 
-    workspace
-        .remove_traffic_entries(&cleared.ids, true)
-        .await
-        .unwrap();
+    let restored = workspace.undo_traffic_removal(&cleared.ids).await.unwrap();
+    assert_eq!(restored.ids, cleared.ids);
+    assert_eq!(restored.restored_netlogs, std::slice::from_ref(&current.id));
     workspace
         .checkpoint_workspace_traffic(root.path())
         .await
@@ -791,6 +843,484 @@ async fn netlog_request_links_follow_traffic_removal_and_undo() {
         Some(&removed)
     );
     assert_eq!(search(&removed).events[0].requests[0].id, removed);
+
+    let cleared = workspace.clear_traffic().await.unwrap();
+    assert!(cleared.undoable);
+    assert!(
+        workspace
+            .netlog_events(&trace.id, &NetlogEventQuery::default())
+            .is_err()
+    );
+    assert!(workspace.netlog_raw_event(&trace.id, 0).is_err());
+    workspace
+        .remove_traffic_entries(&cleared.ids, true)
+        .await
+        .unwrap();
+    assert_eq!(search(&removed).events[0].requests[0].id, removed);
+}
+
+#[tokio::test]
+async fn netlog_clear_undo_and_redo_accept_batches_above_the_selection_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = app(root.path());
+    let path = root.path().join("large-clear.netlog");
+    std::fs::write(
+        &path,
+        r#"{"constants":{},"events":[{"source":{"type":"URL_REQUEST","id":7},"type":"URL_REQUEST_START_JOB","params":{"url":"https://example.invalid/"}}]}"#,
+    )
+    .unwrap();
+    let trace = workspace
+        .import_trace(request(&path), Arc::new(|_| {}))
+        .await
+        .unwrap()
+        .trace;
+    let cleared = workspace.clear_traffic().await.unwrap();
+    assert!(cleared.undoable);
+    assert_eq!(cleared.ids.len(), 1);
+
+    // Model a large Clear whose other entries have already been evicted.
+    let mut ids: Vec<_> = (1_u64..=200_000).map(|id| format!("{id:032x}")).collect();
+    ids.extend(cleared.ids.iter().cloned());
+    assert_eq!(
+        workspace.remove_traffic_entries(&ids, true).await.unwrap(),
+        cleared.ids
+    );
+    assert!(workspace.netlog_raw_event(&trace.id, 0).is_ok());
+
+    let error = workspace
+        .remove_traffic_entries(&ids, false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.category, crate::ErrorCategory::Limit);
+    assert!(workspace.netlog_raw_event(&trace.id, 0).is_ok());
+    assert_eq!(
+        workspace
+            .redo_traffic_clear(&ids, cleared.undo_seconds.is_some())
+            .await
+            .unwrap(),
+        cleared.ids
+    );
+    assert!(workspace.netlog_raw_event(&trace.id, 0).is_err());
+}
+
+#[tokio::test]
+async fn netlog_clear_releases_a_superseded_undo_lease() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = app(root.path());
+    let path = root.path().join("undo.netlog");
+    std::fs::write(&path, r#"{"constants":{},"events":[
+        {"source":{"type":"URL_REQUEST","id":7},"type":"URL_REQUEST_START_JOB","time":1,"params":{"url":"https://example.invalid/"}}
+    ]}"#).unwrap();
+    let source = workspace
+        .import_trace(request(&path), Arc::new(|_| {}))
+        .await
+        .unwrap()
+        .trace;
+    let lease = {
+        let state = workspace.traces.lock();
+        Arc::downgrade(
+            state.artifacts[&source.id]
+                .netlog_evidence
+                .as_ref()
+                .unwrap(),
+        )
+    };
+    let first = workspace.clear_traffic().await.unwrap();
+    assert!(first.undoable && lease.upgrade().is_some());
+    assert!(first.undo_expires_at.is_none());
+    workspace
+        .remove_traffic_entries(&first.ids, true)
+        .await
+        .unwrap();
+    assert!(workspace.netlog_raw_event(&source.id, 0).is_ok());
+    let other = workspace
+        .import_trace(request(&path), Arc::new(|_| {}))
+        .await
+        .unwrap()
+        .trace;
+    let earliest = millis(SystemTime::now() + crate::traffic_clear::UNDO_DURATION);
+    let redone = workspace
+        .redo_traffic_clear_with_sources(&first.ids, true)
+        .await
+        .unwrap();
+    assert_eq!(redone.ids, first.ids);
+    assert_eq!(redone.suspended_netlogs, std::slice::from_ref(&source.id));
+    let latest = millis(SystemTime::now() + crate::traffic_clear::UNDO_DURATION);
+    assert!((earliest..=latest).contains(&redone.undo_expires_at.unwrap()));
+    assert!(workspace.netlog_raw_event(&source.id, 0).is_err());
+    assert!(workspace.netlog_raw_event(&other.id, 0).is_ok());
+    assert_eq!(workspace.traffic_clear_expirations.lock().unwrap().len(), 1);
+    for _ in 0..3 {
+        assert_eq!(
+            workspace
+                .remove_traffic_entries(&first.ids, true)
+                .await
+                .unwrap(),
+            first.ids
+        );
+        assert_eq!(workspace.traffic_clear_expirations.lock().unwrap().len(), 0);
+        assert_eq!(
+            workspace
+                .redo_traffic_clear(&first.ids, true)
+                .await
+                .unwrap(),
+            first.ids
+        );
+        assert_eq!(workspace.traffic_clear_expirations.lock().unwrap().len(), 1);
+    }
+    let replaced = workspace
+        .clear_traffic_replacing_undo(&first.ids)
+        .await
+        .unwrap();
+    assert_eq!(replaced.removed_netlogs, std::slice::from_ref(&source.id));
+    assert_eq!(replaced.suspended_netlogs, std::slice::from_ref(&other.id));
+    assert_eq!(workspace.traffic_clear_expirations.lock().unwrap().len(), 0);
+    assert!(lease.upgrade().is_none());
+    assert_eq!(
+        workspace
+            .remove_traffic_entries(&first.ids, true)
+            .await
+            .unwrap(),
+        Vec::<String>::new()
+    );
+}
+
+#[tokio::test]
+async fn netlog_clear_reports_removed_metadata_and_keeps_requestless_annotations() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = app(root.path());
+    let requests = root.path().join("requests.netlog");
+    let diagnostics = root.path().join("annotated.netlog");
+    std::fs::write(&requests, r#"{"constants":{},"events":[{"source":{"type":"URL_REQUEST","id":7},"type":"URL_REQUEST_START_JOB","params":{"url":"https://example.invalid/"}}]}"#).unwrap();
+    std::fs::write(&diagnostics, r#"{"constants":{},"events":[{"source":{"type":"HOST_RESOLVER_MANAGER_REQUEST","id":9},"type":"HOST_RESOLVER_MANAGER_REQUEST","phase":"PHASE_END","params":{"net_error":-105}}]}"#).unwrap();
+    let import = |path| workspace.import_trace(request(path), Arc::new(|_| {}));
+    let requests = import(&requests).await.unwrap().trace;
+    let diagnostics = import(&diagnostics).await.unwrap().trace;
+    {
+        let mut state = workspace.traces.lock();
+        let metadata = state.metadata.get_mut(&diagnostics.id).unwrap();
+        metadata.context["incidentMarkers"] = serde_json::json!([]);
+        metadata.context["reproduction"] = "Test context".into();
+        metadata.context["polledData"] = serde_json::json!({});
+        metadata.context["userComments"] = "Browser comment".into();
+        // Charge Clear at the non-undoable threshold without a large fixture.
+        state.index_bytes = 1_000_000_000;
+    }
+
+    let cleared = workspace.clear_traffic().await.unwrap();
+    assert_eq!(cleared.ids.len(), 1);
+    assert!(!cleared.undoable);
+    assert_eq!(cleared.cleared_browser_logs, 1);
+    assert_eq!(
+        cleared.cleared_netlogs,
+        std::slice::from_ref(&diagnostics.id)
+    );
+    assert_eq!(cleared.removed_netlogs, std::slice::from_ref(&requests.id));
+    assert!(workspace.traces.metadata(&requests.id).is_none());
+    let remaining = workspace.traces.metadata(&diagnostics.id).unwrap();
+    assert_eq!(remaining.context["incidentMarkers"], serde_json::json!([]));
+    assert_eq!(remaining.context["reproduction"], "Test context");
+    for key in ["netlog", "constants", "polledData", "userComments"] {
+        assert!(remaining.context.get(key).is_none());
+    }
+}
+
+#[tokio::test]
+async fn netlog_evidence_rejects_in_place_edits_with_unchanged_file_metadata() {
+    use std::io::{Seek as _, Write as _};
+    let root = tempfile::tempdir().unwrap();
+    let workspace = app(root.path());
+    let path = root.path().join("edited.netlog");
+    let original = r#"{"constants":{},"events":[
+        {"source":{"type":"SOCKET","id":7},"type":"TCP_CONNECT_ATTEMPT","params":{"net_error":-118}},
+        PAD{"source":{"type":"SOCKET","id":8},"type":"SOCKET_ALIVE"}
+    ]}"#
+        .replace("PAD", &" ".repeat(64 * 1024));
+    std::fs::write(&path, &original).unwrap();
+    let source = workspace
+        .import_trace(request(&path), Arc::new(|_| {}))
+        .await
+        .unwrap()
+        .trace;
+    assert!(
+        workspace
+            .netlog_raw_event(&source.id, 0)
+            .unwrap()
+            .json
+            .contains("-118")
+    );
+    assert!(
+        workspace
+            .netlog_raw_event(&source.id, 1)
+            .unwrap()
+            .json
+            .contains("SOCKET_ALIVE")
+    );
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.seek(std::io::SeekFrom::Start(
+        original.find("-118").unwrap() as u64
+    ))
+    .unwrap();
+    file.write_all(b"-117").unwrap();
+    file.set_times(std::fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    drop(file);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        modified
+    );
+    assert!(
+        workspace
+            .netlog_raw_event(&source.id, 0)
+            .unwrap_err()
+            .message
+            .contains("changed")
+    );
+    assert!(
+        workspace
+            .netlog_raw_event(&source.id, 1)
+            .unwrap_err()
+            .message
+            .contains("changed")
+    );
+    let query = crate::netlog_evidence::NetlogEventQuery {
+        search: Some("-118".into()),
+        ..Default::default()
+    };
+    assert!(
+        workspace
+            .netlog_events(&source.id, &query)
+            .unwrap_err()
+            .message
+            .contains("changed")
+    );
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"\n")
+        .unwrap();
+    assert!(
+        workspace
+            .netlog_events(&source.id, &query)
+            .unwrap_err()
+            .message
+            .contains("changed")
+    );
+}
+
+#[tokio::test]
+async fn netlog_close_releases_workspace_during_timed_clear_undo() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = app(root.path());
+    let path = root.path().join("close.netlog");
+    std::fs::write(&path, r#"{"constants":{},"events":[
+        {"source":{"type":"URL_REQUEST","id":7},"type":"URL_REQUEST_START_JOB","time":1,"params":{"url":"https://example.invalid/"}}
+    ]}"#).unwrap();
+    workspace
+        .import_trace(request(&path), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    workspace.traces.lock().index_bytes = 100_000_000;
+    let earliest = millis(SystemTime::now() + crate::traffic_clear::UNDO_DURATION);
+    let cleared = workspace.clear_traffic().await.unwrap();
+    assert_eq!(cleared.undo_seconds, Some(300));
+    let latest = millis(SystemTime::now() + crate::traffic_clear::UNDO_DURATION);
+    assert!((earliest..=latest).contains(&cleared.undo_expires_at.unwrap()));
+    let registry = Arc::downgrade(&workspace.traces.state);
+    drop(workspace);
+    assert!(registry.upgrade().is_none());
+}
+
+#[tokio::test]
+async fn discard_traffic_cancels_netlog_import_without_closing_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = app(root.path());
+    let path = root.path().join("discard.netlog");
+    std::fs::write(
+        &path,
+        r#"{"constants":{},"events":[{"source":{"type":"URL_REQUEST","id":7},"type":"URL_REQUEST_START_JOB","params":{"url":"https://example.invalid/"}}]}"#,
+    )
+    .unwrap();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let started = Mutex::new(Some(started));
+    let (release, blocked) = std::sync::mpsc::channel();
+    let blocked = Mutex::new(blocked);
+    let progress = Arc::new(move |progress: TraceImportProgress| {
+        if progress.completed == progress.total
+            && let Some(started) = started.lock().unwrap().take()
+        {
+            started.send(()).unwrap();
+            blocked
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        }
+    });
+    let other = workspace.clone();
+    let input = request(&path);
+    let import = tokio::spawn(async move { other.import_trace(input, progress).await });
+    tokio::time::timeout(Duration::from_secs(5), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    workspace.discard_traffic().unwrap();
+    release.send(()).unwrap();
+    let error = import.await.unwrap().unwrap_err();
+    assert!(error.message.contains("canceled"));
+    assert_eq!(workspace.loaded_capture_ids(), [] as [String; 0]);
+    assert_eq!(
+        workspace.service.catalog().retained_ids(),
+        [] as [ExchangeId; 0]
+    );
+    assert!(workspace.trace_metadata_list().is_empty());
+    assert_eq!(workspace.imported_index_bytes(), 0);
+
+    let retry = workspace
+        .import_trace(request(&path), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    assert_eq!(retry.trace.sessions, 1);
+    let source = retry.trace.id;
+    let requests = workspace.service.catalog().ordered_visible_ids();
+    assert_eq!(workspace.traces.group_entries(&source).unwrap(), requests);
+    let clear = workspace.clear_traffic().await.unwrap();
+    assert!(clear.undoable);
+    assert_eq!(workspace.traces.group_entries(&source).unwrap(), requests);
+    assert!(workspace.netlog_raw_event(&source, 0).is_err());
+    let undo = workspace.undo_traffic_removal(&clear.ids).await.unwrap();
+    assert_eq!(undo.ids, clear.ids);
+    assert!(workspace.netlog_raw_event(&source, 0).is_ok());
+
+    workspace.discard_traffic().unwrap();
+    assert_eq!(workspace.loaded_capture_ids(), [] as [String; 0]);
+    assert!(workspace.traces.group_entries(&source).is_err());
+}
+
+#[tokio::test]
+async fn netlog_timed_clear_notifies_after_capture_is_released() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = app(root.path());
+    let path = root.path().join("expires.netlog");
+    std::fs::write(
+        &path,
+        r#"{"constants":{},"events":[{"source":{"type":"URL_REQUEST","id":7},"type":"URL_REQUEST_START_JOB","params":{"url":"https://example.invalid/"}}]}"#,
+    )
+    .unwrap();
+    let trace = workspace
+        .import_trace(request(&path), Arc::new(|_| {}))
+        .await
+        .unwrap()
+        .trace;
+    let mut completion = workspace.subscribe_traffic_undo_expirations();
+    let (ids, version) = workspace.service.catalog().dismiss_all_with_version(&[]);
+    assert_eq!(ids.len(), 1);
+    assert_eq!(
+        workspace.traces.suspend_netlog_access().as_slice(),
+        std::slice::from_ref(&trace.id)
+    );
+    assert!(workspace.trace_metadata(&trace.id).is_ok());
+    assert!(!completion.has_changed().unwrap());
+
+    let earliest = millis(SystemTime::now());
+    let deadline = crate::traffic_clear::update_undo_expirations(
+        &workspace,
+        Some((version.unwrap(), std::time::Duration::ZERO)),
+    );
+    assert!((earliest..=millis(SystemTime::now())).contains(&deadline.unwrap()));
+    tokio::time::timeout(std::time::Duration::from_secs(5), completion.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(workspace.trace_metadata_list().is_empty());
+}
+
+#[tokio::test]
+async fn netlog_timed_clear_serializes_catalog_and_index_release() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = app(root.path());
+    let path = root.path().join("expiring.netlog");
+    std::fs::write(
+        &path,
+        r#"{"constants":{},"events":[{"source":{"type":"URL_REQUEST","id":7},"type":"URL_REQUEST_START_JOB","params":{"url":"https://example.invalid/"}}]}"#,
+    )
+    .unwrap();
+    let trace = workspace
+        .import_trace(request(&path), Arc::new(|_| {}))
+        .await
+        .unwrap()
+        .trace;
+    let catalog = workspace.service.catalog().clone();
+    let (_, version) = catalog.dismiss_all_with_version(&[]);
+    let version = version.unwrap();
+    workspace.traces.suspend_netlog_access();
+
+    // Pause at the point where the old request is absent but its index is still charged.
+    let (catalog_released, reached) = tokio::sync::oneshot::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let expiry = workspace.traces.deferred_release_entries(move || {
+        let removed = catalog.forget_dismissal_version(version);
+        catalog_released.send(()).unwrap();
+        paused.recv_timeout(Duration::from_secs(5)).unwrap();
+        removed
+    });
+    let releasing = tokio::task::spawn_blocking(expiry);
+    tokio::time::timeout(Duration::from_secs(5), reached)
+        .await
+        .unwrap()
+        .unwrap();
+    let catalog_empty = workspace.service.catalog().retained_ids().is_empty();
+    let index_retained = workspace.imported_index_bytes() > 0;
+    let clear_blocked = workspace.traces.publication.try_lock().is_err();
+    resume.send(()).unwrap();
+    releasing.await.unwrap();
+
+    assert!(catalog_empty);
+    assert!(index_retained);
+    assert!(clear_blocked);
+    assert_eq!(workspace.imported_index_bytes(), 0);
+    assert!(workspace.trace_metadata(&trace.id).is_err());
+}
+
+#[tokio::test]
+async fn netlog_timed_clear_releases_index_charge_with_retained_group_metadata() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = app(root.path());
+    workspace.traces.retain_group_sources();
+    let path = root.path().join("retained-group.netlog");
+    std::fs::write(
+        &path,
+        r#"{"constants":{},"events":[{"source":{"type":"URL_REQUEST","id":7},"type":"URL_REQUEST_START_JOB","params":{"url":"https://example.invalid/"}}]}"#,
+    )
+    .unwrap();
+    let trace = workspace
+        .import_trace(request(&path), Arc::new(|_| {}))
+        .await
+        .unwrap()
+        .trace;
+    let retained = workspace.imported_index_bytes();
+    let mut completion = workspace.subscribe_traffic_undo_expirations();
+    let (ids, version) = workspace.service.catalog().dismiss_all_with_version(&[]);
+    assert_eq!(ids.len(), 1);
+    workspace.traces.suspend_netlog_access();
+
+    let _ = crate::traffic_clear::update_undo_expirations(
+        &workspace,
+        Some((version.unwrap(), std::time::Duration::ZERO)),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), completion.changed())
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(workspace.loaded_capture_ids().contains(&trace.id));
+    assert!(workspace.trace_metadata(&trace.id).is_ok());
+    assert!(workspace.traces.netlog_source_evidence(&trace.id).is_none());
+    let metadata_bytes = workspace.traces.lock().metadata_bytes as u64;
+    assert!(retained > metadata_bytes);
+    assert_eq!(workspace.imported_index_bytes(), metadata_bytes);
 }
 
 #[tokio::test]
@@ -805,6 +1335,8 @@ async fn netlog_selected_copy_contains_only_included_request_evidence() {
                 "time":1,"params":{"url":"https://example.invalid/","method":"GET"}}),
             serde_json::json!({"source":source,"type":"COOKIE_INCLUSION_STATUS","time":2,
                 "params":{"operation":"send","status":"EXCLUDE_SECURE_ONLY","cookie":"only-in-the-original-event"}}),
+            serde_json::json!({"source":source,"type":"COOKIE_INCLUSION_STATUS","time":3,
+                "params":{"operation":"store","status":"INCLUDE, DO_NOT_WARN, NO_EXEMPTION","cookie":"only-in-the-original-event"}}),
         ]
     }).collect();
     std::fs::write(
@@ -818,6 +1350,13 @@ async fn netlog_selected_copy_contains_only_included_request_evidence() {
         .unwrap()
         .trace;
     let id = workspace.netlog_request_link(&source.id, "7:1").unwrap();
+    {
+        let mut traces = workspace.traces.lock();
+        let summary = &mut traces.metadata.get_mut(&source.id).unwrap().context["netlog"];
+        // The capture-wide projection can omit a request that fits by itself.
+        summary["requests"].as_object_mut().unwrap().remove("7:1");
+        summary["requestEvidenceLimited"] = true.into();
+    }
     let review = workspace
         .review_traffic_export(Some(crate::comparison::ComparisonScope::Selected {
             ids: vec![id],
@@ -847,6 +1386,11 @@ async fn netlog_selected_copy_contains_only_included_request_evidence() {
                 requests["7:1"]["cookies"][0]["reasons"][0],
                 "EXCLUDE_SECURE_ONLY"
             );
+            assert_eq!(
+                requests["7:1"]["cookies"][1],
+                serde_json::json!({"eventIndex": 2, "operation": "store", "included": true, "reasons": []})
+            );
+            assert_eq!(context["netlog"]["requestEvidenceLimited"], false);
         } else {
             assert!(context.get("netlog").is_none());
         }

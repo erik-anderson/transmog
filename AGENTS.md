@@ -9,6 +9,10 @@ dot-source `scripts/dev-env.ps1` in PowerShell. `TRANSMOG_PYTHON` can select an
 explicit interpreter for wrappers. Do not rely on a Windows Store alias that
 cannot execute Python.
 
+Run [native Windows Rust tests](docs/testing.md#windows-rust-test-host) with
+normal host permissions when the sandbox blocks TCP process attribution or
+Git Bash startup.
+
 Keep Cargo's `unused_dependencies` and `unused_workspace_dependencies` lints at
 `deny`. Workspace members must inherit the policy or repeat it when they need
 their own Rust safety lints. When changing Rust code or dependencies, run the

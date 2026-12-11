@@ -1,5 +1,6 @@
 """Behavior checks for portable command execution and graph boundaries."""
 import importlib.util
+import json
 import ntpath
 import os
 from pathlib import Path
@@ -7,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
@@ -94,6 +95,166 @@ class CommandTests(unittest.TestCase):
             with self.subTest(name=name):
                 result = subprocess.run([sys.executable, SCRIPTS / (name + ".py"), "--help"], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class NetlogBenchmarkTests(unittest.TestCase):
+    def test_measure_refuses_to_launch_while_transmog_mutex_exists(self):
+        module = load("benchmark-netlog")
+        kernel32 = Mock()
+        kernel32.OpenMutexW.return_value = 42
+        with patch.object(module.ctypes, "WinDLL", return_value=kernel32, create=True), \
+             patch.object(module.subprocess, "Popen") as launch:
+            with self.assertRaisesRegex(ValueError, "Close the existing Transmog instance"):
+                module.measure(Path("transmog.exe"), Path("fixture.netlog"), 10, 1,
+                               Path("unused"), "memory", False, True, "")
+        kernel32.OpenMutexW.assert_called_once_with(0x00100000, False, "app.transmog.desktop-sim")
+        kernel32.CloseHandle.assert_called_once_with(42)
+        launch.assert_not_called()
+
+    def test_measure_can_launch_when_transmog_mutex_is_absent(self):
+        module = load("benchmark-netlog")
+        kernel32 = Mock()
+        kernel32.OpenMutexW.return_value = None
+        with tempfile.TemporaryDirectory(dir=".") as directory, \
+             patch.object(module.ctypes, "WinDLL", return_value=kernel32, create=True), \
+             patch.object(module.ctypes, "get_last_error", return_value=2, create=True), \
+             patch.object(module.subprocess, "Popen", side_effect=RuntimeError("desktop launch reached")) as launch:
+            root = Path(directory)
+            with self.assertRaisesRegex(RuntimeError, "desktop launch reached"):
+                module.measure(Path("transmog.exe"), Path("fixture.netlog"), 10, 1,
+                               root, "memory", False, True, "")
+            self.assertEqual(launch.call_args.args[0], [Path("transmog.exe"), root / "viewer.netlog"])
+            preferences = root / "profile" / "Transmog" / "update-preferences.1.json"
+            self.assertEqual(json.loads(preferences.read_text(encoding="utf-8")), {
+                "remindAfterUnixMs": 0,
+                "automaticChecksEnabled": False,
+            })
+        kernel32.CloseHandle.assert_not_called()
+
+    def test_disk_usage_distinguishes_netlog_storage_from_other_temporary_files(self):
+        module = load("benchmark-netlog")
+        with tempfile.TemporaryDirectory(dir=".") as directory:
+            root = Path(directory)
+            netlog = root / "transmog-netlog-fixture"
+            netlog.mkdir()
+            (netlog / "events").write_bytes(b"index")
+            (root / "transmog-netlog-empty").mkdir()
+            (root / "body.tmp").write_bytes(b"body")
+            self.assertEqual(module.disk_usage(root), (9, {netlog.name: 5, "transmog-netlog-empty": 0}))
+
+    def test_close_desktop_targets_only_its_visible_tauri_window(self):
+        module = load("benchmark-netlog")
+        windows = {
+            1: (123, True, "Tao Thread Event Target"),
+            2: (123, True, "app.transmog.desktop-sic"),
+            3: (123, False, "Tauri Window"),
+            4: (456, True, "Tauri Window"),
+            5: (123, True, "Tauri Window"),
+        }
+        user32 = Mock()
+
+        def enumerate_windows(callback, data):
+            for window in windows:
+                callback(window, data)
+
+        def identify_owner(window, owner):
+            owner._obj.value = windows[window][0]
+
+        def identify_class(window, name, _):
+            name.value = windows[window][2]
+
+        user32.EnumWindows.side_effect = enumerate_windows
+        user32.GetWindowThreadProcessId.side_effect = identify_owner
+        user32.IsWindowVisible.side_effect = lambda window: windows[window][1]
+        user32.GetClassNameW.side_effect = identify_class
+        for return_code in (0, 3221225477, None):
+            with self.subTest(return_code=return_code), \
+                 patch.object(module.ctypes, "WinDLL", return_value=user32, create=True), \
+                 patch.object(module.ctypes, "WINFUNCTYPE", module.ctypes.CFUNCTYPE, create=True):
+                desktop = Mock(pid=123)
+                desktop.poll.return_value = None
+                desktop.wait.return_value = return_code
+                if return_code is None:
+                    desktop.wait.side_effect = subprocess.TimeoutExpired("transmog", 10)
+                self.assertEqual(module.close_desktop(desktop), return_code == 0)
+                user32.PostMessageW.assert_called_once_with(5, 0x0010, 0, 0)
+                user32.PostMessageW.reset_mock()
+
+        desktop = Mock(pid=123)
+        desktop.poll.return_value = desktop.returncode = 0
+        self.assertFalse(module.close_desktop(desktop))
+
+    def test_main_window_qualification_rejects_failed_shutdown(self):
+        module = load("benchmark-netlog")
+        windows = Mock()
+        windows.name = "nt"
+        result = {"phases": {}, "normalClose": False, "temporaryBytesAfterClose": 0}
+        with tempfile.TemporaryDirectory(dir=".") as directory:
+            root = Path(directory).resolve()
+            executable = root / "transmog.exe"
+            executable.write_bytes(b"fixture")
+            args = ["benchmark-netlog.py", "--executable", str(executable),
+                    "--fixtures", str(Path(root.name) / "fixtures"), "--output", str(root / "report.json"),
+                    "--cases", "many-100k", "many-1m", "single-100k", "single-1m"]
+            with patch.object(module, "os", windows), patch.object(module, "fixture"), \
+                 patch.object(module, "command", return_value=subprocess.CompletedProcess([], 0, stdout="")), \
+                 patch.object(module, "measure", side_effect=lambda *args: result.copy()), \
+                 patch.object(module.tempfile, "mkdtemp", wraps=tempfile.mkdtemp) as make_run_dir, \
+                 patch("builtins.print"):
+                with patch.object(sys, "argv", args):
+                    module.main()
+                self.assertEqual(make_run_dir.call_args.kwargs["dir"], root / "fixtures")
+                for flag in ("--gate", "--lifecycle"):
+                    with self.subTest(flag=flag), patch.object(sys, "argv", [*args, flag]):
+                        with self.assertRaisesRegex(ValueError, "did not close the desktop normally"):
+                            module.main()
+
+    def test_temporary_storage_requires_netlog_files_without_the_gate(self):
+        module = load("benchmark-netlog")
+        windows = Mock()
+        windows.name = "nt"
+        with tempfile.TemporaryDirectory(dir=".") as directory:
+            root = Path(directory).resolve()
+            executable = root / "transmog.exe"
+            executable.write_bytes(b"fixture")
+            report = root / "report.json"
+            args = ["benchmark-netlog.py", "--executable", str(executable),
+                    "--fixtures", str(root / "fixtures"), "--output", str(report),
+                    "--cases", "many-100k", "--cycles", "2"]
+            phases = {
+                f"import-{cycle}": {"temporaryDiskBytes": 512, "temporaryNetlogDiskBytes": 512}
+                for cycle in range(2)
+            }
+            earlier = {"transmog-netlog-first": 512}
+            completed_storage = {
+                "before-import-0": {},
+                "import-0": earlier,
+                "before-import-1": earlier,
+                "import-1": earlier,
+            }
+            with patch.object(module, "os", windows), patch.object(module, "fixture"), \
+                 patch.object(module, "command", return_value=subprocess.CompletedProcess([], 0, stdout="")), \
+                 patch.object(module, "measure", side_effect=lambda *args: {"phases": phases}), \
+                 patch.object(module, "temporary_fixture", side_effect=lambda _, path: path.touch()), \
+                 patch("builtins.print"):
+                with patch.object(sys, "argv", args):
+                    module.main()
+                with patch.object(sys, "argv", [*args, "--storage", "temporary"]):
+                    module.record_import_storage(phases, completed_storage, 2)
+                    with self.assertRaisesRegex(ValueError, "Measurements were saved"):
+                        module.main()
+                    written = json.loads(report.read_text(encoding="utf-8"))
+                    case = written["cases"]["many-100k"]
+                    self.assertFalse(case["temporaryStorageVerified"])
+                    self.assertEqual(case["phases"]["import-1"]["newTemporaryNetlogDiskBytes"], 0)
+                    completed_storage["import-1"] = {**earlier, "transmog-netlog-second": 512}
+                    phases["import-1"]["temporaryNetlogDiskBytes"] = 1024
+                    module.record_import_storage(phases, completed_storage, 2)
+                    module.main()
+                    written = json.loads(report.read_text(encoding="utf-8"))
+                    case = written["cases"]["many-100k"]
+                    self.assertTrue(case["temporaryStorageVerified"])
+                    self.assertEqual(case["phases"]["import-1"]["newTemporaryNetlogDiskBytes"], 512)
 
 
 class CryptoGraphTests(unittest.TestCase):

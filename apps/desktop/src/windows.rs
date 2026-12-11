@@ -957,11 +957,14 @@ struct ClearTrafficResult {
 
 #[tauri::command]
 async fn clear_traffic(
+    superseded_undo: Option<Vec<String>>,
     window: tauri::WebviewWindow,
     state: WorkspaceState,
 ) -> Result<ClearTrafficResult, AppError> {
     let app = state.window_application(&window)?;
-    let cleared = app.clear_traffic().await?;
+    let cleared = app
+        .clear_traffic_replacing_undo(superseded_undo.as_deref().unwrap_or_default())
+        .await?;
     let retention_error = state
         .named
         .checkpoint_after_clear(window.label(), &app)
@@ -980,8 +983,35 @@ async fn remove_traffic_entries(
     window: tauri::WebviewWindow,
     state: WorkspaceState,
 ) -> Result<Vec<String>, AppError> {
-    let application = state.window_application(&window)?;
-    application.remove_traffic_entries(&ids, restore).await
+    state
+        .window_application(&window)?
+        .remove_traffic_entries(&ids, restore)
+        .await
+}
+
+#[tauri::command]
+async fn undo_traffic_removal(
+    ids: Vec<String>,
+    window: tauri::WebviewWindow,
+    state: WorkspaceState,
+) -> Result<transmog_app::TrafficRemovalResult, AppError> {
+    state
+        .window_application(&window)?
+        .undo_traffic_removal(&ids)
+        .await
+}
+
+#[tauri::command]
+async fn redo_traffic_clear(
+    ids: Vec<String>,
+    timed: bool,
+    window: tauri::WebviewWindow,
+    state: WorkspaceState,
+) -> Result<transmog_app::TrafficRemovalResult, AppError> {
+    state
+        .window_application(&window)?
+        .redo_traffic_clear_with_sources(&ids, timed)
+        .await
 }
 
 #[tauri::command]
@@ -2443,6 +2473,7 @@ fn request_action_error() -> AppError {
 async fn import_trace(
     request: transmog_app::TraceImportRequest,
     archive_member: Option<String>,
+    netlog_temporary_files: Option<bool>,
     on_progress: Channel<transmog_app::TraceImportProgress>,
     window: tauri::WebviewWindow,
     state: WorkspaceState,
@@ -2461,7 +2492,12 @@ async fn import_trace(
     });
     let operation_id = request.operation_id.clone();
     let result = application
-        .import_trace_with_archive_picker(request, archive_member, progress)
+        .import_trace_with_netlog_storage(
+            request,
+            archive_member,
+            netlog_temporary_files.unwrap_or_default(),
+            progress,
+        )
         .await;
     desktop_trace_result(&application, &operation_id, result)
 }
@@ -2520,21 +2556,49 @@ async fn netlog_events(
     state: WorkspaceState,
 ) -> Result<transmog_app::netlog_evidence::NetlogEventPage, AppError> {
     let application = state.window_application(&window)?;
-    tokio::task::spawn_blocking(move || application.netlog_events(&trace_id, &query))
-        .await
-        .map_err(|_| request_action_error())?
+    application.search_netlog_events(trace_id, query).await
 }
 
 #[tauri::command]
-fn netlog_raw_event(
+async fn netlog_raw_event(
     trace_id: String,
     index: usize,
+    search_id: Option<String>,
     window: tauri::WebviewWindow,
     state: WorkspaceState,
 ) -> Result<transmog_app::netlog_evidence::NetlogRawEvent, AppError> {
+    let application = state.window_application(&window)?;
+    application
+        .preview_netlog_event(trace_id, index, search_id)
+        .await
+}
+
+#[tauri::command]
+fn netlog_cancel_search(
+    trace_id: String,
+    search_id: String,
+    window: tauri::WebviewWindow,
+    state: WorkspaceState,
+) -> Result<(), AppError> {
     state
         .window_application(&window)?
-        .netlog_raw_event(&trace_id, index)
+        .cancel_netlog_search(&trace_id, &search_id);
+    Ok(())
+}
+
+#[tauri::command]
+async fn netlog_request_context(
+    trace_id: String,
+    original_id: String,
+    id: String,
+    search_id: Option<String>,
+    window: tauri::WebviewWindow,
+    state: WorkspaceState,
+) -> Result<transmog_app::netlog_evidence::NetlogRequestContext, AppError> {
+    let application = state.window_application(&window)?;
+    application
+        .load_netlog_request_context(trace_id, original_id, id, search_id)
+        .await
 }
 
 #[tauri::command]
@@ -2785,10 +2849,16 @@ fn watch_sessions(
         "live session refresh requested",
     );
     let mut updates = application.subscribe_session_updates()?;
+    let mut undo_expirations = application.subscribe_traffic_undo_expirations();
     tauri::async_runtime::spawn(async move {
         loop {
             let update = tokio::select! {
                 update = updates.recv() => update,
+                expired = undo_expirations.changed() => {
+                    if expired.is_err() { break; }
+                    let _ = window.emit_to(window.label(), "traffic-undo-expired", ());
+                    continue;
+                }
                 () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
                     if window.is_visible().is_err() { break; }
                     continue;
@@ -3459,6 +3529,8 @@ pub fn run() {
                 netlog_events,
                 netlog_raw_event,
                 netlog_request_link,
+                netlog_cancel_search,
+                netlog_request_context,
                 cancel_trace_import,
                 trace_metadata_list,
                 trace_metadata,
@@ -3487,6 +3559,8 @@ pub fn run() {
                 change_response_set,
                 response_set_overlaps,
                 remove_traffic_entries,
+                undo_traffic_removal,
+                redo_traffic_clear,
                 clear_traffic,
                 cancel_requests,
                 remove_unselected_traffic_entries,
@@ -3786,7 +3860,15 @@ pub fn run() {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(window.label());
-                    if let Some(viewer) = removed { viewer.application.release_debuggers(window.label());viewer.application.release_scratch_console();viewer.application.deactivate_visualizers(); if viewer.review.is_none(){viewer.application.cancel_composer_requests();} }
+                    if let Some(viewer) = removed {
+                        viewer.application.release_debuggers(window.label());
+                        viewer.application.release_scratch_console();
+                        viewer.application.deactivate_visualizers();
+                        if viewer.review.is_none() {
+                            viewer.application.cancel_composer_requests();
+                            viewer.application.close_trace_viewer();
+                        }
+                    }
                 }
             }
             if is_workbench(window.label())

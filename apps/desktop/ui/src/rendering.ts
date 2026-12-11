@@ -62,6 +62,40 @@ export function captureFocus(owner: Element): () => boolean {
   };
 }
 
+/** Restore scroll and keep the return control visible when the layout changes. */
+export function captureFocusReturn(target: HTMLElement, scroller: HTMLElement | null): () => void {
+  const viewport = target.ownerDocument.documentElement;
+  const width = viewport.clientWidth;
+  const height = viewport.clientHeight;
+  const scrollTop = scroller?.scrollTop ?? 0;
+  const visibility = () => {
+    if (!scroller) {
+      return { overlaps: true, fullyVisible: true };
+    }
+    const control = target.getBoundingClientRect();
+    const scrollArea = scroller.getBoundingClientRect();
+    return {
+      overlaps: control.top < scrollArea.bottom && control.bottom > scrollArea.top,
+      fullyVisible: control.top >= scrollArea.top && control.bottom <= scrollArea.bottom,
+    };
+  };
+  const before = visibility();
+  return () => {
+    if (scroller) {
+      scroller.scrollTop = scrollTop;
+    }
+    target.focus({ preventScroll: true });
+    const after = visibility();
+    const resized = viewport.clientWidth !== width || viewport.clientHeight !== height;
+    if (
+      !after.fullyVisible &&
+      (resized || before.fullyVisible || (before.overlaps && !after.overlaps))
+    ) {
+      target.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  };
+}
+
 const presentationRevisions = new WeakMap<Node, { value: number }>();
 
 function presentationRevision(root: Node): { value: number } {

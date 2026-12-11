@@ -138,7 +138,7 @@ export async function checkTrafficShortcuts(page, root) {
       });
     }
     await page.evaluate(() => {
-      globalThis.__workspaceFixture.holdCommand = "remove_traffic_entries";
+      globalThis.__workspaceFixture.holdCommand = "undo_traffic_removal";
     });
     if (change === "follow") {
       await table.focus();
@@ -518,7 +518,7 @@ export async function checkTrafficShortcuts(page, root) {
       (command) => {
         globalThis.__workspaceFixture.holdCommand = command;
       },
-      navigation === "restore-notification" ? "remove_traffic_entries" : "query_traffic_view",
+      navigation === "restore-notification" ? "undo_traffic_removal" : "query_traffic_view",
     );
     await page.keyboard.press("Control+z");
     await page.waitForFunction(

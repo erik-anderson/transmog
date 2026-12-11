@@ -1,4 +1,4 @@
-//! Retain a validated browser ZIP for the desktop chooser's lifetime.
+//! Retain a browser log while a ZIP member choice is pending.
 
 use super::{
     AppError, Arc, AtomicBool, BodyStore, Duration, ErrorCategory, ImportData, ImportOperation,
@@ -65,7 +65,7 @@ fn choice_expired() -> AppError {
 fn check_source(source: &SourceReader) -> Result<(), AppError> {
     source
         .check_file_unchanged()
-        .map_err(|_| unavailable("The browser ZIP changed. Open the archive again."))
+        .map_err(|_| unavailable("The browser log changed. Open it again."))
 }
 
 impl TraceRegistry {
@@ -99,11 +99,13 @@ impl TraceRegistry {
     ) -> Result<PickerOperation, AppError> {
         let path = std::path::absolute(&request.path);
         let mut state = self.lock();
+        if state.viewer_closed {
+            return Err(unavailable("The capture viewer is closed"));
+        }
         let now = Instant::now();
         state
             .archive_choices
             .retain(|_, choice| choice.expires > now);
-        let pending = member.and_then(|_| state.archive_choices.remove(&request.operation_id));
         if request.operation_id.is_empty()
             || request.operation_id.len() > 128
             || request.max_file_bytes == 0
@@ -117,7 +119,10 @@ impl TraceRegistry {
             ));
         }
         let selection = if let Some(member) = member {
-            let choice = pending.ok_or_else(choice_expired)?;
+            let choice = state
+                .archive_choices
+                .remove(&request.operation_id)
+                .ok_or_else(choice_expired)?;
             let unavailable_member =
                 || invalid("The selected browser log is unavailable for this operation");
             if choice.purpose != purpose || choice.path != request.path {
@@ -155,13 +160,14 @@ impl TraceRegistry {
         &self,
         mut request: TraceImportRequest,
         member: Option<String>,
+        temporary_files: bool,
         service: ApplicationSessionService,
         store: BodyStore,
         progress: Arc<dyn Fn(TraceImportProgress) + Send + Sync>,
     ) -> Result<TraceImportResult, AppError> {
         self.begin_archive_picker(&mut request, Purpose::Import, member.as_deref())?
             .run("Trace import worker failed", move |picker| {
-                let (data, trace, _) = picker.read(&request, progress.as_ref())?;
+                let (data, trace, _) = picker.read(&request, temporary_files, progress.as_ref())?;
                 picker.operation.registry.publish_import(
                     data,
                     &service,
@@ -187,7 +193,7 @@ impl TraceRegistry {
         };
         self.begin_archive_picker(&mut request, Purpose::Inspect, member.as_deref())?
             .run("Trace metadata inspection failed", move |picker| {
-                let (data, trace, bytes) = picker.read(&request, &|_| {})?;
+                let (data, trace, bytes) = picker.read(&request, false, &|_| {})?;
                 Ok(TraceInspection::from_import(data, trace, bytes))
             })
             .await
@@ -216,6 +222,7 @@ impl PickerOperation {
     fn read(
         &self,
         request: &TraceImportRequest,
+        netlog_temporary_files: bool,
         progress: &(dyn Fn(TraceImportProgress) + Send + Sync),
     ) -> Result<(ImportData, TraceMetadataView, u64), AppError> {
         let source = if let Some((source, _)) = &self.selection {
@@ -235,6 +242,7 @@ impl PickerOperation {
                 expected_digest: member.map(|member| &member.digest),
                 choices: Some(&mut choices),
                 required: None,
+                netlog_disk_allowed: netlog_temporary_files,
             },
             &self.canceled,
             progress,
@@ -242,7 +250,7 @@ impl PickerOperation {
         if !choices.is_empty() {
             check_source(&source)?;
             self.park(source, request.path.clone(), choices)?;
-        } else if member.is_some() {
+        } else if self.selection.is_some() {
             check_source(&source)?;
         }
         result
@@ -263,7 +271,7 @@ impl PickerOperation {
         if state.archive_choices.len() >= MAX_PENDING_CHOICES {
             return Err(AppError::new(
                 ErrorCategory::Limit,
-                "Close an open browser ZIP selection and retry.",
+                "Close an open browser log choice and retry.",
                 false,
             ));
         }

@@ -845,6 +845,9 @@ pub(crate) fn detail_from_snapshot(
         .collect();
     let terminal = match &snapshot.terminal {
         Some(SessionTerminal::Completed(_)) => "completed".to_owned(),
+        Some(SessionTerminal::BrowserLocalRedirect) => {
+            "The browser followed a local redirect.".to_owned()
+        }
         Some(SessionTerminal::Failed(failure))
             if failure.kind == transmog_core::intercept::ExchangeFailureKind::Cancelled =>
         {

@@ -223,6 +223,8 @@ traffic-workspace { display:contents; }
 .details-tabs { display:flex; gap:.25rem; border-bottom:1px solid var(--line); flex-wrap:wrap; }
 .details-tabs button { min-height:2rem; padding:.35rem .65rem; background:transparent; color:var(--muted); border-color:transparent; font-size:.8rem; }
 .details-tabs button[data-selected] { background:var(--accent-soft); color:var(--accent-strong); border-bottom-color:var(--accent-strong); }
+.netlog-outcome { margin:.35rem 0 .55rem; }
+.netlog-outcome button, .details-scroll .timing-facts button { white-space:normal; text-align:start; }
 .details-scroll { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; }
 .selected-request-actions { inset:auto 1rem 3rem auto; }
 .selection-actions [popovertarget="selected-request-actions"] { anchor-name:--request-actions; }

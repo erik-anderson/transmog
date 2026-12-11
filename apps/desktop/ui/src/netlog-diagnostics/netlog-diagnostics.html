@@ -1,12 +1,19 @@
 <template>
+  <if condition="!eventsOnly">
+  <div ?hidden="{{summaryDrillDown}}">
+  <if condition="summary && !summary.requestCount">
+    <p>No HTTP requests could be reconstructed.</p>
+    <if condition="summary.failedEventCount"><p><if condition="summary.originalEventsAvailable"><button type="button" class="text-button" @click="{showFailures(':failures',e)}">View {{failureCount}}</button></if><if condition="!summary.originalEventsAvailable">{{failureCount}} recorded.</if></p></if>
+  </if>
   <section class="network-overview" aria-label="Network diagnostics">
     <section aria-labelledby="netlog-dns-heading">
       <h3 id="netlog-dns-heading">Name lookups (DNS)</h3>
-      <p>{{lookupCount}} <if condition="summary.dnsFailures">· <if condition="summary.originalEventsAvailable"><button type="button" class="text-button" @click="{showFailures('dns:failures')}">{{dnsFailureCount}}</button></if><if condition="!summary.originalEventsAvailable">{{dnsFailureCount}}</if></if></p>
+      <p>{{lookupCount}} <if condition="summary.dnsFailures">· <if condition="summary.originalEventsAvailable"><button type="button" class="text-button" @click="{showFailures('dns:failures',e)}">{{dnsFailureCount}}</button></if><if condition="!summary.originalEventsAvailable">{{dnsFailureCount}}</if></if></p>
       <if condition="summary.dns.length">
         <details><summary>Lookup details</summary><ul class="evidence-list">
           <for each="source in summary.dns"><li key="{{source.eventIndex}}">
             <p class="field-help">{{source.sourceType}} {{source.sourceId}}</p>
+            <if condition="summary.originalEventsAvailable"><div class="inline-actions"><button type="button" class="secondary compact-button" @click="{showSourceRecords(source.supportingRecords,source.eventIndex,e)}">View recorded events</button><button type="button" class="secondary compact-button" @click="{showSourceEvents(source.sourceId,e)}">View source events</button></div></if>
             <dl data-copy-surface><for each="field in source.fields"><div><dt>{{field.label}}</dt><dd>{{field.value}}</dd></div></for></dl>
             <div class="inline-actions"><for each="id in source.originalRequestIds"><button key="{{id}}" type="button" class="secondary compact-button" @click="{openRequest(id,null,e)}">Request {{id}}</button></for></div>
           </li></for>
@@ -15,11 +22,12 @@
     </section>
     <section aria-labelledby="netlog-connections-heading">
       <h3 id="netlog-connections-heading">Connections</h3>
-      <p>{{socketCount}} · {{secureConnectionCount}} (TLS) <if condition="summary.tlsFailures">· <if condition="summary.originalEventsAvailable"><button type="button" class="text-button" @click="{showFailures('tls:failures')}">{{tlsFailureCount}}</button></if><if condition="!summary.originalEventsAvailable">{{tlsFailureCount}}</if></if></p>
+      <p>{{socketCount}} · {{secureConnectionCount}} (TLS) <if condition="summary.tlsFailures">· <if condition="summary.originalEventsAvailable"><button type="button" class="text-button" @click="{showFailures('tls:failures',e)}">{{tlsFailureCount}}</button></if><if condition="!summary.originalEventsAvailable">{{tlsFailureCount}}</if></if></p>
       <if condition="summary.connections.length">
         <details><summary>Connection details</summary><ul class="evidence-list">
           <for each="source in summary.connections"><li key="{{source.eventIndex}}">
             <p class="field-help">{{source.sourceType}} {{source.sourceId}}</p>
+            <if condition="summary.originalEventsAvailable"><div class="inline-actions"><button type="button" class="secondary compact-button" @click="{showSourceRecords(source.supportingRecords,source.eventIndex,e)}">View recorded events</button><button type="button" class="secondary compact-button" @click="{showSourceEvents(source.sourceId,e)}">View source events</button></div></if>
             <dl data-copy-surface><for each="field in source.fields"><div><dt>{{field.label}}</dt><dd>{{field.value}}</dd></div></for></dl>
             <div class="inline-actions"><for each="id in source.originalRequestIds"><button key="{{id}}" type="button" class="secondary compact-button" @click="{openRequest(id,null,e)}">Request {{id}}</button></for></div>
           </li></for>
@@ -32,15 +40,19 @@
     <dl data-copy-surface><for each="field in summary.browser"><div><dt>{{field.label}}</dt><dd>{{field.value}}</dd></div></for></dl>
     <if condition="summary.extensions.length"><h4>Extensions</h4><dl data-copy-surface><for each="field in summary.extensions"><div><dt>{{field.label}}</dt><dd>{{field.value}}</dd></div></for></dl></if>
   </details>
-  <section class="event-browser" aria-labelledby="netlog-event-heading">
+  </div>
+  </if>
+  <section class="event-browser" w-ref="{eventBrowser}" data-return-height="{{summaryEventHeight}}" aria-labelledby="netlog-event-heading">
     <h3 id="netlog-event-heading">Recorded events</h3>
+    <if condition="summaryDrillDown"><button type="button" class="secondary compact-button" @click="{backToSummary()}">Back to capture summary</button></if>
     <if condition="!summary.originalEventsAvailable"><p class="field-help">The original recorded events are unavailable. The saved capture retains the diagnostics summary.</p></if>
     <if condition="summary.originalEventsAvailable">
-    <if condition="summary.eventCount != summary.indexedEventCount"><p class="field-help">{{summary.indexedEventCount}} of {{summary.eventCount}} recorded events are available for search.</p></if>
+    <if condition="navigationLabel"><div class="inline-actions"><p>{{navigationLabel}}</p><button type="button" class="secondary compact-button" @click="{clearNavigation()}">Search all events</button></div></if>
     <form class="event-search" @submit="{submitSearch(e)}">
       <label>Search events<input w-ref="{searchInput}" type="search" maxlength="256" autocomplete="off"></label>
       <label>Event type<select aria-label="Event type" @change="{filterChanged(e)}">
         <option value="" ?selected="{{category == ''}}">All events</option>
+        <option value=":failures" ?selected="{{category == ':failures'}}">Failure events</option>
         <option value="dns" ?selected="{{category == 'dns'}}">Name lookups (DNS)</option>
         <option value="dns:failures" ?selected="{{category == 'dns:failures'}}">DNS failure events</option>
         <option value="socket" ?selected="{{category == 'socket'}}">Socket events</option>
@@ -56,11 +68,11 @@
     <ul class="evidence-list" aria-busy="{{eventBusy}}">
       <for each="event in events"><li key="{{event.index}}">
         <div class="event-heading"><strong data-copy-text data-copy-surface>{{event.heading}}</strong><span class="field-help">{{event.sourceType}} <if condition="event.sourceOriginalId">{{event.sourceOriginalId}}</if><if condition="!event.sourceOriginalId">{{event.sourceId}}</if><if condition="event.sourceScope"> ({{event.sourceScope}})</if> · {{event.phase}}<if condition="event.failed"> · Failed</if></span></div>
-        <p class="field-help"><if condition="event.heading != event.eventType"><code data-copy-text data-copy-surface>{{event.eventType}}</code></if><if condition="event.timestampMs != null"> <span>Recorded time {{event.timestampMs}} ms</span></if><if condition="event.originalRecordIndex != null"> · Record index {{event.originalRecordIndex}}</if></p>
+        <p class="field-help">Record {{event.index}} · <if condition="event.heading != event.eventType"><code data-copy-text data-copy-surface>{{event.eventType}}</code></if><if condition="event.timestampMs != null"> <span>Recorded time {{event.timestampMs}} ms</span></if><if condition="event.originalRecordIndex != null"> · Record index {{event.originalRecordIndex}}</if></p>
         <dl data-copy-surface><for each="field in event.fields"><div><dt>{{field.label}}</dt><dd>{{field.value}}</dd></div></for></dl>
         <for each="dependency in event.dependencies"><p class="field-help">Related source {{dependency.sourceType}} {{dependency.sourceId}}</p></for>
         <div class="inline-actions">
-          <for each="request in event.requests"><button key="{{request.originalId}}" type="button" class="secondary compact-button" @click="{openRequest(request.originalId,request.id,e)}">Request {{request.originalId}}</button></for>
+          <if condition="!eventsOnly"><for each="request in event.requests"><button key="{{request.originalId}}" type="button" class="secondary compact-button" @click="{openRequest(request.originalId,request.id,e)}">Request {{request.originalId}}</button></for></if>
           <if condition="event.rawAvailable"><button type="button" class="secondary compact-button" aria-expanded="{{event.expanded}}" @click="{toggleRaw(event.index)}"><if condition="rawIndex != event.index">Show original event</if><if condition="rawIndex == event.index">Hide original event</if></button></if>
         </div>
         <if condition="event.requestsLimited"><p class="field-help">Additional request links were omitted.</p></if>
@@ -71,9 +83,9 @@
         </if>
       </li></for>
     </ul>
-    <if condition="offset || hasNext"><div class="inline-actions">
-      <button type="button" class="secondary compact-button" @click="{movePage(-1,e)}" ?disabled="{{!offset}}">Previous events</button>
-      <button type="button" class="secondary compact-button" @click="{movePage(1,e)}" ?disabled="{{!hasNext}}">Next events</button>
+    <if condition="hasPrevious || hasNext"><div class="inline-actions">
+      <button type="button" class="secondary compact-button" @click="{movePage(-1,e)}" ?disabled="{{!hasPrevious}}" aria-disabled="{{eventBusy || !hasPrevious}}">Previous events</button>
+      <button type="button" class="secondary compact-button" @click="{movePage(1,e)}" ?disabled="{{!hasNext}}" aria-disabled="{{eventBusy || !hasNext}}">Next events</button>
     </div></if>
     </if>
   </section>

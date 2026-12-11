@@ -204,6 +204,17 @@ try {
         $viewerSource = Join-Path $probeRoot 'dns.netlog'
         $dnsLog = '{"constants":{},"events":[{"type":"HOST_RESOLVER_MANAGER_REQUEST","source":{"id":9,"type":"HOST_RESOLVER_MANAGER_REQUEST"},"phase":"PHASE_END","time":"10","params":{"net_error":-105,"rawExample":"fixture-only"}}]}'
         [IO.File]::WriteAllText($viewerSource, $dnsLog)
+        $httpLog = @'
+{"constants":{},"events":[
+  {"source":{"id":14,"type":"URL_REQUEST"},"type":"URL_REQUEST_START_JOB","time":10,"phase":"PHASE_BEGIN","params":{"url":"https://netlog.invalid/retry","method":"GET"}},
+  {"source":{"id":14,"type":"URL_REQUEST"},"type":"SOCKET_POOL_BOUND_TO_SOCKET","time":11,"params":{"source_dependency":{"id":15,"type":"SOCKET"}}},
+  {"source":{"id":15,"type":"SOCKET"},"type":"TCP_CONNECT_ATTEMPT","time":12,"phase":"PHASE_END","params":{"address":"192.0.2.193:443","net_error":-118}},
+  {"source":{"id":15,"type":"SOCKET"},"type":"TCP_CONNECT_ATTEMPT","time":15,"phase":"PHASE_END","params":{"address":"192.0.2.194:443","net_error":0}},
+  {"source":{"id":14,"type":"URL_REQUEST"},"type":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS","time":20,"params":{"headers":["HTTP/1.1 200 OK"]}},
+  {"source":{"id":14,"type":"URL_REQUEST"},"type":"REQUEST_ALIVE","time":21,"phase":"PHASE_END","params":{}}
+]}
+'@
+        [IO.File]::WriteAllText((Join-Path $probeRoot 'http.netlog'), $httpLog)
         $zip = [IO.Compression.ZipFile]::Open((Join-Path $probeRoot 'two-logs.zip'), [IO.Compression.ZipArchiveMode]::Create)
         try {
             foreach ($entry in @('one/capture.json', 'two/capture.json')) {

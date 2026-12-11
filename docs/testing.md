@@ -80,6 +80,14 @@ separate from Windows outputs. Logs, source/toolchain provenance, and staged SDK
 archives go to `.local/sdk-linux-qualification/`. See
 [the SDK guide](../sdk/README.md#verification) for scope and prerequisites.
 
+## Windows Rust test host
+
+Run the native Rust suite from a regular Windows shell. The process-attribution
+tests query the Windows TCP owner table, and the generated-command tests launch
+Git Bash and PowerShell against a local fixture. If a restricted sandbox denies
+access to the table or Git Bash reports `NtCreateDirectoryObject` with status
+`0xC0000022`, rerun the affected suite with normal Windows user permissions.
+
 ## Windows proxy login recovery
 
 The host adapter unit tests cover registration failures, failed restoration and

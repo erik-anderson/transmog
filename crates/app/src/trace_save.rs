@@ -1,7 +1,9 @@
 //! Streaming snapshots of the retained Traffic workspace, with original sources.
 use crate::{
     AppError, Application, BodyStore, ErrorCategory,
-    traces::{OBSERVED_CLIENT_IP_KIND, RequestHeadGaps, TraceEntry, recorded_socket_ip},
+    traces::{
+        OBSERVED_CLIENT_IP_KIND, RequestHeadGaps, TraceEntry, TraceRegistry, recorded_socket_ip,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -54,7 +56,8 @@ fn project_sources(
     markers: bool,
     redact: bool,
     included: &HashMap<String, HashSet<String>>,
-) -> Vec<crate::traces::TraceMetadataView> {
+    traces: &TraceRegistry,
+) -> Result<Vec<crate::traces::TraceMetadataView>, AppError> {
     sources
         .iter()
         .map(|original| {
@@ -74,21 +77,21 @@ fn project_sources(
                 object.remove("incidentMarkers");
                 object.remove("markerReview");
             }
-            if context && redact {
-                crate::netlog_evidence::redact_netlog_context(&mut source.context);
-            }
             if let Some(summary) = source
                 .context
                 .get_mut("netlog")
                 .and_then(serde_json::Value::as_object_mut)
             {
                 summary.remove("originalEventsAvailable");
-                let keep = |id: &str| {
-                    included
-                        .get(&source.id)
-                        .is_some_and(|requests| requests.contains(id))
-                };
-                if let Some(requests) = summary
+                let selected = included.get(&source.id);
+                let keep = |id: &str| selected.is_some_and(|requests| requests.contains(id));
+                if let Some((evidence, ids)) =
+                    traces.netlog_source_evidence(&source.id).zip(selected)
+                {
+                    let (requests, limited) = evidence.saved_observations(ids)?;
+                    summary.insert("requests".into(), serde_json::Value::Object(requests));
+                    summary.insert("requestEvidenceLimited".into(), limited.into());
+                } else if let Some(requests) = summary
                     .get_mut("requests")
                     .and_then(serde_json::Value::as_object_mut)
                 {
@@ -110,7 +113,10 @@ fn project_sources(
                     }
                 }
             }
-            source
+            if context && redact {
+                crate::netlog_evidence::redact_netlog_context(&mut source.context);
+            }
+            Ok(source)
         })
         .collect()
 }
@@ -482,7 +488,8 @@ fn write(
             include_markers,
             redact,
             &included_requests,
-        ),
+            &application.traces,
+        )?,
     )?;
     let (placeholder_entries, connection_entries) = if let Some(native) = native {
         write_saz(native, temporary.as_file_mut(), format, password, progress)?
@@ -1092,7 +1099,9 @@ pub(crate) fn write_session<W: Write>(
         })?;
     }
     emit(match &session.terminal {
-        Some(SessionTerminal::Completed(_)) => CaptureRecordKind::Completed,
+        Some(SessionTerminal::Completed(_) | SessionTerminal::BrowserLocalRedirect) => {
+            CaptureRecordKind::Completed
+        }
         Some(SessionTerminal::Failed(failure)) => CaptureRecordKind::Failed {
             category: failure.kind.category().into(),
             message: failure.message.clone(),

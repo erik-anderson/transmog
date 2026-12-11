@@ -19,6 +19,8 @@ mod netlog_archive;
 mod netlog_events;
 #[path = "trace_netlog_lines.rs"]
 mod netlog_lines;
+#[path = "trace_netlog_store.rs"]
+pub(crate) mod netlog_store;
 
 struct CancelReader<'a, R> {
     reader: R,
@@ -76,22 +78,26 @@ fn json_error(canceled: &AtomicBool, message: &str) -> AppError {
 }
 
 struct NetlogDocument {
-    document: Value,
-    notes: Vec<String>,
-    trace_events: bool,
+    document: netlog_lines::Document,
+    records: Option<netlog_store::Records>,
 }
 
-fn decode_netlog(reader: impl Read, canceled: &AtomicBool) -> Result<NetlogDocument, AppError> {
-    let (mut document, notes) = netlog_lines::read(read_json_input(reader, canceled)?, canceled)?;
-    let trace_events = document.get("traceEvents").is_some() && document.get("events").is_none();
-    if trace_events {
-        document = netlog_events::normalize(document, canceled)?;
-    }
-    Ok(NetlogDocument {
-        document,
-        notes,
-        trace_events,
-    })
+fn decode_netlog(
+    reader: impl Read,
+    canceled: &AtomicBool,
+    mut records: Option<netlog_store::Records>,
+) -> Result<NetlogDocument, AppError> {
+    let document = netlog_lines::read(
+        read_json_input(reader, canceled)?,
+        canceled,
+        &mut |stream, offset, raw| {
+            if let Some(records) = &mut records {
+                records.append(stream, offset, raw)?;
+            }
+            Ok(())
+        },
+    )?;
+    Ok(NetlogDocument { document, records })
 }
 
 #[derive(Default)]
@@ -100,6 +106,7 @@ pub(super) struct ArchiveSelection<'a> {
     pub(super) expected_digest: Option<&'a [u8; 32]>,
     pub(super) choices: Option<&'a mut Vec<ValidatedArchiveMember>>,
     pub(super) required: Option<&'a AtomicBool>,
+    pub(super) netlog_disk_allowed: bool,
 }
 
 pub(super) struct ValidatedArchiveMember {
@@ -129,21 +136,23 @@ pub(super) fn import_selected(
             har(&document, prefix, trace_id, canceled, progress)
         }
         crate::TraceFormat::Netlog => {
+            let writer = netlog_store::import_slot(canceled)?;
             let (decoded, container) = netlog_archive::read(reader, selection, canceled)?;
             if canceled.load(Ordering::Acquire) {
                 return Err(unavailable("Trace import canceled"));
             }
             let mut imported = netlog::import(
+                decoded.records.expect("selected import retains records"),
                 &decoded.document,
                 prefix,
                 trace_id,
                 canceled,
                 progress,
-                decoded.trace_events,
             )?;
-            imported.context["partial"] = Value::Bool(!decoded.notes.is_empty());
-            imported.notes.extend(decoded.notes);
+            imported.context["partial"] = Value::Bool(!decoded.document.notes.is_empty());
+            imported.notes.extend(decoded.document.notes);
             container.record(&mut imported.context);
+            imported.netlog_import_slot = Some(writer);
             Ok(imported)
         }
         _ => Err(invalid("Unsupported JSON trace")),
@@ -167,6 +176,7 @@ fn empty(format: &'static str, context: Value) -> ImportData {
         notes: vec![],
         issues: vec![],
         netlog_evidence: None,
+        netlog_import_slot: None,
     }
 }
 fn string<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -250,33 +260,61 @@ fn charge(result: &mut ImportData, value: &Value) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Imported JSON body bytes are spooled once and retained by their source lease.
+/// Imported JSON body bytes are retained by their source lease.
+#[derive(Debug, Clone)]
+enum JsonBodyStorage {
+    Empty,
+    Disk {
+        file: Arc<tempfile::NamedTempFile>,
+        _directory: Option<Arc<tempfile::TempDir>>,
+    },
+    Memory(netlog_store::MemoryBytes),
+}
+
 #[derive(Debug)]
 struct JsonBody {
-    file: Arc<tempfile::NamedTempFile>,
+    storage: JsonBodyStorage,
     offset: u64,
     bytes: u64,
 }
+
 impl SavedBodySource for JsonBody {
-    fn open(&self) -> std::io::Result<Box<dyn Read + Send>> {
-        let mut source = SourceReader::new(self.file.reopen()?)?;
-        source.seek(SeekFrom::Start(self.offset))?;
-        Ok(Box::new(source.take(self.bytes)))
+    fn open(&self) -> io::Result<Box<dyn Read + Send>> {
+        self.open_at(0)
     }
-    fn open_at(&self, offset: u64) -> std::io::Result<Box<dyn Read + Send>> {
+    fn open_at(&self, offset: u64) -> io::Result<Box<dyn Read + Send>> {
         if offset > self.bytes {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        let mut source = SourceReader::new(self.file.reopen()?)?;
-        source.seek(SeekFrom::Start(self.offset + offset))?;
-        Ok(Box::new(source.take(self.bytes - offset)))
+        let position = self.offset + offset;
+        let bytes = self.bytes - offset;
+        match &self.storage {
+            JsonBodyStorage::Empty => Ok(Box::new(io::empty())),
+            JsonBodyStorage::Disk { file, .. } => {
+                let mut source = SourceReader::new(file.reopen()?)?;
+                source.seek(SeekFrom::Start(position))?;
+                Ok(Box::new(source.take(bytes)))
+            }
+            JsonBodyStorage::Memory(data) => {
+                let mut cursor = io::Cursor::new(data.clone());
+                cursor.set_position(position);
+                Ok(Box::new(cursor.take(bytes)))
+            }
+        }
     }
     fn length(&self) -> Option<u64> {
         Some(self.bytes)
     }
 }
+
+enum BodyOutput {
+    Disk(tempfile::NamedTempFile),
+    Memory(Vec<u8>),
+}
+
 struct BodySpool {
-    file: tempfile::NamedTempFile,
+    output: BodyOutput,
+    directory: Option<Arc<tempfile::TempDir>>,
     pieces: Vec<(usize, u64, u64)>,
 }
 #[derive(Debug)]
@@ -290,13 +328,76 @@ impl SavedBodySource for PendingBody {
     }
 }
 impl BodySpool {
+    fn resident_bytes(&self) -> u64 {
+        match &self.output {
+            BodyOutput::Disk(_) => 0,
+            BodyOutput::Memory(buffer) => buffer.capacity() as u64,
+        }
+    }
+
+    fn reserve_recovered_body(&mut self, bytes: u64) -> Result<(), AppError> {
+        if let BodyOutput::Memory(buffer) = &mut self.output {
+            let bytes = usize::try_from(bytes)
+                .map_err(|_| invalid("Recovered browser response body exceeds its length limit"))?;
+            buffer.try_reserve_exact(bytes).map_err(|_| {
+                unavailable("Recovered browser response bodies could not be held in memory")
+            })?;
+        }
+        Ok(())
+    }
+
     fn new() -> Result<Self, AppError> {
         Ok(Self {
-            file: tempfile::NamedTempFile::new()
-                .map_err(|_| unavailable("Imported body cache could not be created"))?,
-            pieces: vec![],
+            output: BodyOutput::Disk(
+                tempfile::NamedTempFile::new()
+                    .map_err(|_| unavailable("Imported body cache could not be created"))?,
+            ),
+            directory: None,
+            pieces: Vec::new(),
         })
     }
+
+    fn in_capture(directory: Option<Arc<tempfile::TempDir>>) -> Result<Self, AppError> {
+        let output = if let Some(directory) = &directory {
+            BodyOutput::Disk(
+                tempfile::NamedTempFile::new_in(directory.path())
+                    .map_err(|_| unavailable("Imported body cache could not be created"))?,
+            )
+        } else {
+            BodyOutput::Memory(Vec::new())
+        };
+        Ok(Self {
+            output,
+            directory,
+            pieces: Vec::new(),
+        })
+    }
+
+    fn position(&mut self) -> Result<u64, AppError> {
+        match &mut self.output {
+            BodyOutput::Disk(file) => file
+                .as_file_mut()
+                .stream_position()
+                .map_err(|_| unavailable("Imported body cache failed")),
+            BodyOutput::Memory(buffer) => Ok(buffer.len() as u64),
+        }
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Result<(), AppError> {
+        match &mut self.output {
+            BodyOutput::Disk(file) => file
+                .write_all(bytes)
+                .map_err(|_| unavailable("Imported body cache is full or unavailable")),
+            BodyOutput::Memory(buffer) => {
+                buffer.try_reserve(bytes.len()).map_err(|_| {
+                    unavailable("Recovered browser response bodies could not be held in memory")
+                })?;
+                buffer.extend_from_slice(bytes);
+                Ok(())
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn add(
         &mut self,
@@ -308,18 +409,38 @@ impl BodySpool {
         bytes: Option<Vec<u8>>,
         observed: u64,
     ) -> Result<(), AppError> {
+        let offset = self.position()?;
         let complete = bytes.is_some();
         let bytes = bytes.unwrap_or_default();
-        let offset = self
-            .file
-            .as_file_mut()
-            .stream_position()
-            .map_err(|_| unavailable("Imported body cache failed"))?;
-        self.file
-            .write_all(&bytes)
-            .map_err(|_| unavailable("Imported body cache is full or unavailable"))?;
-        self.pieces
-            .push((result.bodies.len(), offset, bytes.len() as u64));
+        self.append(&bytes)?;
+        self.publish(
+            result,
+            snapshot,
+            boundary,
+            headers,
+            response,
+            offset,
+            bytes.len() as u64,
+            observed,
+            complete,
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish(
+        &mut self,
+        result: &mut ImportData,
+        snapshot: &mut SessionSnapshot,
+        boundary: ExchangeBoundary,
+        headers: HeaderBlock,
+        response: Option<ResponseHead>,
+        offset: u64,
+        bytes: u64,
+        observed: u64,
+        complete: bool,
+    ) {
+        self.pieces.push((result.bodies.len(), offset, bytes));
         result.bodies.push(ImportedBody {
             id: snapshot.exchange_id,
             boundary,
@@ -336,17 +457,37 @@ impl BodySpool {
             truncated: !complete,
             trailers: None,
         });
-        Ok(())
     }
-    fn finish(self, result: &mut ImportData) {
-        let file = Arc::new(self.file);
+    fn finish(self, result: &mut ImportData) -> u64 {
+        let (storage, memory_bytes) = match self.output {
+            BodyOutput::Disk(file) => (
+                JsonBodyStorage::Disk {
+                    file: Arc::new(file),
+                    _directory: self.directory,
+                },
+                0,
+            ),
+            BodyOutput::Memory(mut buffer) => {
+                buffer.shrink_to_fit();
+                let capacity = buffer.capacity() as u64;
+                (
+                    JsonBodyStorage::Memory(netlog_store::MemoryBytes(Arc::new(buffer))),
+                    capacity,
+                )
+            }
+        };
         for (position, offset, bytes) in self.pieces {
             result.bodies[position].source = Arc::new(JsonBody {
-                file: file.clone(),
+                storage: if bytes == 0 {
+                    JsonBodyStorage::Empty
+                } else {
+                    storage.clone()
+                },
                 offset,
                 bytes,
             });
         }
+        memory_bytes
     }
 }
 
@@ -760,6 +901,93 @@ mod tests {
     use crate::{AppConfig, Application, BodyStoreConfig, TraceImportRequest, TraceSaveOptions};
     use serde_json::json;
 
+    #[test]
+    fn netlog_waits_for_an_import_slot_before_reading_records() {
+        let mut valid = tempfile::NamedTempFile::new().unwrap();
+        valid.write_all(br#"{"constants":{},"events":[]}"#).unwrap();
+        let staged = import_selected(
+            SourceReader::new(valid.reopen().unwrap()).unwrap(),
+            1,
+            "staged-import",
+            crate::TraceFormat::Netlog,
+            ArchiveSelection::default(),
+            &AtomicBool::default(),
+            &|_, _| {},
+        )
+        .unwrap();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"invalid JSON").unwrap();
+        let reader = SourceReader::new(file.reopen().unwrap()).unwrap();
+        let canceled = AtomicBool::default();
+        let (finished, done) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let cancel = &canceled;
+            let worker = scope.spawn(move || {
+                let result = import_selected(
+                    reader,
+                    1,
+                    "queued-import",
+                    crate::TraceFormat::Netlog,
+                    ArchiveSelection::default(),
+                    cancel,
+                    &|_, _| {},
+                );
+                finished.send(()).unwrap();
+                result.err().unwrap()
+            });
+            let early_result = done.recv_timeout(std::time::Duration::from_millis(150));
+            canceled.store(true, Ordering::Release);
+            let error = worker.join().unwrap();
+            assert_eq!(
+                early_result,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            );
+            assert_eq!(error.message, "Trace import canceled");
+        });
+        drop(staged);
+    }
+
+    #[test]
+    fn netlog_memory_body_spool_reserves_the_validated_body_length() {
+        let mut spool = BodySpool::in_capture(None).unwrap();
+        for chunks in [5, 7] {
+            spool.reserve_recovered_body(chunks * 768).unwrap();
+            let capacity = spool.resident_bytes();
+            for _ in 0..chunks {
+                spool.append(&[0; 768]).unwrap();
+            }
+            assert_eq!(spool.resident_bytes(), capacity);
+        }
+        assert_eq!(spool.position().unwrap(), 12 * 768);
+    }
+
+    #[tokio::test]
+    async fn netlog_large_source_ids_round_trip_through_the_event_query() {
+        use crate::netlog_evidence::NetlogEventQuery;
+
+        let root = tempfile::tempdir().unwrap();
+        let app = application(root.path());
+        let path = root.path().join("wide-source-ids.netlog");
+        let id = "9007199254740993";
+        let neighbor = 9_007_199_254_740_992_u64;
+        let document = json!({"constants":{},"events":[
+            {"source":{"id":neighbor,"type":"SOCKET"},"type":"SOCKET_ALIVE","time":1},
+            {"source":{"id":id,"type":"SOCKET"},"type":"SOCKET_ALIVE","time":2,
+             "params":{"source_dependency":{"id":neighbor,"type":"SOCKET"}}}
+        ]});
+        std::fs::write(&path, document.to_string()).unwrap();
+        let trace = import_trace(&app, path, "wide-source-ids").await.trace;
+        let connections = &trace.context["netlog"]["connections"];
+        assert_eq!(connections[1]["sourceId"], id);
+        let query: NetlogEventQuery = serde_json::from_value(json!({ "sourceId": id })).unwrap();
+        let page = app.netlog_events(&trace.id, &query).unwrap();
+        assert_eq!(page.events.len(), 1);
+        let row = serde_json::to_value(&page.events[0]).unwrap();
+        assert_eq!(row["sourceId"], id);
+        assert_eq!(row["index"], 1);
+        assert_eq!(row["dependencies"][0]["sourceId"], neighbor.to_string());
+    }
+
     fn application(root: &std::path::Path) -> Application {
         Application::new(AppConfig {
             body_store: Some(BodyStoreConfig::product_default(root.join("cache"))),
@@ -1068,6 +1296,415 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn netlog_multiplexed_responses_use_the_matching_outbound_protocol() {
+        const HTTP1_SEND: &str = "HTTP_TRANSACTION_SEND_REQUEST_HEADERS";
+        const HTTP2_SEND: &str = "HTTP_TRANSACTION_HTTP2_SEND_REQUEST_HEADERS";
+        const QUIC_SEND: &str = "HTTP_TRANSACTION_QUIC_SEND_REQUEST_HEADERS";
+        let cases: [(&str, &[&str], &str); 5] = [
+            ("/h2", &[HTTP2_SEND], "HTTP/2"),
+            ("/h3", &[QUIC_SEND], "HTTP/3"),
+            ("/fallback", &[HTTP2_SEND, HTTP1_SEND], "HTTP/1.1"),
+            (
+                "/retried",
+                &[QUIC_SEND, "HTTP_TRANSACTION_RESTART_AFTER_ERROR"],
+                "HTTP/1.1",
+            ),
+            ("/no-matching-send", &[], "HTTP/1.1"),
+        ];
+        let mut events = Vec::new();
+        for (index, &(path, before_response, _)) in cases.iter().enumerate() {
+            let mut add = |kind: &str, phase: &str, params: Value| {
+                events.push(json!({
+                    "source":{"id":index + 1,"type":"URL_REQUEST"},
+                    "type":kind,"phase":phase,"time":events.len() + 1,"params":params,
+                }));
+            };
+            add(
+                "URL_REQUEST_START_JOB",
+                "PHASE_BEGIN",
+                json!({"url":format!("https://example.invalid{path}"),"method":"GET"}),
+            );
+            for &kind in before_response {
+                let params = match kind {
+                    HTTP1_SEND => json!({"line":format!("GET {path} HTTP/1.1"),"headers":[]}),
+                    HTTP2_SEND => json!({"headers":[":method: GET"]}),
+                    QUIC_SEND => json!({"headers":[":method: GET"],"quic_stream_id":0}),
+                    _ => json!({"net_error":-101}),
+                };
+                add(kind, "PHASE_NONE", params);
+            }
+            add(
+                "HTTP_TRANSACTION_READ_RESPONSE_HEADERS",
+                "PHASE_NONE",
+                json!({"headers":["HTTP/1.1 204","X-Test: original"]}),
+            );
+            if before_response.is_empty() {
+                add(
+                    HTTP2_SEND,
+                    "PHASE_NONE",
+                    json!({"headers":[":method: GET"]}),
+                );
+            }
+            add("REQUEST_ALIVE", "PHASE_END", Value::Null);
+        }
+        let original = events[2].to_string();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("response-protocols.netlog");
+        std::fs::write(&path, json!({"constants":{},"events":events}).to_string()).unwrap();
+        let app = application(root.path());
+        let trace = import_trace(&app, path, "response-protocols").await.trace;
+        assert_eq!(app.netlog_raw_event(&trace.id, 2).unwrap().json, original);
+
+        let copy = root.path().join("response-protocols.tmcap");
+        app.save_traffic_trace(copy.clone(), TraceSaveOptions::default())
+            .await
+            .unwrap();
+        let reopened = application(&root.path().join("reopened"));
+        import_trace(&reopened, copy, "response-protocols-copy").await;
+        for app in [&app, &reopened] {
+            let rows = app
+                .query_sessions(crate::SessionQueryInput::default())
+                .unwrap()
+                .sessions;
+            assert_eq!(rows.len(), cases.len());
+            for (path, _, protocol) in cases {
+                let row = rows.iter().find(|row| row.path == path).unwrap();
+                let detail = app.session_detail(&row.id).unwrap();
+                assert_eq!(detail.responses[0].status, Some(204), "{path}");
+                assert_eq!(detail.responses[0].protocol, protocol, "{path}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn netlog_discarded_response_does_not_hide_the_retry_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let app = application(root.path());
+        let path = root.path().join("failed-retry.netlog");
+        let log = json!({"constants":{},"events":[
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_START_JOB","phase":"PHASE_BEGIN","time":1,"params":{"url":"https://example.invalid/retried","method":"GET"}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_TRANSACTION_HTTP2_SEND_REQUEST_HEADERS","time":2,"params":{"headers":[":method: GET"]}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS","time":3,"params":{"headers":["HTTP/1.1 421 Misdirected Request"]}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_TRANSACTION_RESTART_MISDIRECTED_REQUEST","time":4},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_STREAM_REQUEST_STARTED_JOB","time":5,"params":{"source_dependency":{"id":2,"type":"HTTP_STREAM_JOB"}}},
+            {"source":{"id":2,"type":"HTTP_STREAM_JOB"},"type":"SOCKET_POOL_BOUND_TO_SOCKET","time":6,"params":{"source_dependency":{"id":3,"type":"SOCKET"}}},
+            {"source":{"id":3,"type":"SOCKET"},"type":"SSL_CONNECT","phase":"PHASE_END","time":7,"params":{"net_error":-107}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"FAILED","time":8,"params":{"net_error":-107}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"REQUEST_ALIVE","phase":"PHASE_END","time":9}
+        ]});
+        std::fs::write(&path, log.to_string()).unwrap();
+        let trace = import_trace(&app, path, "failed-retry").await.trace;
+        let rows = app
+            .query_sessions(crate::SessionQueryInput::default())
+            .unwrap()
+            .sessions;
+        assert_eq!(rows[0].status, None);
+        assert_eq!(rows[0].protocol, "Unavailable");
+        let context = app
+            .load_netlog_request_context(trace.id.clone(), "1:1".into(), rows[0].id.clone(), None)
+            .await
+            .unwrap();
+        let outcome = context.outcome.unwrap();
+        assert_eq!(outcome.title, "The browser recorded a request failure.");
+        assert_eq!(outcome.records, [7]);
+        assert!(context.connections.iter().any(|finding| {
+            finding.title == "Request retried after HTTP 421" && finding.records == [3]
+        }));
+        assert!(
+            context.connections.iter().any(|finding| {
+                finding.title == "TLS handshake failed" && finding.records == [6]
+            })
+        );
+        let original: Value =
+            serde_json::from_str(&app.netlog_raw_event(&trace.id, 2).unwrap().json).unwrap();
+        assert_eq!(original, log["events"][2]);
+    }
+
+    #[tokio::test]
+    async fn netlog_quic_distinguishes_wire_version_and_certificate_outcomes() {
+        let root = tempfile::tempdir().unwrap();
+        let app = application(root.path());
+        let path = root.path().join("quic-evidence.netlog");
+        let log = json!({"constants":{},"events":[
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_START_JOB","phase":"PHASE_BEGIN","time":1,"params":{"url":"https://example.invalid/quic","method":"GET"}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_STREAM_REQUEST_STARTED_JOB","time":2,"params":{"source_dependency":{"id":10,"type":"HTTP_STREAM_JOB"}}},
+            {"source":{"id":10,"type":"HTTP_STREAM_JOB"},"type":"BOUND","time":3,"params":{"source_dependency":{"id":21,"type":"QUIC_SESSION"}}},
+            {"source":{"id":21,"type":"QUIC_SESSION"},"type":"QUIC_SESSION_CERTIFICATE_VERIFY_FAILED","time":4},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_STREAM_REQUEST_BOUND_TO_JOB","time":5,"params":{"source_dependency":{"id":11,"type":"HTTP_STREAM_JOB"}}},
+            {"source":{"id":11,"type":"HTTP_STREAM_JOB"},"type":"BOUND","time":6,"params":{"source_dependency":{"id":22,"type":"QUIC_SESSION"}}},
+            {"source":{"id":22,"type":"QUIC_SESSION"},"type":"QUIC_SESSION_VERSION_NEGOTIATED","time":7,"params":{"version":"RFCv1"}},
+            {"source":{"id":22,"type":"QUIC_SESSION"},"type":"QUIC_SESSION_CERTIFICATE_VERIFIED","time":8},
+            {"source":{"id":22,"type":"QUIC_SESSION"},"type":"QUIC_SESSION_CRYPTO_HANDSHAKE_COMPLETE","time":9},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_TRANSACTION_QUIC_SEND_REQUEST_HEADERS","time":10,"params":{"headers":[":method: GET"]}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS","time":11,"params":{"headers":["HTTP/1.1 200 OK"]}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"REQUEST_ALIVE","phase":"PHASE_END","time":12}
+        ]});
+        std::fs::write(&path, log.to_string()).unwrap();
+        let trace = import_trace(&app, path, "quic-evidence").await.trace;
+        let rows = app
+            .query_sessions(crate::SessionQueryInput::default())
+            .unwrap()
+            .sessions;
+        let context = app
+            .load_netlog_request_context(trace.id, "1:1".into(), rows[0].id.clone(), None)
+            .await
+            .unwrap();
+        for (title, record) in [
+            ("QUIC certificate verification failed", 3),
+            ("QUIC certificate verified", 7),
+        ] {
+            assert!(
+                context
+                    .certificates
+                    .iter()
+                    .any(|finding| { finding.title == title && finding.records == [record] })
+            );
+        }
+        assert!(context.connections.iter().any(|finding| {
+            finding.title == "QUIC version negotiated"
+                && finding.detail.contains("QUIC version RFCv1")
+                && finding.records == [6]
+        }));
+        let detail = app.session_detail(&rows[0].id).unwrap();
+        assert_eq!(detail.responses[0].protocol, "HTTP/3");
+        let [failed, established] = detail.performance.transports.as_slice() else {
+            panic!("expected two QUIC session observations");
+        };
+        assert_eq!(failed.connection_id, "21");
+        assert_eq!(
+            failed.outcome,
+            transmog_core::performance::TransportOutcome::TlsFailed
+        );
+        assert_eq!(established.connection_id, "22");
+        assert_eq!(
+            established.outcome,
+            transmog_core::performance::TransportOutcome::Connected
+        );
+        assert_eq!(established.tls_version, None);
+    }
+
+    #[tokio::test]
+    async fn netlog_interrupted_log_keeps_the_recorded_response_read_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let app = application(root.path());
+        let path = root.path().join("read-failed.netlog");
+        std::fs::write(
+            &path,
+            r#"{"constants":{"timeTickOffset":"1767225600000"},"events":[
+                {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_START_JOB","phase":"PHASE_BEGIN","time":100,"params":{"url":"https://example.invalid/download","method":"GET"}},
+                {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS","phase":"PHASE_NONE","time":102,"params":{"headers":["HTTP/1.1 200 OK","Content-Length: 10"]}},
+                {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_JOB_FILTERED_BYTES_READ","phase":"PHASE_NONE","time":105,"params":{"byte_count":3,"bytes":"YWJj"}},
+                {"source":{"id":1,"type":"URL_REQUEST"},"type":"FAILED","phase":"PHASE_NONE","time":107,"params":{"net_error":-354}},
+                {"#,
+        )
+        .unwrap();
+        let id = load(&app, path, "read-failed").await;
+        let detail = app.session_detail(&id).unwrap();
+        assert_eq!(detail.terminal_state, "failed");
+        assert_eq!(detail.responses[0].status, Some(200));
+        assert_eq!(detail.saved_evidence["NetLog network error"], "-354");
+        assert_eq!(detail.saved_evidence["NetLog elapsed (ms)"], "7");
+        let trace = app.trace_metadata_list().pop().unwrap();
+        assert_eq!(trace.context["partial"], true);
+        let context = app
+            .load_netlog_request_context(trace.id, "1:1".into(), id, None)
+            .await
+            .unwrap();
+        let outcome = context.outcome.unwrap();
+        assert_eq!(outcome.title, "The browser recorded a request failure.");
+        assert_eq!(outcome.records, [3]);
+        assert_eq!(context.observations["outcome"]["networkError"], -354);
+    }
+
+    #[tokio::test]
+    async fn netlog_capture_started_mid_response_does_not_publish_the_suffix() {
+        let root = tempfile::tempdir().unwrap();
+        let app = application(root.path());
+        let path = root.path().join("active-requests.netlog");
+        let document = json!({"constants":{},"events":[
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"REQUEST_ALIVE","phase":"PHASE_BEGIN","time":100,"params":{"url":"https://example.invalid/mid-response","is_pending":true}},
+            {"source":{"id":2,"type":"URL_REQUEST"},"type":"REQUEST_ALIVE","phase":"PHASE_BEGIN","time":101,"params":{"url":"https://example.invalid/before-response","is_pending":true}},
+            {"source":{"id":2,"type":"URL_REQUEST"},"type":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS","time":102,"params":{"headers":["HTTP/1.1 200 OK","Content-Length: 5"]}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_JOB_FILTERED_BYTES_READ","time":103,"params":{"byte_count":5,"bytes":"d29ybGQ="}},
+            {"source":{"id":2,"type":"URL_REQUEST"},"type":"URL_REQUEST_JOB_FILTERED_BYTES_READ","time":104,"params":{"byte_count":5,"bytes":"aGVsbG8="}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"REQUEST_ALIVE","phase":"PHASE_END","time":105},
+            {"source":{"id":2,"type":"URL_REQUEST"},"type":"REQUEST_ALIVE","phase":"PHASE_END","time":106}
+        ]});
+        std::fs::write(&path, document.to_string()).unwrap();
+        let trace = import_trace(&app, path, "active-requests").await.trace;
+        assert_eq!(trace.sessions, 2);
+        let sessions = app
+            .session_service()
+            .catalog()
+            .project_retained(Clone::clone);
+        assert!(sessions[0].bodies.iter().any(|body| {
+            body.boundary == ExchangeBoundary::ClientResponse
+                && body.observed_bytes == 5
+                && body.truncated
+        }));
+        let bodies = app.body_store().unwrap();
+        assert!(
+            bodies
+                .open_complete(sessions[0].exchange_id, ExchangeBoundary::ClientResponse)
+                .is_err()
+        );
+        assert!(
+            bodies
+                .open_complete(sessions[1].exchange_id, ExchangeBoundary::ClientResponse)
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn netlog_cancelled_response_prefix_stays_incomplete_in_a_saved_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let app = application(root.path());
+        let path = root.path().join("read-cancelled.netlog");
+        let document = json!({"constants":{"timeTickOffset":"1767225600000"},"events":[
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_START_JOB","phase":"PHASE_BEGIN","time":100,"params":{"url":"https://example.invalid/start","method":"GET"}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS","phase":"PHASE_NONE","time":102,"params":{"headers":["HTTP/1.1 302 Found","Location: /download"]}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_REDIRECTED","phase":"PHASE_NONE","time":103,"params":{"location":"https://example.invalid/download"}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_START_JOB","phase":"PHASE_BEGIN","time":104,"params":{"url":"https://example.invalid/download","method":"GET"}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS","phase":"PHASE_NONE","time":106,"params":{"headers":["HTTP/1.1 200 OK","Content-Length: 10"]}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_JOB_FILTERED_BYTES_READ","phase":"PHASE_NONE","time":108,"params":{"byte_count":3,"bytes":"YWJj"}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"CANCELLED","phase":"PHASE_NONE","time":109},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"REQUEST_ALIVE","phase":"PHASE_END","time":110}
+        ]});
+        std::fs::write(&path, document.to_string()).unwrap();
+        let trace = import_trace(&app, path, "read-cancelled").await.trace;
+        assert_eq!(trace.sessions, 2);
+        let rows = app
+            .query_sessions(crate::SessionQueryInput::default())
+            .unwrap()
+            .sessions;
+        let cancelled = rows.iter().find(|row| row.path == "/download").unwrap();
+        let context = app
+            .load_netlog_request_context(trace.id, "1:2".into(), cancelled.id.clone(), None)
+            .await
+            .unwrap();
+        let outcome = context.outcome.unwrap();
+        assert_eq!(outcome.title, "The browser canceled the request.");
+        assert_eq!(outcome.records, [6]);
+
+        let copy = root.path().join("read-cancelled.tmcap");
+        app.save_traffic_trace(copy.clone(), TraceSaveOptions::default())
+            .await
+            .unwrap();
+        let restored = application(root.path());
+        assert_eq!(
+            import_trace(&restored, copy, "read-cancelled-copy")
+                .await
+                .trace
+                .sessions,
+            2
+        );
+        for app in [&app, &restored] {
+            let source = app
+                .trace_metadata_list()
+                .into_iter()
+                .find(|source| source.context["netlog"].is_object())
+                .unwrap();
+            let requests = &source.context["netlog"]["requests"];
+            assert_eq!(requests["1:1"]["outcome"]["status"], 302);
+            assert!(requests["1:1"]["outcome"]["cancelled"].is_null());
+            assert_eq!(requests["1:2"]["outcome"]["eventIndex"], 6);
+            assert_eq!(requests["1:2"]["outcome"]["cancelled"], true);
+            assert!(requests["1:2"]["outcome"]["networkError"].is_null());
+
+            let requests = app
+                .session_service()
+                .catalog()
+                .project_retained(Clone::clone);
+            let first = &requests[0];
+            let second = &requests[1];
+            assert_eq!(first.state(), "completed");
+            assert_eq!(second.state(), "cancelled");
+            assert_eq!(second.response_heads[0].head.status, 200);
+            assert!(second.bodies.iter().any(|body| {
+                body.boundary == ExchangeBoundary::ClientResponse
+                    && body.observed_bytes == 3
+                    && body.truncated
+            }));
+            assert!(
+                app.body_store()
+                    .unwrap()
+                    .open_complete(second.exchange_id, ExchangeBoundary::ClientResponse)
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn netlog_delegate_cancellation_keeps_the_later_job_error() {
+        let root = tempfile::tempdir().unwrap();
+        let app = application(root.path());
+        let path = root.path().join("delegate-cancelled.netlog");
+        let document = json!({"constants":{"timeTickOffset":"1767225600000"},"events":[
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_START_JOB","phase":"PHASE_BEGIN","time":100,"params":{"url":"https://example.invalid/start","method":"HEAD"}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS","phase":"PHASE_NONE","time":101,"params":{"headers":["HTTP/1.1 302 Found","Location: /blocked"]}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_REDIRECTED","phase":"PHASE_NONE","time":102,"params":{"location":"https://example.invalid/blocked"}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_START_JOB","phase":"PHASE_END","time":103},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"NETWORK_DELEGATE_BEFORE_URL_REQUEST","phase":"PHASE_BEGIN","time":104},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_START_JOB","phase":"PHASE_BEGIN","time":105,"params":{"url":"https://example.invalid/blocked","method":"HEAD"}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS","phase":"PHASE_NONE","time":106,"params":{"headers":["HTTP/1.1 200 OK"]}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"CANCELLED","phase":"PHASE_NONE","time":107,"params":{"source":"delegate"}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_START_JOB","phase":"PHASE_END","time":108,"params":{"net_error":-20}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"REQUEST_ALIVE","phase":"PHASE_END","time":109,"params":{"net_error":-20}}
+        ]});
+        std::fs::write(&path, document.to_string()).unwrap();
+        let trace = import_trace(&app, path, "delegate-cancelled").await.trace;
+        assert_eq!(trace.sessions, 2);
+        let requests = app
+            .session_service()
+            .catalog()
+            .project_retained(Clone::clone);
+        let first = &requests[0];
+        let blocked = &requests[1];
+        assert_eq!(first.state(), "completed");
+        assert_eq!(blocked.state(), "cancelled");
+        assert!(
+            app.body_store()
+                .unwrap()
+                .open_complete(blocked.exchange_id, ExchangeBoundary::ClientResponse)
+                .is_err()
+        );
+        let context = app
+            .load_netlog_request_context(
+                trace.id,
+                "1:2".into(),
+                format!("{:032x}", blocked.exchange_id.0),
+                None,
+            )
+            .await
+            .unwrap();
+        let outcome = context.outcome.unwrap();
+        assert_eq!(
+            outcome.title,
+            "The browser canceled the request. Chromium network error -20."
+        );
+        assert_eq!(outcome.records, [7, 8]);
+
+        let copy = root.path().join("delegate-cancelled.tmcap");
+        app.save_traffic_trace(copy.clone(), TraceSaveOptions::default())
+            .await
+            .unwrap();
+        let restored = application(root.path());
+        import_trace(&restored, copy, "delegate-cancelled-copy").await;
+        let source = restored
+            .trace_metadata_list()
+            .into_iter()
+            .find(|source| source.context["netlog"].is_object())
+            .unwrap();
+        let outcomes = &source.context["netlog"]["requests"];
+        assert_eq!(outcomes["1:1"]["outcome"]["status"], 302);
+        assert!(outcomes["1:1"]["outcome"]["networkError"].is_null());
+        assert_eq!(outcomes["1:2"]["outcome"]["cancelled"], true);
+        assert_eq!(outcomes["1:2"]["outcome"]["eventIndex"], 7);
+        assert_eq!(outcomes["1:2"]["outcome"]["networkError"], -20);
+        assert_eq!(outcomes["1:2"]["outcome"]["networkErrorEventIndex"], 8);
+    }
+
+    #[tokio::test]
     async fn netlog_missing_times_preserve_heads_and_remain_unavailable_in_copies() {
         let root = tempfile::tempdir().unwrap();
         let app = application(root.path());
@@ -1135,6 +1772,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Follow one redirect chain through import and TMCap reopen"
+    )]
     async fn netlog_followed_http_redirects_keep_recorded_completion_in_copies() {
         let root = tempfile::tempdir().unwrap();
         let app = application(root.path());
@@ -1191,7 +1832,7 @@ mod tests {
                 let detail = app.session_detail(&id).unwrap();
                 let (path, status, elapsed, end_tick) =
                     match snapshot.metadata.original_target.as_target().path.as_str() {
-                        "/upgrade" => ("", None, "2", None),
+                        "/upgrade" => ("", None, "2", Some(102)),
                         "/redirect" => ("/landed", Some(302), "3", Some(107)),
                         "/landed" => ("", Some(204), "4", Some(113)),
                         "/deferred" => ("/unseen", Some(302), "2", None),
@@ -1204,7 +1845,7 @@ mod tests {
                 assert_eq!(detail.saved_evidence["NetLog elapsed (ms)"], elapsed);
                 assert_eq!(
                     matches!(snapshot.terminal, Some(SessionTerminal::Completed(_))),
-                    end_tick.is_some()
+                    end_tick.is_some() && status.is_some()
                 );
                 assert_eq!(
                     snapshot.terminal_at,
@@ -1213,11 +1854,26 @@ mod tests {
                             + std::time::Duration::from_millis(1_767_225_600_000 + tick)
                     })
                 );
-                if end_tick.is_some() && status == Some(302) {
+                if end_tick.is_some() && matches!(status, Some(302) | None) {
                     assert_eq!(
                         detail.saved_evidence["NetLog completion"],
                         "Browser followed the redirect"
                     );
+                }
+                if status.is_none() {
+                    assert!(matches!(
+                        snapshot.terminal,
+                        Some(SessionTerminal::BrowserLocalRedirect)
+                    ));
+                    assert_eq!(snapshot.state(), "completed");
+                    assert_eq!(detail.terminal_state, "completed");
+                    assert_eq!(detail.terminal, "The browser followed a local redirect.");
+                    let traffic = app
+                        .query_sessions(crate::SessionQueryInput::default())
+                        .unwrap();
+                    let row = traffic.sessions.iter().find(|row| row.id == id).unwrap();
+                    assert_eq!(row.terminal, "completed");
+                    assert!(row.status.is_none());
                 }
                 if !path.is_empty() {
                     assert_eq!(
@@ -1289,7 +1945,7 @@ mod tests {
                 event(10,"SOCKET",kind,7,link(id)),
                 event(30,"SOCKET","TCP_CONNECT",8,json!({"remote_address":"192.0.2.2:443"})),
             ]});
-            let data = netlog::import(
+            let data = netlog::import_fixture(
                 &document,
                 1,
                 "source",
@@ -1394,7 +2050,7 @@ mod tests {
             {"source":{"id":90,"type":"URL_REQUEST"},"type":"URL_REQUEST_START_JOB","phase":"PHASE_BEGIN","time":"10","params":{"url":"https://example.invalid/earlier"}},
             {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_START_JOB","phase":"PHASE_BEGIN","params":{"url":"https://example.invalid/unknown"}}
         ]});
-        let data = netlog::import(
+        let data = netlog::import_fixture(
             &document,
             1,
             "source",
@@ -1498,5 +2154,455 @@ mod tests {
                 .iter()
                 .all(|certificate| !certificate.der_base64.is_empty())
         );
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Keep related socket leases in event order"
+    )]
+    fn tls_read_socket_lease_log() -> Value {
+        let event = |id, source, kind, phase, time, params| {
+            json!({
+                "source": {"id": id, "type": source}, "type": kind,
+                "phase": phase, "time": time, "params": params,
+            })
+        };
+        let socket = |kind, phase, time, params| event(26, "SOCKET", kind, phase, time, params);
+        let dependency = |id, kind| json!({"source_dependency": {"id": id, "type": kind}});
+        let checkout = |job, id, source, time| {
+            event(
+                job,
+                "HTTP_STREAM_JOB",
+                "SOCKET_POOL_BOUND_TO_SOCKET",
+                "PHASE_NONE",
+                time,
+                dependency(id, source),
+            )
+        };
+        let take = |job, id, source, time| {
+            event(
+                id,
+                source,
+                "SOCKET_IN_USE",
+                "PHASE_BEGIN",
+                time,
+                dependency(job, "HTTP_STREAM_JOB"),
+            )
+        };
+        let release =
+            |id, source, time| event(id, source, "SOCKET_IN_USE", "PHASE_END", time, json!({}));
+        let tls_version = |id, source, time, version| {
+            event(
+                id,
+                source,
+                "SSL_CONNECT",
+                "PHASE_END",
+                time,
+                json!({"version": version}),
+            )
+        };
+        let read_error = |id, source, time, net_error, ssl_lib_error| {
+            event(
+                id,
+                source,
+                "SSL_READ_ERROR",
+                "PHASE_NONE",
+                time,
+                json!({"net_error": net_error, "ssl_lib_error": ssl_lib_error}),
+            )
+        };
+        let start = |id, time, path| {
+            event(
+                id,
+                "URL_REQUEST",
+                "URL_REQUEST_START_JOB",
+                "PHASE_BEGIN",
+                time,
+                json!({"url": format!("https://example.invalid/{path}"), "method": "GET"}),
+            )
+        };
+        let bind = |id, job, time| {
+            event(
+                id,
+                "URL_REQUEST",
+                "HTTP_STREAM_REQUEST_BOUND_TO_JOB",
+                "PHASE_NONE",
+                time,
+                dependency(job, "HTTP_STREAM_JOB"),
+            )
+        };
+        let send = |id, time, path| {
+            event(
+                id,
+                "URL_REQUEST",
+                "HTTP_TRANSACTION_SEND_REQUEST_HEADERS",
+                "PHASE_NONE",
+                time,
+                json!({"line": format!("GET /{path} HTTP/1.1"), "headers": []}),
+            )
+        };
+        let headers = |id, time| {
+            event(
+                id,
+                "URL_REQUEST",
+                "HTTP_TRANSACTION_READ_RESPONSE_HEADERS",
+                "PHASE_NONE",
+                time,
+                json!({"headers": ["HTTP/1.1 200 OK"]}),
+            )
+        };
+        let fail = |id, time| {
+            event(
+                id,
+                "URL_REQUEST",
+                "REQUEST_ALIVE",
+                "PHASE_END",
+                time,
+                json!({"net_error": -107}),
+            )
+        };
+        json!({"constants": {}, "events": [
+            start(1, 1, "first"),
+            socket("SSL_CONNECT", "PHASE_END", 2, json!({"version": "TLS 1.3"})),
+            event(21, "HTTP_STREAM_JOB", "SOCKET_POOL_BOUND_TO_SOCKET", "PHASE_NONE", 3,
+                dependency(26, "SOCKET")),
+            socket("SOCKET_IN_USE", "PHASE_BEGIN", 4, dependency(21, "HTTP_STREAM_JOB")),
+            bind(1, 21, 5),
+            send(1, 5, "first"),
+            headers(1, 6),
+            socket("SSL_READ_ERROR", "PHASE_NONE", 7, json!({"net_error": -104, "ssl_lib_error": 111})),
+            socket("SOCKET_IN_USE", "PHASE_END", 8, json!({})),
+            start(2, 9, "second"),
+            event(22, "HTTP_STREAM_JOB", "SOCKET_POOL_BOUND_TO_SOCKET", "PHASE_NONE", 10,
+                dependency(26, "SOCKET")),
+            socket("SOCKET_IN_USE", "PHASE_BEGIN", 11, dependency(22, "HTTP_STREAM_JOB")),
+            bind(2, 22, 12),
+            send(2, 12, "second"),
+            headers(2, 13),
+            socket("SSL_READ_ERROR", "PHASE_NONE", 14, json!({"net_error": -107, "ssl_lib_error": 222})),
+            socket("SOCKET_IN_USE", "PHASE_END", 15, json!({})),
+            fail(1, 16),
+            fail(2, 17),
+
+            // Chromium retries a reused connection whose first read resets before headers.
+            start(3, 20, "retried"),
+            tls_version(36, "SOCKET", 18, "TLS 1.2"),
+            checkout(31, 36, "SOCKET", 21),
+            take(31, 36, "SOCKET", 21),
+            bind(3, 31, 22),
+            send(3, 22, "retried"),
+            read_error(36, "SOCKET", 23, -101, 333),
+            release(36, "SOCKET", 23),
+            tls_version(37, "SOCKET", 24, "TLS 1.3"),
+            checkout(32, 37, "SOCKET", 25),
+            take(32, 37, "SOCKET", 25),
+            bind(3, 32, 26),
+            send(3, 26, "retried"),
+            headers(3, 27),
+            read_error(37, "SOCKET", 28, -107, 444),
+            release(37, "SOCKET", 28),
+            fail(3, 29),
+
+            // The origin speaks HTTP/1.1 inside an HTTP/2 proxy tunnel.
+            start(4, 30, "proxied"),
+            tls_version(47, "SOCKET", 31, "TLS 1.2"),
+            event(46, "HTTP2_SESSION", "HTTP2_SESSION_INITIALIZED", "PHASE_NONE", 32,
+                dependency(47, "SOCKET")),
+            event(44, "HTTP_PROXY_CONNECT_JOB", "HTTP2_SESSION_POOL_FOUND_EXISTING_SESSION",
+                "PHASE_NONE", 33, dependency(46, "HTTP2_SESSION")),
+            event(45, "PROXY_CLIENT_SOCKET", "SOCKET_ALIVE", "PHASE_BEGIN", 34,
+                dependency(44, "HTTP_PROXY_CONNECT_JOB")),
+            tls_version(45, "PROXY_CLIENT_SOCKET", 35, "TLS 1.3"),
+            checkout(41, 45, "PROXY_CLIENT_SOCKET", 36),
+            take(41, 45, "PROXY_CLIENT_SOCKET", 36),
+            bind(4, 41, 37),
+            send(4, 37, "proxied"),
+            headers(4, 38),
+            read_error(45, "PROXY_CLIENT_SOCKET", 39, -107, 555),
+            release(45, "PROXY_CLIENT_SOCKET", 39),
+            fail(4, 40),
+        ]})
+    }
+
+    #[tokio::test]
+    async fn netlog_tls_read_finding_links_only_to_the_request_that_leased_the_socket() {
+        use crate::netlog_evidence::NetlogEventQuery;
+
+        let root = tempfile::tempdir().unwrap();
+        let app = application(root.path());
+        let path = root.path().join("tls-read-record.netlog");
+        let mut document = tls_read_socket_lease_log();
+        // The first request's headers are missing. Its shared setup search runs
+        // until its terminal failure, after the second request's TLS read error.
+        document["events"][6]["type"] = json!("HTTP_TRANSACTION_READ_HEADERS");
+        document["events"][6]["params"] = json!({});
+        std::fs::write(&path, document.to_string()).unwrap();
+        let trace = import_trace(&app, path, "tls-read-record").await.trace;
+        let requests = app
+            .query_sessions(crate::SessionQueryInput::default())
+            .unwrap()
+            .sessions;
+        let request = requests.iter().find(|row| row.path == "/second").unwrap();
+        let context = app
+            .load_netlog_request_context(trace.id.clone(), "2:1".into(), request.id.clone(), None)
+            .await
+            .unwrap();
+        let finding = &context.connections[0];
+        let read_error = 15;
+        assert_eq!(finding.title, "TLS response read failed");
+        assert_eq!(finding.records, [read_error]);
+        let raw = app.netlog_raw_event(&trace.id, read_error).unwrap();
+        let raw: Value = serde_json::from_str(&raw.json).unwrap();
+        assert_eq!(raw["params"]["ssl_lib_error"], 222);
+        let neighbor = app
+            .session_service()
+            .catalog()
+            .project_retained(Clone::clone)
+            .into_iter()
+            .find(|request| request.metadata.original_target.as_target().path == "/first")
+            .unwrap();
+        assert!(neighbor.performance.transports.iter().all(|transport| {
+            transport.tls.as_ref().is_none_or(|tls| {
+                !tls.errors
+                    .iter()
+                    .any(|error| error.contains("SSL_READ_ERROR"))
+                    && !tls.details.contains_key("Chromium ssl_lib_error")
+            })
+        }));
+        let unmatched = app
+            .netlog_events(
+                &trace.id,
+                &NetlogEventQuery {
+                    source_id: Some(26),
+                    records: vec![3, 7, 8],
+                    ..NetlogEventQuery::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(unmatched.events.len(), 3);
+        assert!(
+            unmatched
+                .events
+                .iter()
+                .all(|event| event.requests.is_empty())
+        );
+
+        for (original_request_id, search) in [
+            (Some("2:1"), None),
+            (None, Some(request.id.as_str())),
+            (Some("1:1"), None),
+            (None, Some("1:1")),
+        ] {
+            let page = app
+                .netlog_events(
+                    &trace.id,
+                    &NetlogEventQuery {
+                        original_request_id: original_request_id.map(str::to_owned),
+                        search: search.map(str::to_owned),
+                        records: vec![read_error],
+                        ..NetlogEventQuery::default()
+                    },
+                )
+                .unwrap();
+            if original_request_id == Some("1:1") || search == Some("1:1") {
+                assert!(page.events.is_empty());
+            } else {
+                assert_eq!(page.events.len(), 1);
+                let event = &page.events[0];
+                assert_eq!(event.event_type, "SSL_READ_ERROR");
+                assert_eq!(event.requests.len(), 1);
+                assert_eq!(event.requests[0].original_id, "2:1");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn netlog_response_preserves_http_evidence_after_an_earlier_tls_attempt_failed() {
+        use transmog_core::performance::TransportOutcome;
+
+        let root = tempfile::tempdir().unwrap();
+        let app = application(root.path());
+        let path = root.path().join("tls-attempt.netlog");
+        let leaf = include_str!("../tests/fixtures/certificates/leaf.pem");
+        let log = json!({"constants":{},"events":[
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_START_JOB","phase":"PHASE_BEGIN","time":1,"params":{"url":"https://example.invalid/","method":"GET"}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_STREAM_REQUEST_STARTED_JOB","time":2,"params":{"source_dependency":{"id":10,"type":"HTTP_STREAM_JOB"}}},
+            {"source":{"id":10,"type":"HTTP_STREAM_JOB"},"type":"SOCKET_POOL_BOUND_TO_SOCKET","time":3,"params":{"source_dependency":{"id":21,"type":"SOCKET"}}},
+            {"source":{"id":21,"type":"SOCKET"},"type":"SSL_CONNECT","phase":"PHASE_END","time":4,"params":{"version":"TLS 1.3","cipher_suite":4865,"remote_address":"192.0.2.21:443"}},
+            {"source":{"id":21,"type":"SOCKET"},"type":"SSL_HANDSHAKE_ERROR","time":4.5,"params":{"net_error":-107}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_STREAM_REQUEST_STARTED_JOB","time":5,"params":{"source_dependency":{"id":11,"type":"HTTP_STREAM_JOB"}}},
+            {"source":{"id":11,"type":"HTTP_STREAM_JOB"},"type":"SOCKET_POOL_BOUND_TO_SOCKET","time":6,"params":{"source_dependency":{"id":22,"type":"SOCKET"}}},
+            {"source":{"id":22,"type":"SOCKET"},"type":"SSL_CONNECT","phase":"PHASE_END","time":7,"params":{"version":"TLS 1.3","cipher_suite":4865,"is_resumed":false,"next_proto":"http/1.1","remote_address":"192.0.2.22:443"}},
+            {"source":{"id":22,"type":"SOCKET"},"type":"CERT_VERIFIER_REQUEST_BOUND_TO_JOB","time":7,"params":{"source_dependency":{"id":23,"type":"CERT_VERIFIER_JOB"}}},
+            {"source":{"id":23,"type":"CERT_VERIFIER_JOB"},"type":"CERT_VERIFIER_JOB","phase":"PHASE_END","time":7,"params":{"net_error":-202,"verified_cert":{"certificates":[leaf]}}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_STREAM_REQUEST_BOUND_TO_JOB","time":8,"params":{"source_dependency":{"id":11,"type":"HTTP_STREAM_JOB"}}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_TRANSACTION_SEND_REQUEST_HEADERS","time":9,"params":{"line":"GET / HTTP/1.1","headers":[]}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS","time":10,"params":{"headers":["HTTP/1.1 200 OK"]}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"REQUEST_ALIVE","phase":"PHASE_END","time":11}
+        ]});
+        std::fs::write(&path, log.to_string()).unwrap();
+        let trace = import_trace(&app, path, "tls-attempt").await.trace;
+        let traffic = app
+            .query_sessions(crate::SessionQueryInput::default())
+            .unwrap();
+        let row = &traffic.sessions[0];
+        assert_eq!(row.protocol, "HTTP/1.1");
+        assert_eq!(row.status, Some(200));
+        let context = app
+            .load_netlog_request_context(trace.id, "1:1".into(), row.id.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            context.outcome.unwrap().title,
+            "The browser received HTTP 200."
+        );
+        assert!(
+            context
+                .connections
+                .iter()
+                .any(|finding| finding.title == "TLS handshake failed" && finding.records == [4])
+        );
+        let copy = root.path().join("tls-attempt.tmcap");
+        app.save_traffic_trace(copy.clone(), TraceSaveOptions::default())
+            .await
+            .unwrap();
+        let restored = application(root.path());
+        assert_eq!(
+            import_trace(&restored, copy, "tls-attempt-copy")
+                .await
+                .trace
+                .sessions,
+            1
+        );
+        for app in [&app, &restored] {
+            let rows = app
+                .query_sessions(crate::SessionQueryInput::default())
+                .unwrap()
+                .sessions;
+            assert_eq!(rows[0].protocol, "HTTP/1.1");
+            let inspection = app.inspect_certificates(&rows[0].id).unwrap();
+            assert_eq!(inspection.default_connection_id, "upstream:22");
+
+            let requests = app
+                .session_service()
+                .catalog()
+                .project_retained(Clone::clone);
+            let [failed, connected] = requests[0].performance.transports.as_slice() else {
+                panic!("expected an observation for each recorded connection");
+            };
+            assert_eq!(failed.connection_id, "21");
+            assert_eq!(failed.outcome, TransportOutcome::TlsFailed);
+            assert_eq!(failed.peer.as_deref(), Some("192.0.2.21:443"));
+            let failed_tls = failed.tls.as_ref().unwrap();
+            assert_eq!(
+                failed_tls.server_chain,
+                [] as [transmog_core::PublicCertificate; 0]
+            );
+            assert!(failed_tls.verification.is_none());
+            assert_eq!(
+                failed_tls.errors,
+                ["Chromium SSL_HANDSHAKE_ERROR: network error -107"]
+            );
+
+            assert_eq!(connected.connection_id, "22");
+            assert_eq!(connected.outcome, TransportOutcome::Connected);
+            assert_eq!(connected.peer.as_deref(), Some("192.0.2.22:443"));
+            let connected_tls = connected.tls.as_ref().unwrap();
+            assert_eq!(connected_tls.server_chain.len(), 1);
+            assert_eq!(
+                connected_tls.verification,
+                Some(transmog_core::VerificationResult::Rejected {
+                    error_code: -202,
+                    depth: None
+                })
+            );
+            assert_eq!(
+                connected_tls.errors,
+                ["Chromium CERT_VERIFIER_JOB: network error -202"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn netlog_tls_read_failure_follows_the_recorded_socket_lease_in_saved_copies() {
+        use transmog_core::performance::TransportOutcome;
+
+        let root = tempfile::tempdir().unwrap();
+        let app = application(root.path());
+        let path = root.path().join("tls-read.netlog");
+        std::fs::write(&path, tls_read_socket_lease_log().to_string()).unwrap();
+        assert_eq!(import_trace(&app, path, "tls-read").await.trace.sessions, 4);
+        let copy = root.path().join("tls-read.tmcap");
+        app.save_traffic_trace(copy.clone(), TraceSaveOptions::default())
+            .await
+            .unwrap();
+        let restored = application(root.path());
+        assert_eq!(
+            import_trace(&restored, copy, "tls-read-copy")
+                .await
+                .trace
+                .sessions,
+            4
+        );
+
+        for app in [&app, &restored] {
+            let rows = app
+                .query_sessions(crate::SessionQueryInput::default())
+                .unwrap()
+                .sessions;
+            assert_eq!(rows.len(), 4);
+            for row in rows {
+                assert_eq!(row.protocol, "HTTP/1.1", "{}", row.path);
+                assert_eq!(row.status, Some(200));
+            }
+            for request in app
+                .session_service()
+                .catalog()
+                .project_retained(Clone::clone)
+            {
+                let path = request.metadata.original_target.as_target().path.as_str();
+                assert_eq!(request.response_heads[0].head.status, 200);
+                assert!(matches!(request.terminal, Some(SessionTerminal::Failed(_))));
+                let transports = &request.performance.transports;
+                let (setup, failure, ssl_lib_error) = match path {
+                    "/first" => (Some("26"), None, ""),
+                    "/second" => (None, Some("26"), "222"),
+                    "/retried" => (Some("36"), Some("37"), "444"),
+                    "/proxied" => (Some("47"), Some("45"), "555"),
+                    _ => panic!("unexpected request {path}"),
+                };
+                assert_eq!(
+                    transports.len(),
+                    usize::from(setup.is_some()) + usize::from(failure.is_some())
+                );
+                if let Some(connection_id) = setup {
+                    let transport = &transports[0];
+                    let tls = transport.tls.as_ref().unwrap();
+                    assert_eq!(transport.connection_id, connection_id);
+                    assert_ne!(transport.outcome, TransportOutcome::TlsFailed);
+                    assert!(!tls.details.contains_key("Chromium ssl_lib_error"));
+                    assert_eq!(tls.errors, [] as [String; 0]);
+                }
+                if let Some(connection_id) = failure {
+                    let transport = transports.last().unwrap();
+                    let tls = transport.tls.as_ref().unwrap();
+                    assert_eq!(transport.connection_id, connection_id);
+                    assert_eq!(transport.outcome, TransportOutcome::TlsFailed);
+                    assert_eq!(tls.details["Chromium ssl_lib_error"], ssl_lib_error);
+                    assert_eq!(tls.errors, ["Chromium SSL_READ_ERROR: network error -107"]);
+                    if setup.is_some() {
+                        assert_eq!(transports[0].tls_version.as_deref(), Some("TLS 1.2"));
+                    }
+                    assert_eq!(transport.tls_version.as_deref(), Some("TLS 1.3"));
+                    let id = format!("{:032x}", request.exchange_id.0);
+                    let inspection = app.inspect_certificates(&id).unwrap();
+                    assert_eq!(
+                        inspection.default_connection_id,
+                        format!("upstream:{connection_id}")
+                    );
+                    assert_eq!(inspection.connections.last().unwrap().errors, tls.errors);
+                }
+            }
+        }
     }
 }

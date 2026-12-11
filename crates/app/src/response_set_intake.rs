@@ -208,7 +208,7 @@ fn intake_traffic_reason(
         _ if request.is_some_and(|head| head.target.path == "*") => {
             crate::request_actions::ASTERISK_RULE_UNAVAILABLE
         }
-        _ if status.is_none() => "The client-visible response has not completed.",
+        _ if status.is_none() => "The client-visible response is unavailable.",
         _ => match body {
             None => "The client-visible response body metadata is unavailable.",
             Some(body) if body.availability != BodyAvailability::Complete => {

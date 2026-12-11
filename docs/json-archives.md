@@ -27,11 +27,12 @@ can explain a failed name lookup, connection or TLS handshake.
 
 1. Choose **View capture details** after importing, or open **Files → Capture
    details** later.
-2. Use **Recorded events** to search the first 100,000 events. Choose **Show
-   original event** to see the retained JSON. Previews are limited to 32 KiB
-   per event and 16 MiB per log. The viewer labels shortened previews.
+2. Use **Recorded events** to search the accepted capture. Choose **Show
+   original event** to see its JSON. Previews are limited to 32 KiB per event.
+   The viewer labels shortened previews. In a lookup or connection summary,
+   **View source events** searches the full history recorded for that source.
 3. Open a related request to see its timings, connection and browser activity.
-   Cookie exclusions, redirects and early response hints appear on the request
+   Cookie decisions, redirects and early response hints appear on the request
    where they occurred. If you removed a request from Traffic, you can still
    find its events by original request ID. Undo restores the link.
 
@@ -42,9 +43,12 @@ errors or a count of client certificates without their contents.
 
 NetLog is import-only. To save the browser summary and observations for selected
 requests, choose **Save copy… → TMCap** and enable **Include capture details**.
-This also works when a log has no requests. Keep the original NetLog to search
-its events or inspect their JSON again. **Clear all** releases the diagnostics
-for a log with no requests.
+The bounded summary gives cookie decisions, redirects, Early Hints, and network
+failures priority over routine HTTP outcomes. This also works when a log has no
+requests. Keep the original NetLog to search its events or inspect their JSON
+again. **Clear all** hides the original events
+immediately. Undo restores access when the request entries can be restored.
+Logs with no requests can be reopened from the original file.
 
 ### Accepted files and recovery
 
@@ -56,9 +60,16 @@ containing NetLogs directly. If the ZIP contains multiple recognized logs,
 choose one by its full path in the archive.
 [Chromium’s NetLog writer](https://chromium.googlesource.com/chromium/src/+/1793f994a9d0e0d2597375b6db8c8e9b0b7d190b/net/log/file_net_log_observer.cc)
 
+Browser log imports keep their working data in memory. For plain
+files, original events are read from their positions in the open source file.
+Keep that file unchanged while inspecting it. Reopen it after an edit to
+refresh the recorded events and request findings.
+
 If a recording stopped in the JSON events array, after a partial JSONL record,
 or before the JSONL end marker, the importer can recover earlier complete
 events. The import result reports recovery. Other syntax errors fail the import.
+Records and retained top-level metadata values may each occupy up to 1 MiB.
+The reader streams through auxiliary data such as system tracing output.
 
 Transmog checks the first 4 KiB for file signatures or a recognized first
 JSON key. A recognized extension can identify a file whose keys appear in
@@ -69,12 +80,16 @@ another order. ZIP files named `.saz` open with the SAZ importer.
 The importer uses the file’s constants to resolve event types and source
 types. In tracing JSON, it follows links within their recorded scope. Event
 times use the recorded clock. A followed HTTP redirect ends its request at
-the recorded redirect time. If records lack timestamps, file order preserves
+the recorded redirect time. A followed browser-local redirect also completes
+its request step. Its details identify the browser action and leave the
+network response unavailable. If records lack timestamps, file order preserves
 the request and response sequence, and the missing times appear as unavailable.
 
-A response body is available when Chromium logged all its filtered response
-bytes and a successful request end. Encrypted socket bytes alone cannot
-reconstruct an HTTP body.
+A response body is available when Chromium logged the start of the request or
+its response headers before the filtered response bytes and logged a successful
+request end. An incomplete set of body bytes, a recorded failure, or a
+cancellation leaves the body incomplete.
+Encrypted socket bytes alone cannot reconstruct an HTTP body.
 
 ## Fixtures and references
 

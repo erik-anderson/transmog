@@ -329,8 +329,8 @@ export function autoResponseUnavailableReason(detail: SessionDetail): string {
   if (request.requestTarget === "*") {
     return asteriskRuleUnavailable;
   }
-  if (!detail.responses.some((head) => head.boundary === "client-response")) {
-    return "The client-visible response has not completed.";
+  if (status == null) {
+    return "The client-visible response is unavailable.";
   }
   const body = detail.storedBodies.find((candidate) => candidate.boundary === "client-response");
   if (body === undefined) {

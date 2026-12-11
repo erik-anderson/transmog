@@ -1341,6 +1341,22 @@ impl BodyStore {
         Ok(keys.len())
     }
 
+    pub(crate) fn deferred_forget_entries(
+        &self,
+    ) -> impl FnOnce(&[ExchangeId]) + Send + 'static + use<> {
+        let inner = Arc::downgrade(&self.inner);
+        let fallback = self.fallback.as_ref().map(Arc::downgrade);
+        move |ids| {
+            if let Some(inner) = inner.upgrade() {
+                let store = Self {
+                    inner,
+                    fallback: fallback.and_then(|fallback| fallback.upgrade()),
+                };
+                let _ = store.forget_entries(ids);
+            }
+        }
+    }
+
     pub(crate) fn forget_entries(&self, ids: &[ExchangeId]) -> Result<(), BodyStoreError> {
         let synchronized = self.flush();
         let ids = ids.iter().copied().collect::<HashSet<_>>();

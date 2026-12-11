@@ -2,191 +2,227 @@
 
 use super::{
     DependencyDirection, IndexedEvent, Names, dependency_direction, header_lines, integer, number,
-    recorded_status, redirect_status, source_id, synthetic_end,
+    recorded_status, redirect_status, shared_caller_reference, source_id,
 };
 use crate::AppError;
 use crate::netlog_evidence::{
-    NetlogCookieExclusion, NetlogDependency, NetlogEarlyHint, NetlogEvent, NetlogEvidence,
-    NetlogField, NetlogRawEvent, NetlogRedirect, NetlogRequestEvidence, NetlogRequestRef,
-    NetlogSummary, NetlogSummarySource,
+    MAX_LINKS, NetlogCookieDecision, NetlogDependency, NetlogEarlyHint, NetlogEvent,
+    NetlogEvidence, NetlogField, NetlogRedirect, NetlogRequestEvidence, NetlogSummary,
+    NetlogSummarySource, RequestEvidenceBudget, SharedAttribution, links_for,
 };
-use crate::traces::{invalid, unavailable};
+use crate::traces::json::netlog_store::{self as disk, EventWriter, Index, Range, Requests};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
-use std::io::{self, Write};
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
-const MAX_INDEXED_EVENTS: usize = 100_000;
-const MAX_RAW_BYTES: usize = 16 * 1024 * 1024;
-const MAX_RAW_EVENT_BYTES: usize = 32 * 1024;
 const MAX_SUMMARY_SOURCES: usize = 128;
 const MAX_SUMMARY_FIELDS: usize = 16;
-const MAX_LINKED_REQUESTS: usize = 32;
-const MAX_DEPENDENCIES_PER_REQUEST: usize = 128;
-const MAX_REQUEST_EVIDENCE_BYTES: usize = 512 * 1024;
 const MAX_HOP_OBSERVATIONS: usize = 32;
+#[cfg(test)]
+const MAX_RAW_EVENT_BYTES: usize = disk::MAX_PREVIEW_BYTES;
 
+#[derive(Default)]
 pub(super) struct Builder {
-    evidence: NetlogEvidence,
     summary: NetlogSummary,
-    request_dependencies: Vec<Vec<u64>>,
-    request_evidence_bytes: usize,
+    scan: CaptureScan,
+    dns_sources: HashMap<u64, usize>,
+    connection_sources: HashMap<u64, usize>,
+    request_evidence_budget: RequestEvidenceBudget,
 }
 
 impl Builder {
-    pub(super) fn new(event_count: usize) -> Self {
-        let retained_count = event_count.min(MAX_INDEXED_EVENTS);
-        Self {
-            evidence: NetlogEvidence {
-                events: Vec::with_capacity(retained_count),
-                raw: Vec::with_capacity(retained_count),
-                exact_requests: vec![None; retained_count],
-                source_requests: HashMap::new(),
-                request_refs: Vec::new(),
-                index_bytes: retained_count
-                    * (size_of::<NetlogEvent>()
-                        + size_of::<Option<NetlogRawEvent>>()
-                        + size_of::<Option<usize>>()),
-            },
-            summary: NetlogSummary {
-                event_count,
-                ..NetlogSummary::default()
-            },
-            request_dependencies: Vec::new(),
-            request_evidence_bytes: 0,
+    pub(super) fn request(
+        &mut self,
+        id: &str,
+        row: NetlogRequestEvidence,
+        limited: bool,
+        bytes: usize,
+    ) {
+        self.summary.request_count += 1;
+        self.request_evidence_budget.limited |= limited;
+        if let Some(priority) = row.priority() {
+            self.request_evidence_budget.insert(
+                &mut self.summary.requests,
+                id,
+                row,
+                bytes,
+                priority,
+            );
         }
     }
 
-    pub(super) fn request<'a>(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record(
         &mut self,
-        names: &Names<'a>,
-        exchange_id: &str,
-        original_id: &str,
-        hop: usize,
-        events: &[IndexedEvent<'a>],
-        next_url: Option<&str>,
+        writer: &mut EventWriter,
+        names: &Names<'_>,
+        record: usize,
+        original: Option<usize>,
+        range: Range,
+        event: &Value,
+        synthetic: bool,
+        complete: bool,
     ) -> Result<(), AppError> {
-        let request = self.evidence.request_refs.len();
-        self.evidence.request_refs.push(NetlogRequestRef {
-            id: exchange_id.into(),
-            original_id: original_id.into(),
-        });
-        self.evidence.index_bytes +=
-            size_of::<NetlogRequestRef>() + exchange_id.len() + original_id.len();
-        let mut dependencies = Vec::new();
-        for event in events {
-            let Some(index) = event.index else { continue };
-            if let Some(slot) = self.evidence.exact_requests.get_mut(index) {
-                *slot = Some(request);
-            }
-            if dependency_direction(names.event(event)) == DependencyDirection::Forward
-                && let Some(dependency) = source_id(&event["params"]["source_dependency"])
-                && dependencies.len() < MAX_DEPENDENCIES_PER_REQUEST
-                && !dependencies.contains(&dependency)
-            {
-                dependencies.push(dependency);
+        let kind = names.event(event);
+        let source_type = names.source(&event["source"]);
+        let category = category(kind, source_type);
+        let failed = failed(kind, &event["params"]);
+        let mut row = project_record(names, record, original, event);
+        if complete {
+            row.phase = "PHASE_COMPLETE".into();
+        }
+        let url = event["params"]["url"].is_string();
+        let job = kind == "URL_REQUEST_START_JOB" && names.phase(event) != "PHASE_END";
+        let transport = transport_event(kind, &event["params"]);
+        let mut flags = disk::event_flags(category, failed);
+        for (present, flag) in [
+            (url, disk::HAS_URL),
+            (job, disk::IS_JOB),
+            (transport, disk::IS_TRANSPORT),
+            (
+                crate::netlog_evidence::has_context_event(&row),
+                disk::IS_CONTEXT,
+            ),
+            (request_source(source_type), disk::IS_REQUEST),
+            (
+                socket_source(source_type) || kind == "SOCKET_ALIVE",
+                disk::IS_SOCKET,
+            ),
+            (
+                matches!(source_type, "SOCKET" | "HTTP2_SESSION" | "QUIC_SESSION"),
+                disk::IS_CONNECTION,
+            ),
+        ] {
+            if present {
+                flags |= flag;
             }
         }
-        self.request_dependencies.push(dependencies);
-        if self.request_evidence_bytes >= MAX_REQUEST_EVIDENCE_BYTES {
-            self.summary.request_evidence_limited = true;
+        writer.event(record, range, &row, synthetic, flags)?;
+        if synthetic {
             return Ok(());
         }
-        let (row, limited) = request_evidence(names, hop, events, next_url);
-        self.summary.request_evidence_limited |= limited;
-        if !row.cookies.is_empty() || !row.redirects.is_empty() || !row.early_hints.is_empty() {
-            let bytes = serde_json::to_vec(&row)
-                .map_err(|_| invalid("The NetLog request evidence is invalid"))?
-                .len()
-                + original_id.len()
-                + 4;
-            self.request_evidence_bytes += bytes;
-            if self.request_evidence_bytes <= MAX_REQUEST_EVIDENCE_BYTES {
-                self.summary.requests.insert(original_id.into(), row);
-            } else {
-                self.summary.request_evidence_limited = true;
+        self.summary.event_count += 1;
+        self.summary.failed_event_count += usize::from(failed);
+        self.scan.count(kind, names.phase(event), category, failed);
+        if let Some(id) = row.source_id {
+            if row.shared_attribution == SharedAttribution::Source {
+                for dependency in &row.dependencies {
+                    let (source, related) = match dependency_direction(kind) {
+                        DependencyDirection::Ignore => continue,
+                        DependencyDirection::Forward => (id, dependency.source_id),
+                        DependencyDirection::Reverse => (dependency.source_id, id),
+                    };
+                    if source != related {
+                        writer.edge(source, related, record)?;
+                    }
+                }
+            }
+            if category == "dns" {
+                summarize_source(&mut self.summary.dns, &mut self.dns_sources, id, &row);
+            } else if matches!(category, "socket" | "tls") {
+                summarize_source(
+                    &mut self.summary.connections,
+                    &mut self.connection_sources,
+                    id,
+                    &row,
+                );
             }
         }
         Ok(())
     }
 
-    pub(super) fn finish<'a>(
+    pub(super) fn finish(
         mut self,
-        events: &'a [Value],
+        index: Index,
+        requests: Requests,
         document: &Value,
-        names: &Names<'a>,
+        sockets: usize,
+        body_memory_bytes: u64,
         canceled: &AtomicBool,
-        trace_events: bool,
     ) -> Result<(NetlogEvidence, NetlogSummary), AppError> {
-        let mut scan = CaptureScan::default();
-        let mut raw_remaining = MAX_RAW_BYTES;
-        let recorded = events
-            .iter()
-            .filter(|event| !synthetic_end(event, trace_events));
-        for (index, event) in recorded.enumerate() {
-            if canceled.load(Ordering::Acquire) {
-                return Err(unavailable("Trace import canceled"));
-            }
-            let kind = names.event(event);
-            let source_type = names.source(&event["source"]);
-            let phase = names.phase(event);
-            let id = source_id(&event["source"]);
-            let category = category(kind, source_type);
-            let failed = failed(kind, &event["params"]);
-            scan.count(kind, source_type, phase, id, category, failed);
-            if index >= MAX_INDEXED_EVENTS {
-                continue;
-            }
-            let original = if trace_events {
-                event.get("_transmogOriginalEvent").unwrap_or(event)
-            } else {
-                event
-            };
-            let raw = raw_event(original, raw_remaining);
-            if let Some(raw) = &raw {
-                raw_remaining -= raw.json.len();
-                self.evidence.index_bytes += raw.json.capacity();
-            }
-            let mut row = event_projection(names, index, event, category, failed, raw.is_some());
-            if trace_events {
-                row.source_original_id = event["source"]["originalId"]
-                    .as_str()
-                    .and_then(|value| bounded_text(value, 128));
-                row.source_scope = event["source"]["scope"]
-                    .as_str()
-                    .and_then(|value| bounded_text(value, 128));
-                row.original_record_index = event["_transmogOriginalIndex"]
-                    .as_u64()
-                    .and_then(|value| usize::try_from(value).ok());
-                if original["ph"].as_str() == Some("X") {
-                    row.phase = "PHASE_COMPLETE".into();
-                }
-            }
-            self.evidence.index_bytes += event_heap_bytes(&row);
-            scan.graph.observe(&row);
-            self.evidence.events.push(row);
-            self.evidence.raw.push(raw);
-        }
-        scan.graph
-            .link(&mut self.evidence, &self.request_dependencies, canceled)?;
-        self.summary.indexed_event_count = self.evidence.events.len();
-        self.summary.request_count = self.evidence.request_refs.len();
-        self.summary.dns_lookups = if scan.resolver_requests > 0 {
-            scan.resolver_requests
+        self.summary.request_evidence_limited = self.request_evidence_budget.limited;
+        self.summary.indexed_event_count = self.summary.event_count;
+        self.summary.dns_lookups = if self.scan.resolver_requests > 0 {
+            self.scan.resolver_requests
         } else {
-            scan.dns_transactions
+            self.scan.dns_transactions
         };
-        self.summary.dns_failures = scan.dns_failures;
-        self.summary.socket_count = scan.socket_ids.len();
-        self.summary.tls_handshakes = scan.tls_handshakes;
-        self.summary.tls_failures = scan.tls_failures;
+        self.summary.dns_failures = self.scan.dns_failures;
+        self.summary.socket_count = sockets;
+        self.summary.tls_handshakes = self.scan.tls_handshakes;
+        self.summary.tls_failures = self.scan.tls_failures;
         self.summary.browser = browser_fields(document);
         self.summary.extensions = extension_fields(document);
-        self.summary.dns = summarize_sources(&self.evidence, true);
-        self.summary.connections = summarize_sources(&self.evidence, false);
-        Ok((self.evidence, self.summary))
+        {
+            let mut reader = index.read(&document["constants"], canceled)?;
+            for row in self
+                .summary
+                .dns
+                .iter_mut()
+                .chain(&mut self.summary.connections)
+            {
+                let mut ids = BTreeSet::new();
+                for &record in &row.supporting_records {
+                    reader.check()?;
+                    let meta = reader.meta(record)?;
+                    let event = reader.projection(record, meta)?;
+                    let (links, _) = links_for(&requests, &event, meta, &|_| true);
+                    for link in links {
+                        ids.insert(link.original_id);
+                        if ids.len() > MAX_LINKS {
+                            ids.pop_last();
+                        }
+                    }
+                }
+                row.original_request_ids = ids.into_iter().collect();
+            }
+        }
+        Ok((
+            NetlogEvidence::new(
+                index.seal(&document["constants"], requests)?,
+                body_memory_bytes,
+            ),
+            self.summary,
+        ))
     }
+}
+
+fn transport_event(kind: &str, parameters: &Value) -> bool {
+    matches!(
+        kind,
+        "SSL_CERTIFICATES_RECEIVED"
+            | "CERT_VERIFY_PROC"
+            | "CERT_VERIFIER_JOB"
+            | "SSL_CONNECT"
+            | "SOCKET_IN_USE"
+            | "TCP_CONNECT"
+            | "HOST_RESOLVER_MANAGER_REQUEST"
+            | "HOST_RESOLVER_IMPL_REQUEST"
+            | "SSL_CLIENT_CERT_PROVIDED"
+            | "QUIC_SESSION_CERTIFICATE_VERIFIED"
+            | "QUIC_SESSION_CERTIFICATE_VERIFY_FAILED"
+            | "QUIC_SESSION_CRYPTO_HANDSHAKE_COMPLETE"
+    ) || [
+        "remote_address",
+        "local_address",
+        "version",
+        "cipher_suite",
+        "negotiated_protocol",
+    ]
+    .iter()
+    .any(|key| parameters.get(key).is_some_and(|value| !value.is_null()))
+        || (kind.starts_with("SSL_")
+            || kind.starts_with("CERT_")
+            || kind.starts_with("QUIC_SESSION_CERTIFICATE"))
+            && [
+                "cert_status",
+                "is_issued_by_known_root",
+                "ssl_lib_error",
+                "net_error",
+            ]
+            .iter()
+            .any(|key| parameters.get(key).is_some())
 }
 
 pub(super) fn request_source(source: &str) -> bool {
@@ -194,7 +230,10 @@ pub(super) fn request_source(source: &str) -> bool {
 }
 
 fn socket_source(source: &str) -> bool {
-    matches!(source, "SOCKET" | "UDP_SOCKET" | "BROKERED_SOCKET")
+    matches!(
+        source,
+        "SOCKET" | "UDP_SOCKET" | "BROKERED_SOCKET" | "PROXY_CLIENT_SOCKET"
+    )
 }
 
 fn category(event: &str, source: &str) -> &'static str {
@@ -235,6 +274,8 @@ fn category(event: &str, source: &str) -> &'static str {
 
 fn failed(kind: &str, params: &Value) -> bool {
     integer(&params["net_error"]).is_some_and(|code| code < -1)
+        || kind == "TCP_CONNECT_ATTEMPT"
+            && integer(&params["os_error"]).is_some_and(|code| code != 0)
         || kind == "DNS_TRANSACTION_RESPONSE"
             && integer(&params["rcode"]).is_some_and(|code| code > 0)
         || matches!(
@@ -242,6 +283,7 @@ fn failed(kind: &str, params: &Value) -> bool {
             "SSL_HANDSHAKE_ERROR"
                 | "SSL_READ_ERROR"
                 | "SSL_WRITE_ERROR"
+                | "QUIC_SESSION_CERTIFICATE_VERIFY_FAILED"
                 | "HOST_RESOLVER_DNS_TASK_EXTRACTION_FAILURE"
                 | "HOST_RESOLVER_DNS_TASK_TIMEOUT"
         )
@@ -249,8 +291,6 @@ fn failed(kind: &str, params: &Value) -> bool {
 
 #[derive(Default)]
 struct CaptureScan {
-    graph: SourceGraph,
-    socket_ids: HashSet<u64>,
     resolver_requests: usize,
     dns_transactions: usize,
     dns_failures: usize,
@@ -259,18 +299,7 @@ struct CaptureScan {
 }
 
 impl CaptureScan {
-    fn count(
-        &mut self,
-        kind: &str,
-        source: &str,
-        phase: &str,
-        id: Option<u64>,
-        category: &str,
-        failed: bool,
-    ) {
-        if let Some(id) = id.filter(|_| socket_source(source) || kind == "SOCKET_ALIVE") {
-            self.socket_ids.insert(id);
-        }
+    fn count(&mut self, kind: &str, phase: &str, category: &str, failed: bool) {
         if phase != "PHASE_END" {
             match kind {
                 "HOST_RESOLVER_MANAGER_REQUEST"
@@ -287,120 +316,6 @@ impl CaptureScan {
         self.dns_failures += usize::from(category == "dns" && failed);
         self.tls_failures += usize::from(category == "tls" && failed);
     }
-}
-
-#[derive(Default)]
-struct SourceGraph {
-    edges: HashMap<u64, Vec<u64>>,
-    seen: HashSet<(u64, u64)>,
-    request_sources: HashSet<u64>,
-}
-
-impl SourceGraph {
-    fn edge(&mut self, from: u64, to: u64) {
-        if from != to && self.seen.insert((from, to)) {
-            self.edges.entry(from).or_default().push(to);
-        }
-    }
-
-    fn observe(&mut self, row: &NetlogEvent) {
-        let Some(source) = row.source_id else { return };
-        if request_source(&row.source_type) {
-            self.request_sources.insert(source);
-        }
-        for dependency in &row.dependencies {
-            if request_source(&dependency.source_type) {
-                self.request_sources.insert(dependency.source_id);
-            }
-            match dependency_direction(&row.event_type) {
-                DependencyDirection::Ignore => {}
-                DependencyDirection::Reverse => {
-                    self.edge(dependency.source_id, source);
-                }
-                DependencyDirection::Forward => self.edge(source, dependency.source_id),
-            }
-        }
-    }
-
-    fn link(
-        &self,
-        evidence: &mut NetlogEvidence,
-        request_dependencies: &[Vec<u64>],
-        canceled: &AtomicBool,
-    ) -> Result<(), AppError> {
-        for (index, dependencies) in request_dependencies.iter().enumerate() {
-            if canceled.load(Ordering::Acquire) {
-                return Err(unavailable("Trace import canceled"));
-            }
-            if dependencies.is_empty() {
-                continue;
-            }
-            let mut visited = HashSet::new();
-            let mut pending = dependencies.clone();
-            while let Some(source) = pending.pop() {
-                if visited.len() == MAX_DEPENDENCIES_PER_REQUEST {
-                    break;
-                }
-                if self.request_sources.contains(&source) || !visited.insert(source) {
-                    continue;
-                }
-                let links = evidence.source_requests.entry(source).or_default();
-                if links.entries.len() < MAX_LINKED_REQUESTS {
-                    links.entries.push(index);
-                    evidence.index_bytes += size_of::<usize>();
-                } else {
-                    links.limited = true;
-                }
-                if let Some(dependencies) = self.edges.get(&source) {
-                    pending.extend(
-                        dependencies
-                            .iter()
-                            .take(MAX_DEPENDENCIES_PER_REQUEST.saturating_sub(pending.len())),
-                    );
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-struct JsonPrefix {
-    bytes: Vec<u8>,
-    limit: usize,
-}
-
-impl Write for JsonPrefix {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let accepted = bytes.len().min(self.limit - self.bytes.len());
-        self.bytes.extend_from_slice(&bytes[..accepted]);
-        if accepted < bytes.len() {
-            return Err(io::Error::other("NetLog raw event size limit"));
-        }
-        Ok(accepted)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn raw_event(event: &Value, remaining: usize) -> Option<NetlogRawEvent> {
-    let limit = remaining.min(MAX_RAW_EVENT_BYTES);
-    if limit < 16 {
-        return None;
-    }
-    let mut writer = JsonPrefix {
-        bytes: Vec::new(),
-        limit,
-    };
-    let truncated = serde_json::to_writer_pretty(&mut writer, event).is_err();
-    if let Err(error) = std::str::from_utf8(&writer.bytes) {
-        writer.bytes.truncate(error.valid_up_to());
-    }
-    Some(NetlogRawEvent {
-        json: String::from_utf8(writer.bytes).ok()?,
-        truncated,
-    })
 }
 
 fn bounded_text(value: &str, maximum: usize) -> Option<String> {
@@ -439,6 +354,37 @@ fn decoded_name(decoded: &str, value: &Value) -> String {
         .unwrap_or_else(|| "Unknown".into())
 }
 
+pub(in crate::traces::json) fn project_record(
+    names: &Names<'_>,
+    record: usize,
+    original: Option<usize>,
+    value: &Value,
+) -> NetlogEvent {
+    let kind = names.event(value);
+    let category = category(kind, names.source(&value["source"]));
+    let mut row = event_projection(
+        names,
+        record,
+        value,
+        category,
+        failed(kind, &value["params"]),
+        true,
+    );
+    if original.is_some() {
+        row.source_original_id = value["source"]["originalId"]
+            .as_str()
+            .and_then(|value| bounded_text(value, 128));
+        row.source_scope = value["source"]["scope"]
+            .as_str()
+            .and_then(|value| bounded_text(value, 128));
+        row.original_record_index = original;
+        if value["traceComplete"] == true {
+            "PHASE_COMPLETE".clone_into(&mut row.phase);
+        }
+    }
+    row
+}
+
 fn event_projection(
     names: &Names<'_>,
     index: usize,
@@ -449,6 +395,15 @@ fn event_projection(
 ) -> NetlogEvent {
     let source = &event["source"];
     let params = &event["params"];
+    let source_type = names.source(source);
+    let kind = names.event(event);
+    let unattributed_shared = shared_caller_reference(kind)
+        || kind == "SSL_READ_ERROR"
+        || match source_type {
+            "HTTP2_SESSION" => integer(&params["stream_id"]).is_some_and(|id| id > 0),
+            "QUIC_SESSION" => integer(&params["stream_id"]).is_some_and(|id| id >= 0),
+            _ => false,
+        };
     let dependency = &params["source_dependency"];
     let dependencies = source_id(dependency)
         .map(|source_id| NetlogDependency {
@@ -457,19 +412,23 @@ fn event_projection(
         })
         .into_iter()
         .collect();
-    let kind = names.event(event);
     NetlogEvent {
         index,
         event_type: decoded_name(kind, &event["type"]),
-        source_type: decoded_name(names.source(source), &source["type"]),
+        source_type: decoded_name(source_type, &source["type"]),
         source_id: source_id(source),
         source_original_id: None,
         source_scope: None,
         original_record_index: None,
         timestamp_ms: number(&event["time"]),
         phase: decoded_name(names.phase(event), &event["phase"]),
-        category,
+        category: category.into(),
         failed,
+        shared_attribution: if unattributed_shared {
+            SharedAttribution::Unattributed
+        } else {
+            SharedAttribution::Source
+        },
         fields: event_fields(names, kind, category, params),
         dependencies,
         requests: Vec::new(),
@@ -478,29 +437,12 @@ fn event_projection(
     }
 }
 
-fn event_heap_bytes(row: &NetlogEvent) -> usize {
-    row.event_type.capacity()
-        + row.source_type.capacity()
-        + row.phase.capacity()
-        + row.source_original_id.as_ref().map_or(0, String::capacity)
-        + row.source_scope.as_ref().map_or(0, String::capacity)
-        + row.fields.capacity() * size_of::<NetlogField>()
-        + row
-            .fields
-            .iter()
-            .map(|field| field.value.capacity())
-            .sum::<usize>()
-        + row.dependencies.capacity() * size_of::<NetlogDependency>()
-        + row
-            .dependencies
-            .iter()
-            .map(|dependency| dependency.source_type.capacity())
-            .sum::<usize>()
-}
-
 fn push_field(fields: &mut Vec<NetlogField>, label: &'static str, value: Option<String>) {
     if let Some(value) = value {
-        let field = NetlogField { label, value };
+        let field = NetlogField {
+            label: label.into(),
+            value,
+        };
         if fields.len() < MAX_SUMMARY_FIELDS && !fields.contains(&field) {
             fields.push(field);
         }
@@ -561,6 +503,16 @@ fn projected_addresses(fields: &mut Vec<NetlogField>, params: &Value, depth: u8)
             projected_addresses(fields, &params["results"], depth - 1);
         }
     }
+}
+
+fn proxy_choice(value: &Value) -> Option<String> {
+    // PAC results can contain multiple host:port entries. Skip values carrying
+    // URL user information, query parameters, or fragments.
+    let text = value.as_str()?.trim();
+    if text.contains(['@', '?', '#']) {
+        return None;
+    }
+    bounded_text(text, 160)
 }
 
 fn event_fields(names: &Names<'_>, kind: &str, category: &str, params: &Value) -> Vec<NetlogField> {
@@ -628,6 +580,37 @@ fn event_fields(names: &Names<'_>, kind: &str, category: &str, params: &Value) -
         "request" => request_fields(&mut fields, kind, params),
         _ => {}
     }
+    if kind.contains("PROXY") {
+        for key in [
+            "proxy_chain",
+            "proxy_server",
+            "proxy_info",
+            "pac_string",
+            "proxy_list",
+            "bad_proxy",
+        ] {
+            let value = &params[key];
+            push_field(&mut fields, "Proxy", proxy_choice(value));
+            for proxy in value.as_array().into_iter().flatten().take(4) {
+                push_field(&mut fields, "Proxy", proxy_choice(proxy));
+            }
+        }
+    }
+    if kind == "QUIC_SESSION_VERSION_NEGOTIATED" {
+        push_field(&mut fields, "QUIC version", scalar(&params["version"]));
+    }
+    if matches!(
+        kind,
+        "SSL_CERTIFICATES_RECEIVED" | "CERT_VERIFY_PROC" | "CERT_VERIFIER_JOB"
+    ) {
+        let chain = params["certificates"]
+            .as_array()
+            .or_else(|| params["verified_cert"]["certificates"].as_array())
+            .or_else(|| params["verified_cert"].as_array());
+        if let Some(chain) = chain {
+            push_field(&mut fields, "Certificates", Some(chain.len().to_string()));
+        }
+    }
     if let Some(byte_count) = params["byte_count"].as_u64() {
         push_field(&mut fields, "Bytes", Some(byte_count.to_string()));
     }
@@ -659,10 +642,17 @@ fn request_fields(fields: &mut Vec<NetlogField>, kind: &str, params: &Value) {
             recorded_status(&params["headers"]).map(|status| status.to_string()),
         );
     }
-    if let Some((operation, reasons)) = cookie_exclusion(kind, params) {
+    if let Some((operation, decision)) = cookie_decision(kind, params) {
         push_field(fields, "Cookie operation", Some(operation.into()));
-        for reason in reasons {
-            push_field(fields, "Cookie exclusion", Some(reason));
+        match decision {
+            CookieDecision::Include => {
+                push_field(fields, "Cookie decision", Some("Included".into()));
+            }
+            CookieDecision::Exclude(reasons) => {
+                for reason in reasons {
+                    push_field(fields, "Cookie exclusion", Some(reason));
+                }
+            }
         }
     }
     if kind == "URL_REQUEST_REDIRECT_JOB" {
@@ -674,50 +664,42 @@ fn request_fields(fields: &mut Vec<NetlogField>, kind: &str, params: &Value) {
     }
 }
 
-fn summarize_sources(evidence: &NetlogEvidence, dns: bool) -> Vec<NetlogSummarySource> {
-    let mut rows = Vec::<NetlogSummarySource>::new();
-    let mut lookup = HashMap::new();
-    for event in &evidence.events {
-        let Some(id) = event.source_id else { continue };
-        let selected = if dns {
-            event.category == "dns"
-        } else {
-            matches!(event.category, "socket" | "tls")
-        };
-        if !selected || event.fields.is_empty() && !socket_source(&event.source_type) {
-            continue;
-        }
-        let row = if let Some(&index) = lookup.get(&id) {
-            &mut rows[index]
-        } else if rows.len() < MAX_SUMMARY_SOURCES {
-            lookup.insert(id, rows.len());
-            rows.push(NetlogSummarySource {
-                source_id: id,
-                source_type: event.source_type.clone(),
-                event_index: event.index,
-                fields: Vec::new(),
-                original_request_ids: Vec::new(),
-            });
-            rows.last_mut().expect("row just added")
-        } else {
-            continue;
-        };
-        for field in &event.fields {
-            if field.label != "Bytes" {
-                push_field(&mut row.fields, field.label, Some(field.value.clone()));
-            }
-        }
-        let (requests, _) = evidence.requests_for(event);
-        for &index in requests {
-            let id = &evidence.request_refs[index].original_id;
-            if row.original_request_ids.len() < MAX_LINKED_REQUESTS
-                && !row.original_request_ids.contains(id)
-            {
-                row.original_request_ids.push(id.clone());
+fn summarize_source(
+    rows: &mut Vec<NetlogSummarySource>,
+    lookup: &mut HashMap<u64, usize>,
+    id: u64,
+    event: &NetlogEvent,
+) {
+    if event.fields.is_empty() && !socket_source(&event.source_type) {
+        return;
+    }
+    let row = if let Some(&index) = lookup.get(&id) {
+        &mut rows[index]
+    } else if rows.len() < MAX_SUMMARY_SOURCES {
+        lookup.insert(id, rows.len());
+        rows.push(NetlogSummarySource {
+            source_id: id,
+            source_type: event.source_type.clone(),
+            event_index: event.index,
+            supporting_records: vec![event.index],
+            fields: Vec::new(),
+            original_request_ids: Vec::new(),
+        });
+        rows.last_mut().expect("summary row just added")
+    } else {
+        return;
+    };
+    for field in &event.fields {
+        if field.label != "Bytes"
+            && row.fields.len() < MAX_SUMMARY_FIELDS
+            && !row.fields.contains(field)
+        {
+            row.fields.push(field.clone());
+            if row.supporting_records.last() != Some(&event.index) {
+                row.supporting_records.push(event.index);
             }
         }
     }
-    rows
 }
 
 fn browser_fields(document: &Value) -> Vec<NetlogField> {
@@ -738,7 +720,7 @@ fn browser_fields(document: &Value) -> Vec<NetlogField> {
     .into_iter()
     .filter_map(|(key, label)| {
         Some(NetlogField {
-            label,
+            label: label.into(),
             value: match &info[key] {
                 Value::String(text) => bounded_text(text, 128)?,
                 value => scalar(value)?,
@@ -755,6 +737,7 @@ fn extension_fields(document: &Value) -> Vec<NetlogField> {
         &polled["extensionInfo"],
         &polled["extensions"],
         &client["extensions"],
+        &document["clientInfo"]["extensions"],
         &document["extensionInfo"],
         &document["extensions"],
     ]
@@ -777,7 +760,7 @@ fn extension_fields(document: &Value) -> Vec<NetlogField> {
             (None, None, _) => return None,
         };
         Some(NetlogField {
-            label: "Extension",
+            label: "Extension".into(),
             value,
         })
     })
@@ -827,14 +810,21 @@ fn cookie_exclusion_flag(flag: &str) -> Option<&str> {
     })
 }
 
-fn cookie_exclusion(kind: &str, params: &Value) -> Option<(&'static str, Vec<String>)> {
+enum CookieDecision {
+    Include,
+    Exclude(Vec<String>),
+}
+
+fn cookie_decision(kind: &str, params: &Value) -> Option<(&'static str, CookieDecision)> {
     match kind {
-        "COOKIE_GET_BLOCKED_BY_NETWORK_DELEGATE" => {
-            Some(("send", vec!["Blocked by network delegate".into()]))
-        }
-        "COOKIE_SET_BLOCKED_BY_NETWORK_DELEGATE" => {
-            Some(("store", vec!["Blocked by network delegate".into()]))
-        }
+        "COOKIE_GET_BLOCKED_BY_NETWORK_DELEGATE" => Some((
+            "send",
+            CookieDecision::Exclude(vec!["Blocked by network delegate".into()]),
+        )),
+        "COOKIE_SET_BLOCKED_BY_NETWORK_DELEGATE" => Some((
+            "store",
+            CookieDecision::Exclude(vec!["Blocked by network delegate".into()]),
+        )),
         "COOKIE_INCLUSION_STATUS" => {
             let operation = match params["operation"].as_str() {
                 Some("send") => "send",
@@ -843,8 +833,9 @@ fn cookie_exclusion(kind: &str, params: &Value) -> Option<(&'static str, Vec<Str
                 _ => "unknown",
             };
             let status = &params["status"];
+            let mut included = false;
             let mut reasons = Vec::new();
-            for reason in status
+            for flag in status
                 .as_str()
                 .into_iter()
                 .chain(
@@ -855,17 +846,26 @@ fn cookie_exclusion(kind: &str, params: &Value) -> Option<(&'static str, Vec<Str
                         .filter_map(Value::as_str),
                 )
                 .flat_map(|value| value.split([',', '|', ' ']))
-                .filter_map(|flag| cookie_exclusion_flag(flag.trim()))
+                .map(str::trim)
             {
-                if reasons.len() == 16 {
-                    break;
-                }
-                if !reasons.contains(&reason) {
-                    reasons.push(reason);
+                included |= flag == "INCLUDE";
+                if let Some(reason) = cookie_exclusion_flag(flag) {
+                    if reasons.len() == 16 {
+                        break;
+                    }
+                    if !reasons.contains(&reason) {
+                        reasons.push(reason);
+                    }
                 }
             }
-            (!reasons.is_empty())
-                .then(|| (operation, reasons.into_iter().map(str::to_owned).collect()))
+            if reasons.is_empty() {
+                included.then_some((operation, CookieDecision::Include))
+            } else {
+                Some((
+                    operation,
+                    CookieDecision::Exclude(reasons.into_iter().map(str::to_owned).collect()),
+                ))
+            }
         }
         _ => None,
     }
@@ -888,18 +888,18 @@ fn header_value<'a>(headers: &'a Value, name: &str) -> Option<&'a str> {
 }
 
 #[derive(Default)]
-struct Redirect<'a> {
+struct Redirect {
     job: Option<usize>,
     synthetic: Option<usize>,
     followed: Option<usize>,
     network_status: Option<(usize, u16)>,
     browser_status: Option<u16>,
     reason: Option<&'static str>,
-    destination: Option<&'a str>,
+    destination: Option<String>,
 }
 
-impl<'a> Redirect<'a> {
-    fn observe(&mut self, event: &IndexedEvent<'a>, kind: &str, index: usize) {
+impl Redirect {
+    fn observe(&mut self, event: &IndexedEvent<'_>, kind: &str, index: usize) {
         let params = &event.value["params"];
         match kind {
             "URL_REQUEST_REDIRECT_JOB" => {
@@ -913,11 +913,17 @@ impl<'a> Redirect<'a> {
                 self.reason = self
                     .reason
                     .or_else(|| redirect_reason(header_value(headers, "Non-Authoritative-Reason")));
-                self.destination = header_value(headers, "Location");
+                self.destination =
+                    header_value(headers, "Location").and_then(|url| bounded_text(url, 1024));
             }
             "URL_REQUEST_REDIRECTED" => {
                 self.followed = Some(index);
-                self.destination = params["location"].as_str().or(self.destination);
+                if let Some(location) = params["location"]
+                    .as_str()
+                    .and_then(|url| bounded_text(url, 1024))
+                {
+                    self.destination = Some(location);
+                }
             }
             _ if response_headers(kind) => {
                 if let Some(status) =
@@ -940,7 +946,7 @@ impl<'a> Redirect<'a> {
                 .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case(expected))
         };
         if let Some(event_index) = self.synthetic.or(self.job) {
-            let destination = self.destination.or(next_url);
+            let destination = self.destination.as_deref().or(next_url);
             let upgrade = scheme_is(request_url, "http")
                 && if destination.is_some() {
                     scheme_is(destination, "https")
@@ -1010,52 +1016,91 @@ fn early_hints(
     })
 }
 
-fn request_evidence<'a>(
-    names: &Names<'a>,
-    hop: usize,
-    events: &[IndexedEvent<'a>],
-    next_url: Option<&str>,
-) -> (NetlogRequestEvidence, bool) {
-    let mut row = NetlogRequestEvidence {
-        hop,
-        cookies: Vec::new(),
-        redirects: Vec::new(),
-        early_hints: Vec::new(),
-    };
-    let mut limited = false;
-    let mut redirect = Redirect::default();
-    for event in events {
-        let Some(index) = event.index else { continue };
-        let kind = names.event(event.value);
-        redirect.observe(event, kind, index);
-        if let Some((operation, reasons)) = cookie_exclusion(kind, &event["params"]) {
-            if row.cookies.len() < MAX_HOP_OBSERVATIONS {
-                row.cookies.push(NetlogCookieExclusion {
-                    event_index: index,
-                    operation,
-                    reasons,
-                });
-            } else {
-                limited = true;
-            }
+pub(super) struct RequestObservations {
+    row: NetlogRequestEvidence,
+    redirect: Redirect,
+    limited: bool,
+}
+
+impl RequestObservations {
+    pub(super) fn new(hop: usize) -> Self {
+        Self {
+            row: NetlogRequestEvidence {
+                hop,
+                cookies: Vec::new(),
+                redirects: Vec::new(),
+                early_hints: Vec::new(),
+                outcome: None,
+            },
+            redirect: Redirect::default(),
+            limited: false,
+        }
+    }
+
+    pub(super) fn observe(&mut self, kind: &str, event: &IndexedEvent<'_>) {
+        let Some(index) = event.index else { return };
+        self.redirect.observe(event, kind, index);
+        if let Some((operation, decision)) = cookie_decision(kind, &event["params"]) {
+            self.observe_cookie(index, operation, decision);
         }
         if let Some(hint) = early_hints(kind, event, index) {
-            if row.early_hints.len() < MAX_HOP_OBSERVATIONS {
-                row.early_hints.push(hint);
+            if self.row.early_hints.len() < MAX_HOP_OBSERVATIONS {
+                self.row.early_hints.push(hint);
             } else {
-                limited = true;
+                self.limited = true;
             }
         }
     }
-    if let Some(redirect) = redirect.evidence(
-        events
-            .first()
-            .and_then(|event| event["params"]["url"].as_str()),
-        next_url,
+
+    fn observe_cookie(
+        &mut self,
+        event_index: usize,
+        operation: &'static str,
+        decision: CookieDecision,
     ) {
-        row.redirects.push(redirect);
+        let (included, reasons) = match decision {
+            CookieDecision::Include => {
+                // One original record is enough to show inclusion for this operation.
+                if self
+                    .row
+                    .cookies
+                    .iter()
+                    .any(|row| row.included && row.operation == operation)
+                {
+                    return;
+                }
+                (true, Vec::new())
+            }
+            CookieDecision::Exclude(reasons) => (false, reasons),
+        };
+        if self.row.cookies.len() == MAX_HOP_OBSERVATIONS {
+            self.limited = true;
+            if included {
+                return;
+            }
+            let Some(allowed) = self.row.cookies.iter().rposition(|row| row.included) else {
+                return;
+            };
+            self.row.cookies.remove(allowed);
+        }
+        self.row.cookies.push(NetlogCookieDecision {
+            event_index,
+            operation,
+            included,
+            reasons,
+        });
     }
-    (row, limited)
+
+    pub(super) fn finish(
+        mut self,
+        request_url: Option<&str>,
+        next_url: Option<&str>,
+    ) -> (NetlogRequestEvidence, bool) {
+        if let Some(redirect) = self.redirect.evidence(request_url, next_url) {
+            self.row.redirects.push(redirect);
+        }
+        (self.row, self.limited)
+    }
 }
 
 #[cfg(test)]
@@ -1069,6 +1114,320 @@ mod tests {
             json!({"source":{"id":id,"type":source},"type":kind,"phase":phase,"time":time});
         event["params"] = params;
         event
+    }
+
+    #[test]
+    fn netlog_bodyless_responses_ignore_unexpected_filtered_chunks() {
+        for (method, status) in [("HEAD", 200), ("GET", 204), ("GET", 304)] {
+            let request =
+                |kind, phase, time, params| event(1, "URL_REQUEST", kind, phase, time, params);
+            let events = [
+                request(
+                    "URL_REQUEST_START_JOB",
+                    "PHASE_BEGIN",
+                    1,
+                    json!({"url":"https://example.invalid/","method":method}),
+                ),
+                request(
+                    "HTTP_TRANSACTION_READ_RESPONSE_HEADERS",
+                    "PHASE_NONE",
+                    2,
+                    json!({"headers":[format!("HTTP/1.1 {status} Test")]}),
+                ),
+                request(
+                    "URL_REQUEST_JOB_FILTERED_BYTES_READ",
+                    "PHASE_NONE",
+                    3,
+                    json!({"byte_count":3,"bytes":"YWJj"}),
+                ),
+                request(
+                    "URL_REQUEST_JOB_FILTERED_BYTES_READ",
+                    "PHASE_NONE",
+                    4,
+                    json!({"byte_count":4,"bytes":"YWJj"}),
+                ),
+                request("REQUEST_ALIVE", "PHASE_END", 5, Value::Null),
+            ];
+            let imported = super::super::import_fixture(
+                &json!({"constants":{},"events":events}),
+                1,
+                "bodyless",
+                &AtomicBool::new(false),
+                &|_, _| {},
+                false,
+            )
+            .unwrap();
+            let response = imported
+                .bodies
+                .iter()
+                .find(|body| {
+                    body.boundary == transmog_core::observe::ExchangeBoundary::ClientResponse
+                })
+                .unwrap();
+            assert!(response.complete);
+            assert_eq!(response.source.length(), Some(0));
+            assert_eq!(response.observed, 0);
+        }
+    }
+
+    #[test]
+    fn netlog_index_budget_counts_duplicated_request_and_transport_metadata() {
+        let endpoint = "p".repeat(64 * 1024);
+        let path = "r".repeat(8 * 1024);
+        let mut events = vec![event(
+            3,
+            "SOCKET",
+            "TCP_CONNECT",
+            "PHASE_END",
+            1,
+            json!({"remote_address": endpoint}),
+        )];
+        for id in 1..=2 {
+            events.push(event(
+                id,
+                "URL_REQUEST",
+                "URL_REQUEST_START_JOB",
+                "PHASE_BEGIN",
+                2,
+                json!({"url": format!("https://example.invalid/{path}")}),
+            ));
+            events.push(event(
+                id,
+                "URL_REQUEST",
+                "SOCKET_POOL_BOUND_TO_SOCKET",
+                "PHASE_NONE",
+                3,
+                json!({"source_dependency":{"id":3,"type":"SOCKET"}}),
+            ));
+        }
+        let imported = super::super::import_fixture(
+            &json!({"constants":{},"events":events}),
+            1,
+            "metadata-budget",
+            &AtomicBool::new(false),
+            &|_, _| {},
+            false,
+        )
+        .unwrap();
+        assert_eq!(imported.sessions.len(), 2);
+        for session in &imported.sessions {
+            assert_eq!(
+                session.performance.transports[0].peer.as_deref(),
+                Some(endpoint.as_str())
+            );
+        }
+        assert!(imported.index_bytes >= 2 * endpoint.len() + 4 * path.len());
+    }
+
+    #[test]
+    fn netlog_records_explicit_cookie_inclusion_without_saving_cookie_identifiers() {
+        let cookie = |operation, status, time| {
+            event(
+                1,
+                "URL_REQUEST",
+                "COOKIE_INCLUSION_STATUS",
+                "PHASE_NONE",
+                time,
+                json!({"operation": operation, "status": status, "name": "private-name"}),
+            )
+        };
+        let document = json!({"constants": {}, "events": [
+            event(1, "URL_REQUEST", "URL_REQUEST_START_JOB", "PHASE_BEGIN", 1,
+                json!({"url": "https://example.invalid/"})),
+            cookie("send", "INCLUDE, DO_NOT_WARN, NO_EXEMPTION", 2),
+            cookie("send", "INCLUDE, DO_NOT_WARN, NO_EXEMPTION", 3),
+            cookie("store", "INCLUDE, DO_NOT_WARN, NO_EXEMPTION", 4),
+            cookie("store", "DO_NOT_WARN, NO_EXEMPTION", 5),
+        ]});
+        let imported = super::super::import_fixture(
+            &document,
+            1,
+            "cookie-decisions",
+            &AtomicBool::default(),
+            &|_, _| {},
+            false,
+        )
+        .unwrap();
+        let summary = &imported.context["netlog"]["requests"]["1:1"];
+        assert_eq!(
+            summary["cookies"],
+            json!([
+                {"eventIndex": 1, "operation": "send", "included": true, "reasons": []},
+                {"eventIndex": 3, "operation": "store", "included": true, "reasons": []},
+            ])
+        );
+        assert!(!summary.to_string().contains("private-name"));
+        let evidence = imported.netlog_evidence.unwrap();
+        let (saved, limited) = evidence
+            .saved_observations(&["1:1".to_owned()].into())
+            .unwrap();
+        assert!(!limited);
+        assert_eq!(&saved["1:1"], summary);
+        let page = evidence.events(
+            &NetlogEventQuery {
+                records: vec![1],
+                ..Default::default()
+            },
+            |_| true,
+        );
+        assert!(
+            page.events[0]
+                .fields
+                .iter()
+                .any(|field| { field.label == "Cookie decision" && field.value == "Included" })
+        );
+    }
+
+    #[test]
+    fn netlog_routine_http_outcomes_cannot_displace_late_cookie_decisions() {
+        let mut events = Vec::new();
+        for id in 1..=6000 {
+            events.push(event(
+                id,
+                "URL_REQUEST",
+                "URL_REQUEST_START_JOB",
+                "PHASE_BEGIN",
+                1,
+                json!({"url":"https://example.invalid/"}),
+            ));
+            events.push(event(
+                id,
+                "URL_REQUEST",
+                "HTTP_TRANSACTION_READ_RESPONSE_HEADERS",
+                "PHASE_NONE",
+                2,
+                json!({"headers":["HTTP/1.1 200 OK"]}),
+            ));
+            if id >= 5999 {
+                events.push(event(
+                    id,
+                    "URL_REQUEST",
+                    "COOKIE_INCLUSION_STATUS",
+                    "PHASE_NONE",
+                    2,
+                    json!({"operation":"send","status":"INCLUDE, DO_NOT_WARN, NO_EXEMPTION"}),
+                ));
+            }
+        }
+        events.push(event(
+            6000,
+            "URL_REQUEST",
+            "COOKIE_INCLUSION_STATUS",
+            "PHASE_NONE",
+            3,
+            json!({"operation":"send","status":"EXCLUDE_SECURE_ONLY"}),
+        ));
+        let imported = super::super::import_fixture(
+            &json!({"constants":{},"events":events}),
+            1,
+            "budget",
+            &AtomicBool::new(false),
+            &|_, _| {},
+            false,
+        )
+        .unwrap();
+        let summary = &imported.context["netlog"];
+        let included_cookie = &summary["requests"]["5999:1"];
+        assert_eq!(included_cookie["cookies"][0]["included"], true);
+        let late = &summary["requests"]["6000:1"];
+        assert_eq!(
+            late["cookies"][1]["reasons"],
+            json!(["EXCLUDE_SECURE_ONLY"])
+        );
+        assert_eq!(summary["requests"]["1:1"]["outcome"]["status"], 200);
+        assert!(summary["requests"]["5998:1"].is_null());
+        assert_eq!(summary["requestEvidenceLimited"], true);
+
+        let included = (1..=6000).map(|id| format!("{id}:1")).collect();
+        let (rows, limited) = imported
+            .netlog_evidence
+            .unwrap()
+            .saved_observations(&included)
+            .unwrap();
+        assert!(limited);
+        assert_eq!(&rows["5999:1"], included_cookie);
+        assert_eq!(&rows["6000:1"], late);
+        assert_eq!(rows["1:1"]["outcome"]["status"], 200);
+        assert!(!rows.contains_key("5998:1"));
+    }
+
+    #[test]
+    fn netlog_search_cancels_while_resolving_request_matches() {
+        let events: Vec<_> = (1..=2)
+            .map(|id| {
+                event(
+                    id,
+                    "URL_REQUEST",
+                    "URL_REQUEST_START_JOB",
+                    "PHASE_BEGIN",
+                    1,
+                    json!({"url":"https://example.invalid/"}),
+                )
+            })
+            .collect();
+        let imported = super::super::import_fixture(
+            &json!({"constants":{},"events":events}),
+            1,
+            "cancel-search",
+            &AtomicBool::new(false),
+            &|_, _| {},
+            false,
+        )
+        .unwrap();
+        let canceled = std::sync::Arc::new(AtomicBool::new(false));
+        let resolved = std::cell::Cell::new(0);
+        let result = imported.netlog_evidence.unwrap().search(
+            &NetlogEventQuery {
+                search: Some("0000".into()),
+                ..NetlogEventQuery::default()
+            },
+            &canceled,
+            |_| {
+                resolved.set(resolved.get() + 1);
+                canceled.store(true, std::sync::atomic::Ordering::Release);
+                true
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(resolved.get(), 1);
+    }
+
+    #[test]
+    fn netlog_keeps_http_events_without_a_reconstructable_request() {
+        let document = json!({"constants": {}, "events": [
+            event(1, "SOCKET", "TCP_CONNECT_ATTEMPT", "PHASE_END", 1, json!({"net_error": -118})),
+            event(2, "URL_REQUEST", "HTTP_TRANSACTION_READ_RESPONSE_HEADERS", "PHASE_NONE", 2,
+                json!({"headers": ["HTTP/1.1 200 OK"]})),
+        ]});
+        let imported = super::super::import_fixture(
+            &document,
+            2,
+            "fixture",
+            &AtomicBool::default(),
+            &|_, _| {},
+            false,
+        )
+        .unwrap();
+        assert!(imported.sessions.is_empty());
+        assert_eq!(imported.context["netlog"]["requestCount"], 0);
+        assert_eq!(imported.context["netlog"]["failedEventCount"], 1);
+        let page = imported.netlog_evidence.unwrap().events(
+            &NetlogEventQuery {
+                search: Some("HTTP_TRANSACTION_READ_RESPONSE_HEADERS".into()),
+                ..Default::default()
+            },
+            |_| true,
+        );
+        assert_eq!(page.events.len(), 1);
+        let response = &page.events[0];
+        assert_eq!(response.index, 1);
+        assert!(response.requests.is_empty());
+        assert!(
+            response
+                .fields
+                .iter()
+                .any(|field| field.label == "HTTP status" && field.value == "200")
+        );
     }
 
     #[test]
@@ -1139,7 +1498,7 @@ mod tests {
             "polledData":{"extensionInfo":[{"name":"Test extension","id":"abcdefghijklmnop","version":"1.0","description":"private-param"}]},
             "events": events
         });
-        let mut imported = super::super::import(
+        let mut imported = super::super::import_fixture(
             &document,
             2,
             "isolated",
@@ -1271,7 +1630,7 @@ mod tests {
         ];
         let document = json!({"constants":{}, "events":request_events});
         let import = |prefix| {
-            super::super::import(
+            super::super::import_fixture(
                 &document,
                 prefix,
                 "fixture",
@@ -1289,6 +1648,21 @@ mod tests {
                 .iter()
                 .all(|session| session.response_heads.is_empty())
         );
+        assert!(!matches!(
+            imported.sessions[0].terminal,
+            Some(transmog_session::SessionTerminal::Failed(_))
+        ));
+        let exchange = format!("{:032x}", imported.sessions[0].exchange_id.0);
+        let outcome = imported
+            .netlog_evidence
+            .as_ref()
+            .unwrap()
+            .request_context("11:1", &exchange, &AtomicBool::default())
+            .unwrap()
+            .outcome
+            .unwrap();
+        assert_eq!(outcome.title, "The browser followed a local redirect.");
+        assert_eq!(outcome.records, [3, 4]);
         let summary = &imported.context["netlog"];
         let first = &summary["requests"]["11:1"];
         assert_eq!(first["hop"], 1);
@@ -1301,7 +1675,10 @@ mod tests {
         assert_eq!(first["redirects"][0]["reason"], "HSTS");
         let second = &summary["requests"]["11:2"];
         assert_eq!(second["hop"], 2);
-        assert_eq!(second["cookies"], json!([]));
+        assert_eq!(
+            second["cookies"],
+            json!([{"eventIndex": 8, "operation": "store", "included": true, "reasons": []}])
+        );
         assert_eq!(second["earlyHints"][0]["status"], 103);
         assert_eq!(second["earlyHints"][0]["headerNames"], json!(["link"]));
         for secret in [
@@ -1309,6 +1686,7 @@ mod tests {
             "private-value",
             "private-script",
             "EXCLUDE_PRIVATE_TOKEN",
+            "WARN_TEST",
             "secret=",
         ] {
             assert!(!summary.to_string().contains(secret));
@@ -1340,7 +1718,7 @@ mod tests {
         let mut with_final = document;
         with_final["events"].as_array_mut().unwrap().push(request("HTTP_TRANSACTION_READ_RESPONSE_HEADERS", 11,
             json!({"headers":["HTTP/1.1 302 Found","Non-Authoritative-Reason: HSTS","Location: https://example.invalid/again"]})));
-        let imported = super::super::import(
+        let imported = super::super::import_fixture(
             &with_final,
             4,
             "final",
@@ -1357,37 +1735,1599 @@ mod tests {
     }
 
     #[test]
-    fn netlog_diagnostics_index_one_original_record_for_a_complete_span() {
-        let begin = json!({
-            "source":{"id":1,"type":"SOCKET","originalId":"0x1","scope":"netlog, PID 5"},
-            "type":"SSL_CONNECT", "phase":"PHASE_BEGIN", "time":12.5,
-            "params":{"version":"TLS 1.3"},
-            "_transmogOriginalIndex":3,
-            "_transmogOriginalEvent":{"ph":"X","ts":12500,"dur":1000}
-        });
-        let synthetic = json!({
-            "source":{"id":1,"type":"SOCKET"},"type":"SSL_CONNECT",
-            "phase":"PHASE_END","time":13.5,"_transmogSyntheticEnd":true
-        });
-        let document = json!({"constants":{}, "events":[begin, synthetic]});
-        let imported = super::super::import(
+    fn netlog_redirect_destination_owns_its_pre_job_events() {
+        let request =
+            |kind, phase, time, params| event(7, "URL_REQUEST", kind, phase, time, params);
+        let start = |time, url| {
+            request(
+                "URL_REQUEST_START_JOB",
+                "PHASE_BEGIN",
+                time,
+                json!({"url":url}),
+            )
+        };
+        let redirected = |time, url| {
+            request(
+                "URL_REQUEST_REDIRECTED",
+                "PHASE_NONE",
+                time,
+                json!({"location":url}),
+            )
+        };
+        let response = |time, status| {
+            request(
+                "HTTP_TRANSACTION_READ_RESPONSE_HEADERS",
+                "PHASE_NONE",
+                time,
+                json!({"headers":[status]}),
+            )
+        };
+        let document = json!({"constants":{}, "events":[
+            start(1, "https://first.invalid/"),
+            response(2, "HTTP/1.1 302 Found"),
+            redirected(3, "http://destination.invalid/"),
+            request("NETWORK_DELEGATE_BEFORE_URL_REQUEST", "PHASE_BEGIN", 3, json!({})),
+            request("NETWORK_DELEGATE_BEFORE_URL_REQUEST", "PHASE_END", 3, json!({})),
+            request("COOKIE_INCLUSION_STATUS", "PHASE_NONE", 3,
+                json!({"operation":"send","status":"EXCLUDE_SECURE_ONLY"})),
+            request("TRANSPORT_SECURITY_STATE_SHOULD_UPGRADE_TO_SSL", "PHASE_NONE", 3,
+                json!({"host":"destination.invalid","should_upgrade_to_ssl":true})),
+            start(3, "http://destination.invalid/"),
+            request("URL_REQUEST_REDIRECT_JOB", "PHASE_NONE", 4, json!({"reason":"HSTS"})),
+            redirected(4, "https://destination.invalid/"),
+            start(5, "https://destination.invalid/"),
+            response(6, "HTTP/1.1 200 OK"),
+            request("REQUEST_ALIVE", "PHASE_END", 7, json!({})),
+        ]});
+        let imported = super::super::import_fixture(
             &document,
-            5,
-            "complete-span",
-            &AtomicBool::new(false),
+            2,
+            "fixture",
+            &AtomicBool::default(),
             &|_, _| {},
-            true,
+            false,
         )
         .unwrap();
-        assert_eq!(imported.context["netlog"]["eventCount"], 1);
+        assert_eq!(imported.sessions[0].response_heads[0].head.status, 302);
+        assert_eq!(imported.sessions[1].response_heads.len(), 0);
+        assert_eq!(imported.sessions[2].response_heads[0].head.status, 200);
+        let summaries = &imported.context["netlog"]["requests"];
+        assert_eq!(summaries["7:1"]["cookies"], json!([]));
+        assert_eq!(summaries["7:1"]["redirects"][0]["eventIndex"], 2);
+        assert_eq!(summaries["7:2"]["cookies"][0]["eventIndex"], 5);
+        assert_eq!(
+            summaries["7:2"]["redirects"][0]["kind"],
+            "browser-https-upgrade"
+        );
+        let evidence = imported.netlog_evidence.unwrap();
+        for (id, records) in [("7:1", 0..3), ("7:2", 3..10), ("7:3", 10..13)] {
+            let page = evidence.events(
+                &NetlogEventQuery {
+                    original_request_id: Some(id.into()),
+                    ..Default::default()
+                },
+                |_| true,
+            );
+            assert!(page.events.iter().map(|event| event.index).eq(records));
+            assert!(
+                page.events
+                    .iter()
+                    .all(|event| event.requests[0].original_id == id)
+            );
+        }
+    }
+
+    #[test]
+    fn netlog_delegate_cancellation_before_the_first_job_stays_in_its_preamble() {
+        let request =
+            |kind, phase, time, params| event(7, "URL_REQUEST", kind, phase, time, params);
+        let cancellation = |time| {
+            request(
+                "CANCELLED",
+                "PHASE_NONE",
+                time,
+                json!({"source":"delegate"}),
+            )
+        };
+        for predecessor in [
+            None,
+            Some(("URL_REQUEST_REDIRECTED", "PHASE_NONE")),
+            Some(("URL_REQUEST_START_JOB", "PHASE_END")),
+        ] {
+            let mut events = Vec::new();
+            if let Some((kind, phase)) = predecessor {
+                events.extend([cancellation(1), request(kind, phase, 2, json!({}))]);
+            }
+            let preamble = events.len();
+            events.extend([
+                request(
+                    "NETWORK_DELEGATE_BEFORE_URL_REQUEST",
+                    "PHASE_BEGIN",
+                    3,
+                    json!({}),
+                ),
+                request(
+                    "NETWORK_DELEGATE_BEFORE_URL_REQUEST",
+                    "PHASE_END",
+                    4,
+                    json!({}),
+                ),
+                cancellation(5),
+                request(
+                    "URL_REQUEST_START_JOB",
+                    "PHASE_BEGIN",
+                    6,
+                    json!({"url":"https://example.invalid/blocked","method":"HEAD"}),
+                ),
+                request(
+                    "URL_REQUEST_START_JOB",
+                    "PHASE_END",
+                    7,
+                    json!({"net_error":-20}),
+                ),
+                request("REQUEST_ALIVE", "PHASE_END", 8, json!({"net_error":-20})),
+            ]);
+            let imported = super::super::import_fixture(
+                &json!({"constants":{"timeTickOffset":"1767225600000"},"events":events}),
+                2,
+                "delegate",
+                &AtomicBool::default(),
+                &|_, _| {},
+                false,
+            )
+            .unwrap();
+            assert_eq!(imported.sessions.len(), 1);
+            let snapshot = &imported.sessions[0];
+            assert_eq!(snapshot.state(), "cancelled");
+            assert!(
+                snapshot
+                    .terminal_at
+                    .is_some_and(|end| end >= snapshot.metadata.started_at)
+            );
+            assert!(snapshot.bodies.iter().any(|body| {
+                body.boundary == transmog_core::observe::ExchangeBoundary::ClientResponse
+                    && body.truncated
+            }));
+            let evidence = imported.netlog_evidence.unwrap();
+            let exchange = format!("{:032x}", snapshot.exchange_id.0);
+            let context = evidence
+                .request_context("7:1", &exchange, &AtomicBool::default())
+                .unwrap();
+            assert_eq!(
+                context.outcome.unwrap().records,
+                [preamble + 2, preamble + 4]
+            );
+            assert_eq!(context.observations["outcome"]["networkError"], -20);
+            let page = evidence.events(
+                &NetlogEventQuery {
+                    original_request_id: Some("7:1".into()),
+                    ..Default::default()
+                },
+                |_| true,
+            );
+            assert!(
+                page.events
+                    .iter()
+                    .map(|event| event.index)
+                    .eq(preamble..preamble + 6)
+            );
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Exercise scoped rows, observations, and timings against the same partial capture"
+    )]
+    fn netlog_first_recorded_job_excludes_its_missing_predecessors_evidence() {
+        let request =
+            |kind, phase, time, params| event(7, "URL_REQUEST", kind, phase, time, params);
+        let response = |time, status| {
+            request(
+                "HTTP_TRANSACTION_READ_RESPONSE_HEADERS",
+                "PHASE_NONE",
+                time,
+                json!({"headers":[status]}),
+            )
+        };
+        let cookie = |time| {
+            request(
+                "COOKIE_INCLUSION_STATUS",
+                "PHASE_NONE",
+                time,
+                json!({"operation":"send","status":"EXCLUDE_SECURE_ONLY"}),
+            )
+        };
+        for with_preamble in [true, false] {
+            let mut old_cookie = cookie(1);
+            if !with_preamble {
+                old_cookie.as_object_mut().unwrap().remove("time");
+            }
+            let mut events = vec![
+                old_cookie,
+                response(2, "HTTP/1.1 103 Early Hints"),
+                response(3, "HTTP/1.1 302 Found"),
+                request(
+                    "URL_REQUEST_REDIRECTED",
+                    "PHASE_NONE",
+                    4,
+                    json!({"location":"https://destination.invalid/"}),
+                ),
+                request("URL_REQUEST_START_JOB", "PHASE_END", 5, json!({})),
+                request("URL_REQUEST_SET_PRIORITY", "PHASE_NONE", 5, json!({})),
+            ];
+            let evidence_start = events.len();
+            if with_preamble {
+                events.extend([
+                    request(
+                        "NETWORK_DELEGATE_BEFORE_URL_REQUEST",
+                        "PHASE_BEGIN",
+                        6,
+                        json!({}),
+                    ),
+                    request(
+                        "NETWORK_DELEGATE_BEFORE_URL_REQUEST",
+                        "PHASE_END",
+                        7,
+                        json!({}),
+                    ),
+                ]);
+            }
+            let job = events.len();
+            events.extend([
+                request(
+                    "URL_REQUEST_START_JOB",
+                    "PHASE_BEGIN",
+                    8,
+                    json!({"url":"https://destination.invalid/"}),
+                ),
+                cookie(9),
+                response(10, "HTTP/1.1 200 OK"),
+                request("REQUEST_ALIVE", "PHASE_END", 11, json!({})),
+            ]);
+            let count = events.len();
+            let imported = super::super::import_fixture(
+                &json!({"constants":{}, "events":events}),
+                2,
+                "partial",
+                &AtomicBool::default(),
+                &|_, _| {},
+                false,
+            )
+            .unwrap();
+            assert_eq!(imported.sessions.len(), 1);
+            let exchange = format!("{:032x}", imported.sessions[0].exchange_id.0);
+            let timings = &imported.entries[&exchange].timings;
+            assert_eq!(timings["NetLog start (monotonic ms)"], "8");
+            assert_eq!(timings["NetLog elapsed (ms)"], "3");
+            assert_eq!(
+                timings
+                    .get("NetLog NETWORK_DELEGATE_BEFORE_URL_REQUEST (ms)")
+                    .map(String::as_str),
+                with_preamble.then_some("1"),
+            );
+            let evidence = imported.netlog_evidence.unwrap();
+            let full = evidence.events(&NetlogEventQuery::default(), |_| true);
+            assert_eq!(full.events.len(), count);
+            assert!(
+                full.events[..evidence_start]
+                    .iter()
+                    .all(|event| event.requests.is_empty())
+            );
+            let scoped = evidence.events(
+                &NetlogEventQuery {
+                    original_request_id: Some("7:1".into()),
+                    ..Default::default()
+                },
+                |_| true,
+            );
+            assert!(
+                scoped
+                    .events
+                    .iter()
+                    .map(|event| event.index)
+                    .eq(evidence_start..count)
+            );
+            let context = evidence
+                .request_context("7:1", &exchange, &AtomicBool::default())
+                .unwrap();
+            assert!(context.timings.iter().all(|finding| {
+                finding
+                    .records
+                    .iter()
+                    .all(|&record| record >= evidence_start)
+            }));
+            assert_eq!(context.observations["cookies"].as_array().unwrap().len(), 1);
+            assert_eq!(context.observations["cookies"][0]["eventIndex"], job + 1);
+            assert_eq!(context.observations["earlyHints"], json!([]));
+            assert_eq!(context.observations["redirects"], json!([]));
+        }
+    }
+
+    #[test]
+    fn netlog_restarted_job_owns_pre_job_events_without_an_explicit_redirect() {
+        let request =
+            |kind, phase, time, params| event(7, "URL_REQUEST", kind, phase, time, params);
+        for (restart, phase, destination, untimed) in [
+            (
+                "URL_REQUEST_RETRY_WITH_STORAGE_ACCESS",
+                "PHASE_NONE",
+                "https://first.invalid/",
+                false,
+            ),
+            (
+                "URL_REQUEST_START_JOB",
+                "PHASE_END",
+                "https://destination.invalid/",
+                false,
+            ),
+            (
+                "URL_REQUEST_RETRY_WITH_STORAGE_ACCESS",
+                "PHASE_NONE",
+                "https://first.invalid/",
+                true,
+            ),
+        ] {
+            let mut cookie = request(
+                "COOKIE_INCLUSION_STATUS",
+                "PHASE_NONE",
+                2,
+                json!({"operation":"send","status":"EXCLUDE_SECURE_ONLY"}),
+            );
+            if untimed {
+                cookie.as_object_mut().unwrap().remove("time");
+            }
+            let document = json!({"constants":{}, "events":[
+                request("URL_REQUEST_START_JOB", "PHASE_BEGIN", 1, json!({"url":"https://first.invalid/"})),
+                request(restart, phase, 2, json!({})),
+                request("NETWORK_DELEGATE_BEFORE_URL_REQUEST", "PHASE_BEGIN", 2, json!({})),
+                cookie,
+                request("NETWORK_DELEGATE_BEFORE_URL_REQUEST", "PHASE_END", 3, json!({})),
+                request("URL_REQUEST_START_JOB", "PHASE_BEGIN", 4, json!({"url":destination})),
+                request("REQUEST_ALIVE", "PHASE_END", 6, json!({})),
+            ]});
+            let imported = super::super::import_fixture(
+                &document,
+                2,
+                "fixture",
+                &AtomicBool::default(),
+                &|_, _| {},
+                false,
+            )
+            .unwrap();
+            let first_id = format!("{:032x}", imported.sessions[0].exchange_id.0);
+            let second_id = format!("{:032x}", imported.sessions[1].exchange_id.0);
+            let delegate = "NetLog NETWORK_DELEGATE_BEFORE_URL_REQUEST (ms)";
+            let first = &imported.entries[&first_id].timings;
+            let second = &imported.entries[&second_id].timings;
+            assert!(!first.contains_key(delegate));
+            assert_eq!(first["NetLog elapsed (ms)"], "1");
+            assert_eq!(second[delegate], "1");
+            assert_eq!(second["NetLog start (monotonic ms)"], "4");
+            assert_eq!(second["NetLog elapsed (ms)"], "2");
+
+            let evidence = imported.netlog_evidence.unwrap();
+            for (original_id, exchange_id, records) in
+                [("7:1", &first_id, 0..2), ("7:2", &second_id, 2..7)]
+            {
+                let page = evidence.events(
+                    &NetlogEventQuery {
+                        original_request_id: Some(original_id.into()),
+                        ..Default::default()
+                    },
+                    |_| true,
+                );
+                assert!(page.events.iter().map(|event| event.index).eq(records));
+                assert!(
+                    page.events
+                        .iter()
+                        .all(|event| &event.requests[0].id == exchange_id)
+                );
+            }
+            let context = evidence
+                .request_context("7:2", &second_id, &AtomicBool::default())
+                .unwrap();
+            assert_eq!(context.observations["cookies"][0]["eventIndex"], 3);
+        }
+    }
+
+    #[test]
+    fn netlog_restarted_job_bounds_shared_setup_at_the_next_hop() {
+        let request =
+            |kind, phase, time, params| event(7, "URL_REQUEST", kind, phase, time, params);
+        let socket = |kind, phase, time, params| event(8, "SOCKET", kind, phase, time, params);
+        let job = |path, time| {
+            request(
+                "URL_REQUEST_START_JOB",
+                "PHASE_BEGIN",
+                time,
+                json!({
+                    "url": format!("https://example.invalid/{path}"),
+                    "source_dependency": {"id": 8, "type": "SOCKET"},
+                }),
+            )
+        };
+        for (untimed, earlier_response) in [(false, false), (true, false), (false, true)] {
+            let mut before_job = request(
+                "NETWORK_DELEGATE_BEFORE_URL_REQUEST",
+                "PHASE_BEGIN",
+                5,
+                json!({}),
+            );
+            if untimed {
+                before_job.as_object_mut().unwrap().remove("time");
+            }
+            let document = json!({"constants":{}, "events":[
+                socket("SSL_CONNECT", "PHASE_BEGIN", 0, json!({})),
+                socket("SSL_CONNECT", "PHASE_END", 1, json!({"net_error": 0})),
+                job("first", 2),
+                if earlier_response {
+                    request("HTTP_TRANSACTION_READ_RESPONSE_HEADERS", "PHASE_NONE", 3,
+                        json!({"headers": ["HTTP/1.1 200 OK"]}))
+                } else {
+                    request("URL_REQUEST_JOB_BYTES_READ", "PHASE_NONE", 3, json!({}))
+                },
+                request("URL_REQUEST_START_JOB", "PHASE_END", 4, json!({})),
+                socket("SSL_CLIENT_CERT_PROVIDED", "PHASE_NONE", 4, json!({"cert_count": 0})),
+                before_job,
+                socket("SSL_HANDSHAKE_ERROR", "PHASE_NONE", if untimed { 1 } else { 5 }, json!({"net_error": -107})),
+                job("replacement", 6),
+                request("HTTP_TRANSACTION_READ_RESPONSE_HEADERS", "PHASE_NONE", 7,
+                    json!({"headers": ["HTTP/1.1 200 OK"]})),
+            ]});
+            let imported = super::super::import_fixture(
+                &document,
+                2,
+                "fixture",
+                &AtomicBool::default(),
+                &|_, _| {},
+                false,
+            )
+            .unwrap();
+            let evidence = imported.netlog_evidence.unwrap();
+            for (hop, session) in imported.sessions.iter().enumerate() {
+                let original = format!("7:{}", hop + 1);
+                let exchange = format!("{:032x}", session.exchange_id.0);
+                for query in [
+                    NetlogEventQuery {
+                        original_request_id: Some(original.clone()),
+                        ..Default::default()
+                    },
+                    NetlogEventQuery {
+                        search: Some(original.clone()),
+                        ..Default::default()
+                    },
+                ] {
+                    let page = evidence.events(&query, |_| true);
+                    let has = |record| page.events.iter().any(|event| event.index == record);
+                    assert!(has(0) && has(1));
+                    assert_eq!(has(5), hop == 1 || !earlier_response);
+                    assert_eq!(has(7), hop == 1);
+                }
+                let context = evidence
+                    .request_context(&original, &exchange, &AtomicBool::default())
+                    .unwrap();
+                let has_finding = |record| {
+                    context
+                        .connections
+                        .iter()
+                        .any(|finding| finding.records.contains(&record))
+                };
+                assert!(has_finding(0) && has_finding(1));
+                assert_eq!(has_finding(7), hop == 1);
+            }
+        }
+    }
+
+    #[test]
+    fn netlog_first_hop_keeps_lifetime_evidence_before_its_job_start() {
+        for redirect in [false, true] {
+            let request =
+                |kind, phase, time, params| event(7, "URL_REQUEST", kind, phase, time, params);
+            let mut events = vec![
+                request("REQUEST_ALIVE", "PHASE_BEGIN", 10, json!({})),
+                request(
+                    "URL_REQUEST_START_JOB",
+                    "PHASE_BEGIN",
+                    12,
+                    json!({"url":"https://example.invalid/first"}),
+                ),
+            ];
+            if redirect {
+                events.extend([
+                    request("URL_REQUEST_REDIRECTED", "PHASE_NONE", 13, json!({})),
+                    request(
+                        "URL_REQUEST_START_JOB",
+                        "PHASE_BEGIN",
+                        14,
+                        json!({"url":"https://example.invalid/second"}),
+                    ),
+                ]);
+            }
+            events.push(request("REQUEST_ALIVE", "PHASE_END", 20, json!({})));
+            let last_record = events.len() - 1;
+            let imported = super::super::import_fixture(
+                &json!({"constants":{},"events":events}),
+                2,
+                "fixture",
+                &AtomicBool::default(),
+                &|_, _| {},
+                false,
+            )
+            .unwrap();
+            let evidence = imported.netlog_evidence.unwrap();
+            let first_id = format!("{:032x}", imported.sessions[0].exchange_id.0);
+            let context = evidence
+                .request_context("7:1", &first_id, &AtomicBool::default())
+                .unwrap();
+            let lifetime = context
+                .timings
+                .iter()
+                .find(|finding| finding.title == "Request lifetime")
+                .unwrap();
+            if redirect {
+                assert_eq!(lifetime.records, [0]);
+                let second_id = format!("{:032x}", imported.sessions[1].exchange_id.0);
+                let second = evidence
+                    .request_context("7:2", &second_id, &AtomicBool::default())
+                    .unwrap();
+                assert!(second.timings.iter().any(|finding| {
+                    finding.title == "Request lifetime" && finding.records == [last_record]
+                }));
+            } else {
+                assert_eq!(lifetime.records, [0, last_record]);
+                assert!(lifetime.detail.starts_with("10.0 ms ·"));
+            }
+            let page = evidence.events(
+                &NetlogEventQuery {
+                    original_request_id: Some("7:1".into()),
+                    ..Default::default()
+                },
+                |_| true,
+            );
+            assert_eq!(page.events[0].index, 0);
+            assert_eq!(page.events[0].requests[0].id, first_id);
+            assert_eq!(
+                page.events.last().unwrap().index,
+                if redirect { 2 } else { last_record }
+            );
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Exercise evidence and navigation against one capture"
+    )]
+    fn netlog_request_context_distinguishes_attempt_failures_reuse_and_the_final_response() {
+        let response = json!({"headers": ["HTTP/1.1 200 OK"]});
+        let bound = json!({"source_dependency":{"id":3,"type":"SOCKET"}});
+        let document = json!({"constants": {}, "events":[
+            event(1,"URL_REQUEST","URL_REQUEST_START_JOB","PHASE_BEGIN",10,json!({"url":"https://example.invalid/first"})),
+            event(1,"URL_REQUEST","SOCKET_POOL_BOUND_TO_SOCKET","PHASE_NONE",11,bound.clone()),
+            event(3,"SOCKET","TCP_CONNECT_ATTEMPT","PHASE_BEGIN",11,json!({"address":"192.0.2.193:443"})),
+            event(3,"SOCKET","TCP_CONNECT_ATTEMPT","PHASE_END",20,json!({"os_error":10060})),
+            event(3,"SOCKET","TCP_CONNECT_ATTEMPT","PHASE_END",20,json!({"net_error":0,"address":"192.0.2.194:443"})),
+            event(1,"URL_REQUEST","HTTP_TRANSACTION_READ_RESPONSE_HEADERS","PHASE_NONE",20,response.clone()),
+            event(2,"URL_REQUEST","URL_REQUEST_START_JOB","PHASE_BEGIN",50,json!({"url":"https://example.invalid/reuse"})),
+            event(2,"URL_REQUEST","SOCKET_POOL_REUSED_AN_EXISTING_SOCKET","PHASE_NONE",51,bound),
+            event(2,"URL_REQUEST","HTTP_TRANSACTION_READ_RESPONSE_HEADERS","PHASE_NONE",60,response),
+            event(3,"SOCKET","TCP_CONNECT_ATTEMPT","PHASE_END",60,json!({"net_error":-118})),
+            event(3,"SOCKET","SOCKET_POOL_BOUND_TO_SOCKET","PHASE_NONE",71,json!({"source_dependency":{"id":4,"type":"SOCKET"}})),
+            event(4,"SOCKET","SSL_CONNECT","PHASE_END",14,json!({"net_error":-107})),
+        ]});
+        let imported = super::super::import_fixture(
+            &document,
+            2,
+            "fixture",
+            &AtomicBool::new(false),
+            &|_, _| {},
+            false,
+        )
+        .unwrap();
+        let evidence = imported.netlog_evidence.unwrap();
+        let first = format!("{:032x}", imported.sessions[0].exchange_id.0);
+        let second = format!("{:032x}", imported.sessions[1].exchange_id.0);
+        let first = evidence
+            .request_context("1:1", &first, &AtomicBool::default())
+            .unwrap();
+        assert!(
+            !first
+                .connections
+                .iter()
+                .any(|finding| finding.records.contains(&11))
+        );
+        let first = first.outcome.unwrap();
+        assert_eq!(first.records, [2, 3, 5]);
+        assert!(first.title.contains("timed out"));
+        assert!(first.detail.contains("192.0.2.193:443"));
+        assert_eq!(
+            first.title,
+            "A related connection attempt timed out. The browser received HTTP 200."
+        );
+        let second = evidence
+            .request_context("2:1", &second, &AtomicBool::default())
+            .unwrap();
+        assert_eq!(second.outcome.unwrap().records, [8]);
+        assert!(
+            second
+                .connections
+                .iter()
+                .any(|finding| finding.title == "Connection reused")
+        );
+        assert!(
+            second
+                .connections
+                .iter()
+                .any(|finding| finding.records == [2, 3]
+                    && finding.detail.contains("before request start"))
+        );
+        assert!(
+            !second
+                .connections
+                .iter()
+                .any(|finding| finding.records.contains(&9))
+        );
+        let page = evidence.events(
+            &NetlogEventQuery {
+                records: first.records,
+                ..NetlogEventQuery::default()
+            },
+            |_| true,
+        );
+        assert_eq!(
+            page.events
+                .iter()
+                .map(|event| event.index)
+                .collect::<Vec<_>>(),
+            [2, 3, 5]
+        );
+        let page = evidence.events(
+            &NetlogEventQuery {
+                original_request_id: Some("2:1".into()),
+                limit: Some(2),
+                ..NetlogEventQuery::default()
+            },
+            |_| true,
+        );
+        let all_related = evidence.events(
+            &NetlogEventQuery {
+                original_request_id: Some("2:1".into()),
+                ..NetlogEventQuery::default()
+            },
+            |_| true,
+        );
+        assert!(!all_related.events.iter().any(|event| event.index >= 9));
+        assert_eq!(
+            page.events
+                .iter()
+                .map(|event| event.index)
+                .collect::<Vec<_>>(),
+            [2, 3]
+        );
+        let next = evidence.events(
+            &NetlogEventQuery {
+                original_request_id: Some("2:1".into()),
+                after: page.next_cursor,
+                limit: Some(2),
+                ..NetlogEventQuery::default()
+            },
+            |_| true,
+        );
+        assert_eq!(
+            next.events
+                .iter()
+                .map(|event| event.index)
+                .collect::<Vec<_>>(),
+            [4, 6]
+        );
+        let previous = evidence.events(
+            &NetlogEventQuery {
+                original_request_id: Some("2:1".into()),
+                before: next.previous_cursor,
+                limit: Some(2),
+                ..NetlogEventQuery::default()
+            },
+            |_| true,
+        );
+        assert_eq!(
+            previous
+                .events
+                .iter()
+                .map(|event| event.index)
+                .collect::<Vec<_>>(),
+            [2, 3]
+        );
+    }
+
+    #[test]
+    fn netlog_summary_links_match_their_supporting_records() {
+        let at =
+            |id, source, kind, time, params| event(id, source, kind, "PHASE_NONE", time, params);
+        let dependency = |id, kind| json!({"source_dependency": {"id": id, "type": kind}});
+        let start = |id, time, url| {
+            at(
+                id,
+                "URL_REQUEST",
+                "URL_REQUEST_START_JOB",
+                time,
+                json!({"url": url, "source_dependency": {"id": 100, "type": "QUIC_SESSION"}}),
+            )
+        };
+        let bind = |id, time| {
+            at(
+                id,
+                "URL_REQUEST",
+                "HTTP_STREAM_REQUEST_BOUND_TO_JOB",
+                time,
+                dependency(200, "SOCKET"),
+            )
+        };
+        let response = |id, time| {
+            at(
+                id,
+                "URL_REQUEST",
+                "HTTP_TRANSACTION_READ_RESPONSE_HEADERS",
+                time,
+                json!({"headers": ["HTTP/1.1 200 OK"]}),
+            )
+        };
+        let document = json!({"constants": {}, "events": [
+            at(100, "QUIC_SESSION", "QUIC_SESSION", 1, json!({})),
+            at(200, "SOCKET", "TCP_CONNECT", 2, json!({"remote_address": "192.0.2.1:443"})),
+            start(1, 3, "https://example.invalid/first"),
+            bind(1, 4),
+            response(1, 5),
+            at(100, "QUIC_SESSION", "QUIC_CONNECTION_MIGRATION_SUCCESS", 6,
+                json!({"peer_address": "192.0.2.2:443"})),
+            start(2, 7, "https://example.invalid/second"),
+            bind(2, 8),
+            response(2, 9),
+        ]});
+        let imported = super::super::import_fixture(
+            &document,
+            2,
+            "fixture",
+            &AtomicBool::default(),
+            &|_, _| {},
+            false,
+        )
+        .unwrap();
+        let rows = imported.context["netlog"]["connections"]
+            .as_array()
+            .unwrap();
+        let evidence = imported.netlog_evidence.unwrap();
+        for (row, (record, expected)) in
+            rows.iter().zip([(1, vec!["1:1", "2:1"]), (5, vec!["2:1"])])
+        {
+            assert_eq!(row["supportingRecords"], json!([record]));
+            assert_eq!(row["originalRequestIds"], json!(expected));
+            let page = evidence.events(
+                &NetlogEventQuery {
+                    records: vec![record],
+                    ..Default::default()
+                },
+                |_| true,
+            );
+            assert!(
+                page.events[0]
+                    .requests
+                    .iter()
+                    .map(|link| link.original_id.as_str())
+                    .eq(expected)
+            );
+        }
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn netlog_request_startup_preserves_both_times() {
+        let document = json!({"constants": {}, "events":[
+            event(1,"URL_REQUEST","URL_REQUEST_START_JOB","PHASE_BEGIN",10,json!({"url":"https://example.invalid/first"})),
+            event(1,"URL_REQUEST","URL_REQUEST_START_JOB","PHASE_END",20,json!({})),
+        ]});
+        let imported = super::super::import_fixture(
+            &document,
+            2,
+            "fixture",
+            &AtomicBool::default(),
+            &|_, _| {},
+            false,
+        )
+        .unwrap();
+        let id = format!("{:032x}", imported.sessions[0].exchange_id.0);
+        let context = imported
+            .netlog_evidence
+            .unwrap()
+            .request_context("1:1", &id, &AtomicBool::default())
+            .unwrap();
+        let startup = &context.timings[0];
+        assert_eq!(startup.title, "Request startup");
+        assert_eq!(startup.records, [0, 1]);
+        assert!(startup.detail.contains("Started at 10.0 ms"));
+        assert!(startup.detail.contains("Recorded at 20.0 ms"));
+    }
+
+    #[test]
+    fn netlog_shared_session_links_exclude_unattributed_stream_records() {
+        let document = json!({"constants": {}, "events":[
+            event(100,"HTTP2_SESSION","HTTP2_SESSION","PHASE_BEGIN",0,json!({})),
+            event(100,"HTTP2_SESSION","HTTP2_SESSION_RECV_WINDOW_UPDATE","PHASE_NONE",1,json!({"stream_id":0})),
+            event(1,"URL_REQUEST","URL_REQUEST_START_JOB","PHASE_BEGIN",2,json!({"url":"https://example.invalid/a","source_dependency":{"id":100,"type":"HTTP2_SESSION"}})),
+            event(100,"HTTP2_SESSION","HTTP2_SESSION_RECV_HEADERS","PHASE_NONE",3,json!({"stream_id":1})),
+            event(2,"URL_REQUEST","URL_REQUEST_START_JOB","PHASE_BEGIN",4,json!({"url":"https://example.invalid/b","source_dependency":{"id":100,"type":"HTTP2_SESSION"}})),
+            event(100,"HTTP2_SESSION","HTTP2_SESSION_RECV_HEADERS","PHASE_NONE",5,json!({"stream_id":3})),
+            event(2,"URL_REQUEST","HTTP_TRANSACTION_READ_RESPONSE_HEADERS","PHASE_NONE",6,json!({"headers":["HTTP/1.1 200 OK"]})),
+        ]});
+        let evidence = super::super::import_fixture(
+            &document,
+            2,
+            "fixture",
+            &AtomicBool::default(),
+            &|_, _| {},
+            false,
+        )
+        .unwrap()
+        .netlog_evidence
+        .unwrap();
+        for query in [
+            NetlogEventQuery {
+                original_request_id: Some("2:1".into()),
+                ..Default::default()
+            },
+            NetlogEventQuery {
+                search: Some("2:1".into()),
+                ..Default::default()
+            },
+        ] {
+            let page = evidence.events(&query, |_| true);
+            let records = page
+                .events
+                .iter()
+                .map(|event| event.index)
+                .collect::<Vec<_>>();
+            assert_eq!(records, [0, 1, 4, 6]);
+        }
+        let page = evidence.events(
+            &NetlogEventQuery {
+                search: Some("HTTP2_SESSION_RECV_HEADERS".into()),
+                ..Default::default()
+            },
+            |_| true,
+        );
+        assert_eq!(page.events.len(), 2);
+        assert!(page.events.iter().all(|event| event.requests.is_empty()));
+    }
+
+    #[test]
+    fn netlog_shared_source_backlinks_do_not_attribute_other_callers_to_a_request() {
+        let at =
+            |id, source, kind, time, params| event(id, source, kind, "PHASE_NONE", time, params);
+        let dependency = |id, kind| json!({"source_dependency":{"id":id,"type":kind}});
+        let start = |id, path: &str| {
+            at(
+                id,
+                "URL_REQUEST",
+                "URL_REQUEST_START_JOB",
+                1,
+                json!({"url": format!("https://example.invalid/{path}")}),
+            )
+        };
+        let response = at(
+            1,
+            "URL_REQUEST",
+            "HTTP_TRANSACTION_READ_RESPONSE_HEADERS",
+            8,
+            json!({"headers":["HTTP/1.1 200 OK"]}),
+        );
+        for (pool, forward, reciprocal) in [
+            (
+                "HTTP2_SESSION",
+                "HTTP2_SESSION_POOL_FOUND_EXISTING_SESSION",
+                "HTTP2_SESSION_SEND_HEADERS",
+            ),
+            (
+                "QUIC_SESSION",
+                "QUIC_SESSION_POOL_USE_EXISTING_SESSION",
+                "QUIC_SESSION_POOL_ATTACH_HTTP_STREAM_JOB_TO_EXISTING_SESSION",
+            ),
+            (
+                "QUIC_SESSION_POOL_JOB",
+                "BOUND_TO_QUIC_SESSION_POOL_JOB",
+                "QUIC_SESSION_POOL_JOB_BOUND_TO",
+            ),
+            (
+                "QUIC_STREAM_FACTORY_JOB",
+                "HTTP_STREAM_JOB_BOUND_TO_QUIC_STREAM_FACTORY_JOB",
+                "QUIC_STREAM_FACTORY_JOB_BOUND_TO_HTTP_STREAM_JOB",
+            ),
+            ("SOCKET", "SOCKET_POOL_BOUND_TO_SOCKET", "SOCKET_IN_USE"),
+        ] {
+            let mut caller_reference = dependency(20, "HTTP_STREAM_JOB");
+            if pool == "HTTP2_SESSION" {
+                caller_reference["stream_id"] = json!(3);
+            }
+            let document = json!({"constants":{}, "events":[
+                at(100, pool, pool, 0, json!({})),
+                start(1, "selected"),
+                at(1, "URL_REQUEST", "HTTP_STREAM_REQUEST_STARTED_JOB", 2, dependency(10, "HTTP_STREAM_JOB")),
+                at(10, "HTTP_STREAM_JOB", forward, 3, dependency(100, pool)),
+                start(2, "other"),
+                at(2, "URL_REQUEST", "HTTP_STREAM_REQUEST_STARTED_JOB", 4, dependency(20, "HTTP_STREAM_JOB")),
+                at(20, "HTTP_STREAM_JOB", forward, 5, dependency(100, pool)),
+                at(100, pool, reciprocal, 5, caller_reference),
+                at(20, "HTTP_STREAM_JOB", "PROXY_RESOLUTION_SERVICE", 6, json!({})),
+                response,
+            ]});
+            let evidence = super::super::import_fixture(
+                &document,
+                2,
+                "fixture",
+                &AtomicBool::default(),
+                &|_, _| {},
+                false,
+            )
+            .unwrap()
+            .netlog_evidence
+            .unwrap();
+            for query in [
+                NetlogEventQuery {
+                    original_request_id: Some("1:1".into()),
+                    ..Default::default()
+                },
+                NetlogEventQuery {
+                    search: Some("1:1".into()),
+                    ..Default::default()
+                },
+            ] {
+                let page = evidence.events(&query, |_| true);
+                assert!(
+                    page.events
+                        .iter()
+                        .map(|event| event.index)
+                        .eq([0, 1, 2, 3, 9])
+                );
+            }
+            let page = evidence.events(
+                &NetlogEventQuery {
+                    source_id: Some(100),
+                    search: Some(reciprocal.into()),
+                    ..Default::default()
+                },
+                |_| true,
+            );
+            assert_eq!(page.events.len(), 1);
+            assert_eq!(page.events[0].dependencies[0].source_id, 20);
+            assert!(page.events[0].requests.is_empty());
+        }
+    }
+
+    #[test]
+    fn netlog_response_wait_is_distinct_from_receiving_headers() {
+        let start = |source, time| {
+            event(
+                source,
+                "URL_REQUEST",
+                "URL_REQUEST_START_JOB",
+                "PHASE_BEGIN",
+                time,
+                json!({"url": "https://example.invalid/"}),
+            )
+        };
+        let read = |source, phase, time, params| {
+            event(
+                source,
+                "URL_REQUEST",
+                "HTTP_TRANSACTION_READ_HEADERS",
+                phase,
+                time,
+                params,
+            )
+        };
+        let document = json!({"constants": {}, "events": [
+            start(1, 1),
+            read(1, "PHASE_BEGIN", 2, json!({})),
+            start(2, 3),
+            read(2, "PHASE_BEGIN", 4, json!({})),
+            read(2, "PHASE_END", 7, json!({"net_error": -118})),
+            start(3, 8),
+            event(3, "URL_REQUEST", "HTTP_TRANSACTION_READ_RESPONSE_HEADERS", "PHASE_NONE", 9,
+                json!({"headers": ["HTTP/1.1 200 OK"]})),
+        ]});
+        let canceled = AtomicBool::default();
+        let imported =
+            super::super::import_fixture(&document, 2, "fixture", &canceled, &|_, _| {}, false)
+                .unwrap();
+        let evidence = imported.netlog_evidence.unwrap();
+        for (position, title, records) in [
+            (0, "Waiting for response headers", &[1][..]),
+            (1, "Response header read failed", &[3, 4][..]),
+            (2, "Response headers", &[6][..]),
+        ] {
+            let id = format!("{:032x}", imported.sessions[position].exchange_id.0);
+            let context = evidence
+                .request_context(&format!("{}:1", position + 1), &id, &canceled)
+                .unwrap();
+            assert!(
+                context
+                    .timings
+                    .iter()
+                    .any(|finding| { finding.title == title && finding.records == records }),
+                "{:?}",
+                context.timings
+            );
+        }
+    }
+
+    #[test]
+    fn netlog_request_context_links_http2_reuse_from_ip_pooling() {
+        let lookup = "HTTP2_SESSION_POOL_FOUND_EXISTING_SESSION_FROM_IP_POOL";
+        let document = json!({"constants": {}, "events": [
+            event(100, "HTTP2_SESSION", "HTTP2_SESSION", "PHASE_BEGIN", 0, json!({})),
+            event(1, "URL_REQUEST", "URL_REQUEST_START_JOB", "PHASE_BEGIN", 1,
+                json!({"url": "https://another.example.invalid/"})),
+            event(1, "URL_REQUEST", "HTTP_STREAM_REQUEST_STARTED_JOB", "PHASE_NONE", 2,
+                json!({"source_dependency": {"id": 10, "type": "HTTP_STREAM_JOB"}})),
+            event(10, "HTTP_STREAM_JOB", lookup, "PHASE_NONE", 3,
+                json!({"source_dependency": {"id": 100, "type": "HTTP2_SESSION"}})),
+            event(1, "URL_REQUEST", "HTTP_TRANSACTION_READ_RESPONSE_HEADERS", "PHASE_NONE", 4,
+                json!({"headers": ["HTTP/2 200 OK"]})),
+        ]});
+        let imported = super::super::import_fixture(
+            &document,
+            2,
+            "fixture",
+            &AtomicBool::default(),
+            &|_, _| {},
+            false,
+        )
+        .unwrap();
+        let exchange = format!("{:032x}", imported.sessions[0].exchange_id.0);
+        let evidence = imported.netlog_evidence.unwrap();
+        let context = evidence
+            .request_context("1:1", &exchange, &AtomicBool::default())
+            .unwrap();
+        let finding = context
+            .connections
+            .into_iter()
+            .find(|finding| finding.title == "HTTP/2 connection reused through IP pooling")
+            .unwrap();
+        assert_eq!(finding.records, [3]);
+        let page = evidence.events(
+            &NetlogEventQuery {
+                records: finding.records,
+                ..Default::default()
+            },
+            |_| true,
+        );
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].event_type, lookup);
+        assert_eq!(page.events[0].dependencies[0].source_id, 100);
+    }
+
+    #[test]
+    fn netlog_quic_packet_details_leave_room_for_connection_findings() {
+        let begin = event(
+            1,
+            "URL_REQUEST",
+            "URL_REQUEST_START_JOB",
+            "PHASE_BEGIN",
+            1,
+            json!({"url":"https://example.invalid/","source_dependency":{"id":100,"type":"QUIC_SESSION"}}),
+        );
+        let quic =
+            |kind, time, params| event(100, "QUIC_SESSION", kind, "PHASE_NONE", time, params);
+        let mut events = vec![begin, quic("QUIC_SESSION", 2, json!({}))];
+        for time in 3..43 {
+            events.push(quic(
+                "QUIC_SESSION_PACKET_RECEIVED",
+                time,
+                json!({"peer_address":"192.0.2.100:443","self_address":"192.0.2.1:443"}),
+            ));
+        }
+        events.extend([
+            quic("QUIC_SESSION_CERTIFICATE_VERIFIED", 43, json!({})),
+            quic("QUIC_SESSION_CRYPTO_HANDSHAKE_COMPLETE", 44, json!({})),
+            quic(
+                "QUIC_CONNECTIVITY_PROBING_MANAGER_START_PROBING",
+                45,
+                json!({"peer_address":"192.0.2.101:443"}),
+            ),
+            quic("QUIC_CONNECTION_MIGRATION_SUCCESS", 46, json!({})),
+            event(
+                1,
+                "URL_REQUEST",
+                "HTTP_TRANSACTION_READ_RESPONSE_HEADERS",
+                "PHASE_NONE",
+                47,
+                json!({"headers":["HTTP/1.1 200 OK"]}),
+            ),
+        ]);
+        let imported = super::super::import_fixture(
+            &json!({"constants":{}, "events":events}),
+            2,
+            "fixture",
+            &AtomicBool::default(),
+            &|_, _| {},
+            false,
+        )
+        .unwrap();
+        let exchange = format!("{:032x}", imported.sessions[0].exchange_id.0);
+        let evidence = imported.netlog_evidence.unwrap();
+        let context = evidence
+            .request_context("1:1", &exchange, &AtomicBool::default())
+            .unwrap();
+        assert!(
+            context
+                .certificates
+                .iter()
+                .any(|finding| finding.records == [42])
+        );
+        assert!(
+            context
+                .timings
+                .iter()
+                .any(|finding| finding.records == [43])
+        );
+        assert!(
+            context
+                .connections
+                .iter()
+                .any(|finding| finding.records == [44])
+        );
+        assert!(
+            context
+                .connections
+                .iter()
+                .any(|finding| finding.records == [45])
+        );
+        assert!(
+            !context
+                .connections
+                .iter()
+                .any(|finding| finding.title == "QUIC_SESSION_PACKET_RECEIVED")
+        );
+        let page = evidence.events(
+            &NetlogEventQuery {
+                search: Some("QUIC_SESSION_PACKET_RECEIVED".into()),
+                ..Default::default()
+            },
+            |_| true,
+        );
+        assert_eq!(page.events.len(), 40);
+    }
+
+    #[test]
+    fn netlog_shared_record_search_matches_requests_beyond_the_link_display_limit() {
+        let mut events = vec![event(
+            100,
+            "HTTP2_SESSION",
+            "HTTP2_SESSION",
+            "PHASE_BEGIN",
+            0,
+            json!({}),
+        )];
+        for source in 1..=40 {
+            events.push(event(source, "URL_REQUEST", "URL_REQUEST_START_JOB", "PHASE_BEGIN", 1,
+                json!({"url":"https://example.invalid/","source_dependency":{"id":100,"type":"HTTP2_SESSION"}})));
+            events.push(event(
+                source,
+                "URL_REQUEST",
+                "HTTP_TRANSACTION_READ_RESPONSE_HEADERS",
+                "PHASE_NONE",
+                2,
+                json!({"headers":["HTTP/1.1 200 OK"]}),
+            ));
+        }
+        let late = events.len();
+        events.push(event(
+            100,
+            "HTTP2_SESSION",
+            "HTTP2_SESSION",
+            "PHASE_END",
+            3,
+            json!({}),
+        ));
+        let imported = super::super::import_fixture(
+            &json!({"constants":{},"events":events}),
+            2,
+            "fixture",
+            &AtomicBool::new(false),
+            &|_, _| {},
+            false,
+        )
+        .unwrap();
+        let page = imported.netlog_evidence.unwrap().events(
+            &NetlogEventQuery {
+                search: Some("9:1".into()),
+                ..NetlogEventQuery::default()
+            },
+            |_| true,
+        );
+        assert_eq!(page.events[0].index, 0);
+        assert_eq!(page.events[0].requests.len(), 32);
+        assert!(page.events[0].requests_limited);
+        assert!(!page.events.iter().any(|event| event.index == late));
+        assert!(
+            !page.events[0]
+                .requests
+                .iter()
+                .any(|request| request.original_id == "9:1")
+        );
+    }
+
+    #[test]
+    fn netlog_diagnostics_index_one_original_record_for_a_complete_span() {
+        let begin = json!({
+            "cat": "netlog", "pid": 5, "id": "0x1", "name": "SSL_CONNECT",
+            "ph": "X", "ts": 12500, "dur": 1000,
+            "args": {"source_type": "SOCKET", "params": {"version": "TLS 1.3", "cipher_suite": 4865}}
+        });
+        let request = json!({
+            "cat":"netlog", "pid":5,"id":"0x2","name":"URL_REQUEST_START_JOB","ph":"I","ts":12000,
+            "args":{"source_type":"URL_REQUEST","params":{"url":"https://example.invalid/",
+                    "source_dependency":{"id":"0x1","type":"SOCKET"}}}
+        });
+        let late_span = json!({
+            "cat": "netlog", "pid": 5, "id": "0x1", "name": "SSL_CONNECT",
+            "ph": "X", "ts": 13000, "dur": 20000,
+            "args": {"source_type": "SOCKET", "params": {"net_error": -107}}
+        });
+        let response = json!({
+            "cat": "netlog", "pid": 5, "id": "0x2", "name": "HTTP_TRANSACTION_READ_RESPONSE_HEADERS",
+            "ph": "I", "ts": 15000,
+            "args": {"source_type": "URL_REQUEST", "params": {"headers": ["HTTP/1.1 200 OK"]}}
+        });
+        let late_attempt = json!({
+            "cat": "netlog", "pid": 5, "id": "0x1", "name": "TCP_CONNECT_ATTEMPT",
+            "ph": "X", "ts": 14000, "dur": 20000,
+            "args": {"source_type": "SOCKET", "params": {"os_error": 10060}}
+        });
+        let mut document =
+            json!({"traceEvents":[{},{},{},begin,request,late_span,response,late_attempt]});
+        let import = |document: &Value| {
+            super::super::import_fixture(
+                document,
+                5,
+                "complete-span",
+                &AtomicBool::new(false),
+                &|_, _| {},
+                true,
+            )
+            .unwrap()
+        };
+        let imported = import(&document);
+        assert_eq!(imported.context["netlog"]["eventCount"], 5);
+        let transport = &imported.sessions[0].performance.transports[0];
+        assert_eq!(transport.tls_version.as_deref(), Some("TLS 1.3"));
+        assert_eq!(transport.cipher.as_deref(), Some("4865"));
+        assert_eq!(
+            transport.outcome,
+            transmog_core::performance::TransportOutcome::Connected
+        );
+        let exchange = format!("{:032x}", imported.sessions[0].exchange_id.0);
         let evidence = imported.netlog_evidence.unwrap();
         let page = evidence.events(&NetlogEventQuery::default(), |_| true);
-        assert_eq!(page.total, 1);
+        assert_eq!(page.total, 5);
         assert_eq!(page.events[0].phase, "PHASE_COMPLETE");
         assert_eq!(page.events[0].source_original_id.as_deref(), Some("0x1"));
         assert_eq!(page.events[0].original_record_index, Some(3));
         let original: Value = serde_json::from_str(&evidence.raw_event(0).unwrap().json).unwrap();
         assert_eq!(original["dur"], 1000);
-        assert!(evidence.raw_event(1).is_none());
+        assert!(evidence.raw_event(5).is_none());
+        let context = evidence
+            .request_context("2:1", &exchange, &AtomicBool::default())
+            .unwrap();
+        assert!(context.timings.iter().any(
+            |finding| finding.records == [0] && finding.detail.contains("Shared setup 1.0 ms")
+        ));
+        assert!(context.timings.iter().any(|finding| {
+            finding.records == [2]
+                && finding.title == "TLS handshake"
+                && !finding.detail.contains("setup")
+                && !finding.detail.contains("Network error")
+        }));
+        assert!(
+            context
+                .connections
+                .iter()
+                .all(|finding| finding.records != [2])
+        );
+        assert_eq!(
+            context.outcome.unwrap().title,
+            "The browser received HTTP 200."
+        );
+        assert!(page.events[2].failed);
+        assert!(page.events[4].failed);
+
+        // The attempt begins before the request and times out while the request
+        // waits for headers. Only its completion belongs in the outcome.
+        document["traceEvents"][7]["ts"] = json!(11000);
+        document["traceEvents"][7]["dur"] = json!(3000);
+        let imported = import(&document);
+        let exchange = format!("{:032x}", imported.sessions[0].exchange_id.0);
+        let context = imported
+            .netlog_evidence
+            .unwrap()
+            .request_context("2:1", &exchange, &AtomicBool::default())
+            .unwrap();
+        let outcome = context.outcome.unwrap();
+        assert_eq!(
+            outcome.title,
+            "A related connection attempt timed out. The browser received HTTP 200."
+        );
+        assert_eq!(outcome.records, [4, 3]);
+    }
+
+    #[test]
+    fn netlog_complete_certificate_spans_apply_results_at_the_recorded_end() {
+        let leaf = include_str!("../tests/fixtures/certificates/leaf.pem");
+        let connection = json!({
+            "cat": "netlog", "pid": 5, "id": "0x1", "name": "SSL_CONNECT",
+            "ph": "X", "ts": 12000, "dur": 2000,
+            "args": {"source_type": "SOCKET", "params": {
+                "version": "TLS 1.3", "cipher_suite": 4865,
+                "source_dependency": {"id": "0x3", "type": "CERT_VERIFIER_JOB"}
+            }}
+        });
+        let request = json!({
+            "cat": "netlog", "pid": 5, "id": "0x2", "name": "URL_REQUEST_START_JOB",
+            "ph": "I", "ts": 11000, "args": {"source_type":"URL_REQUEST", "params": {
+                "url": "https://example.invalid/",
+                "source_dependency": {"id":"0x1","type":"SOCKET"}
+            }}
+        });
+        let verified = json!({
+            "cat": "netlog", "pid": 5, "id": "0x3", "name": "CERT_VERIFIER_JOB",
+            "ph": "X", "ts": 12500, "dur": 1000,
+            "args": {"source_type": "CERT_VERIFIER_JOB", "params": {
+                "verified_cert": {"certificates": [leaf]}
+            }}
+        });
+        let too_late = json!({
+            "cat": "netlog", "pid": 5, "id": "0x3", "name": "CERT_VERIFIER_JOB",
+            "ph": "X", "ts": 14500, "dur": 20000,
+            "args": {"source_type": "CERT_VERIFIER_JOB", "params": {"net_error": -202}}
+        });
+        let response = json!({
+            "cat": "netlog", "pid": 5, "id": "0x2", "name": "HTTP_TRANSACTION_READ_RESPONSE_HEADERS",
+            "ph": "I", "ts": 15000,
+            "args": {"source_type": "URL_REQUEST", "params": {"headers": ["HTTP/1.1 200 OK"]}}
+        });
+        let imported = super::super::import_fixture(
+            &json!({"traceEvents": [connection, request, verified, too_late, response]}),
+            5,
+            "complete-verification",
+            &AtomicBool::default(),
+            &|_, _| {},
+            false,
+        )
+        .unwrap();
+        let exchange = format!("{:032x}", imported.sessions[0].exchange_id.0);
+        let tls = imported.sessions[0].performance.transports[0]
+            .tls
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            tls.verification,
+            Some(transmog_core::VerificationResult::Verified)
+        );
+        assert_eq!(tls.server_chain.len(), 1);
+        assert_eq!(tls.errors, [] as [String; 0]);
+
+        let evidence = imported.netlog_evidence.unwrap();
+        let context = evidence
+            .request_context("2:1", &exchange, &AtomicBool::default())
+            .unwrap();
+        assert_eq!(context.certificates.len(), 1);
+        assert_eq!(context.certificates[0].records, [2]);
+        let page = evidence.events(&NetlogEventQuery::default(), |_| true);
+        assert!(page.events[3].failed);
+    }
+
+    #[test]
+    fn netlog_complete_start_job_failure_uses_the_span_end_as_the_outcome_time() {
+        let failure = json!({
+            "cat": "netlog", "pid": 5, "id": "0x1", "name": "URL_REQUEST_START_JOB",
+            "ph": "X", "ts": 1000, "dur": 4000,
+            "args": {"source_type": "URL_REQUEST", "params": {
+                "url": "https://example.invalid/", "net_error": -105
+            }}
+        });
+        let imported = super::super::import_fixture(
+            &json!({"traceEvents": [failure]}),
+            5,
+            "complete-start-failure",
+            &AtomicBool::default(),
+            &|_, _| {},
+            false,
+        )
+        .unwrap();
+        let exchange = format!("{:032x}", imported.sessions[0].exchange_id.0);
+        assert_eq!(
+            imported.entries[&exchange].timings["NetLog elapsed (ms)"],
+            "4"
+        );
+        let context = imported
+            .netlog_evidence
+            .unwrap()
+            .request_context("1:1", &exchange, &AtomicBool::default())
+            .unwrap();
+        let outcome = context.outcome.unwrap();
+        assert_eq!(outcome.title, "The browser recorded a request failure.");
+        assert!(outcome.detail.contains("Recorded at 5.0 ms"));
+        assert_eq!(outcome.records, [0]);
+    }
+
+    #[test]
+    fn netlog_complete_request_lifetime_failure_keeps_partial_body_unavailable() {
+        let imported = super::super::import_fixture(
+            &json!({"traceEvents": [
+                {"cat":"netlog","pid":5,"id":"0x1","name":"REQUEST_ALIVE","ph":"X",
+                    "ts":0,"dur":6000,"args":{"source_type":"URL_REQUEST","params":{"net_error":-101}}},
+                {"cat":"netlog","pid":5,"id":"0x1","name":"URL_REQUEST_START_JOB","ph":"I",
+                    "ts":1000,"args":{"params":{"url":"https://example.invalid/"}}},
+                {"cat":"netlog","pid":5,"id":"0x1","name":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS","ph":"I",
+                    "ts":2000,"args":{"params":{"headers":["HTTP/1.1 200 OK"]}}},
+                {"cat":"netlog","pid":5,"id":"0x1","name":"URL_REQUEST_JOB_FILTERED_BYTES_READ","ph":"I",
+                    "ts":3000,"args":{"params":{"byte_count":1,"bytes":"YQ=="}}}
+            ]}),
+            5,
+            "complete-lifetime-failure",
+            &AtomicBool::default(),
+            &|_, _| {},
+            false,
+        )
+        .unwrap();
+        assert_eq!(imported.bodies[0].observed, 1);
+        assert!(!imported.bodies[0].complete);
+        let exchange = format!("{:032x}", imported.sessions[0].exchange_id.0);
+        let context = imported
+            .netlog_evidence
+            .unwrap()
+            .request_context("1:1", &exchange, &AtomicBool::default())
+            .unwrap();
+        let outcome = context.outcome.unwrap();
+        assert_eq!(outcome.title, "The browser recorded a request failure.");
+        assert!(outcome.detail.contains("Recorded at 6.0 ms"));
+        assert_eq!(outcome.records, [0]);
+        assert_eq!(context.observations["outcome"]["status"], 200);
+    }
+
+    #[test]
+    fn netlog_complete_tls_read_error_uses_its_end_within_the_socket_lease() {
+        let mut log = json!({"traceEvents": [
+            {"cat":"netlog","pid":5,"id":"0x1","name":"URL_REQUEST_START_JOB","ph":"I","ts":1000,
+                "args":{"source_type":"URL_REQUEST","params":{"url":"https://example.invalid/"}}},
+            {"cat":"netlog","pid":5,"id":"0x2","name":"SOCKET_POOL_BOUND_TO_SOCKET","ph":"I","ts":2000,
+                "args":{"source_type":"HTTP_STREAM_JOB","params":{"source_dependency":{"id":"0x3","type":"SOCKET"}}}},
+            {"cat":"netlog","pid":5,"id":"0x3","name":"SOCKET_IN_USE","ph":"X","ts":4100,"dur":3900,
+                "args":{"source_type":"SOCKET","params":{"source_dependency":{"id":"0x2","type":"HTTP_STREAM_JOB"}}}},
+            {"cat":"netlog","pid":5,"id":"0x1","name":"HTTP_STREAM_REQUEST_BOUND_TO_JOB","ph":"I","ts":4000,
+                "args":{"params":{"source_dependency":{"id":"0x2","type":"HTTP_STREAM_JOB"}}}},
+            {"cat":"netlog","pid":5,"id":"0x1","name":"HTTP_TRANSACTION_SEND_REQUEST_HEADERS","ph":"I","ts":4100,
+                "args":{"params":{"line":"GET / HTTP/1.1","headers":[]}}},
+            {"cat":"netlog","pid":5,"id":"0x1","name":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS","ph":"I","ts":5000,
+                "args":{"params":{"headers":["HTTP/1.1 200 OK"]}}},
+            {"cat":"netlog","pid":5,"id":"0x3","name":"SSL_READ_ERROR","ph":"X","ts":5500,
+                "args":{"params":{"net_error":-107,"ssl_lib_error":10}}},
+            {"cat":"netlog","pid":5,"id":"0x1","name":"FAILED","ph":"I","ts":7000,
+                "args":{"params":{"net_error":-107}}},
+            {"cat":"netlog","pid":5,"id":"0x4","name":"SOCKET_POOL_BOUND_TO_SOCKET","ph":"I","ts":2700,
+                "args":{"source_type":"HTTP_STREAM_JOB","params":{"source_dependency":{"id":"0x3","type":"SOCKET"}}}},
+            {"cat":"netlog","pid":5,"id":"0x3","name":"SOCKET_IN_USE","ph":"X","ts":2800,"dur":1200,
+                "args":{"params":{"source_dependency":{"id":"0x4","type":"HTTP_STREAM_JOB"}}}}
+        ]});
+        for (start, duration, in_lease, response_headers) in [
+            (5500, 1000, true, true),
+            (5500, 4500, false, true),
+            (3500, 3000, false, true),
+            (5500, 1000, true, false),
+        ] {
+            log["traceEvents"][6]["ts"] = json!(start);
+            log["traceEvents"][6]["dur"] = json!(duration);
+            let error_record = if response_headers {
+                6
+            } else {
+                // The browser releases the socket after the read failure and
+                // before reporting the error on the request.
+                log["traceEvents"][2]["dur"] = json!(2500);
+                log["traceEvents"].as_array_mut().unwrap().remove(5);
+                5
+            };
+            let imported = super::super::import_fixture(
+                &log,
+                5,
+                "complete-read-error",
+                &AtomicBool::default(),
+                &|_, _| {},
+                false,
+            )
+            .unwrap();
+            let exchange = format!("{:032x}", imported.sessions[0].exchange_id.0);
+            let evidence = imported.netlog_evidence.unwrap();
+            let context = evidence
+                .request_context("1:1", &exchange, &AtomicBool::default())
+                .unwrap();
+            let failure = context
+                .connections
+                .iter()
+                .find(|finding| finding.records == [error_record]);
+            assert_eq!(failure.is_some(), in_lease, "{start}, {duration}");
+            if let Some(failure) = failure {
+                assert_eq!(failure.title, "TLS response read failed");
+                assert!(failure.detail.contains("Recorded at 6.5 ms"));
+            }
+            let page = evidence.events(
+                &NetlogEventQuery {
+                    original_request_id: Some("1:1".into()),
+                    records: vec![error_record],
+                    ..NetlogEventQuery::default()
+                },
+                |_| true,
+            );
+            assert_eq!(page.events.len(), usize::from(in_lease));
+        }
+    }
+
+    #[test]
+    fn netlog_complete_request_lifetime_links_both_redirect_hops() {
+        let mut log = json!({"traceEvents": [
+                {"cat":"netlog","pid":5,"id":"0x1","name":"REQUEST_ALIVE","ph":"X",
+                    "ts":0,"dur":10000,"args":{"source_type":"URL_REQUEST","params":{"net_error":-101}}},
+                {"cat":"netlog","pid":5,"id":"0x1","name":"URL_REQUEST_START_JOB","ph":"I",
+                    "ts":1000,"args":{"params":{"url":"https://example.invalid/first"}}},
+                {"cat":"netlog","pid":5,"id":"0x1","name":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS","ph":"I",
+                    "ts":2000,"args":{"params":{"headers":["HTTP/1.1 301 Moved Permanently","Location: https://example.invalid/second"]}}},
+                {"cat":"netlog","pid":5,"id":"0x1","name":"URL_REQUEST_REDIRECTED","ph":"I",
+                    "ts":3000,"args":{"params":{"location":"https://example.invalid/second"}}},
+                {"cat":"netlog","pid":5,"id":"0x1","name":"URL_REQUEST_START_JOB","ph":"I",
+                    "ts":5000,"args":{"params":{"url":"https://example.invalid/second"}}}
+        ]});
+        for failed in [true, false] {
+            if !failed {
+                log["traceEvents"][0]["args"]["params"] = json!({});
+                log["traceEvents"].as_array_mut().unwrap().push(json!({
+                    "cat":"netlog","pid":5,"id":"0x1","name":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS",
+                    "ph":"I","ts":8000,"args":{"params":{"headers":["HTTP/1.1 204 No Content"]}}
+                }));
+            }
+            let imported = super::super::import_fixture(
+                &log,
+                5,
+                "complete-lifetime-redirect",
+                &AtomicBool::default(),
+                &|_, _| {},
+                false,
+            )
+            .unwrap();
+            assert_eq!(imported.sessions.len(), 2);
+            let exchange = format!("{:032x}", imported.sessions[1].exchange_id.0);
+            let evidence = imported.netlog_evidence.unwrap();
+            let context = evidence
+                .request_context("1:2", &exchange, &AtomicBool::default())
+                .unwrap();
+            let outcome = context.outcome.unwrap();
+            assert_eq!(outcome.records, [if failed { 0 } else { 5 }]);
+            for query in [
+                NetlogEventQuery {
+                    original_request_id: Some("1:2".into()),
+                    ..NetlogEventQuery::default()
+                },
+                NetlogEventQuery {
+                    search: Some("1:2".into()),
+                    ..NetlogEventQuery::default()
+                },
+            ] {
+                let page = evidence.events(&query, |_| true);
+                let original = page.events.iter().find(|event| event.index == 0).unwrap();
+                let ids: Vec<_> = original
+                    .requests
+                    .iter()
+                    .map(|link| link.original_id.as_str())
+                    .collect();
+                assert_eq!(ids, ["1:1", "1:2"]);
+            }
+        }
     }
 }

@@ -16,13 +16,26 @@ export async function checkNetlogImport(page, root, view) {
             indexedEventCount: sessions ? 2 : 1,
             requestCount: sessions,
             dnsLookups: sessions ? 3 : 0,
-            dnsFailures: 1,
+            failedEventCount: 1,
+            dnsFailures: sessions ? 1 : 0,
             socketCount: 2,
             tlsHandshakes: 1,
             tlsFailures: 0,
             browser: [{ label: "Version", value: "Chromium fixture" }],
-            dns: [null, { sourceId: 13, sourceType: "HOST_RESOLVER", eventIndex: 1 }],
-            connections: [],
+            dns: sessions
+              ? [
+                  null,
+                  {
+                    sourceId: 13,
+                    sourceType: "HOST_RESOLVER",
+                    eventIndex: 0,
+                    supportingRecords: [0, 1],
+                  },
+                ]
+              : [],
+            connections: sessions
+              ? [{ sourceId: 14, sourceType: "SOCKET", eventIndex: 1, supportingRecords: [1] }]
+              : [],
             requests: {
               "14:1": {
                 hop: 1,
@@ -65,8 +78,36 @@ export async function checkNetlogImport(page, root, view) {
           rawAvailable: true,
         },
       ];
-      if (!sessions) {
+      if (sessions) {
+        const summary = state.netlogImport.context.netlog;
+        for (let index = 2; index < 27; index++) {
+          const sourceId = 100 + index;
+          const fields = [{ label: "Host", value: `lookup-${index}.example.test` }];
+          summary.dns.push({ sourceId, sourceType: "DNS_TRANSACTION", eventIndex: index, fields });
+          state.netlogEvents.push({
+            index,
+            eventType: "DNS_TRANSACTION_QUERY",
+            sourceType: "DNS_TRANSACTION",
+            sourceId,
+            timestampMs: index,
+            phase: "PHASE_NONE",
+            category: "dns",
+            failed: false,
+            fields,
+            dependencies: [],
+            requests: [],
+          });
+        }
+        summary.eventCount = summary.indexedEventCount = state.netlogEvents.length;
+      } else {
         state.netlogEvents.pop();
+        Object.assign(state.netlogEvents[0], {
+          eventType: "TCP_CONNECT_ATTEMPT",
+          sourceType: "SOCKET",
+          category: "socket",
+          fields: [{ label: "Network error", value: "-118" }],
+          dependencies: [],
+        });
       }
     }, sessions);
   const traffic = page.locator("traffic-workspace");
@@ -100,6 +141,42 @@ export async function checkNetlogImport(page, root, view) {
   await page.goto("https://workspace.test/");
   await page.waitForFunction(() => document.querySelector("app-shell").traffic.queryLoaded);
   await setup(1);
+  const socketSourceId = "9007199254740993";
+  const adjacentSocketId = "9007199254740992";
+  await page.evaluate(
+    ([socketSourceId, adjacentSocketId]) => {
+      const { netlogImport, netlogEvents } = globalThis.__workspaceFixture;
+      const summary = netlogImport.context.netlog;
+      const eventIndex = netlogEvents.length;
+      summary.connections = [
+        {
+          sourceId: socketSourceId,
+          sourceType: "SOCKET",
+          eventIndex,
+          supportingRecords: [eventIndex],
+        },
+      ];
+      const socketEvent = {
+        eventType: "SOCKET_ALIVE",
+        sourceType: "SOCKET",
+        phase: "PHASE_END",
+        category: "socket",
+        fields: [],
+        requests: [],
+      };
+      netlogEvents.push(
+        {
+          ...socketEvent,
+          index: eventIndex,
+          sourceId: socketSourceId,
+          dependencies: [{ sourceId: adjacentSocketId, sourceType: "SOCKET" }],
+        },
+        { ...socketEvent, index: eventIndex + 1, sourceId: adjacentSocketId, dependencies: [] },
+      );
+      summary.eventCount = summary.indexedEventCount = netlogEvents.length;
+    },
+    [socketSourceId, adjacentSocketId],
+  );
   const region = traffic.locator("trace-drop-target");
   await region.evaluate((element) => {
     const bounds = element.dropRegion.getBoundingClientRect();
@@ -144,15 +221,156 @@ export async function checkNetlogImport(page, root, view) {
   const action = receipt.getByRole("button", { name: "View capture details", exact: true });
   await action.click();
   await captures.getByRole("heading", { name: "netlog.json.gz", exact: true }).waitFor();
-  await captures.getByText("1 HTTP request · 2 recorded events", { exact: true }).waitFor();
+  await captures.getByText("1 HTTP request · 29 recorded events", { exact: true }).waitFor();
   await captures.getByText(/3 lookup starts recorded/).waitFor();
   assert.equal(await captures.getByLabel("Source capture", { exact: true }).count(), 0);
   await captures.getByText("Browser details", { exact: true }).click();
   await captures.getByText("Chromium fixture", { exact: true }).waitFor();
   const dns = captures.getByRole("button", { name: "1 DNS failure event", exact: true });
+  await captures.getByText("Lookup details", { exact: true }).click();
+  const lookupEvents = captures
+    .getByRole("region", { name: "Name lookups (DNS)", exact: true })
+    .getByRole("button", { name: "View recorded events", exact: true });
+  const search = captures.getByRole("searchbox", { name: "Search events", exact: true });
+  const eventType = captures.getByLabel("Event type");
+  await lookupEvents.first().press("Enter");
+  await page.waitForFunction(
+    () => JSON.stringify(globalThis.__workspaceFixture.lastNetlogQuery?.query.records) === "[0,1]",
+  );
+  await search.fill("DNS_TRANSACTION_QUERY");
+  await eventType.selectOption("dns");
+  await captures.getByText("No matching events.", { exact: true }).waitFor();
+  await captures.getByRole("button", { name: "Search all events", exact: true }).press("Enter");
+  await captures.getByText("25 events", { exact: true }).waitFor();
+  assert.equal(await search.inputValue(), "DNS_TRANSACTION_QUERY");
+  assert.equal(await eventType.inputValue(), "dns");
+  await page.keyboard.press("Escape");
+  await lookupEvents.first().waitFor();
+  await captures.getByText("29 events", { exact: true }).waitFor();
+  assert.equal(await search.inputValue(), "");
+  assert.equal(await eventType.inputValue(), "");
+
+  const sourceEvents = captures
+    .getByRole("region", { name: "Name lookups (DNS)", exact: true })
+    .getByRole("button", { name: "View source events", exact: true })
+    .first();
+  await sourceEvents.press("Enter");
+  await captures.getByText("Source 13", { exact: true }).waitFor();
+  await captures.getByText("1 event", { exact: true }).waitFor();
+  assert.equal(await captures.getByText("Request startup finished", { exact: true }).count(), 0);
+  await page.keyboard.press("Escape");
+  await sourceEvents.and(captures.locator("button:focus")).waitFor();
+  await captures.getByText("29 events", { exact: true }).waitFor();
+
+  const wideViewport = page.viewportSize();
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const connectionDetails = captures.getByText("Connection details", { exact: true });
+  await connectionDetails.click();
+  const connections = captures.getByRole("region", { name: "Connections", exact: true });
+  await connections.getByText(`SOCKET ${socketSourceId}`, { exact: true }).waitFor();
+  const connectionSourceEvents = connections.getByRole("button", {
+    name: "View source events",
+    exact: true,
+  });
+  await connectionSourceEvents.press("Enter");
+  await captures.getByText(`Source ${socketSourceId}`, { exact: true }).waitFor();
+  await captures.getByText("1 event", { exact: true }).waitFor();
+  await captures.getByText(`SOCKET ${socketSourceId} · PHASE_END`, { exact: true }).waitFor();
+  await captures.getByText(`Related source SOCKET ${adjacentSocketId}`, { exact: true }).waitFor();
+  assert.equal(
+    await captures.getByText(`SOCKET ${adjacentSocketId} · PHASE_END`, { exact: true }).count(),
+    0,
+  );
+  assert.equal(
+    await page.evaluate(() => globalThis.__workspaceFixture.lastNetlogQuery.query.sourceId),
+    socketSourceId,
+  );
+  await page.keyboard.press("Escape");
+  await connectionSourceEvents.and(captures.locator("button:focus")).waitFor();
+  await captures.getByText("29 events", { exact: true }).waitFor();
+  const connectionEvents = connections.getByRole("button", {
+    name: "View recorded events",
+    exact: true,
+  });
+  await connectionEvents.press("Enter");
+  await captures.getByText("Records supporting this finding", { exact: true }).waitFor();
+  await page.setViewportSize({ width: 600, height: 600 });
+  await page.keyboard.press("Escape");
+  await connectionEvents.and(captures.locator("button:focus")).waitFor();
+  assert.ok(
+    await connectionEvents.evaluate((button) => {
+      const trigger = button.getBoundingClientRect();
+      const scroller = button.closest(".capture-details-scroll").getBoundingClientRect();
+      return trigger.top >= scroller.top && trigger.bottom <= scroller.bottom;
+    }),
+    "Back should reveal the focused Connection finding when the overview stacks",
+  );
+  if (wideViewport) {
+    await page.setViewportSize(wideViewport);
+  }
+  await connectionDetails.click();
+
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    const event = state.netlogEvents.find((row) => row.eventType === "DNS_TRANSACTION_QUERY");
+    state.netlogEventsBeforeSummaryReturn = state.netlogEvents;
+    state.netlogEvents = state.netlogEvents.concat(
+      Array.from({ length: 49 }, (_, offset) => ({
+        ...event,
+        index: state.netlogEvents.length + offset,
+      })),
+    );
+  });
+  await search.fill("DNS_TRANSACTION_QUERY");
+  await eventType.selectOption("dns");
+  await captures.getByText("50 events shown", { exact: true }).waitFor();
+  await captures.getByRole("button", { name: "Next events", exact: true }).press("Enter");
+  const summaryPage = captures.getByText("24 events shown", { exact: true });
+  await summaryPage.waitFor();
+  const scrolledLookup = lookupEvents.last();
+  await scrolledLookup.focus();
+  const captureScroll = captures.locator(".capture-details-scroll");
+  const lookupTop = await scrolledLookup.evaluate((button) => {
+    const scroller = button.closest(".capture-details-scroll");
+    scroller.scrollTop +=
+      button.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 10;
+    return scroller.scrollTop;
+  });
+  assert.ok(lookupTop > 0);
+  await page.keyboard.press("Enter");
+  await captures.getByText("Records supporting this finding", { exact: true }).waitFor();
+  await captures.getByText("1 event", { exact: true }).waitFor();
+  await page.evaluate(() => {
+    globalThis.__workspaceFixture.deferNetlogSearch = "DNS_TRANSACTION_QUERY";
+  });
+  await page.keyboard.press("Escape");
+  await captures.getByText("Loading recorded events…", { exact: true }).waitFor();
+  await scrolledLookup.and(captures.locator("button:focus")).waitFor();
+  assert.equal(await search.inputValue(), "DNS_TRANSACTION_QUERY");
+  assert.equal(await eventType.inputValue(), "dns");
+  assert.equal(await captureScroll.evaluate((element) => element.scrollTop), lookupTop);
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.deferNetlogSearch = null;
+    state.releaseNetlogSearch();
+  });
+  await summaryPage.waitFor();
+  await captures.getByText("Record 54 ·", { exact: false }).waitFor();
+  await scrolledLookup.and(captures.locator("button:focus")).waitFor();
+  assert.equal(await captureScroll.evaluate((element) => element.scrollTop), lookupTop);
+  await captures.getByRole("button", { name: "Previous events", exact: true }).press("Enter");
+  await captures.getByText("50 events shown", { exact: true }).waitFor();
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.netlogEvents = state.netlogEventsBeforeSummaryReturn;
+    state.releaseNetlogSearch = null;
+    state.netlogSearchReturned = false;
+  });
+  await search.fill("");
+  await eventType.selectOption("");
+  await captures.getByText("29 events", { exact: true }).waitFor();
   await dns.focus();
   await page.keyboard.press("Enter");
-  const search = captures.getByRole("searchbox", { name: "Search events", exact: true });
   await search.waitFor();
   assert.equal(await search.evaluate((node) => node.getRootNode().activeElement === node), true);
   await page.waitForFunction(
@@ -169,6 +387,22 @@ export async function checkNetlogImport(page, root, view) {
   );
   const rawToggle = row.getByRole("button", { name: "Show original event", exact: true });
   assert.equal(await rawToggle.getAttribute("aria-expanded"), "false");
+  await page.evaluate(() => (globalThis.__workspaceFixture.deferNetlogRawEvent = true));
+  await rawToggle.click();
+  await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseNetlogRawEvent);
+  const hiddenRead = await page.evaluate(() => globalThis.__workspaceFixture.lastNetlogRawRead);
+  assert.equal(typeof hiddenRead.searchId, "string");
+  await row.getByRole("button", { name: "Hide original event", exact: true }).click();
+  await page.waitForFunction(({ traceId, searchId }) => {
+    const canceled = globalThis.__workspaceFixture.lastCanceledNetlogRead;
+    return canceled?.traceId === traceId && canceled.searchId === searchId;
+  }, hiddenRead);
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.deferNetlogRawEvent = false;
+    state.releaseNetlogRawEvent();
+    state.releaseNetlogRawEvent = null;
+  });
   await rawToggle.click();
   await row.getByText(/<literal event>/).waitFor();
   assert.equal(
@@ -232,6 +466,34 @@ export async function checkNetlogImport(page, root, view) {
   ]) {
     await request.getByText(text, { exact: true }).waitFor();
   }
+  const finding = request.getByRole("button", {
+    name: "Cookie excluded from request",
+    exact: true,
+  });
+  await finding.press("Enter");
+  const supporting = request.getByRole("searchbox", { name: "Search events", exact: true });
+  await supporting.waitFor();
+  await request.getByText("Records supporting this finding").waitFor();
+  assert.equal(await request.getByRole("heading", { name: "Name lookups (DNS)" }).count(), 0);
+  assert.equal(
+    await supporting.evaluate((node) => node === node.getRootNode().activeElement),
+    true,
+  );
+  const requestEventType = request.getByLabel("Event type");
+  await supporting.fill("DNS_TRANSACTION_QUERY");
+  await requestEventType.selectOption("dns");
+  await request.getByText("No matching events.", { exact: true }).waitFor();
+  await request.getByRole("button", { name: "Search all events", exact: true }).press("Enter");
+  await request.getByText("25 events", { exact: true }).waitFor();
+  assert.equal(await supporting.inputValue(), "DNS_TRANSACTION_QUERY");
+  assert.equal(await requestEventType.inputValue(), "dns");
+  await page.keyboard.press("Escape");
+  await supporting.waitFor({ state: "hidden" });
+  assert.equal(await finding.evaluate((node) => node === node.getRootNode().activeElement), true);
+  assert.equal(
+    await request.getByRole("tab", { name: "Capture source" }).getAttribute("aria-selected"),
+    "true",
+  );
   await request.getByRole("button", { name: "Back to capture details", exact: true }).click();
   assert.equal(await link.evaluate((node) => node === node.getRootNode().activeElement), true);
   await row.getByText(/<literal event>/).waitFor();
@@ -257,8 +519,9 @@ export async function checkNetlogImport(page, root, view) {
   await search.fill("HOST_RESOLVER_MANAGER_REQUEST");
   await search.press("Enter");
   await captures.getByText(/Recorded events unavailable/).waitFor();
-  await captures.getByRole("button", { name: "Retry", exact: true }).click();
+  await captures.getByRole("button", { name: "Retry", exact: true }).press("Enter");
   await row.waitFor();
+  assert.equal(await search.evaluate((node) => node === node.getRootNode().activeElement), true);
   assert.equal(await rawToggle.getAttribute("aria-expanded"), "false");
   await captures.getByLabel("Event type").selectOption("request");
   await search.fill("URL_REQUEST_START_JOB");
@@ -269,29 +532,127 @@ export async function checkNetlogImport(page, root, view) {
     const state = globalThis.__workspaceFixture;
     const event = state.netlogEvents.find((row) => row.eventType === "URL_REQUEST_START_JOB");
     state.netlogEventsBeforePaging = state.netlogEvents;
-    state.netlogEvents = Array.from({ length: 51 }, (_, index) => ({ ...event, index }));
+    state.netlogEvents = Array.from({ length: 74 }, (_, index) => ({ ...event, index }));
+    state.netlogShortPageAfter = 49;
   });
   await search.press("Enter");
-  await captures.getByText("1–50 of 51 events", { exact: true }).waitFor();
+  await captures.getByText("50 events shown", { exact: true }).waitFor();
+  const nextEvents = captures.getByRole("button", { name: "Next events", exact: true });
   await page.evaluate(() => {
-    globalThis.__workspaceFixture.netlogEvents.length = 1;
+    const state = globalThis.__workspaceFixture;
+    state.releaseNetlogSearch = null;
+    state.deferNetlogSearch = "URL_REQUEST_START_JOB";
   });
-  await captures.getByRole("button", { name: "Next events", exact: true }).press("Enter");
-  await captures.getByText("1 event", { exact: true }).waitFor();
+  await nextEvents.press("Enter");
+  await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseNetlogSearch);
   assert.equal(
-    await captures.getByText("Request startup finished", { exact: true }).count(),
-    1,
-    "A page that no longer exists must recover the remaining matching event",
-  );
-  assert.equal(await captures.getByRole("button", { name: "Previous events" }).count(), 0);
-  await page.waitForFunction(
-    (input) => input === input.getRootNode().activeElement,
-    await search.elementHandle(),
+    await nextEvents.evaluate((node) => node === node.getRootNode().activeElement),
+    true,
   );
   await page.evaluate(() => {
     const state = globalThis.__workspaceFixture;
-    state.netlogEvents = state.netlogEventsBeforePaging;
+    state.deferNetlogSearch = null;
+    state.releaseNetlogSearch();
   });
+  await captures.getByText("Record 50 ·", { exact: false }).waitFor();
+  await captures.getByText("23 events shown", { exact: true }).waitFor();
+  assert.equal(
+    await nextEvents.evaluate((node) => node === node.getRootNode().activeElement),
+    true,
+  );
+  await page.keyboard.press("Enter");
+  await captures.getByText("1 event shown", { exact: true }).waitFor();
+  await captures.getByText("Record 73 ·", { exact: false }).waitFor();
+  await captures.getByRole("button", { name: "Previous events", exact: true }).press("Enter");
+  await captures.getByText("Record 50 ·", { exact: false }).waitFor();
+  await captures.getByText("23 events shown", { exact: true }).waitFor();
+  await captures.getByRole("button", { name: "Previous events", exact: true }).press("Enter");
+  await captures.getByText("50 events shown", { exact: true }).waitFor();
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.netlogEvents = state.netlogEventsBeforePaging;
+    state.netlogShortPageAfter = null;
+  });
+  await page.keyboard.press("Escape");
+  await captures
+    .getByRole("button", { name: "Back to capture summary" })
+    .waitFor({ state: "hidden" });
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.releaseNetlogSearch = null;
+    state.netlogSearchReturned = false;
+    state.deferNetlogFailures = "dns";
+  });
+  await dns.press("Enter");
+  await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseNetlogSearch);
+  const failureSearch = await page.evaluate(
+    () => globalThis.__workspaceFixture.lastNetlogQuery.query.searchId,
+  );
+  await captures.getByRole("button", { name: "Close", exact: true }).press("Escape");
+  await dns.waitFor();
+  assert.equal(await dns.evaluate((node) => node === node.getRootNode().activeElement), true);
+  assert.equal(await captures.getByLabel("Event type").inputValue(), "");
+  await page.waitForFunction(
+    (id) => globalThis.__workspaceFixture.lastCanceledNetlogRead?.searchId === id,
+    failureSearch,
+  );
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.deferNetlogFailures = null;
+    state.releaseNetlogSearch();
+  });
+  await page.waitForFunction(() => globalThis.__workspaceFixture.netlogSearchReturned);
+  await captures.getByText("Request startup finished", { exact: true }).waitFor();
+
+  await search.fill("HOST_RESOLVER_MANAGER_REQUEST");
+  await eventType.selectOption("dns");
+  await search.press("Enter");
+  await row.waitFor();
+  const collapsedBottom = await captureScroll.evaluate(
+    (scroller) => scroller.scrollHeight - scroller.clientHeight,
+  );
+  await rawToggle.click();
+  await row.getByText(/<literal event>/).waitFor();
+  const previewLookupTop = await scrolledLookup.evaluate((button, bottom) => {
+    const scroller = button.closest(".capture-details-scroll");
+    button.focus({ preventScroll: true });
+    scroller.scrollTop = bottom + 20;
+    return scroller.scrollTop;
+  }, collapsedBottom);
+  assert.ok(previewLookupTop > collapsedBottom);
+  await page.keyboard.press("Enter");
+  await captures.getByText("Records supporting this finding", { exact: true }).waitFor();
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.failNetlogSearch = "HOST_RESOLVER_MANAGER_REQUEST";
+    state.deferNetlogRawEvent = true;
+  });
+  await page.keyboard.press("Escape");
+  await captures.getByText(/Recorded events unavailable/).waitFor();
+  await scrolledLookup.and(captures.locator("button:focus")).waitFor();
+  assert.equal(await captureScroll.evaluate((element) => element.scrollTop), previewLookupTop);
+  await page.keyboard.press("Enter");
+  await captures.getByText("Records supporting this finding", { exact: true }).waitFor();
+  await page.evaluate(() => {
+    globalThis.__workspaceFixture.failNetlogSearch = "HOST_RESOLVER_MANAGER_REQUEST";
+  });
+  await page.keyboard.press("Escape");
+  await captures.getByText(/Recorded events unavailable/).waitFor();
+  await scrolledLookup.and(captures.locator("button:focus")).waitFor();
+  assert.equal(await captureScroll.evaluate((element) => element.scrollTop), previewLookupTop);
+  await captures.getByRole("button", { name: "Retry", exact: true }).evaluate((button) => {
+    button.click();
+  });
+  await row.getByText("Loading original event…", { exact: true }).waitFor();
+  assert.equal(await captureScroll.evaluate((element) => element.scrollTop), previewLookupTop);
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.deferNetlogRawEvent = false;
+    state.releaseNetlogRawEvent();
+  });
+  await row.getByText(/<literal event>/).waitFor();
+  assert.equal(await captureScroll.evaluate((element) => element.scrollTop), previewLookupTop);
+
   await page.keyboard.press("Escape");
   await captures.waitFor({ state: "hidden" });
   assert.equal(await action.evaluate((node) => node === node.getRootNode().activeElement), true);
@@ -311,13 +672,353 @@ export async function checkNetlogImport(page, root, view) {
   await traffic.getByRole("button", { name: "Details…", exact: true }).click();
   await request.getByRole("tab", { name: "Capture source", exact: true }).click();
   const sourceAction = request.getByRole("button", { name: "View capture details", exact: true });
-  await sourceAction.click();
-  await captures.getByRole("heading", { name: "netlog.json.gz", exact: true }).waitFor();
-  await captures.getByRole("button", { name: "Request 14:1", exact: true }).first().click();
-  await request.getByRole("button", { name: "Back to capture details", exact: true }).click();
+  const reviewRelatedRequest = async () => {
+    await sourceAction.click();
+    await captures.getByRole("heading", { name: "netlog.json.gz", exact: true }).waitFor();
+    await captures.getByRole("button", { name: "Request 14:1", exact: true }).first().click();
+    await request.getByRole("button", { name: "Back to capture details", exact: true }).click();
+  };
+  await reviewRelatedRequest();
   await captures.getByRole("button", { name: "Close", exact: true }).click();
   await request.getByRole("tab", { name: "Capture source", selected: true, exact: true }).waitFor();
+  await sourceAction.and(request.locator("button:focus")).waitFor();
+
+  for (const [tabName, interaction] of [
+    ["Connection", "click"],
+    ["Timings", "focus"],
+  ]) {
+    await reviewRelatedRequest();
+    await page.evaluate(() => {
+      const state = globalThis.__workspaceFixture;
+      state.releaseNetlogSessionDetail = null;
+      state.deferNetlogSessionDetail = "imported-trace-0";
+    });
+    await captures.getByRole("button", { name: "Close", exact: true }).click();
+    await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseNetlogSessionDetail);
+    const returningTab = request.getByRole("tab", { name: tabName, exact: true });
+    await returningTab[interaction]();
+    await page.evaluate(() => {
+      const state = globalThis.__workspaceFixture;
+      state.deferNetlogSessionDetail = null;
+      state.releaseNetlogSessionDetail();
+    });
+    await request
+      .getByText("Loading request details…", { exact: true })
+      .waitFor({ state: "hidden" });
+    assert.equal(await returningTab.getAttribute("aria-selected"), "true");
+    assert.equal(
+      await returningTab.evaluate((node) => node === node.getRootNode().activeElement),
+      true,
+    );
+    await request.getByRole("tab", { name: "Capture source", exact: true }).click();
+  }
   await request.getByRole("button", { name: "Close", exact: true }).click();
+
+  const includedCookieRecords = await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    const reuseRecord = state.netlogEvents.length;
+    state.netlogEvents.push({
+      index: reuseRecord,
+      eventType: "HTTP2_SESSION_POOL_FOUND_EXISTING_SESSION_FROM_IP_POOL",
+      sourceType: "HTTP_STREAM_JOB",
+      sourceId: 15,
+      timestampMs: 1,
+      phase: "PHASE_NONE",
+      category: "other",
+      failed: false,
+      fields: [],
+      dependencies: [{ sourceId: 16, sourceType: "HTTP2_SESSION" }],
+      requests: [],
+    });
+    const cookies = ["send", "store", "expire"].map((operation) => {
+      const eventIndex = state.netlogEvents.length;
+      state.netlogEvents.push({
+        index: eventIndex,
+        eventType: "COOKIE_INCLUSION_STATUS",
+        sourceType: "URL_REQUEST",
+        sourceId: 14,
+        timestampMs: eventIndex,
+        phase: "PHASE_NONE",
+        category: "request",
+        failed: false,
+        fields: [
+          { label: "Operation", value: operation },
+          { label: "Inclusion status", value: "INCLUDE" },
+        ],
+        dependencies: [],
+        requests: [],
+      });
+      return { eventIndex, operation, reasons: [], included: true };
+    });
+    state.netlogRequestContext = {
+      outcome: { title: "The browser received HTTP 200.", detail: "", records: [1] },
+      hop: 1,
+      observations: { hop: 1, cookies, redirects: [], earlyHints: [] },
+      timings: Array.from({ length: 36 }, (_, index) => ({
+        title: `Recorded milestone ${index + 1}`,
+        detail: "Recorded by Chromium",
+        records: [1],
+      })),
+      connections: [
+        {
+          title: "HTTP/2 connection reused through IP pooling",
+          detail: "Shared network source · HTTP_STREAM_JOB 15 · Recorded at 1.0 ms",
+          records: [reuseRecord],
+        },
+      ],
+      certificates: [
+        { title: "Certificate verification", detail: "Recorded by Chromium", records: [1] },
+      ],
+    };
+    return cookies.map(({ eventIndex }) => eventIndex);
+  });
+  const detail = traffic.getByRole("button", { name: "Details…", exact: true });
+  await page.evaluate(() => (globalThis.__workspaceFixture.netlogRequestRemoved = true));
+  await detail.click();
+  await request.getByRole("tab", { name: "Capture source", exact: true }).click();
+  await request.getByText(/The request is no longer retained in Traffic/).waitFor();
+  await request.getByRole("button", { name: "View request events", exact: true }).click();
+  await supporting.waitFor();
+  await request.getByText("This request and related sources", { exact: true }).waitFor();
+  await page.keyboard.press("Escape");
+  await request.getByRole("button", { name: "Close", exact: true }).click();
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.netlogRequestRemoved = false;
+    state.releaseNetlogContext = null;
+    state.deferNetlogContext = true;
+    state.deferCertificates = true;
+    state.deferNetlogSessionDetail = document.querySelector("app-shell").traffic.timingId;
+  });
+
+  await detail.click();
+  const liveFinding = request.getByRole("button", {
+    name: "The browser received HTTP 200.",
+    exact: true,
+  });
+  const loadingDetails = request.getByText("Loading request details…", { exact: true });
+  await loadingDetails.waitFor();
+  await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseNetlogSessionDetail);
+  await request.getByRole("tab", { name: "Connection", exact: true }).click();
+  assert.equal(await request.getByRole("heading", { name: "Physical connections" }).count(), 0);
+  await request.getByRole("tab", { name: "Certificates", exact: true }).click();
+  const verification = request.getByRole("button", {
+    name: "Certificate verification",
+    exact: true,
+  });
+  const loadingCertificates = request.getByText("Loading recorded TLS context…", { exact: true });
+  await loadingCertificates.waitFor();
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.deferCertificates = false;
+    state.releaseCertificates();
+  });
+  await loadingCertificates.waitFor({ state: "hidden" });
+  const noCertificates = request.getByText("No certificate details were recorded.", {
+    exact: true,
+  });
+  assert.equal(await noCertificates.count(), 0);
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.deferNetlogSessionDetail = null;
+    state.releaseNetlogSessionDetail();
+  });
+  const loadingEvidence = request.getByText("Loading capture evidence…", { exact: true });
+  await loadingEvidence.waitFor();
+  await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseNetlogContext);
+  assert.equal(await noCertificates.count(), 0);
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.deferNetlogContext = false;
+    state.releaseNetlogContext();
+  });
+  await liveFinding.waitFor();
+  await verification.waitFor();
+  await loadingEvidence.waitFor({ state: "hidden" });
+  assert.equal(await noCertificates.count(), 0);
+  await request.getByRole("tab", { name: "Capture source", exact: true }).click();
+  const cookieLabels = [
+    "Cookie included in request",
+    "Cookie allowed for storage",
+    "Cookie allowed for expiration",
+  ];
+  for (const [index, label] of cookieLabels.entries()) {
+    const decision = request.getByRole("button", { name: label, exact: true });
+    await decision.press("Enter");
+    await request.getByText("COOKIE_INCLUSION_STATUS", { exact: true }).waitFor();
+    assert.deepEqual(
+      await page.evaluate(() => globalThis.__workspaceFixture.lastNetlogQuery.query.records),
+      [includedCookieRecords[index]],
+    );
+    await page.keyboard.press("Escape");
+    await decision.and(request.locator("button:focus")).waitFor();
+  }
+  await request.getByRole("tab", { name: "Connection", exact: true }).click();
+  const reusedConnection = request.getByRole("button", {
+    name: "HTTP/2 connection reused through IP pooling",
+    exact: true,
+  });
+  await reusedConnection.press("Enter");
+  await request.getByText("HTTP2_SESSION_POOL_FOUND_EXISTING_SESSION_FROM_IP_POOL").waitFor();
+  await request
+    .getByRole("button", { name: "Back to request details", exact: true })
+    .press("Enter");
+  await reusedConnection.and(request.locator("button:focus")).waitFor();
+  await request.getByRole("tab", { name: "Timings", exact: true }).click();
+  const requestViewport = page.viewportSize();
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const milestone = request.getByRole("button", { name: "Recorded milestone 26", exact: true });
+  await milestone.focus();
+  const milestoneTop = await milestone.evaluate((button) => {
+    const scroller = button.closest(".details-scroll");
+    scroller.scrollTop +=
+      button.getBoundingClientRect().bottom - scroller.getBoundingClientRect().bottom + 12;
+    return scroller.scrollTop;
+  });
+  assert.ok(milestoneTop > 0);
+  await page.keyboard.press("Enter");
+  await supporting.and(request.locator("input:focus")).waitFor();
+  await page.keyboard.press("Escape");
+  await milestone.and(request.locator("button:focus")).waitFor();
+  assert.equal(
+    await milestone.evaluate((button) => button.closest(".details-scroll").scrollTop),
+    milestoneTop,
+  );
+  await page.keyboard.press("Enter");
+  await supporting.and(request.locator("input:focus")).waitFor();
+  await page.setViewportSize({ width: 550, height: 500 });
+  await page.keyboard.press("Escape");
+  await milestone.and(request.locator("button:focus")).waitFor();
+  assert.ok(
+    await milestone.evaluate((button) => {
+      const trigger = button.getBoundingClientRect();
+      const scroller = button.closest(".details-scroll").getBoundingClientRect();
+      return trigger.top >= scroller.top && trigger.bottom <= scroller.bottom;
+    }),
+    "Back should reveal the focused milestone after the request details shrink",
+  );
+  if (requestViewport) {
+    await page.setViewportSize(requestViewport);
+  }
+  await page.evaluate(() => (globalThis.__workspaceFixture.failNetlogContext = true));
+  await request.getByRole("button", { name: "Reload details", exact: true }).click();
+  await request.getByText(/Capture source unavailable.*The original browser log changed/).waitFor();
+  assert.equal(await liveFinding.count(), 0);
+  await request.getByRole("button", { name: "Close", exact: true }).click();
+
+  const deferRequestDetails = async () => {
+    await page.evaluate(() => {
+      const state = globalThis.__workspaceFixture;
+      state.releaseNetlogContext = null;
+      state.deferNetlogContext = true;
+    });
+    await detail.click();
+    await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseNetlogContext);
+    await request.getByRole("tab", { name: "Capture source", exact: true }).click();
+  };
+  const sourceTab = request.getByRole("tab", { name: "Capture source", selected: true });
+  const requestEvents = request.getByRole("button", { name: "View request events", exact: true });
+  await deferRequestDetails();
+  await requestEvents.focus();
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseNetlogContext());
+  await requestEvents.waitFor({ state: "hidden" });
+  await sourceTab.and(request.locator("button:focus")).waitFor();
+  await request.getByRole("button", { name: "Close", exact: true }).click();
+
+  await deferRequestDetails();
+  await requestEvents.press("Enter");
+  await supporting.and(request.locator("input:focus")).waitFor();
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseNetlogContext());
+  await request.getByText(/The original recorded events are unavailable/).waitFor();
+  const backToDetails = request.getByRole("button", {
+    name: "Back to request details",
+    exact: true,
+  });
+  await backToDetails.and(request.locator("button:focus")).waitFor();
+  await page.keyboard.press("Enter");
+  await sourceTab.waitFor();
+  assert.equal(await sourceTab.evaluate((node) => node === node.getRootNode().activeElement), true);
+  await request.getByRole("button", { name: "Close", exact: true }).click();
+
+  await page.setViewportSize({ width: 800, height: 600 });
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.failNetlogContext = false;
+    state.netlogRequestContext.observations = {
+      hop: 1,
+      cookies: Array.from({ length: 24 }, (_, eventIndex) => ({
+        eventIndex,
+        operation: "send",
+        reasons: ["EXCLUDE_SECURE_ONLY"],
+      })),
+      redirects: [],
+      earlyHints: [],
+    };
+  });
+  await deferRequestDetails();
+  const clippedViewportHeight = await requestEvents.evaluate((button) => {
+    const scroller = button.closest(".details-scroll");
+    scroller.scrollTop = 0;
+    const trigger = button.getBoundingClientRect();
+    const scrollArea = scroller.getBoundingClientRect();
+    return Math.floor(window.innerHeight + trigger.top + trigger.height / 2 - scrollArea.bottom);
+  });
+  await page.setViewportSize({ width: 800, height: clippedViewportHeight });
+  assert.ok(
+    await requestEvents.evaluate((button) => {
+      const scroller = button.closest(".details-scroll");
+      button.focus({ preventScroll: true });
+      scroller.scrollTop = 0;
+      const trigger = button.getBoundingClientRect();
+      const scrollArea = scroller.getBoundingClientRect();
+      return trigger.top < scrollArea.bottom && trigger.bottom > scrollArea.bottom;
+    }),
+    "The request events button should start partially clipped",
+  );
+  await page.keyboard.press("Enter");
+  await supporting.and(request.locator("input:focus")).waitFor();
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.deferNetlogContext = false;
+    state.releaseNetlogContext();
+  });
+  await page.waitForFunction(
+    () => document.querySelector("app-shell").traffic.requestBrowserActivity.length === 24,
+  );
+  await page.keyboard.press("Escape");
+  await requestEvents.and(request.locator("button:focus")).waitFor();
+  assert.ok(
+    await requestEvents.evaluate((button) => {
+      const trigger = button.getBoundingClientRect();
+      const scroller = button.closest(".details-scroll").getBoundingClientRect();
+      return trigger.top >= scroller.top && trigger.bottom <= scroller.bottom;
+    }),
+    "Back should reveal the focused request events after browser activity loads at the same size",
+  );
+  await request.getByRole("button", { name: "Close", exact: true }).click();
+  if (requestViewport) {
+    await page.setViewportSize(requestViewport);
+  }
+
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.failNetlogContext = false;
+    state.releaseNetlogContext = null;
+    state.deferNetlogContext = true;
+  });
+  await detail.click();
+  await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseNetlogContext);
+  await request.getByRole("button", { name: "Close", exact: true }).click();
+  await page.waitForFunction(() => {
+    const state = globalThis.__workspaceFixture;
+    return state.lastCanceledNetlogRead?.searchId === state.lastNetlogContextRead?.searchId;
+  });
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.deferNetlogContext = false;
+    state.releaseNetlogContext();
+    state.netlogRequestContext = null;
+  });
 
   await importFile("C:/captures/netlog.zip");
   await chooser.waitFor();
@@ -419,10 +1120,41 @@ export async function checkNetlogImport(page, root, view) {
   await page.goto("https://workspace.test/?viewer&empty");
   await page.waitForFunction(() => document.querySelector("app-shell").traffic.queryLoaded);
   await setup(0);
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.netlogEvents.push({
+      index: 1,
+      eventType: "HTTP_TRANSACTION_READ_RESPONSE_HEADERS",
+      sourceType: "URL_REQUEST",
+      sourceId: 14,
+      timestampMs: 1,
+      phase: "PHASE_NONE",
+      category: "request",
+      failed: false,
+      fields: [{ label: "HTTP status", value: "200" }],
+      dependencies: [],
+      requests: [],
+    });
+    const summary = state.netlogImport.context.netlog;
+    summary.eventCount = summary.indexedEventCount = state.netlogEvents.length;
+  });
   await importFile("C:/captures/diagnostics.json");
+  await receipt.getByText(/No HTTP requests could be reconstructed\./).waitFor();
   await captures.getByRole("heading", { name: "diagnostics.json", exact: true }).waitFor();
-  await captures.getByText("0 HTTP requests · 1 recorded event", { exact: true }).waitFor();
+  await captures.getByText("0 HTTP requests · 2 recorded events", { exact: true }).waitFor();
+  await captures.getByText("No HTTP requests could be reconstructed.", { exact: true }).waitFor();
   await captures.getByText(/No lookup starts recorded/).waitFor();
+  const failure = captures.getByRole("button", { name: "View 1 failure event", exact: true });
+  await failure.press("Enter");
+  await page.waitForFunction(() => {
+    const query = globalThis.__workspaceFixture.lastNetlogQuery?.query;
+    return query?.failuresOnly && query.category === null;
+  });
+  await captures.getByText("TCP_CONNECT_ATTEMPT", { exact: true }).waitFor();
+  assert.equal(await captures.getByText("HTTP_TRANSACTION_READ_RESPONSE_HEADERS").count(), 0);
+  await page.keyboard.press("Escape");
+  assert.equal(await failure.evaluate((node) => node.getRootNode().activeElement === node), true);
+  await captures.getByText("HTTP_TRANSACTION_READ_RESPONSE_HEADERS", { exact: true }).waitFor();
   await page.keyboard.press("Escape");
   await files.click();
   await traffic
@@ -448,8 +1180,9 @@ export async function checkNetlogImport(page, root, view) {
   });
   await action.click();
   await captures
-    .getByText("0 HTTP requests · 1 recorded event in the original log", { exact: true })
+    .getByText("0 HTTP requests · 2 recorded events in the original log", { exact: true })
     .waitFor();
+  await captures.getByText("1 failure event recorded.", { exact: true }).waitFor();
   await captures
     .getByText(
       "The original recorded events are unavailable. The saved capture retains the diagnostics summary.",
@@ -457,17 +1190,822 @@ export async function checkNetlogImport(page, root, view) {
     )
     .waitFor();
   await page.keyboard.press("Escape");
-  await traffic.getByRole("button", { name: "Clear all", exact: true }).click();
+  const deferInventory = () =>
+    page.evaluate(() => {
+      const state = globalThis.__workspaceFixture;
+      state.releaseTraceMetadata = null;
+      state.deferTraceMetadata = true;
+    });
+  const inventoryPending = () =>
+    page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseTraceMetadata);
+  const holdRemoval = (command) =>
+    page.evaluate((command) => {
+      const state = globalThis.__workspaceFixture;
+      state.finishHeldCommand = null;
+      state.holdCommand = command;
+    }, command);
+  const removalPending = () =>
+    page.waitForFunction(() => !!globalThis.__workspaceFixture.finishHeldCommand);
+  const releaseRemoval = () =>
+    page.evaluate(() => globalThis.__workspaceFixture.finishHeldCommand());
+  const holdCommittedReply = async (heldCommand) => {
+    await page.evaluate((heldCommand) => {
+      const state = globalThis.__workspaceFixture;
+      state.committedReplies ??= {};
+      delete state.committedReplies[heldCommand];
+      const ipc = window.__TAURI_INTERNALS__;
+      const invoke = ipc.invoke;
+      ipc.invoke = async function (command, ...args) {
+        if (command !== heldCommand) return invoke.call(this, command, ...args);
+        ipc.invoke = invoke;
+        const result = await invoke.call(this, command, ...args);
+        await new Promise((resolve) => (state.committedReplies[heldCommand] = resolve));
+        return result;
+      };
+    }, heldCommand);
+    return {
+      pending: () =>
+        page.waitForFunction(
+          (command) => !!globalThis.__workspaceFixture.committedReplies[command],
+          heldCommand,
+        ),
+      release: () =>
+        page.evaluate(
+          (command) => globalThis.__workspaceFixture.committedReplies[command](),
+          heldCommand,
+        ),
+    };
+  };
+  const openFileCaptureDetails = async () => {
+    await files.click();
+    await traffic.getByRole("button", { name: "Capture details…", exact: true }).click();
+  };
+  const clear = traffic.getByRole("button", { name: "Clear all", exact: true });
+  await holdRemoval("clear_traffic");
+  await clear.click();
+  await removalPending();
+  await deferInventory();
+  await openFileCaptureDetails();
+  await captures.waitFor();
+  await inventoryPending();
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.releaseOpenedTraceMetadata = state.releaseTraceMetadata;
+  });
+  await deferInventory();
+  await releaseRemoval();
+  await inventoryPending();
   await traffic
     .getByText("Cleared browser diagnostics. Reopen the capture file to review them again.", {
       exact: true,
     })
     .waitFor();
+  await page.keyboard.press("Escape");
+  await captures.waitFor({ state: "hidden" });
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseTraceMetadata());
+  await page.waitForFunction(() => !document.querySelector("app-shell").traffic.removingTraffic);
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseOpenedTraceMetadata());
   await files.click();
   assert.equal(
     await traffic.getByRole("button", { name: "Capture details…", exact: true }).isEnabled(),
     false,
   );
+  await page.goto("https://workspace.test/");
+  await page.waitForFunction(() => document.querySelector("app-shell").traffic.queryLoaded);
+  await setup(1);
+  await importFile("C:/captures/large.netlog");
+  await receipt.getByText(/large\.netlog/).waitFor();
+  await intakeIdle();
+  assert.equal(
+    await page.getByRole("dialog", { name: "Open large browser log", exact: true }).count(),
+    0,
+  );
+  assert.equal(await page.evaluate(() => globalThis.__workspaceFixture.lastNetlogStorage), null);
+  await traffic.locator("#session-imported-trace-0").click();
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.failClearTraceMetadata = true;
+    const ipc = window.__TAURI_INTERNALS__;
+    const invoke = ipc.invoke;
+    ipc.invoke = async function (command, ...args) {
+      if (command === "clear_traffic") {
+        ipc.invoke = invoke;
+        await new Promise((resolve) => (state.releaseClearTraffic = resolve));
+      }
+      return invoke.call(this, command, ...args);
+    };
+  });
+  await traffic.getByRole("button", { name: "Clear all", exact: true }).click();
+  await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseClearTraffic);
+  await detail.click();
+  await request.getByRole("tab", { name: "Capture source", exact: true }).click();
+  await requestEvents.click();
+  await request.getByRole("button", { name: "Show original event", exact: true }).first().click();
+  await request.getByText(/<literal event>/).waitFor();
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseClearTraffic());
+  await request.waitFor({ state: "hidden" });
+  await traffic.locator(".details-dialog netlog-diagnostics").waitFor({ state: "detached" });
+  await traffic.getByText(/Cleared .*Undo is available/).waitFor();
+  await page.getByText(/Capture details could not be refreshed/).waitFor();
+  const undo = traffic.getByRole("button", { name: "Undo traffic removal", exact: true });
+  const captureClose = captures.getByRole("button", { name: "Close", exact: true });
+  const captureRaw = captures.locator("netlog-diagnostics pre");
+  const openCaptureRaw = async () => {
+    await captures
+      .getByRole("button", { name: "Show original event", exact: true })
+      .first()
+      .click();
+    await captureRaw.filter({ hasText: /<literal event>/ }).waitFor();
+  };
+  await holdRemoval("undo_traffic_removal");
+  await undo.click();
+  await removalPending();
+  await deferInventory();
+  await openFileCaptureDetails();
+  await inventoryPending();
+  await releaseRemoval();
+  await page.waitForFunction(() => !document.querySelector("app-shell").traffic.removingTraffic);
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseTraceMetadata());
+  await openCaptureRaw();
+  await captureClose.click();
+
+  await holdRemoval("redo_traffic_clear");
+  await traffic.getByRole("button", { name: "Redo traffic removal", exact: true }).click();
+  await removalPending();
+  await openFileCaptureDetails();
+  await openCaptureRaw();
+  await captureRaw.focus();
+  await deferInventory();
+  await releaseRemoval();
+  await inventoryPending();
+  await captureRaw.waitFor({ state: "detached" });
+  await captures.getByText(/The original recorded events are unavailable/).waitFor();
+  await captureScroll.and(captures.locator(".capture-details-scroll:focus")).waitFor();
+  await captureClose.click();
+  await importFile("C:/captures/imported-during-redo.netlog");
+  await receipt.getByText(/imported-during-redo\.netlog/).waitFor();
+  await intakeIdle();
+  await action.click();
+  await openCaptureRaw();
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseTraceMetadata());
+  await page.waitForFunction(() => !document.querySelector("app-shell").traffic.removingTraffic);
+  assert.equal(await captureRaw.isVisible(), true, "Redo hid a newer capture's original event");
+  assert.ok(
+    await traffic.evaluate((component) =>
+      component.traceMetadataRows.some((trace) => trace.name === "imported-during-redo.netlog"),
+    ),
+  );
+  await captureClose.click();
+
+  await holdRemoval("undo_traffic_removal");
+  await undo.click();
+  await removalPending();
+  await openFileCaptureDetails();
+  await captures
+    .getByLabel("Source capture", { exact: true })
+    .selectOption({ label: "large.netlog" });
+  await captures.getByText(/The original recorded events are unavailable/).waitFor();
+  await releaseRemoval();
+  await openCaptureRaw();
+  await captureClose.click();
+  await page.waitForFunction(() => !document.querySelector("app-shell").traffic.removingTraffic);
+
+  await traffic.getByRole("button", { name: "Clear all", exact: true }).click();
+  await traffic.getByText(/Cleared .*Undo is available/).waitFor();
+  await page.waitForFunction(() => !document.querySelector("app-shell").traffic.removingTraffic);
+  await page.evaluate(async () => {
+    const component = document.querySelector("app-shell").traffic;
+    globalThis.__workspaceFixture.failClearTraceMetadata = true;
+    for (let index = 0; index < 20; index++) {
+      component.pushTrafficUndo({ ids: [String(index)] });
+    }
+    await component.clearTraffic();
+  });
+  assert.ok(
+    (await page.evaluate(() => globalThis.__workspaceFixture.lastSupersededTrafficUndo)).includes(
+      "imported-trace-0",
+    ),
+  );
+  await page.getByText(/Capture details could not be refreshed/).waitFor();
+  await files.click();
+  assert.equal(
+    await traffic.getByRole("button", { name: "Capture details…", exact: true }).isEnabled(),
+    false,
+  );
+
+  await page.goto("https://workspace.test/");
+  await page.waitForFunction(() => document.querySelector("app-shell").traffic.queryLoaded);
+  await setup(0);
+  await page.evaluate(() => {
+    const { context } = globalThis.__workspaceFixture.netlogImport;
+    context.incidentMarkers = [];
+    context.reproduction = "Preserved capture context";
+    context.constants = { name: "browser constants" };
+    context.polledData = { name: "polled browser state" };
+    context.userComments = "browser comment";
+  });
+  await importFile("C:/captures/annotated.netlog");
+  await receipt.getByText(/annotated\.netlog/).waitFor();
+  await intakeIdle();
+  await setup(1);
+  await importFile("C:/captures/large-removed.netlog");
+  await receipt.getByText(/large-removed\.netlog/).waitFor();
+  await intakeIdle();
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.clearBytes = 1000000000;
+    state.failClearTraceMetadata = true;
+  });
+  await holdRemoval("clear_traffic");
+  await clear.click();
+  await removalPending();
+  await openFileCaptureDetails();
+  await captures
+    .getByLabel("Source capture", { exact: true })
+    .selectOption({ label: "annotated.netlog" });
+  await openCaptureRaw();
+  await releaseRemoval();
+  await captureRaw.waitFor({ state: "detached" });
+  await captures.getByRole("heading", { name: "annotated.netlog", exact: true }).waitFor();
+  await captures.getByText("Original capture information", { exact: true }).click();
+  const context = captures.locator(".capture-provenance pre");
+  assert.match(await context.textContent(), /Preserved capture context/);
+  assert.doesNotMatch(
+    await context.textContent(),
+    /browser constants|polled browser state|browser comment/,
+  );
+  await page.getByText(/Capture details could not be refreshed/).waitFor();
+  await captureClose.click();
+  await traffic.getByText(/Undo is unavailable because 1 GB or more was cleared/).waitFor();
+
+  await page.goto("https://workspace.test/");
+  await page.waitForFunction(() => document.querySelector("app-shell").traffic.queryLoaded);
+  await setup(1);
+  await importFile("C:/captures/first-clear.netlog");
+  await receipt.getByText("first-clear.netlog").waitFor();
+  await intakeIdle();
+  await holdRemoval("clear_traffic");
+  await clear.click();
+  await removalPending();
+  await importFile("C:/captures/second-clear.netlog");
+  await receipt.getByText("second-clear.netlog").waitFor();
+  await intakeIdle();
+  await openFileCaptureDetails();
+  const clearSources = captures.getByLabel("Source capture", { exact: true });
+  await clearSources.selectOption({ label: "second-clear.netlog" });
+  await openCaptureRaw();
+  await deferInventory();
+  await releaseRemoval();
+  await inventoryPending();
+  await captureRaw.waitFor({ state: "detached" });
+  await captures.getByText(/The original recorded events are unavailable/).waitFor();
+  assert.equal(await clearSources.inputValue(), "trace-1");
+  await clearSources.selectOption({ label: "first-clear.netlog" });
+  await captures.getByText(/The original recorded events are unavailable/).waitFor();
+  assert.equal(await captures.getByRole("searchbox", { name: "Search events" }).count(), 0);
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseTraceMetadata());
+  await page.waitForFunction(() => !document.querySelector("app-shell").traffic.removingTraffic);
+  assert.equal(await clearSources.inputValue(), "trace-0");
+  assert.equal(await captures.getByRole("searchbox", { name: "Search events" }).count(), 0);
+  await captureClose.click();
+  assert.equal(await action.count(), 0);
+
+  const clearBeforeReceipt = await holdCommittedReply("clear_traffic");
+  await clear.click();
+  await clearBeforeReceipt.pending();
+  await importFile("C:/captures/after-clear.netlog");
+  await receipt.getByText("after-clear.netlog").waitFor();
+  await intakeIdle();
+  await action.click();
+  await openCaptureRaw();
+  await deferInventory();
+  await clearBeforeReceipt.release();
+  await inventoryPending();
+  assert.equal(await captureRaw.isVisible(), true);
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseTraceMetadata());
+  await page.waitForFunction(() => !document.querySelector("app-shell").traffic.removingTraffic);
+  assert.equal(await captureRaw.isVisible(), true);
+  await captureClose.click();
+  assert.equal(await action.isVisible(), true);
+
+  await page.goto("https://workspace.test/");
+  await page.waitForFunction(() => document.querySelector("app-shell").traffic.queryLoaded);
+  await setup(1);
+  await importFile("C:/captures/retained-after-clear.netlog");
+  await receipt.getByText(/retained-after-clear\.netlog/).waitFor();
+  await intakeIdle();
+  await setup(0);
+  await importFile("C:/captures/removed-receipt.netlog");
+  await receipt.getByText(/removed-receipt\.netlog/).waitFor();
+  await intakeIdle();
+  const clearBeforeRemovedReceipt = await holdCommittedReply("clear_traffic");
+  await clear.click();
+  await clearBeforeRemovedReceipt.pending();
+  await deferInventory();
+  await action.click();
+  await inventoryPending();
+  await captures.getByText("Loading capture details…").waitFor();
+  await clearBeforeRemovedReceipt.release();
+  const retainedCapture = captures.getByRole("heading", {
+    name: "retained-after-clear.netlog",
+    exact: true,
+  });
+  await retainedCapture.waitFor();
+  await captures.getByText(/The original recorded events are unavailable/).waitFor();
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseTraceMetadata());
+  await captureClose.and(captures.locator("button:focus")).waitFor();
+  assert.equal(await retainedCapture.isVisible(), true);
+  assert.equal(await captures.getByLabel("Source capture", { exact: true }).count(), 0);
+  await captureClose.click();
+
+  for (const failRefresh of [false, true]) {
+    await page.goto("https://workspace.test/");
+    await page.waitForFunction(() => document.querySelector("app-shell").traffic.queryLoaded);
+    await setup(0);
+    const clearBeforeFiles = await holdCommittedReply("clear_traffic");
+    await clear.click();
+    await clearBeforeFiles.pending();
+    await importFile("C:/captures/after-clear-files.netlog");
+    await receipt.getByText(/after-clear-files\.netlog/).waitFor();
+    await intakeIdle();
+    await deferInventory();
+    await openFileCaptureDetails();
+    await inventoryPending();
+    await captures.getByText("Loading capture details…").waitFor();
+    if (failRefresh) {
+      await page.evaluate(() => (globalThis.__workspaceFixture.failNextTraceMetadataList = true));
+    }
+    await clearBeforeFiles.release();
+    await captures
+      .getByRole("heading", { name: "after-clear-files.netlog", exact: true })
+      .waitFor();
+    await openCaptureRaw();
+    await page.evaluate(() => globalThis.__workspaceFixture.releaseTraceMetadata());
+    assert.equal(await captureRaw.isVisible(), true);
+    await captureClose.click();
+    if (failRefresh) {
+      await page.getByText(/Capture details could not be refreshed/).waitFor();
+    }
+  }
+
+  const redo = traffic.getByRole("button", { name: "Redo traffic removal", exact: true });
+  const checkPendingCaptureDetails = async (command, button, fromRequest, openedInventoryFirst) => {
+    await page.goto("https://workspace.test/");
+    await page.waitForFunction(() => document.querySelector("app-shell").traffic.queryLoaded);
+    await setup(1);
+    await importFile("C:/captures/before-removal.netlog");
+    await receipt.getByText("before-removal.netlog").waitFor();
+    await intakeIdle();
+    if (command !== "clear_traffic") await clear.click();
+    if (command === "redo_traffic_clear") await undo.click();
+
+    const removalBeforeImport = await holdCommittedReply(command);
+    await button.click();
+    await removalBeforeImport.pending();
+    const newerImport = await holdCommittedReply("import_trace");
+    await importFile("C:/captures/newer-after-removal.netlog");
+    await newerImport.pending();
+    if (fromRequest) {
+      await page.evaluate(() => {
+        const state = globalThis.__workspaceFixture;
+        // Make the default source differ from the request's explicit source.
+        state.traces[0].importedAt = state.traces[1].importedAt + 1000;
+        state.channel.onmessage({ exchangeId: "imported-trace-1", sequence: 2, lagged: false });
+      });
+      await traffic.locator("#session-imported-trace-1").click();
+      await detail.click();
+      await request.getByRole("tab", { name: "Capture source", exact: true }).click();
+      await request
+        .getByRole("heading", { name: "newer-after-removal.netlog", exact: true })
+        .waitFor();
+    }
+    await deferInventory();
+    if (fromRequest) {
+      await request.getByRole("button", { name: "View capture details", exact: true }).click();
+    } else {
+      await openFileCaptureDetails();
+    }
+    await inventoryPending();
+    await page.evaluate(() => {
+      const state = globalThis.__workspaceFixture;
+      state.releaseOpenedTraceMetadata = state.releaseTraceMetadata;
+    });
+    await deferInventory();
+    await removalBeforeImport.release();
+    await inventoryPending();
+    const releaseOpenedInventory = () =>
+      page.evaluate(async () => {
+        globalThis.__workspaceFixture.releaseOpenedTraceMetadata();
+        await new Promise(requestAnimationFrame);
+      });
+    if (openedInventoryFirst) {
+      await releaseOpenedInventory();
+      assert.equal(
+        await captures.getByText("Loading capture details…").isVisible(),
+        true,
+        `${command} let the obsolete inventory finish the pending dialog`,
+      );
+    }
+    const selectedCapture = captures
+      .locator("option:checked")
+      .filter({ hasText: "newer-after-removal.netlog" });
+    await page.evaluate(() => globalThis.__workspaceFixture.releaseTraceMetadata());
+    await selectedCapture.waitFor({ state: "attached" });
+    await openCaptureRaw();
+    if (!openedInventoryFirst) {
+      await releaseOpenedInventory();
+      assert.equal(await selectedCapture.count(), 1);
+    }
+    await newerImport.release();
+    await intakeIdle();
+    assert.equal(await captureRaw.isVisible(), true);
+    await captureClose.click();
+  };
+  for (const [command, button] of [
+    ["clear_traffic", clear],
+    ["undo_traffic_removal", undo],
+    ["redo_traffic_clear", redo],
+  ]) {
+    await checkPendingCaptureDetails(command, button, false, true);
+    await checkPendingCaptureDetails(command, button, true, true);
+    await checkPendingCaptureDetails(command, button, true, false);
+  }
+
+  await page.goto("https://workspace.test/");
+  await page.waitForFunction(() => document.querySelector("app-shell").traffic.queryLoaded);
+  await setup(1);
+  const importBeforeRedo = await holdCommittedReply("import_trace");
+  await importFile("C:/captures/affected-by-redo.netlog");
+  await importBeforeRedo.pending();
+  await page.evaluate(() => (globalThis.__workspaceFixture.workspaceImportMetadataError = true));
+  await clear.click();
+  await page.getByText(/Capture details could not be refreshed/).waitFor();
+  await page.waitForFunction(() => !document.querySelector("app-shell").traffic.removingTraffic);
+  await undo.click();
+  await page.waitForFunction(() => !document.querySelector("app-shell").traffic.removingTraffic);
+  await page.evaluate(() => (globalThis.__workspaceFixture.workspaceImportMetadataError = false));
+
+  await holdRemoval("redo_traffic_clear");
+  await redo.click();
+  await removalPending();
+  await traffic.locator("#session-imported-trace-0").click();
+  await detail.click();
+  await request.getByRole("tab", { name: "Capture source", exact: true }).click();
+  await request.getByRole("heading", { name: "affected-by-redo.netlog", exact: true }).waitFor();
+  await deferInventory();
+  await request.getByRole("button", { name: "View capture details", exact: true }).click();
+  await inventoryPending();
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.releaseOpenedTraceMetadata = state.releaseTraceMetadata;
+  });
+  await deferInventory();
+  await releaseRemoval();
+  await inventoryPending();
+  await captures.getByText("Loading capture details…", { exact: true }).waitFor();
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseTraceMetadata());
+  await captures.getByRole("heading", { name: "affected-by-redo.netlog", exact: true }).waitFor();
+  await captures.getByText(/The original recorded events are unavailable/).waitFor();
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseOpenedTraceMetadata());
+  await importBeforeRedo.release();
+  await intakeIdle();
+  assert.equal(await captures.getByRole("searchbox", { name: "Search events" }).count(), 0);
+  await captureClose.click();
+
+  await page.goto("https://workspace.test/");
+  await page.waitForFunction(() => document.querySelector("app-shell").traffic.queryLoaded);
+  await setup(1);
+  await importFile("C:/captures/cleared-then-restored.netlog");
+  await receipt.getByText(/cleared-then-restored\.netlog/).waitFor();
+  await intakeIdle();
+  await clear.click();
+  await traffic.getByText(/Cleared .*Undo is available/).waitFor();
+  await page.waitForFunction(() => !document.querySelector("app-shell").traffic.removingTraffic);
+  await holdRemoval("undo_traffic_removal");
+  await undo.click();
+  await removalPending();
+  const importDuringUndo = await holdCommittedReply("import_trace");
+  await importFile("C:/captures/imported-during-undo.netlog");
+  await importDuringUndo.pending();
+  await openFileCaptureDetails();
+  const undoSources = captures.getByLabel("Source capture", { exact: true });
+  await undoSources.selectOption({ label: "cleared-then-restored.netlog" });
+  await captures.getByText(/The original recorded events are unavailable/).waitFor();
+  await deferInventory();
+  await releaseRemoval();
+  await inventoryPending();
+  await page.evaluate(() => (globalThis.__workspaceFixture.failNextTraceMetadataList = true));
+  await importDuringUndo.release();
+  await receipt.getByText(/imported-during-undo\.netlog/).waitFor();
+  await intakeIdle();
+  await openCaptureRaw();
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseTraceMetadata());
+  await page.waitForFunction(() => !document.querySelector("app-shell").traffic.removingTraffic);
+  assert.equal(await undoSources.inputValue(), "trace-0");
+  assert.equal(await captureRaw.isVisible(), true);
+  await captureClose.click();
+
+  await page.goto("https://workspace.test/?viewer&empty");
+  await page.waitForFunction(() => document.querySelector("app-shell").traffic.queryLoaded);
+  await setup(0);
+  const importBeforeClear = await holdCommittedReply("import_trace");
+  await importFile("C:/captures/cleared-before-import-reply.netlog");
+  await importBeforeClear.pending();
+  await clear.click();
+  await traffic.getByText(/Cleared browser diagnostics/).waitFor();
+  await page.waitForFunction(() => !document.querySelector("app-shell").traffic.removingTraffic);
+  await importBeforeClear.release();
+  await intakeIdle();
+  assert.equal(await action.count(), 0);
+  assert.equal(await captures.isVisible(), false);
+  await files.click();
+  const captureDetailsAction = traffic.getByRole("button", {
+    name: "Capture details…",
+    exact: true,
+  });
+  assert.equal(await captureDetailsAction.isEnabled(), false);
+
+  for (const [name, removals, eventsAvailable] of [
+    ["suspended", [], false],
+    ["restored", [undo], true],
+    ["suspended-again", [undo, redo], false],
+  ]) {
+    await page.goto("https://workspace.test/?viewer&empty");
+    await page.waitForFunction(() => document.querySelector("app-shell").traffic.queryLoaded);
+    await setup(1);
+    const filename = `${name}-before-import-reply.netlog`;
+    const heldImport = await holdCommittedReply("import_trace");
+    await importFile(`C:/captures/${filename}`);
+    await heldImport.pending();
+    await page.evaluate(() => (globalThis.__workspaceFixture.workspaceImportMetadataError = true));
+    await clear.click();
+    await page.getByText(/Capture details could not be refreshed/).waitFor();
+    for (const removal of removals) {
+      await removal.click();
+      await page.waitForFunction(
+        () => !document.querySelector("app-shell").traffic.removingTraffic,
+      );
+    }
+    await heldImport.release();
+    await intakeIdle();
+    assert.equal(await action.count(), 0);
+    assert.equal(await captures.isVisible(), false);
+    await openFileCaptureDetails();
+    await captures.getByRole("heading", { name: filename, exact: true }).waitFor();
+    if (eventsAvailable) {
+      await openCaptureRaw();
+    } else {
+      await captures.getByText(/The original recorded events are unavailable/).waitFor();
+      assert.equal(await captures.getByRole("searchbox", { name: "Search events" }).count(), 0);
+    }
+    await captureClose.click();
+  }
+
+  await page.goto("https://workspace.test/");
+  await page.waitForFunction(() => document.querySelector("app-shell").traffic.queryLoaded);
+  await setup(0);
+  await importFile("C:/captures/previous-unannotated.netlog");
+  await receipt.getByText(/previous-unannotated\.netlog/).waitFor();
+  await intakeIdle();
+  await page.evaluate(() => {
+    const { context } = globalThis.__workspaceFixture.netlogImport;
+    context.incidentMarkers = [];
+    context.reproduction = "Preserved late capture context";
+    context.constants = { name: "browser constants" };
+  });
+  const annotatedImport = await holdCommittedReply("import_trace");
+  await importFile("C:/captures/annotated-before-import-reply.netlog");
+  await annotatedImport.pending();
+  const annotatedClear = await holdCommittedReply("clear_traffic");
+  await clear.click();
+  await annotatedClear.pending();
+  await deferInventory();
+  await openFileCaptureDetails();
+  await inventoryPending();
+  await page.evaluate(() => (globalThis.__workspaceFixture.workspaceImportMetadataError = true));
+  await annotatedClear.release();
+  await captures.getByText(/Capture details could not be refreshed/).waitFor();
+  await annotatedImport.release();
+  await intakeIdle();
+  assert.equal(await action.count(), 0);
+  await captures
+    .getByRole("heading", { name: "annotated-before-import-reply.netlog", exact: true })
+    .waitFor();
+  await captureClose.and(captures.locator("button:focus")).waitFor();
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseTraceMetadata());
+  assert.equal(await captures.getByText(/Capture details could not be refreshed/).count(), 0);
+  assert.equal(await captures.locator("netlog-diagnostics").count(), 0);
+  await captures.getByText("Original capture information", { exact: true }).click();
+  const lateContext = await captures.locator(".capture-provenance pre").textContent();
+  assert.match(lateContext, /Preserved late capture context/);
+  assert.doesNotMatch(lateContext, /browser constants/);
+  await captureClose.click();
+
+  await page.evaluate(() => (globalThis.__workspaceFixture.workspaceImportMetadataError = false));
+  await setup(0);
+  await importFile("C:/captures/another-requestless.netlog");
+  await receipt.getByText(/another-requestless\.netlog/).waitFor();
+  await intakeIdle();
+  const clearUnrelated = await holdCommittedReply("clear_traffic");
+  await clear.click();
+  await clearUnrelated.pending();
+  await openFileCaptureDetails();
+  const retainedHeading = captures.getByRole("heading", {
+    name: "annotated-before-import-reply.netlog",
+    exact: true,
+  });
+  await retainedHeading.waitFor();
+  const provenance = captures.getByText("Original capture information", { exact: true });
+  await provenance.click();
+  await provenance.focus();
+  await clearUnrelated.release();
+  await page.waitForFunction(() => !document.querySelector("app-shell").traffic.removingTraffic);
+  assert.equal(await retainedHeading.isVisible(), true);
+  assert.equal(await provenance.and(captures.locator("summary:focus")).count(), 1);
+  assert.match(
+    await captures.locator(".capture-provenance pre").textContent(),
+    /Preserved late capture context/,
+  );
+  await captureClose.click();
+
+  await page.goto("https://workspace.test/");
+  await page.waitForFunction(() => document.querySelector("app-shell").traffic.queryLoaded);
+  await setup(1);
+  for (let index = 0; index < 2; index++) {
+    await importFile("C:/captures/duplicate.netlog");
+    await page.waitForFunction(
+      (index) => globalThis.__workspaceFixture.traces?.length > index,
+      index,
+    );
+    await intakeIdle();
+  }
+  await page.evaluate(() => {
+    const { traces } = globalThis.__workspaceFixture;
+    traces[1].importedAt = traces[0].importedAt + 1000;
+  });
+  await clear.click();
+  await page.waitForFunction(() => !document.querySelector("app-shell").traffic.removingTraffic);
+  await holdRemoval("undo_traffic_removal");
+  await undo.click();
+  await removalPending();
+  await openFileCaptureDetails();
+  const duplicateSources = captures.getByLabel("Source capture", { exact: true });
+  await captures.getByText(/The original recorded events are unavailable/).waitFor();
+  const duplicateLabels = () =>
+    duplicateSources
+      .locator("option")
+      .evaluateAll((options) => options.map((option) => [option.value, option.textContent]));
+  const orderedLabels = [
+    ["trace-1", "C:/captures/duplicate.netlog · Import 1"],
+    ["trace-0", "C:/captures/duplicate.netlog · Import 2"],
+  ];
+  assert.deepEqual(await duplicateLabels(), orderedLabels);
+  assert.equal(await duplicateSources.inputValue(), "trace-1");
+  await releaseRemoval();
+  await page.waitForFunction(() => !document.querySelector("app-shell").traffic.removingTraffic);
+  assert.deepEqual(await duplicateLabels(), orderedLabels);
+  assert.equal(await duplicateSources.inputValue(), "trace-1");
+  await captureClose.click();
+
+  const removedSourceName = "removed-from-source-selector.netlog";
+  const survivingSourceName = "retained-source-selection.netlog";
+  for (const selectedSource of [survivingSourceName, removedSourceName]) {
+    await page.goto("https://workspace.test/");
+    await page.waitForFunction(() => document.querySelector("app-shell").traffic.queryLoaded);
+    await setup(0);
+    await importFile(`C:/captures/${removedSourceName}`);
+    await receipt.getByText(removedSourceName, { exact: false }).waitFor();
+    await intakeIdle();
+    const clearBeforeNewSource = await holdCommittedReply("clear_traffic");
+    await clear.click();
+    await clearBeforeNewSource.pending();
+    await page.evaluate(() => (globalThis.__workspaceFixture.workspaceImportMetadataError = true));
+    await importFile(`C:/captures/${survivingSourceName}`);
+    await receipt.getByText(survivingSourceName, { exact: false }).waitFor();
+    await intakeIdle();
+    await openFileCaptureDetails();
+    const focusedSource = captures.getByLabel("Source capture", { exact: true });
+    await focusedSource.selectOption({ label: selectedSource });
+    if (selectedSource === survivingSourceName) {
+      await openCaptureRaw();
+    }
+    await focusedSource.focus();
+    await clearBeforeNewSource.release();
+    await focusedSource.waitFor({ state: "detached" });
+    await captureScroll.and(captures.locator(".capture-details-scroll:focus")).waitFor();
+    await captures.getByRole("heading", { name: survivingSourceName, exact: true }).waitFor();
+    if (selectedSource === removedSourceName) {
+      await openCaptureRaw();
+    }
+    assert.equal(await captureRaw.isVisible(), true);
+    await captureClose.click();
+  }
+
+  await page.clock.install();
+  const expireTimedUndo = () =>
+    page.evaluate(() => {
+      const state = globalThis.__workspaceFixture;
+      const expired = state.traces.find((trace) => trace.name === "timed-clear.netlog");
+      const dismissed = new Set(state.dismissedIds);
+      state.sessions = state.sessions.filter((row) => !dismissed.has(row.id));
+      state.dismissedIds = [];
+      state.traces = state.traces.filter((trace) => trace !== expired);
+      state.suspendedNetlogs.delete(expired.id);
+      state.emitNative("traffic-undo-expired");
+    });
+  for (const [hasSurvivingCapture, deferImportReply] of [
+    [false, false],
+    [true, false],
+    [false, true],
+  ]) {
+    await page.goto(
+      hasSurvivingCapture ? "https://workspace.test/" : "https://workspace.test/?viewer&empty",
+    );
+    await page.waitForFunction(() => document.querySelector("app-shell").traffic.queryLoaded);
+    await setup(1);
+    const heldImport = deferImportReply ? await holdCommittedReply("import_trace") : null;
+    await importFile("C:/captures/timed-clear.netlog");
+    if (heldImport) {
+      await heldImport.pending();
+    } else {
+      await receipt.getByText(/timed-clear\.netlog/).waitFor();
+      await intakeIdle();
+    }
+    await page.evaluate(() => (globalThis.__workspaceFixture.clearBytes = 100_000_000));
+    await clear.click();
+    await page.waitForFunction(() => !document.querySelector("app-shell").traffic.removingTraffic);
+    if (hasSurvivingCapture) {
+      await importFile("C:/captures/kept-after-expiry.netlog");
+      await receipt.getByText(/kept-after-expiry\.netlog/).waitFor();
+      await intakeIdle();
+    } else {
+      await traffic
+        .getByRole("gridcell", { name: "No HTTP requests available in Traffic.", exact: true })
+        .waitFor();
+    }
+    await openFileCaptureDetails();
+    if (hasSurvivingCapture) {
+      await captures.getByLabel("Source capture", { exact: true }).selectOption({
+        label: "timed-clear.netlog",
+      });
+    } else {
+      await captures.getByRole("heading", { name: "timed-clear.netlog", exact: true }).waitFor();
+    }
+    const suspendedEvents = captures.getByText(/original recorded events are unavailable/);
+    await suspendedEvents.waitFor();
+    await page.clock.fastForward(301_000);
+    await traffic.getByText("Clear Undo expired.", { exact: true }).waitFor();
+    assert.equal(await suspendedEvents.isVisible(), true);
+    await expireTimedUndo();
+    const name = hasSurvivingCapture ? "kept-after-expiry.netlog" : "No imported captures";
+    await captures.getByRole("heading", { name, exact: true }).waitFor();
+    if (heldImport) {
+      await heldImport.release();
+      await intakeIdle();
+      assert.equal(
+        await page.evaluate(
+          () => document.querySelector("app-shell").traffic.traceMetadataRows.length,
+        ),
+        0,
+        "A late import reply restored an expired capture",
+      );
+    }
+    if (hasSurvivingCapture) {
+      await openCaptureRaw();
+    }
+    await captureClose.click();
+    if (!hasSurvivingCapture) {
+      await traffic
+        .getByRole("gridcell", { name: "Import a saved capture to view traffic.", exact: true })
+        .waitFor();
+    }
+  }
+
+  for (const [command, button] of [
+    ["clear_traffic", clear],
+    ["redo_traffic_clear", redo],
+  ]) {
+    await page.goto("https://workspace.test/?viewer&empty");
+    await page.waitForFunction(() => document.querySelector("app-shell").traffic.queryLoaded);
+    await setup(1);
+    await importFile("C:/captures/timed-clear.netlog");
+    await receipt.getByText(/timed-clear\.netlog/).waitFor();
+    await intakeIdle();
+    await page.evaluate(() => (globalThis.__workspaceFixture.clearBytes = 100_000_000));
+    if (command === "redo_traffic_clear") {
+      await clear.click();
+      await undo.click();
+    }
+    const delayed = await holdCommittedReply(command);
+    await button.click();
+    await delayed.pending();
+    await page.clock.fastForward(301_000);
+    await expireTimedUndo();
+    await delayed.release();
+    await page.waitForFunction(() => !document.querySelector("app-shell").traffic.removingTraffic);
+    await traffic.getByText(/Clear Undo expired/).waitFor();
+    assert.equal(await undo.isVisible(), false, `${command} offered an already expired Undo`);
+  }
   console.log(
     "NetLog receipt, diagnostics, linked requests, archive choice and diagnostics-only viewer verified.",
   );

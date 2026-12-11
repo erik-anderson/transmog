@@ -79,7 +79,7 @@ mod trace_har;
 mod traffic_clear;
 mod traffic_header_columns;
 pub use trace_format::{TraceFormat, detect_trace_format};
-pub use traffic_clear::TrafficClearResult;
+pub use traffic_clear::{TrafficClearResult, TrafficRemovalResult};
 mod trace_save;
 mod traces;
 mod version;
@@ -585,6 +585,7 @@ pub struct Application {
     traces: traces::TraceRegistry,
     searches: search::SearchRegistry,
     traffic_views: Arc<std::sync::Mutex<sessions::TrafficViews>>,
+    traffic_clear_expirations: Arc<std::sync::Mutex<traffic_clear::UndoExpirations>>,
     comparisons: comparison::ComparisonRegistry,
     export_reviews: export_review::ReviewRegistry,
     visualizers: Arc<visualizers::Service>,
@@ -806,6 +807,7 @@ impl Application {
             traces: traces::TraceRegistry::default(),
             searches: search::SearchRegistry::default(),
             traffic_views: Arc::new(std::sync::Mutex::new(sessions::TrafficViews::default())),
+            traffic_clear_expirations: Arc::default(),
             comparisons: comparison::ComparisonRegistry::default(),
             export_reviews: export_review::ReviewRegistry::default(),
             visualizers,
@@ -2463,13 +2465,59 @@ impl Application {
     /// Removes selected rows from Traffic, retaining bounded Undo evidence.
     ///
     /// # Errors
-    /// Rejects oversized selections or malformed identifiers before changing the view.
+    /// Rejects oversized removal selections or malformed identifiers before changing the view.
     pub async fn remove_traffic_entries(
         &self,
         ids: &[String],
         restore: bool,
     ) -> Result<Vec<String>, AppError> {
-        if ids.len() > 200_000 {
+        Ok(self.change_traffic_removal(ids, restore, None).await?.ids)
+    }
+
+    /// Undoes a Traffic removal and reports which browser logs regained original-event access.
+    ///
+    /// # Errors
+    /// Rejects malformed entry IDs before changing the view.
+    pub async fn undo_traffic_removal(
+        &self,
+        ids: &[String],
+    ) -> Result<TrafficRemovalResult, AppError> {
+        self.change_traffic_removal(ids, true, None).await
+    }
+
+    /// Reapplies Clear to the entries restored by its Undo.
+    ///
+    /// # Errors
+    /// Rejects malformed entry IDs before changing the view.
+    pub async fn redo_traffic_clear(
+        &self,
+        ids: &[String],
+        timed: bool,
+    ) -> Result<Vec<String>, AppError> {
+        Ok(self.redo_traffic_clear_with_sources(ids, timed).await?.ids)
+    }
+
+    /// Reapplies Clear and reports the browser logs whose original events became unavailable.
+    ///
+    /// # Errors
+    /// Rejects malformed entry IDs before changing the view.
+    pub async fn redo_traffic_clear_with_sources(
+        &self,
+        ids: &[String],
+        timed: bool,
+    ) -> Result<TrafficRemovalResult, AppError> {
+        self.change_traffic_removal(ids, false, Some(timed)).await
+    }
+
+    async fn change_traffic_removal(
+        &self,
+        ids: &[String],
+        restore: bool,
+        redo_clear: Option<bool>,
+    ) -> Result<TrafficRemovalResult, AppError> {
+        // Clear can return every retained entry. Undo and Clear Redo must
+        // accept that batch even when some entries have since been evicted.
+        if !restore && redo_clear.is_none() && ids.len() > 200_000 {
             return Err(AppError::new(
                 ErrorCategory::Limit,
                 "Select at most 200000 traffic entries.",
@@ -2480,13 +2528,40 @@ impl Application {
             .iter()
             .map(|id| response_assets::parse_exchange_id(id))
             .collect::<Result<Vec<_>, _>>()?;
+        let mut suspended_netlogs = Vec::new();
+        let mut restored_netlogs = Vec::new();
+        let mut undo_expires_at = None;
         let changed = if restore {
-            self.service.catalog().restore_dismissed(&ids)
+            let _publication = self.traces.lock_publication();
+            let restored = self.service.catalog().restore_dismissed(&ids);
+            restored_netlogs = self.traces.restore_netlog_access(&restored);
+            let _ = traffic_clear::update_undo_expirations(self, None);
+            restored
         } else {
             let terminated = self.terminate_websockets_for_removal(&ids).await;
-            self.service.catalog().dismiss(&ids, &terminated)
+            let _publication = redo_clear.map(|_| self.traces.lock_publication());
+            let catalog = self.service.catalog();
+            let (removed, version) = catalog.dismiss_with_version(&ids, &terminated);
+            if let Some(timed) = redo_clear.filter(|_| !removed.is_empty()) {
+                suspended_netlogs = self.traces.suspend_redone_netlog_access(&removed, |id| {
+                    response_assets::parse_exchange_id(id)
+                        .is_ok_and(|id| catalog.with_heads(id, |_| ()).is_some())
+                });
+                if timed {
+                    undo_expires_at = traffic_clear::update_undo_expirations(
+                        self,
+                        version.map(|version| (version, traffic_clear::UNDO_DURATION)),
+                    );
+                }
+            }
+            removed
         };
-        Ok(changed.iter().map(|id| format!("{:032x}", id.0)).collect())
+        Ok(TrafficRemovalResult {
+            ids: changed.iter().map(|id| format!("{:032x}", id.0)).collect(),
+            suspended_netlogs,
+            restored_netlogs,
+            undo_expires_at,
+        })
     }
 
     /// Clears all traffic, expiring Undo for large retained data sets.
@@ -2494,15 +2569,30 @@ impl Application {
     /// # Errors
     /// Returns a body-store failure while releasing discarded data.
     pub async fn clear_traffic(&self) -> Result<TrafficClearResult, AppError> {
+        self.clear_traffic_replacing_undo(&[]).await
+    }
+
+    /// Clears Traffic and releases entries from superseded Undo actions.
+    ///
+    /// # Errors
+    /// Returns an invalid entry ID or a body-store failure while releasing data.
+    pub async fn clear_traffic_replacing_undo(
+        &self,
+        superseded: &[String],
+    ) -> Result<TrafficClearResult, AppError> {
+        let superseded = superseded
+            .iter()
+            .map(|id| response_assets::parse_exchange_id(id))
+            .collect::<Result<Vec<_>, _>>()?;
         let terminated = self
             .terminate_websockets_for_removal(&self.service.catalog().retained_ids())
             .await;
         let application = self.clone();
-        tokio::task::spawn_blocking(move || traffic_clear::clear(&application, &terminated))
-            .await
-            .map_err(|_| {
-                AppError::new(ErrorCategory::Internal, "Traffic clear worker failed", true)
-            })?
+        tokio::task::spawn_blocking(move || {
+            traffic_clear::clear(&application, &terminated, &superseded)
+        })
+        .await
+        .map_err(|_| AppError::new(ErrorCategory::Internal, "Traffic clear worker failed", true))?
     }
 
     /// Releases this window's transient evidence after its proxy is stopped.
@@ -2514,7 +2604,11 @@ impl Application {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        let _publication = self.traces.lock_publication();
+        self.traces.cancel_pending_imports();
         let ids = self.service.catalog().discard_all();
+        let _ = traffic_clear::update_undo_expirations(self, None);
+        self.traces.suspend_netlog_access();
         self.traces.clear_requestless_netlogs();
         self.traces.forget_entries(&ids);
         if let Some(store) = &self.body_store {
@@ -2897,6 +2991,21 @@ impl Application {
         archive_member: Option<String>,
         progress: Arc<dyn Fn(TraceImportProgress) + Send + Sync>,
     ) -> Result<TraceImportResult, AppError> {
+        self.import_trace_with_netlog_storage(request, archive_member, false, progress)
+            .await
+    }
+
+    /// Imports a browser log with optional temporary storage for performance checks.
+    ///
+    /// # Errors
+    /// Returns unreadable, malformed, canceled, expired, or bounded import failures.
+    pub async fn import_trace_with_netlog_storage(
+        &self,
+        request: TraceImportRequest,
+        archive_member: Option<String>,
+        temporary_files: bool,
+        progress: Arc<dyn Fn(TraceImportProgress) + Send + Sync>,
+    ) -> Result<TraceImportResult, AppError> {
         let store = self.body_store.clone().ok_or_else(|| {
             AppError::new(
                 ErrorCategory::Unavailable,
@@ -2908,6 +3017,7 @@ impl Application {
             .import_with_archive_picker(
                 request,
                 archive_member,
+                temporary_files,
                 self.service.clone(),
                 store,
                 progress,
@@ -3099,6 +3209,15 @@ impl Application {
     /// Signals imported source and marker changes, including edits made while traffic is idle.
     pub fn subscribe_trace_source_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.traces.source_changes.subscribe()
+    }
+
+    /// Signals completed timed Clear cleanup after the capture inventory is updated.
+    pub fn subscribe_traffic_undo_expirations(&self) -> tokio::sync::watch::Receiver<()> {
+        self.traffic_clear_expirations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .completed
+            .subscribe()
     }
 
     /// Lists source metadata for every trace in this window's saved workspace.

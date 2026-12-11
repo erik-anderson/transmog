@@ -21,6 +21,6 @@
     </div>
     <button type="button" class="secondary compact-button" ?hidden="{{section == 'connection'}}" @click="{copyPem()}" ?disabled="{{!certificateHasBytes || certificateBusy}}">Copy PEM</button>
     </if>
-    <p role="status">{{certificateStatus}}</p>
+    <p role="status">{{certificateStatus}}<if condition="certificateInspectionEmpty && !hideEmptyStatus && !hasRecordedFindings">No certificate details were recorded.</if></p>
   </section>
 </template>

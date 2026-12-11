@@ -54,6 +54,7 @@ interface ChainRow {
 
 export class CertificateInspector extends WebUIElement {
   @observable certificateBusy = false;
+  @observable certificateInspectionEmpty = false;
   @observable certificateStatus = "";
   @observable certificateConnections: Array<{ id: string; title: string; selected: boolean }> = [];
   @observable certificateConnectionSummary = "";
@@ -77,6 +78,8 @@ export class CertificateInspector extends WebUIElement {
   @observable certificateTab = "details";
   @observable certificateHasBytes = false;
   @attr section = "all";
+  @attr({ attribute: "hide-empty-status", mode: "boolean" }) hideEmptyStatus = false;
+  @attr({ attribute: "has-recorded-findings", mode: "boolean" }) hasRecordedFindings = false;
   certificateRepresentation!: HTMLElement;
   private inspection: Inspection | null = null;
   private connectionId = "";
@@ -99,6 +102,7 @@ export class CertificateInspector extends WebUIElement {
     this.certificateClientChain = [];
     this.clearCertificate();
     this.certificateBusy = true;
+    this.certificateInspectionEmpty = false;
     this.certificateStatus = "Loading recorded TLS context…";
     try {
       const inspection = await invoke<Inspection>("inspect_certificates", { id });
@@ -118,7 +122,8 @@ export class CertificateInspector extends WebUIElement {
         inspection.connections.find((connection) => connection.title === "Transmog → server") ??
         inspection.connections[0];
       this.selectConnection(preferred?.id ?? "");
-      this.certificateStatus = preferred ? "" : "No certificate details were recorded.";
+      this.certificateInspectionEmpty = !preferred;
+      this.certificateStatus = "";
     } catch (error) {
       if (generation === this.generation) {
         this.certificateStatus = describeError(error);

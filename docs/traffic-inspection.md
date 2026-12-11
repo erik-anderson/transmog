@@ -694,6 +694,17 @@ Headers show Name and Value by default; **Header options** reveals byte sizes
 and ordering. **Body options** groups decoding and preview limits.
 
 **Details** groups Timings, Connection, Certificates, and imported Capture source.
+For browser logs, findings link to the records Chromium associated with the
+selected request step and its connections. Shared connection milestones keep
+their original timestamps. **Recorded events** opens the supporting records,
+and **Back to request details** restores the tab and focus. **Search all events**
+keeps the search text and event type when expanding to the whole capture.
+**Capture source** also shows redirects, cookie decisions and Early Hints when recorded.
+When no HTTP requests can be reconstructed from a browser log, **Capture
+details** can still open the recorded failure events from the original log.
+**Back to capture summary** returns to the previous search, event page, and
+original-event preview, with focus and scroll restored.
+
 **Actions** groups replay, auto-response creation, page preview, and request copy
 commands. **Files** groups importing and saving; **View** groups layout, density,
 and columns. Bulk actions appear for multiple selected requests.

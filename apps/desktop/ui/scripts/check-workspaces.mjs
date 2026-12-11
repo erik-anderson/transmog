@@ -2545,10 +2545,19 @@ await page.addInitScript(
             }
             return { id: "marker-fixture", unixMillis: 1800000000000 };
           case "trace_metadata_list": {
+            if (state.failNextTraceMetadataList) {
+              state.failNextTraceMetadataList = false;
+              throw new Error("The saved trace inventory is temporarily unavailable.");
+            }
             if (state.workspaceImportMetadataError && state.traces?.length) {
               throw new Error("The saved trace inventory is temporarily unavailable.");
             }
             const rows = structuredClone(state.traces ?? []);
+            for (const trace of rows) {
+              if (state.suspendedNetlogs?.has(trace.id)) {
+                trace.context.netlog.originalEventsAvailable = false;
+              }
+            }
             if (state.deferTraceMetadata) {
               state.deferTraceMetadata = false;
               await new Promise((resolve) => (state.releaseTraceMetadata = resolve));
@@ -2571,29 +2580,79 @@ await page.addInitScript(
             }
             return members;
           }
+          case "netlog_cancel_search":
+            state.lastCanceledNetlogRead = { traceId: args.traceId, searchId: args.searchId };
+            return;
+          case "netlog_request_context":
+            state.lastNetlogContextRead = { traceId: args.traceId, searchId: args.searchId };
+            if (state.deferNetlogContext) {
+              await new Promise((resolve) => (state.releaseNetlogContext = resolve));
+            }
+            if (state.netlogRequestRemoved) {
+              throw {
+                category: "conflict",
+                message: "The request is no longer retained in Traffic",
+              };
+            }
+            if (state.failNetlogContext) {
+              throw new Error(
+                "The original browser log changed. Open it again to read its events.",
+              );
+            }
+            return state.netlogRequestContext ?? null;
           case "netlog_events": {
             state.lastNetlogQuery = structuredClone(args);
             if (state.failNetlogSearch === args.query.search) {
               state.failNetlogSearch = null;
               throw new Error("Temporary event read failure");
             }
+            const query = args.query;
             const events = (state.netlogEvents ?? []).filter(
               (event) =>
-                (!args.query.category || event.category === args.query.category) &&
-                (!args.query.failuresOnly || event.failed) &&
-                (!args.query.search ||
-                  JSON.stringify(event).toLowerCase().includes(args.query.search.toLowerCase())),
+                (!query.category || event.category === query.category) &&
+                (!query.failuresOnly || event.failed) &&
+                (!query.records?.length || query.records.includes(event.index)) &&
+                (query.sourceId == null || query.sourceId === event.sourceId) &&
+                (!query.originalRequestId ||
+                  event.requests.some(
+                    (request) => request.originalId === query.originalRequestId,
+                  )) &&
+                (!query.search ||
+                  JSON.stringify(event).toLowerCase().includes(query.search.toLowerCase())),
             );
-            if (state.deferNetlogSearch === args.query.search) {
+            if (
+              state.deferNetlogSearch === query.search ||
+              (query.failuresOnly && state.deferNetlogFailures === query.category)
+            ) {
               await new Promise((resolve) => (state.releaseNetlogSearch = resolve));
               state.netlogSearchReturned = true;
             }
+            const start =
+              query.before != null
+                ? Math.max(
+                    0,
+                    events.findIndex((event) => event.index >= query.before) - query.limit,
+                  )
+                : Math.max(
+                    0,
+                    events.findIndex((event) => event.index > (query.after ?? -1)),
+                  );
+            const limit =
+              state.netlogShortPageAfter != null && query.after === state.netlogShortPageAfter
+                ? 23
+                : query.limit;
+            const page = events.slice(start, start + limit);
             return {
-              total: events.length,
-              events: events.slice(args.query.offset, args.query.offset + args.query.limit),
+              nextCursor: start + page.length < events.length ? page.at(-1).index : null,
+              previousCursor: start > 0 ? page[0].index : null,
+              events: page,
             };
           }
           case "netlog_raw_event":
+            state.lastNetlogRawRead = { traceId: args.traceId, searchId: args.searchId };
+            if (state.deferNetlogRawEvent) {
+              await new Promise((resolve) => (state.releaseNetlogRawEvent = resolve));
+            }
             return {
               json: JSON.stringify({ params: { original: "<literal event>" } }, null, 2),
               truncated: false,
@@ -2606,6 +2665,7 @@ await page.addInitScript(
             );
           case "import_trace": {
             state.lastImport = structuredClone(args.request);
+            state.lastNetlogStorage = args.netlogTemporaryFiles;
             state.importCanceled = false;
             const netlog = state.netlogImport;
             if (netlog && args.request.path.endsWith(".zip")) {
@@ -2633,8 +2693,10 @@ await page.addInitScript(
             });
             if (state.deferImport) await new Promise((resolve) => (state.releaseImport = resolve));
             if (state.importCanceled) throw new Error("Trace import canceled");
+            const traceNumber = state.nextTraceNumber ?? state.traces?.length ?? 0;
+            state.nextTraceNumber = traceNumber + 1;
             const trace = {
-              id: "trace-" + (state.traces?.length ?? 0),
+              id: "trace-" + traceNumber,
               name: args.request.path.split(/[\\/]/).pop(),
               format: netlog ? "netlog" : "saz",
               path: args.request.path,
@@ -3583,6 +3645,9 @@ await page.addInitScript(
             state.savedStream = structuredClone(args);
             return true;
           case "session_detail":
+            if (state.deferNetlogSessionDetail === args.id) {
+              await new Promise((resolve) => (state.releaseNetlogSessionDetail = resolve));
+            }
             if (state.slowDetail && args.id === "first")
               await new Promise((resolve) => setTimeout(resolve, 100));
             if (state.evictedIds?.includes(args.id) || state.dismissedIds?.includes(args.id))
@@ -4079,39 +4144,101 @@ await page.addInitScript(
             return canceled.map((row) => row.id);
           }
           case "clear_traffic": {
+            state.lastSupersededTrafficUndo = args?.supersededUndo;
+            if (state.failClearTraceMetadata) {
+              state.failClearTraceMetadata = false;
+              state.failNextTraceMetadataList = true;
+            }
             const keep = (row) =>
               row.terminal === "active" &&
               row.streamProtocol === "web-socket" &&
               !row.traceId &&
               !state.savedProduct?.privacy.terminateWebsocketsOnClear;
-            const ids = state.sessions.filter((row) => !keep(row)).map((row) => row.id);
             const traces = state.traces ?? [];
-            const withoutDiagnostics = traces.filter(
-              (trace) => trace.sessions !== 0 || !trace.context?.netlog,
+            const dismissed = new Set(state.dismissedIds ?? []);
+            const superseded = new Set(
+              (args?.supersededUndo ?? []).filter((id) => dismissed.has(id)),
             );
-            state.traces = withoutDiagnostics;
-            state.dismissedIds = [...ids];
+            const remaining = state.sessions.filter((row) => !superseded.has(row.id));
+            const ids = remaining.filter((row) => !keep(row)).map((row) => row.id);
+            const sourcesBeforeClear = new Set(remaining.map((row) => row.traceId));
+            const sourcesBeforeRelease = new Set(state.sessions.map((row) => row.traceId));
+            const supersededSources = new Set(
+              traces
+                .filter(
+                  (trace) =>
+                    sourcesBeforeRelease.has(trace.id) && !sourcesBeforeClear.has(trace.id),
+                )
+                .map((trace) => trace.id),
+            );
+            const clearedNetlogs = new Set(
+              traces
+                .filter((trace) => trace.sessions === 0 && trace.context?.netlog)
+                .map((trace) => trace.id),
+            );
+            const suspendedNetlogs = traces
+              .filter(
+                (trace) =>
+                  !supersededSources.has(trace.id) &&
+                  trace.context?.netlog?.originalEventsAvailable,
+              )
+              .map((trace) => trace.id);
+            const bytes = state.clearBytes ?? 0;
+            const undoable = ids.length > 0 && bytes < 1000000000;
+            const undoSeconds = undoable && bytes >= 100000000 ? 300 : null;
+            const undoExpiresAt = undoSeconds === null ? null : Date.now() + undoSeconds * 1000;
+            state.lastClearUndoExpiresAt = undoExpiresAt;
+            const released = new Set(undoable ? [] : ids);
+            state.sessions = remaining.filter((row) => !released.has(row.id));
+            const sourcesAfterClear = new Set(state.sessions.map((row) => row.traceId));
+            const removedNetlogs = [];
+            state.traces = traces.flatMap((trace) => {
+              if (!trace.context?.netlog) return [trace];
+              if (
+                !trace.context.incidentMarkers &&
+                (clearedNetlogs.has(trace.id) ||
+                  (sourcesBeforeRelease.has(trace.id) && !sourcesAfterClear.has(trace.id)))
+              ) {
+                removedNetlogs.push(trace.id);
+                return [];
+              }
+              if (clearedNetlogs.has(trace.id)) {
+                const { netlog, constants, polledData, userComments, ...context } = trace.context;
+                return [{ ...trace, context }];
+              }
+              return [trace];
+            });
+            state.suspendedNetlogs = new Set(
+              suspendedNetlogs.filter(
+                (id) => !clearedNetlogs.has(id) && !removedNetlogs.includes(id),
+              ),
+            );
+            state.dismissedIds = undoable ? ids : [];
             return {
               ids,
-              clearedBrowserLogs: traces.length - withoutDiagnostics.length,
+              clearedBrowserLogs: clearedNetlogs.size,
+              clearedNetlogs: [...clearedNetlogs],
+              removedNetlogs,
+              suspendedNetlogs,
               preservedWebSockets: state.sessions.filter(keep).length,
               retentionError: state.clearRetentionError,
-              bytes: state.clearBytes ?? 0,
-              undoable: (state.clearBytes ?? 0) < 1000000000,
-              undoSeconds:
-                (state.clearBytes ?? 0) >= 100000000 && (state.clearBytes ?? 0) < 1000000000
-                  ? 300
-                  : null,
+              bytes,
+              undoable,
+              undoSeconds,
+              undoExpiresAt,
             };
           }
-          case "remove_traffic_entries": {
+          case "remove_traffic_entries":
+          case "undo_traffic_removal":
+          case "redo_traffic_clear": {
+            const restore = command === "undo_traffic_removal" || args.restore;
             const dismissed = new Set(state.dismissedIds ?? []);
             const changed = [];
             const retained = new Set(
               state.sessions
                 .filter(
                   (row) =>
-                    args.restore ||
+                    restore ||
                     !(
                       row.terminal === "active" &&
                       row.streamProtocol === "web-socket" &&
@@ -4122,13 +4249,50 @@ await page.addInitScript(
                 .map((row) => row.id),
             );
             for (const id of args.ids)
-              if (retained.has(id) && (args.restore ? dismissed.has(id) : !dismissed.has(id))) {
-                if (args.restore) dismissed.delete(id);
+              if (retained.has(id) && (restore ? dismissed.has(id) : !dismissed.has(id))) {
+                if (restore) dismissed.delete(id);
                 else dismissed.add(id);
                 changed.push(id);
               }
             state.dismissedIds = [...dismissed];
-            return changed;
+            const changedIds = new Set(changed);
+            if (restore) {
+              const restoredNetlogs = new Set();
+              for (const row of state.sessions) {
+                if (changedIds.has(row.id) && state.suspendedNetlogs?.delete(row.traceId)) {
+                  restoredNetlogs.add(row.traceId);
+                }
+              }
+              return command === "undo_traffic_removal"
+                ? { ids: changed, restoredNetlogs: [...restoredNetlogs], suspendedNetlogs: [] }
+                : changed;
+            }
+            if (command === "remove_traffic_entries") {
+              return changed;
+            }
+            const affected = new Set();
+            const visible = new Set();
+            for (const row of state.sessions) {
+              if (changedIds.has(row.id)) affected.add(row.traceId);
+              if (!dismissed.has(row.id)) visible.add(row.traceId);
+            }
+            const suspendedNetlogs = (state.traces ?? [])
+              .filter(
+                (trace) =>
+                  affected.has(trace.id) &&
+                  !visible.has(trace.id) &&
+                  trace.context?.netlog?.originalEventsAvailable,
+              )
+              .map((trace) => trace.id);
+            state.suspendedNetlogs = new Set([
+              ...(state.suspendedNetlogs ?? []),
+              ...suspendedNetlogs,
+            ]);
+            return {
+              ids: changed,
+              suspendedNetlogs,
+              undoExpiresAt: args.timed && changed.length ? Date.now() + 300_000 : null,
+            };
           }
           case "create_autoresponse_batch": {
             if (state.batchError) throw new Error("Fixture batch storage failed");
@@ -12212,7 +12376,10 @@ try {
         .querySelector("app-shell")
         .shadowRoot.querySelector("traffic-workspace")
         .trafficUndo.at(-1);
-      return action.expiresAt > Date.now() + 299000 && action.expiresAt <= Date.now() + 300000;
+      return (
+        typeof action.expiresAt === "number" &&
+        action.expiresAt === globalThis.__workspaceFixture.lastClearUndoExpiresAt
+      );
     }),
   );
   await page.evaluate(() => {
