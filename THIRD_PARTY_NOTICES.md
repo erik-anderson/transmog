@@ -386,7 +386,7 @@ Transmog includes the following third-party software.
 | phf_macros | 0.13.1 | MIT | https://github.com/rust-phf/rust-phf |
 | phf_shared | 0.11.3 | MIT | https://github.com/rust-phf/rust-phf |
 | phf_shared | 0.13.1 | MIT | https://github.com/rust-phf/rust-phf |
-| pin-project-lite | 0.2.17 | Apache-2.0 OR MIT | https://github.com/taiki-e/pin-project-lite |
+| pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | https://github.com/taiki-e/pin-project-lite |
 | piper | 0.2.5 | MIT OR Apache-2.0 | https://github.com/smol-rs/piper |
 | pkg-config | 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/pkg-config-rs |
 | plist | 1.10.1 | MIT | https://github.com/ebarnard/rust-plist/ |
@@ -468,12 +468,12 @@ Transmog includes the following third-party software.
 | selectors | 0.38.0 | MPL-2.0 | https://github.com/servo/stylo |
 | semver | 1.0.28 | MIT OR Apache-2.0 | https://github.com/dtolnay/semver |
 | seq-macro | 0.3.6 | MIT OR Apache-2.0 | https://github.com/dtolnay/seq-macro |
-| serde | 1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
-| serde_core | 1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
-| serde_derive | 1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
+| serde | 1.0.228 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
+| serde_core | 1.0.228 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
+| serde_derive | 1.0.228 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
 | serde_derive_internals | 0.29.1 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
 | serde_derive_internals | 0.30.0 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
-| serde_json | 1.0.154 | MIT OR Apache-2.0 | https://github.com/serde-rs/json |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 | https://github.com/serde-rs/json |
 | serde_repr | 0.1.21 | MIT OR Apache-2.0 | https://github.com/dtolnay/serde-repr |
 | serde_spanned | 0.6.9 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml |
 | serde_spanned | 1.1.1 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml |
@@ -730,7 +730,7 @@ The registry archives below are vendored with local patches. Original license an
 | Package | Archive SHA-256 | Local patch | Patch SHA-256 |
 |---|---|---|---|
 | h2 | 7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c18c05b8ab635fc118 | [third_party/rust-transport/patches/h2.patch](third_party/rust-transport/patches/h2.patch) | ac2771bb502d4449fc1fc24c9046b4a97b645be7830f6feb0f7246b1f32a6014 |
-| hyper | 2c3e324da4c95177d6291d4c8730197c0d1822f8a9766814a4a44fa5ab797c9c | [third_party/rust-transport/patches/hyper.patch](third_party/rust-transport/patches/hyper.patch) | 2e736f88ed51aea63ffc14a48488e66b7bb4bc12476c0208b234cd4729f21113 |
+| hyper | 2c3e324da4c95177d6291d4c8730197c0d1822f8a9766814a4a44fa5ab797c9c | [third_party/rust-transport/patches/hyper.patch](third_party/rust-transport/patches/hyper.patch) | 7deacd693b6faae2c5e75f0abd767ef7554eaa9b7ae2a6944ef4c4595857ad21 |
 | quiche | 52b35a721a2a56797347929745fa783fc99e680d9484b80324ce40106b75493a | [third_party/rust-transport/patches/quiche.patch](third_party/rust-transport/patches/quiche.patch) | eda5505fa0c32aab58a1f79606ef7c5b5693b33e49321d6a5ca2d4d488a36484 |
 | swc_ecma_parser | a032f869f6690d4eddd6e67757c8d849f2c8219d8c5f3bb05a7ec8b456867642 | [third_party/swc-ecma-parser/parser.patch](third_party/swc-ecma-parser/parser.patch) | 7fb96a5ca82d3c6398819742d37a012a3777182bf3b7e00f331d21608dda9d1e |
 | v8 | a10fe1a92da5c32c7c7f838ce36c0ccfcfd5edf0865b58bdde820aa64cea9888 | [third_party/rusty-v8/bindings.patch](third_party/rusty-v8/bindings.patch) | 6734d530ab22d1e843b5e5e7ca69ca528cef19c68f1f77a24df34b14a95a06c6 |
@@ -742,7 +742,7 @@ The registry archives below are vendored with local patches. Original license an
 | @microsoft/webui-framework | 3.2.1 | MIT | https://registry.npmjs.org/@microsoft/webui-framework/-/webui-framework-3.2.1.tgz |
 | @tauri-apps/api | 2.12.4 | Apache-2.0 OR MIT | https://registry.npmjs.org/@tauri-apps/api/-/api-2.12.4.tgz |
 | @types/trusted-types | 2.0.7 | MIT | https://registry.npmjs.org/@types/trusted-types/-/trusted-types-2.0.7.tgz |
-| dompurify | 3.4.17 | (MPL-2.0 OR Apache-2.0) | https://registry.npmjs.org/dompurify/-/dompurify-3.4.17.tgz |
+| dompurify | 3.5.0 | (MPL-2.0 OR Apache-2.0) | https://registry.npmjs.org/dompurify/-/dompurify-3.5.0.tgz |
 | marked | 14.0.0 | MIT | https://registry.npmjs.org/marked/-/marked-14.0.0.tgz |
 | monaco-editor | 0.57.0 | MIT | https://registry.npmjs.org/monaco-editor/-/monaco-editor-0.57.0.tgz |
 
