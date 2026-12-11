@@ -1154,12 +1154,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn output_is_deterministic_across_input_chunk_boundaries() {
+    async fn output_round_trips_across_input_chunk_boundaries() {
         let input = vec![b'a'; 32 * 1024];
         for coding in enabled_codings() {
-            let whole = encode_with_chunks(coding, &input, input.len()).await;
-            let fragmented = encode_with_chunks(coding, &input, 37).await;
-            assert_eq!(fragmented, whole, "{coding:?}");
+            // A backend can choose different compressed blocks when input arrives in pieces.
+            for chunk_size in [input.len(), 37] {
+                let encoded = encode_with_chunks(coding, &input, chunk_size).await;
+                let decoded = decode_with_chunks(coding, &encoded, 17, generous_limits())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    decoded, input,
+                    "{coding:?} with {chunk_size}-byte input chunks"
+                );
+            }
         }
     }
 
