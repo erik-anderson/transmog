@@ -905,7 +905,7 @@ export class TrafficWorkspace extends WorkspaceElement {
           if (!current()) {
             continue;
           }
-          await this.refreshTraceMetadata();
+          await this.refreshTraceMetadata(current);
           if (!current()) {
             continue;
           }
@@ -5583,9 +5583,10 @@ export class TrafficWorkspace extends WorkspaceElement {
   private invalidateTraceMetadataReads(): void {
     this.traceMetadataRevision = ++this.traceMetadataRequest;
   }
-  private async refreshTraceMetadata(): Promise<void> {
+  private async refreshTraceMetadata(isCurrent: () => boolean = () => true): Promise<void> {
     const revision = ++this.traceMetadataRequest;
-    const ownsResult = () => this.isConnected && revision > this.traceMetadataRevision;
+    const ownsResult = () =>
+      this.isConnected && isCurrent() && revision > this.traceMetadataRevision;
     try {
       const rows = await invoke<TraceMetadata[]>("trace_metadata_list");
       if (ownsResult()) {
