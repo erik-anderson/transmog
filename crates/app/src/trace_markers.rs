@@ -93,10 +93,15 @@ fn install(source: &mut TraceMetadataView, snapshot: &MarkerSnapshot) -> Result<
         serde_json::json!({"version":1,"editedMarkerIds":snapshot.edited,"links":snapshot.links});
     Ok(())
 }
-fn edited_source(
-    source: &TraceMetadataView,
+fn install_edited_source(
+    state: &mut State,
+    id: &str,
     next: &MarkerSnapshot,
-) -> Result<(TraceMetadataView, usize, usize), AppError> {
+) -> Result<(), AppError> {
+    let source = state
+        .metadata
+        .get(id)
+        .ok_or_else(|| invalid("Trace is no longer available"))?;
     let mut updated = source.clone();
     install(&mut updated, next)?;
     transmog_capture::support::validate_context(&updated.context)
@@ -104,7 +109,29 @@ fn edited_source(
     let old = trace_metadata_bytes(source).map_err(|_| invalid("Trace metadata unavailable"))?;
     let bytes =
         trace_metadata_bytes(&updated).map_err(|_| invalid("Trace metadata unavailable"))?;
-    Ok((updated, old, bytes))
+    let unbounded_charge = state.unbounded_metadata_charges.get_mut(id);
+    if let Some(charge) = unbounded_charge {
+        state.metadata_bytes = state
+            .metadata_bytes
+            .saturating_sub(*charge)
+            .saturating_add(bytes);
+        *charge = bytes;
+    } else {
+        if state
+            .bounded_metadata_bytes()
+            .saturating_sub(old)
+            .saturating_add(bytes)
+            > super::MAX_HEAD_BYTES
+        {
+            return Err(invalid("Trace metadata limit reached"));
+        }
+        state.metadata_bytes = state
+            .metadata_bytes
+            .saturating_sub(old)
+            .saturating_add(bytes);
+    }
+    state.metadata.insert(id.into(), updated);
+    Ok(())
 }
 impl TraceRegistry {
     pub(crate) fn ensure_marker_source(&self, id: &str) -> Result<(), AppError> {
@@ -262,14 +289,7 @@ impl TraceRegistry {
         if next == previous {
             return view(state, id);
         }
-        let (updated, old_bytes, bytes) = edited_source(source, &next)?;
-        let metadata_bytes = state
-            .metadata_bytes
-            .saturating_sub(old_bytes)
-            .saturating_add(bytes);
-        if metadata_bytes > super::MAX_HEAD_BYTES {
-            return Err(invalid("Trace metadata limit reached"));
-        }
+        install_edited_source(state, id, &next)?;
         let review = state
             .marker_reviews
             .entry(id.into())
@@ -288,8 +308,6 @@ impl TraceRegistry {
         while state.marker_undo.len() > 32 {
             state.marker_undo.pop_front();
         }
-        state.metadata_bytes = metadata_bytes;
-        state.metadata.insert(id.into(), updated);
         self.source_changes.send_replace(());
         view(state, id)
     }
@@ -317,14 +335,7 @@ impl TraceRegistry {
         state.marker_reviews.clear();
         state.marker_undo.clear();
         state.marker_draft_dirty = false;
-        state.metadata_bytes = state
-            .metadata
-            .values()
-            .map(trace_metadata_bytes)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| invalid("Trace metadata unavailable"))?
-            .into_iter()
-            .sum();
+        state.recount_metadata_bytes();
         self.source_changes.send_replace(());
         Ok(())
     }

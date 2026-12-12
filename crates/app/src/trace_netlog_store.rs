@@ -16,18 +16,14 @@ use tokio::sync::{Semaphore, SemaphorePermit, TryAcquireError};
 
 #[path = "trace_netlog_table.rs"]
 mod table;
+use table::allocation;
 pub(super) use table::{
-    Rows, Scratch, Table, Writer, f64_at, lower_bound, sort, u32_at, u64_at, word,
+    Rows, Scratch, Table, Writer, f64_at, lower_bound, sort, sort_memory, u64_at, usize_at, word,
 };
 
 pub(super) const MAX_PREVIEW_BYTES: usize = 32 * 1024;
-const MAX_SPOOL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const ORIGINAL_BLOCK_BYTES: usize = 64 * 1024;
-const MAX_RESIDENT_INDEX_BYTES: u64 = (super::MAX_HEAD_BYTES * 2) as u64;
-const NETLOG_EVENT_BYTES: u64 = size_of::<Event>() as u64
-    + size_of::<u32>() as u64
-    + (SEARCH_BLOCK_BYTES / SEARCH_BLOCK_ROWS) as u64;
-const EDGE_BYTES: usize = 20;
+const EDGE_BYTES: usize = 24;
 
 fn original_block_count(source_length: u64) -> u64 {
     source_length.div_ceil(ORIGINAL_BLOCK_BYTES as u64)
@@ -80,8 +76,8 @@ impl AsRef<[u8]> for MemoryBytes {
 
 #[derive(Clone, Copy)]
 struct Pointer {
-    offset: u32,
-    length_and_stream: u32,
+    range: Range,
+    stream: Stream,
 }
 
 #[derive(Default)]
@@ -100,11 +96,12 @@ pub(super) struct OriginalInput {
 impl OriginalInput {
     pub(super) fn new(source: SourceReader) -> Result<Self, AppError> {
         let blocks = original_block_count(source.length());
-        check_resident_bytes(blocks * size_of::<[u8; 32]>() as u64)?;
+        let blocks = usize::try_from(blocks)
+            .map_err(|_| unavailable("The browser log block hashes could not be allocated"))?;
         let mut hashes = OriginalHashes::default();
         hashes
             .blocks
-            .try_reserve_exact(usize::try_from(blocks).expect("block count fits usize"))
+            .try_reserve_exact(blocks)
             .map_err(|_| unavailable("The browser log block hashes could not be allocated"))?;
         Ok(Self {
             source,
@@ -160,7 +157,6 @@ type ClosedRecords = (RawRecords, Vec<Pointer>, Option<Arc<TempDir>>);
 
 pub(super) struct Records {
     output: RecordOutput,
-    length: u64,
     netlog_count: usize,
 }
 
@@ -173,7 +169,6 @@ impl Records {
                 pointers: Vec::new(),
                 hashes: OriginalHashes::default(),
             },
-            length: 0,
             netlog_count: 0,
         }
     }
@@ -189,7 +184,6 @@ impl Records {
     pub(super) fn memory() -> Self {
         Self {
             output: RecordOutput::Memory(Vec::new()),
-            length: 0,
             netlog_count: 0,
         }
     }
@@ -207,7 +201,6 @@ impl Records {
         );
         Ok(Self {
             output: RecordOutput::Disk(output, directory),
-            length: 0,
             netlog_count: 0,
         })
     }
@@ -218,36 +211,24 @@ impl Records {
         offset: u64,
         raw: &str,
     ) -> Result<(), AppError> {
-        let length =
-            u32::try_from(raw.len()).map_err(|_| invalid("Browser log record is too large"))?;
-        self.length += u64::from(length) + 5;
-        if self.length > MAX_SPOOL_BYTES {
-            return Err(invalid(
-                "The browser log exceeds its temporary record byte limit",
-            ));
-        }
         self.netlog_count += usize::from(stream == Stream::Netlog);
-        let index_bytes = self.netlog_count as u64 * NETLOG_EVENT_BYTES;
-        if let RecordOutput::Original {
-            source,
-            bom,
-            pointers,
-            ..
-        } = &mut self.output
-        {
-            let offset = u32::try_from(offset + *bom)
-                .map_err(|_| invalid("Browser log exceeds the in-memory offset limit"))?;
-            let hashes_bytes = original_block_count(source.length()) * size_of::<[u8; 32]>() as u64;
-            reserve_index(pointers, 1, index_bytes + hashes_bytes)?;
+        if let RecordOutput::Original { bom, pointers, .. } = &mut self.output {
+            pointers.try_reserve(1).map_err(allocation)?;
             pointers.push(Pointer {
-                offset,
-                length_and_stream: length | ((stream as u32) << 31),
+                range: Range {
+                    offset: offset + *bom,
+                    length: raw.len(),
+                },
+                stream,
             });
             return Ok(());
         }
+        let length = raw.len() as u64;
         let writer: &mut dyn Write = match &mut self.output {
             RecordOutput::Memory(buffer) => {
-                reserve_index(buffer, raw.len() + 5, index_bytes)?;
+                buffer
+                    .try_reserve(1 + size_of::<u64>() + raw.len())
+                    .map_err(allocation)?;
                 buffer
             }
             RecordOutput::Disk(buffer, _) => buffer,
@@ -259,21 +240,14 @@ impl Records {
     }
 
     fn close(self) -> Result<ClosedRecords, AppError> {
-        let index_bytes = self.netlog_count as u64 * NETLOG_EVENT_BYTES;
         match self.output {
             RecordOutput::Original {
                 source,
-                mut pointers,
+                pointers,
                 hashes,
                 ..
             } => {
                 source.check_file_unchanged().map_err(changed)?;
-                let hashes_bytes = (hashes.blocks.capacity() * size_of::<[u8; 32]>()) as u64;
-                if index_bytes + hashes_bytes + (pointers.capacity() * size_of::<Pointer>()) as u64
-                    > MAX_RESIDENT_INDEX_BYTES
-                {
-                    pointers.shrink_to_fit();
-                }
                 Ok((
                     RawRecords::Original {
                         source,
@@ -285,16 +259,11 @@ impl Records {
                     None,
                 ))
             }
-            RecordOutput::Memory(mut buffer) => {
-                if index_bytes + buffer.capacity() as u64 > MAX_RESIDENT_INDEX_BYTES {
-                    buffer.shrink_to_fit();
-                }
-                Ok((
-                    RawRecords::Memory(MemoryBytes(Arc::new(buffer))),
-                    Vec::new(),
-                    None,
-                ))
-            }
+            RecordOutput::Memory(buffer) => Ok((
+                RawRecords::Memory(MemoryBytes(Arc::new(buffer))),
+                Vec::new(),
+                None,
+            )),
             RecordOutput::Disk(mut buffer, directory) => {
                 buffer.flush().map_err(disk)?;
                 drop(buffer);
@@ -325,7 +294,10 @@ impl Records {
     pub(super) fn test_first(self) -> Value {
         let (records, pointers, _) = self.close().unwrap();
         let mut scan = Scan::open(&records, &pointers).unwrap();
-        let record = scan.next(Stream::Netlog).unwrap().unwrap();
+        let record = scan
+            .next(Stream::Netlog, &AtomicBool::default())
+            .unwrap()
+            .unwrap();
         serde_json::from_slice(&scan.buffer[..record.length]).unwrap()
     }
 
@@ -334,7 +306,8 @@ impl Records {
         let (records, pointers, _) = self.close().unwrap();
         let mut scan = Scan::open(&records, &pointers).unwrap();
         let mut count = 0;
-        while scan.next(Stream::Netlog).unwrap().is_some() {
+        let canceled = AtomicBool::default();
+        while scan.next(Stream::Netlog, &canceled).unwrap().is_some() {
             count += 1;
         }
         count
@@ -343,35 +316,6 @@ impl Records {
 
 fn changed(_: io::Error) -> AppError {
     unavailable("The original browser log changed. Open it again to read its events.")
-}
-
-pub(super) fn check_resident_bytes(bytes: u64) -> Result<(), AppError> {
-    if bytes > MAX_RESIDENT_INDEX_BYTES {
-        return Err(AppError::new(
-            crate::ErrorCategory::Limit,
-            "The browser log exceeds the viewer's combined trace index limit",
-            false,
-        ));
-    }
-    Ok(())
-}
-
-fn reserve_index<T>(
-    rows: &mut Vec<T>,
-    additional: usize,
-    other_bytes: u64,
-) -> Result<(), AppError> {
-    let minimum = rows.len() + additional;
-    let row_bytes = size_of::<T>() as u64;
-    check_resident_bytes(other_bytes + minimum as u64 * row_bytes)?;
-    if minimum > rows.capacity() {
-        let remaining = MAX_RESIDENT_INDEX_BYTES - other_bytes;
-        let limit = usize::try_from(remaining / row_bytes).expect("index fits usize");
-        let capacity = (rows.capacity() * 2).min(limit).max(minimum);
-        rows.try_reserve_exact(capacity - rows.len())
-            .map_err(|_| unavailable("The browser log index could not be allocated"))?;
-    }
-    Ok(())
 }
 
 #[derive(Debug)]
@@ -543,41 +487,50 @@ impl<'a> Scan<'a> {
         })
     }
 
-    fn next(&mut self, stream: Stream) -> Result<Option<Range>, AppError> {
+    fn next(&mut self, stream: Stream, canceled: &AtomicBool) -> Result<Option<Range>, AppError> {
+        check(canceled)?;
         if let Some(originals) = &mut self.originals {
-            let Some(pointer) =
-                originals.find(|pointer| pointer.length_and_stream >> 31 == stream as u32)
-            else {
+            let mut next = None;
+            for pointer in originals {
+                if pointer.stream == stream {
+                    next = Some(pointer.range);
+                    break;
+                }
+                check(canceled)?;
+            }
+            let Some(range) = next else {
                 return Ok(None);
             };
-            let range = Range {
-                offset: u64::from(pointer.offset),
-                length: (pointer.length_and_stream & (u32::MAX >> 1)) as usize,
-            };
-            self.buffer.resize(range.length, 0);
             self.input
                 .seek_relative(
                     i64::try_from(range.offset - self.position)
                         .expect("record references are ordered"),
                 )
                 .map_err(changed)?;
-            self.input.read_exact(&mut self.buffer).map_err(changed)?;
+            fill_record(
+                &mut self.input,
+                &mut self.buffer,
+                range.length,
+                canceled,
+                changed,
+            )?;
             self.position = range.offset + range.length as u64;
             return Ok(Some(range));
         }
         loop {
+            check(canceled)?;
             let mut tag = [0];
             if self.input.read(&mut tag).map_err(disk)? == 0 {
                 return Ok(None);
             }
-            let mut length = [0; 4];
+            let mut length = [0; size_of::<u64>()];
             self.input.read_exact(&mut length).map_err(disk)?;
-            let length = u32::from_le_bytes(length) as usize;
-            let offset = self.position + 5;
+            let length = usize::try_from(u64::from_le_bytes(length))
+                .map_err(|_| invalid("The spooled browser event cannot fit in memory"))?;
+            let offset = self.position + 1 + size_of::<u64>() as u64;
             self.position = offset + length as u64;
             if tag[0] == stream as u8 {
-                self.buffer.resize(length, 0);
-                self.input.read_exact(&mut self.buffer).map_err(disk)?;
+                fill_record(&mut self.input, &mut self.buffer, length, canceled, disk)?;
                 return Ok(Some(Range { offset, length }));
             }
             self.input
@@ -593,10 +546,8 @@ impl<'a> Scan<'a> {
         mut visit: impl FnMut(usize, Range, Value) -> Result<(), AppError>,
     ) -> Result<(), AppError> {
         let mut index = 0;
-        while let Some(range) = self.next(stream)? {
-            check(canceled)?;
-            let event = serde_json::from_slice(&self.buffer)
-                .map_err(|_| invalid("A spooled browser event is invalid"))?;
+        while let Some(range) = self.next(stream, canceled)? {
+            let event = decode_record(&self.buffer, canceled)?;
             visit(index, range, event)?;
             index += 1;
         }
@@ -604,12 +555,11 @@ impl<'a> Scan<'a> {
     }
 }
 
-// The source ID and timestamp retain their full widths. A record is at most
-// 1 MiB and never empty, leaving 12 bits beside the length for scan flags.
-const LENGTH_BITS: u32 = 20;
-const LENGTH_MASK: u32 = (1 << LENGTH_BITS) - 1;
-const SYNTHETIC: u32 = 1 << 31;
-const END_BYTES: usize = 14;
+const EVENT_BYTES: usize = 34;
+const ORDERED_EVENT_BYTES: usize = 26;
+const ORDER_BLOCK_BYTES: usize = 11;
+const END_BYTES: usize = 18;
+const SYNTHETIC: u64 = 1 << 63;
 const SEARCH_BLOCK_ROWS: usize = 256;
 const SEARCH_BLOCK_BYTES: usize = 256;
 const ORDER_BLOCK_ROWS: usize = 256;
@@ -625,20 +575,17 @@ pub(super) const IS_CONTEXT: u16 = 1 << 11;
 const CATEGORIES: [&str; 5] = ["other", "request", "dns", "socket", "tls"];
 
 #[derive(Clone, Copy)]
-pub(crate) struct Event([u8; 24]);
+pub(crate) struct Event([u8; EVENT_BYTES]);
 
 impl Event {
     fn new(range: Range, source: Option<u64>, time: Option<f64>, flags: u16) -> Self {
-        let mut row = [0; 24];
+        let mut row = [0; EVENT_BYTES];
         row[..8].copy_from_slice(&source.unwrap_or_default().to_le_bytes());
         row[8..16].copy_from_slice(&time.unwrap_or(f64::NAN).to_le_bytes());
-        let offset = u32::try_from(range.offset).expect("accepted record offsets fit u32");
-        row[16..20].copy_from_slice(&offset.to_le_bytes());
+        row[16..24].copy_from_slice(&range.offset.to_le_bytes());
+        row[24..32].copy_from_slice(&(range.length as u64).to_le_bytes());
         let flags = flags | (u16::from(source.is_some()) * HAS_SOURCE);
-        let length = u32::try_from(range.length).expect("accepted record lengths fit u32");
-        debug_assert!((1..=LENGTH_MASK + 1).contains(&length));
-        row[20..]
-            .copy_from_slice(&((length - 1) | (u32::from(flags) << LENGTH_BITS)).to_le_bytes());
+        row[32..].copy_from_slice(&flags.to_le_bytes());
         Self(row)
     }
 
@@ -664,13 +611,13 @@ impl Event {
     }
 
     fn flags(self) -> u16 {
-        (u32_at(&self.0, 20) >> LENGTH_BITS) as u16
+        u16::from_le_bytes(word(&self.0, 32))
     }
 
     fn range(self) -> Range {
         Range {
-            offset: u64::from(u32_at(&self.0, 16)),
-            length: (u32_at(&self.0, 20) & LENGTH_MASK) as usize + 1,
+            offset: u64_at(&self.0, 16),
+            length: usize_at(&self.0, 24),
         }
     }
 }
@@ -770,12 +717,7 @@ pub(crate) struct Requests {
 }
 
 impl Requests {
-    pub(super) fn push(
-        &mut self,
-        mut request: Request,
-        endpoint_links: [Option<usize>; 2],
-        other_bytes: u64,
-    ) -> Result<(), AppError> {
+    pub(super) fn push(&mut self, mut request: Request, endpoint_links: [Option<usize>; 2]) {
         let read_error_bytes = request
             .response_read_error
             .map_or(0, |_| size_of::<(usize, Option<usize>)>());
@@ -789,7 +731,6 @@ impl Requests {
             + read_error_bytes
             + endpoint_links.iter().flatten().count() * size_of::<(usize, usize)>();
         let payload_bytes = self.payload_bytes + payload as u64;
-        check_resident_bytes(other_bytes.saturating_add(payload_bytes))?;
         let index = self.ordered.len();
         request.linked.sort_unstable();
         for source in &request.linked {
@@ -808,11 +749,6 @@ impl Requests {
         self.by_original.insert(request.original.clone(), index);
         self.ordered.push(request);
         self.payload_bytes = payload_bytes;
-        Ok(())
-    }
-
-    pub(super) fn payload_bytes(&self) -> u64 {
-        self.payload_bytes
     }
 
     pub(super) fn finish(&mut self) {
@@ -903,23 +839,23 @@ impl Requests {
 
 // On disk the source and ordering keys travel with the ordinal so the merge
 // never seeks to a different file for each comparison. Memory mode sorts just
-// the four-byte ordinals against the original array.
+// the ordinals against the original array.
 #[derive(Debug)]
 enum SourceOrder {
-    Memory(Vec<u32>),
-    Disk(Table<22>),
+    Memory(Vec<u64>),
+    Disk(Table<ORDERED_EVENT_BYTES>),
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct OrderedEvent {
-    id: u32,
+    id: u64,
     source: u64,
     time: f64,
     flags: u16,
 }
 
 impl OrderedEvent {
-    fn from_event(id: u32, event: Event, time: Option<f64>) -> Self {
+    fn from_event(id: u64, event: Event, time: Option<f64>) -> Self {
         Self {
             id,
             source: event.raw_source(),
@@ -928,26 +864,26 @@ impl OrderedEvent {
         }
     }
 
-    fn encode(self) -> [u8; 22] {
-        let mut row = [0; 22];
+    fn encode(self) -> [u8; ORDERED_EVENT_BYTES] {
+        let mut row = [0; ORDERED_EVENT_BYTES];
         row[..8].copy_from_slice(&self.source.to_le_bytes());
         row[8..16].copy_from_slice(&self.time.to_le_bytes());
-        row[16..20].copy_from_slice(&self.id.to_le_bytes());
-        row[20..].copy_from_slice(&self.flags.to_le_bytes());
+        row[16..24].copy_from_slice(&self.id.to_le_bytes());
+        row[24..].copy_from_slice(&self.flags.to_le_bytes());
         row
     }
 
-    fn decode(row: &[u8; 22]) -> Self {
+    fn decode(row: &[u8; ORDERED_EVENT_BYTES]) -> Self {
         Self {
-            id: u32_at(row, 16),
+            id: u64_at(row, 16),
             source: u64_at(row, 0),
             time: f64_at(row, 8),
-            flags: u16::from_le_bytes(word(row, 20)),
+            flags: u16::from_le_bytes(word(row, 24)),
         }
     }
 
     pub(crate) fn record(self) -> usize {
-        (self.id & !SYNTHETIC) as usize
+        source_order_index(self.id)
     }
 
     pub(crate) fn synthetic(self) -> bool {
@@ -996,8 +932,8 @@ impl Source {
 }
 
 enum OrderRows<'a> {
-    Memory(&'a [u32], &'a [[u8; 24]], &'a [[u8; END_BYTES]]),
-    Disk(Rows<'a, 22>),
+    Memory(&'a [u64], &'a [[u8; EVENT_BYTES]], &'a [[u8; END_BYTES]]),
+    Disk(Rows<'a, ORDERED_EVENT_BYTES>),
 }
 
 impl OrderRows<'_> {
@@ -1009,18 +945,23 @@ impl OrderRows<'_> {
     }
 }
 
-fn memory_order(id: u32, events: &[[u8; 24]], ends: &[[u8; END_BYTES]]) -> OrderedEvent {
+fn source_order_index(id: u64) -> usize {
+    usize::try_from(id & !SYNTHETIC).expect("source order index was encoded from usize")
+}
+
+fn memory_order(id: u64, events: &[[u8; EVENT_BYTES]], ends: &[[u8; END_BYTES]]) -> OrderedEvent {
+    let index = source_order_index(id);
     if id & SYNTHETIC == 0 {
-        let event = Event(events[id as usize]);
+        let event = Event(events[index]);
         OrderedEvent::from_event(id, event, event.time())
     } else {
-        let end = ends[(id & !SYNTHETIC) as usize];
-        let record = u32_at(&end, 0);
+        let end = ends[index];
+        let record = u64_at(&end, 0);
         OrderedEvent {
             id: record | SYNTHETIC,
-            source: Event(events[record as usize]).raw_source(),
-            time: f64_at(&end, 4),
-            flags: u16::from_le_bytes(word(&end, 12)),
+            source: Event(events[usize_at(&end, 0)]).raw_source(),
+            time: f64_at(&end, 8),
+            flags: u16::from_le_bytes(word(&end, 16)),
         }
     }
 }
@@ -1035,7 +976,7 @@ impl SourceOrder {
 
     fn reader<'a>(
         &'a self,
-        events: &'a Table<24>,
+        events: &'a Table<EVENT_BYTES>,
         ends: &'a Table<END_BYTES>,
     ) -> Result<OrderRows<'a>, AppError> {
         match self {
@@ -1052,31 +993,31 @@ impl SourceOrder {
 
 fn summarize_order(
     order: &SourceOrder,
-    events: &Table<24>,
+    events: &Table<EVENT_BYTES>,
     ends: &Table<END_BYTES>,
     directory: Option<&Arc<TempDir>>,
     canceled: &AtomicBool,
-) -> Result<Table<7>, AppError> {
+) -> Result<Table<ORDER_BLOCK_BYTES>, AppError> {
     let count = order.len();
     let mut rows = order.reader(events, ends)?;
     let mut blocks = Writer::new(directory, count.div_ceil(ORDER_BLOCK_ROWS))?;
     for start in (0..count).step_by(ORDER_BLOCK_ROWS) {
         check(canceled)?;
         let mut flags = 0_u16;
-        let mut first = u32::MAX;
+        let mut first = usize::MAX;
         let mut timed = true;
         for index in start..count.min(start + ORDER_BLOCK_ROWS) {
             let event = rows.get(index)?;
             flags |= event.flags;
             if !event.synthetic() {
-                first = first.min(event.id);
+                first = first.min(event.record());
                 timed &= event.time.is_finite();
             }
         }
-        let mut row = [0; 7];
+        let mut row = [0; ORDER_BLOCK_BYTES];
         row[..2].copy_from_slice(&flags.to_le_bytes());
-        row[2..6].copy_from_slice(&first.to_le_bytes());
-        row[6] = u8::from(timed);
+        row[2..10].copy_from_slice(&(first as u64).to_le_bytes());
+        row[10] = u8::from(timed);
         blocks.push(row)?;
     }
     blocks.finish()
@@ -1110,11 +1051,10 @@ impl Sources<'_> {
 }
 
 pub(super) struct EventWriter {
-    events: Writer<24>,
-    disk_order: Option<Writer<22>>,
+    events: Writer<EVENT_BYTES>,
+    disk_order: Option<Writer<ORDERED_EVENT_BYTES>>,
     ends: Writer<END_BYTES>,
     edges: Writer<EDGE_BYTES>,
-    base_resident_bytes: u64,
     search: Writer<SEARCH_BLOCK_BYTES>,
     search_block: SearchMask,
     search_text: String,
@@ -1130,16 +1070,13 @@ impl EventWriter {
         synthetic: bool,
         flags: u16,
     ) -> Result<(), AppError> {
-        let record = u32::try_from(record)
-            .ok()
-            .filter(|id| *id < SYNTHETIC)
-            .ok_or_else(|| invalid("The browser log exceeds its record count limit"))?;
+        let record = record as u64;
         let meta = Event::new(range, event.source_id, event.timestamp_ms, flags);
         if synthetic {
             let mut end = [0; END_BYTES];
-            end[..4].copy_from_slice(&record.to_le_bytes());
-            end[4..12].copy_from_slice(&event.timestamp_ms.unwrap_or(f64::NAN).to_le_bytes());
-            end[12..].copy_from_slice(&meta.flags().to_le_bytes());
+            end[..8].copy_from_slice(&record.to_le_bytes());
+            end[8..16].copy_from_slice(&event.timestamp_ms.unwrap_or(f64::NAN).to_le_bytes());
+            end[16..].copy_from_slice(&meta.flags().to_le_bytes());
             self.ends.push(end)?;
         } else {
             self.events.push(meta.0)?;
@@ -1168,14 +1105,7 @@ impl EventWriter {
         let mut row = [0; EDGE_BYTES];
         row[..8].copy_from_slice(&source.to_le_bytes());
         row[8..16].copy_from_slice(&related.to_le_bytes());
-        row[16..].copy_from_slice(
-            &u32::try_from(record)
-                .expect("indexed record fits u32")
-                .to_le_bytes(),
-        );
-        if let Writer::Memory(edges) = &mut self.edges {
-            reserve_index(edges, 1, self.base_resident_bytes)?;
-        }
+        row[16..].copy_from_slice(&(record as u64).to_le_bytes());
         self.edges.push(row)
     }
 
@@ -1235,18 +1165,18 @@ impl SearchBlocks<'_> {
 
 #[derive(Debug)]
 struct EventData {
-    events: Table<24>,
+    events: Table<EVENT_BYTES>,
     ends: Table<END_BYTES>,
     order: SourceOrder,
-    order_blocks: Table<7>,
+    order_blocks: Table<ORDER_BLOCK_BYTES>,
     edges: Table<EDGE_BYTES>,
     search: Table<SEARCH_BLOCK_BYTES>,
 }
 
 fn source_order(
-    events: &Table<24>,
+    events: &Table<EVENT_BYTES>,
     ends: &Table<END_BYTES>,
-    candidates: Option<Writer<22>>,
+    candidates: Option<Writer<ORDERED_EVENT_BYTES>>,
     directory: Option<&Arc<TempDir>>,
     canceled: &AtomicBool,
 ) -> Result<SourceOrder, AppError> {
@@ -1255,19 +1185,18 @@ fn source_order(
         order
             .try_reserve_exact(events.len() + ends.len())
             .map_err(|_| unavailable("The browser log source order could not be allocated"))?;
-        order.extend(events.iter().enumerate().filter_map(|(index, meta)| {
-            Event(*meta)
-                .source()
-                .map(|_| u32::try_from(index).expect("indexed record fits u32"))
-        }));
         order.extend(
-            (0..ends.len())
-                .map(|index| u32::try_from(index).expect("indexed record fits u32") | SYNTHETIC),
+            events
+                .iter()
+                .enumerate()
+                .filter_map(|(index, meta)| Event(*meta).source().map(|_| index as u64)),
         );
-        order.sort_unstable_by_key(|id| {
+        order.extend((0..ends.len()).map(|index| index as u64 | SYNTHETIC));
+        let order_key = |id: &u64| {
             let event = memory_order(*id, events, ends);
             (event.source, event.record(), event.synthetic())
-        });
+        };
+        sort_memory(&mut order, canceled, |a, b| order_key(a).cmp(&order_key(b)))?;
         let mut first = 0;
         while first < order.len() {
             check(canceled)?;
@@ -1286,9 +1215,9 @@ fn source_order(
                 stop += 1;
             }
             if timed {
-                order[first..stop].sort_unstable_by(|a, b| {
+                sort_memory(&mut order[first..stop], canceled, |a, b| {
                     memory_order(*a, events, ends).compare(memory_order(*b, events, ends), true)
-                });
+                })?;
             }
             first = stop;
         }
@@ -1355,7 +1284,7 @@ impl EventData {
             input: BufReader::with_capacity(64 * 1024, raw.verified()?),
             buffer: Vec::new(),
             names: super::netlog::Names::new(constants),
-            trace: trace.map(super::netlog_events::Trace::reader).transpose()?,
+            trace: trace.map(|trace| trace.reader(canceled)).transpose()?,
             canceled,
         })
     }
@@ -1367,7 +1296,7 @@ impl EventData {
             + self.edges.bytes()
             + self.search.bytes()
             + match &self.order {
-                SourceOrder::Memory(rows) => (rows.capacity() * size_of::<u32>()) as u64,
+                SourceOrder::Memory(rows) => (rows.capacity() * size_of::<u64>()) as u64,
                 SourceOrder::Disk(rows) => rows.bytes(),
             }
     }
@@ -1375,7 +1304,7 @@ impl EventData {
 
 pub(crate) struct Reader<'a> {
     data: &'a EventData,
-    events: Rows<'a, 24>,
+    events: Rows<'a, EVENT_BYTES>,
     ends: Rows<'a, END_BYTES>,
     input: BufReader<Box<dyn ReadSeek + 'a>>,
     buffer: Vec<u8>,
@@ -1430,7 +1359,7 @@ impl<'a> Reader<'a> {
         range: Range,
         synthetic: bool,
     ) -> Result<(Value, Option<usize>), AppError> {
-        let raw = read_range(&mut self.input, range, &mut self.buffer)?;
+        let raw = read_range(&mut self.input, range, &mut self.buffer, self.canceled)?;
         match &mut self.trace {
             None => Ok((raw, None)),
             Some(trace) => trace
@@ -1442,13 +1371,13 @@ impl<'a> Reader<'a> {
     pub(crate) fn end_time(&mut self, record: usize) -> Result<Option<f64>, AppError> {
         let count = self.data.ends.len();
         let index = lower_bound(0..count, |row| {
-            Ok((u32_at(&self.ends.get(row)?, 0) as usize) < record)
+            Ok(usize_at(&self.ends.get(row)?, 0) < record)
         })?;
         if index == count {
             return Ok(None);
         }
         let row = self.ends.get(index)?;
-        Ok((u32_at(&row, 0) as usize == record).then(|| f64_at(&row, 4)))
+        Ok((usize_at(&row, 0) == record).then(|| f64_at(&row, 8)))
     }
 
     pub(crate) fn ordered(
@@ -1506,7 +1435,7 @@ impl OrderFilter {
 
 pub(crate) struct Ordered<'a> {
     rows: OrderRows<'a>,
-    blocks: Option<Rows<'a, 7>>,
+    blocks: Option<Rows<'a, ORDER_BLOCK_BYTES>>,
     matching_block: Option<usize>,
     next: usize,
     end: usize,
@@ -1627,29 +1556,8 @@ impl Index {
         self.directory.as_ref()
     }
 
-    pub(super) fn resident_record_bytes(&self) -> u64 {
-        self.records.bytes() + (self.pointers.capacity() * size_of::<Pointer>()) as u64
-    }
-
-    pub(super) fn resident_bytes(&self) -> u64 {
-        if self.directory.is_some() {
-            return 0;
-        }
-        self.resident_record_bytes()
-            + self.data().bytes()
-            + self
-                .trace
-                .as_ref()
-                .map_or(0, super::netlog_events::Trace::bytes)
-    }
-
     pub(super) fn builder(&self) -> Result<EventWriter, AppError> {
         let directory = self.directory();
-        let base_resident_bytes =
-            self.resident_record_bytes() + self.netlog_records as u64 * NETLOG_EVENT_BYTES;
-        if directory.is_none() {
-            check_resident_bytes(base_resident_bytes)?;
-        }
         Ok(EventWriter {
             events: Writer::new(directory, self.netlog_records)?,
             disk_order: directory
@@ -1657,7 +1565,6 @@ impl Index {
                 .transpose()?,
             ends: Writer::new(directory, 0)?,
             edges: Writer::new(directory, 0)?,
-            base_resident_bytes,
             search: Writer::new(directory, self.netlog_records.div_ceil(SEARCH_BLOCK_ROWS))?,
             search_block: SearchMask::empty(),
             search_text: String::new(),
@@ -1677,20 +1584,6 @@ impl Index {
         let events = writer.events.finish()?;
         let ends = writer.ends.finish()?;
         let edges = writer.edges.finish()?;
-        if self.directory().is_none() {
-            let ordered_rows = events.len() + ends.len();
-            let order_bytes =
-                ordered_rows * size_of::<u32>() + ordered_rows.div_ceil(ORDER_BLOCK_ROWS) * 7;
-            check_resident_bytes(
-                self.resident_record_bytes()
-                    + events.bytes()
-                    + ends.bytes()
-                    + edges.bytes()
-                    + search.bytes()
-                    + order_bytes as u64
-                    + trace.as_ref().map_or(0, super::netlog_events::Trace::bytes),
-            )?;
-        }
         let order = source_order(
             &events,
             &ends,
@@ -1700,10 +1593,10 @@ impl Index {
         )?;
         let order_blocks = summarize_order(&order, &events, &ends, self.directory(), canceled)?;
         let edges = sort(edges, self.directory(), canceled, |a, b| {
-            (u64_at(a, 0), u64_at(a, 8), u32_at(a, 16)).cmp(&(
+            (u64_at(a, 0), u64_at(a, 8), u64_at(a, 16)).cmp(&(
                 u64_at(b, 0),
                 u64_at(b, 8),
-                u32_at(b, 16),
+                u64_at(b, 16),
             ))
         })?;
         self.data = Some(EventData {
@@ -1760,8 +1653,8 @@ impl Index {
             if index.is_multiple_of(ORDER_BLOCK_ROWS) && end - index >= ORDER_BLOCK_ROWS {
                 let row = blocks.get(index / ORDER_BLOCK_ROWS)?;
                 source.flags |= u16::from_le_bytes(word(&row, 0));
-                source.first = source.first.min(u32_at(&row, 2) as usize);
-                source.timed &= row[6] != 0;
+                source.first = source.first.min(usize_at(&row, 2));
+                source.timed &= row[10] != 0;
                 index += ORDER_BLOCK_ROWS;
             } else {
                 source.include(rows.get(index)?);
@@ -1884,7 +1777,7 @@ impl Index {
                 break;
             }
             let related = u64_at(&row, 8);
-            let record = u32_at(&row, 16) as usize;
+            let record = usize_at(&row, 16);
             if result.last() != Some(&related)
                 && !past_setup(Event(metadata.get(record)?).time(), record, setup)
             {
@@ -1917,7 +1810,6 @@ impl Index {
         } else {
             retained_bytes
         };
-        check_resident_bytes(retained_memory_bytes)?;
         Ok(Lease {
             records: self.records,
             data,
@@ -1942,7 +1834,9 @@ pub(super) fn read_range(
     input: &mut BufReader<impl Read + Seek>,
     range: Range,
     buffer: &mut Vec<u8>,
+    canceled: &AtomicBool,
 ) -> Result<Value, AppError> {
+    check(canceled)?;
     // seek_relative keeps the buffered bytes when the next record is nearby.
     let position = input.stream_position().map_err(disk)?;
     input
@@ -1951,15 +1845,37 @@ pub(super) fn read_range(
                 - i64::try_from(position).expect("the record reader position fits i64"),
         )
         .map_err(disk)?;
-    buffer.resize(range.length, 0);
-    input.read_exact(buffer).map_err(|error| {
+    fill_record(input, buffer, range.length, canceled, |error| {
         if error.kind() == io::ErrorKind::InvalidData {
             changed(error)
         } else {
             disk(error)
         }
     })?;
-    serde_json::from_slice(buffer).map_err(|_| invalid("A spooled browser event is invalid"))
+    decode_record(buffer, canceled)
+}
+
+fn fill_record(
+    input: &mut impl Read,
+    buffer: &mut Vec<u8>,
+    length: usize,
+    canceled: &AtomicBool,
+    map_error: fn(io::Error) -> AppError,
+) -> Result<(), AppError> {
+    check(canceled)?;
+    buffer.resize(length, 0);
+    for chunk in buffer.chunks_mut(ORIGINAL_BLOCK_BYTES) {
+        check(canceled)?;
+        input.read_exact(chunk).map_err(map_error)?;
+    }
+    Ok(())
+}
+
+fn decode_record(buffer: &[u8], canceled: &AtomicBool) -> Result<Value, AppError> {
+    check(canceled)?;
+    let decoded = super::read_buffered_json(buffer, canceled);
+    check(canceled)?;
+    decoded.map_err(|_| invalid("A spooled browser event is invalid"))
 }
 
 #[cfg(test)]
@@ -1967,25 +1883,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn netlog_resident_limit_checks_index_before_writing_records() {
-        let mut records = Records::memory();
-        records.netlog_count = (MAX_RESIDENT_INDEX_BYTES / NETLOG_EVENT_BYTES) as usize;
-        let error = records.append(Stream::Netlog, 0, "{}").unwrap_err();
-        assert!(matches!(error.category, crate::ErrorCategory::Limit));
-        assert!(matches!(records.output, RecordOutput::Memory(bytes) if bytes.is_empty()));
+    fn netlog_large_record_read_can_cancel_between_chunks() {
+        struct PauseAfterRead<'a>(&'a AtomicBool);
+        impl Read for PauseAfterRead<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                buffer.fill(b'x');
+                self.0.store(true, Ordering::Release);
+                Ok(buffer.len())
+            }
+        }
+
+        let canceled = AtomicBool::default();
+        let error = fill_record(
+            &mut PauseAfterRead(&canceled),
+            &mut Vec::new(),
+            ORIGINAL_BLOCK_BYTES * 2,
+            &canceled,
+            disk,
+        )
+        .unwrap_err();
+        assert_eq!(error.message, "Trace import canceled");
     }
 
+    #[cfg(target_pointer_width = "64")]
     #[test]
-    fn netlog_dependency_growth_stays_within_the_remaining_index_budget() {
-        let index = Records::memory().finish(&AtomicBool::default()).unwrap();
-        let mut writer = index.builder().unwrap();
-        writer.base_resident_bytes = MAX_RESIDENT_INDEX_BYTES - (3 * EDGE_BYTES) as u64;
-        for record in 0..3 {
-            writer.edge(1, 2, record).unwrap();
-        }
-        let error = writer.edge(1, 2, 3).unwrap_err();
-        assert_eq!(error.category, crate::ErrorCategory::Limit);
-        assert_eq!(writer.edges.finish().unwrap().len(), 3);
+    fn netlog_event_ranges_keep_offsets_and_lengths_above_four_gibibytes() {
+        let range = Range {
+            offset: u64::from(u32::MAX) + 10,
+            length: usize::try_from(u64::from(u32::MAX) + 20).unwrap(),
+        };
+        let event = Event::new(range, Some(u64::MAX), Some(1.5), IS_SOCKET);
+        assert_eq!(event.range().offset, range.offset);
+        assert_eq!(event.range().length, range.length);
+        assert_eq!(event.source(), Some(u64::MAX));
+        assert_eq!(event.time(), Some(1.5));
+        assert_eq!(event.flags(), IS_SOCKET | HAS_SOURCE);
     }
 
     #[test]

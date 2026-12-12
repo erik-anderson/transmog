@@ -78,6 +78,7 @@ export interface SessionSummary {
   capturing: boolean;
   autoResponse: AutoResponseMatch | null;
   url: string;
+  urlTruncated?: boolean;
   startedAt: number;
   contentType: string | null;
   topLevelNavigation: boolean;

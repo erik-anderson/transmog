@@ -659,6 +659,137 @@ async fn netlog_diagnostics_only_save_preserves_summary_and_releases_local_event
 }
 
 #[tokio::test]
+async fn netlog_long_target_and_header_name_survive_native_save_and_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = app(root.path());
+    let source = root.path().join("long-url.netlog");
+    let path = format!("/{}✓/../raw%2Fpath", "p".repeat(32 * 1024 - 2));
+    let query = format!("key={}&key=%2B?x", "q".repeat(1024 * 1024));
+    let url = format!("https://[::1]:8443{path}?{query}#fragment");
+    let name = "X".repeat(65_536);
+    let document = serde_json::json!({
+        "constants": {},
+        "events": [
+            {"source":{"type":"URL_REQUEST","id":7},"type":"URL_REQUEST_START_JOB",
+                "phase":"PHASE_BEGIN","time":1,"params":{"url":url,"method":"GET"}},
+            {"source":{"type":"URL_REQUEST","id":7},"type":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS",
+                "time":2,"params":{"headers":["HTTP/1.1 200 OK",format!("{name}: ok")]}}
+        ]
+    });
+    std::fs::write(&source, document.to_string()).unwrap();
+    let imported = workspace
+        .import_trace(request(&source), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    assert_eq!(imported.trace.sessions, 1);
+    let id = workspace
+        .netlog_request_link(&imported.trace.id, "7:1")
+        .unwrap();
+    let mut rows = workspace
+        .session_summaries(std::slice::from_ref(&id))
+        .unwrap();
+    let full = rows[0].url.clone();
+    assert!(full.ends_with(&query));
+    crate::SessionSummary::prepare_desktop_rows(&mut rows);
+    assert!(rows[0].url_truncated);
+    assert!(rows[0].url.ends_with('…'));
+    assert!(rows[0].path.ends_with('…'));
+    assert_eq!(
+        workspace.copy_message_url(&id, "client-request").unwrap(),
+        full
+    );
+    let copy = root.path().join("long-url.tmcap");
+    workspace
+        .save_traffic_trace(copy.clone(), crate::TraceSaveOptions::default())
+        .await
+        .unwrap();
+    let reopened = read(&copy).unwrap();
+    let target = &reopened.sessions[0].request_heads[0].head.target;
+    assert_eq!(target.authority, "[::1]:8443");
+    assert_eq!(target.path, path);
+    assert_eq!(target.query.as_deref(), Some(query.as_str()));
+    let headers = &reopened.sessions[0].response_heads[0].head.headers;
+    assert_eq!(headers.values(&name).next(), Some(b"ok".as_slice()));
+}
+
+#[test]
+fn long_recorded_urls_still_validate_authority_path_and_query() {
+    let long = "x".repeat(usize::from(u16::MAX));
+    for target in [
+        format!("https://user@example.invalid/{long}"),
+        format!("https://example.invalid\r\n/{long}"),
+        format!("https://example.invalid/{long}\0"),
+        format!("https://example.invalid/?{long}\n"),
+        format!("https://example.invalid/?{long}<"),
+    ] {
+        assert!(native_request("GET", &target, vec![]).is_err());
+    }
+    let target = format!("https://example.invalid/{long}?");
+    let head = native_request("GET", &target, vec![]).unwrap();
+    assert_eq!(head.target.query.as_deref(), Some(""));
+}
+
+#[tokio::test]
+async fn netlog_oversized_metadata_follows_the_current_export_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = app(root.path());
+    let path = root.path().join("large.netlog");
+    let bytes = CaptureLimits::default().max_record_bytes + 1;
+    let document = serde_json::json!({
+        "constants": {},
+        "events": [{"source":{"type":"URL_REQUEST","id":7},"type":"URL_REQUEST_START_JOB",
+            "phase":"PHASE_BEGIN","time":1,"params":{"url":"https://example.invalid/"}}],
+        "polledData": {"large":"x".repeat(bytes)}
+    });
+    std::fs::write(&path, document.to_string()).unwrap();
+    let source = workspace
+        .import_trace(request(&path), Arc::new(|_| {}))
+        .await
+        .unwrap()
+        .trace;
+    let copy = root.path().join("large.tmcap");
+    let review = workspace.review_traffic_export(None).unwrap();
+    assert_eq!(review.entries, 1);
+    let error = workspace
+        .save_workspace_capture(copy.clone(), review.id)
+        .await
+        .unwrap_err();
+    assert_eq!(error.category, ErrorCategory::Limit);
+    assert!(error.message.contains("Traffic → Files → Save copy"));
+    assert!(error.message.contains("Include capture details"));
+    assert!(!copy.exists());
+    let checkpoint = workspace
+        .checkpoint_workspace_traffic(root.path())
+        .await
+        .unwrap_err();
+    assert_eq!(checkpoint.category, ErrorCategory::Limit);
+    assert!(checkpoint.message.contains("Keep traffic between launches"));
+    assert!(checkpoint.message.contains("Traffic → Files → Save copy"));
+
+    let id = workspace.netlog_request_link(&source.id, "7:1").unwrap();
+    workspace
+        .remove_traffic_entries(&[id], false)
+        .await
+        .unwrap();
+    let review = workspace.review_traffic_export(None).unwrap();
+    assert_eq!(review.entries, 0);
+    assert_eq!(review.source_count, 1);
+    workspace
+        .save_workspace_capture(copy.clone(), review.id)
+        .await
+        .unwrap();
+    let reopened = read(&copy).unwrap();
+    assert!(reopened.sessions.is_empty());
+    let summary = reopened.sources.values().next().unwrap();
+    assert_eq!(summary.sessions, 1);
+    assert_eq!(summary.context["netlog"]["eventCount"], 1);
+    assert!(summary.context.get("polledData").is_none());
+    assert!(summary.notes[0].contains("exceeded the TMCap metadata size"));
+    let original = workspace.trace_metadata(&source.id).unwrap();
+    assert_eq!(original.context["polledData"], document["polledData"]);
+}
+
+#[tokio::test]
 async fn netlog_checkpoint_respects_clear_and_unrelated_undo_expiry() {
     let root = tempfile::tempdir().unwrap();
     let workspace = app(root.path());
@@ -1321,6 +1452,7 @@ async fn netlog_timed_clear_releases_index_charge_with_retained_group_metadata()
     let metadata_bytes = workspace.traces.lock().metadata_bytes as u64;
     assert!(retained > metadata_bytes);
     assert_eq!(workspace.imported_index_bytes(), metadata_bytes);
+    assert_eq!(workspace.traces.lock().bounded_metadata_bytes(), 0);
 }
 
 #[tokio::test]
@@ -1352,7 +1484,10 @@ async fn netlog_selected_copy_contains_only_included_request_evidence() {
     let id = workspace.netlog_request_link(&source.id, "7:1").unwrap();
     {
         let mut traces = workspace.traces.lock();
-        let summary = &mut traces.metadata.get_mut(&source.id).unwrap().context["netlog"];
+        let metadata = traces.metadata.get_mut(&source.id).unwrap();
+        // The saved selection must remain reopenable even when its original source was large.
+        metadata.sessions = MAX_SESSIONS + 1;
+        let summary = &mut metadata.context["netlog"];
         // The capture-wide projection can omit a request that fits by itself.
         summary["requests"].as_object_mut().unwrap().remove("7:1");
         summary["requestEvidenceLimited"] = true.into();
@@ -1378,7 +1513,9 @@ async fn netlog_selected_copy_contains_only_included_request_evidence() {
             .unwrap();
         let data = read(&destination).unwrap();
         assert_eq!(data.sessions.len(), 1);
-        let context = &data.sources.values().next().unwrap().context;
+        let saved_source = data.sources.values().next().unwrap();
+        assert_eq!(saved_source.sessions, MAX_SESSIONS + 1);
+        let context = &saved_source.context;
         if include {
             let requests = context["netlog"]["requests"].as_object().unwrap();
             assert_eq!(requests.len(), 1);

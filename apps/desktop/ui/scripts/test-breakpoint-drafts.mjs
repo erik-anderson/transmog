@@ -1070,6 +1070,8 @@ test("Traffic shortcuts shorten generated names without shortening condition val
     assert.ok(name.endsWith("…"));
   }
   assert.equal(requestRule.filter.conditions[1].value, row.url);
+  const preview = breakpointFromTrafficRow({ ...row, urlTruncated: true }, false);
+  assert.equal(preview.filter.conditions[1].field, "traffic-unavailable");
   assert.equal(appRule.filter.groups[0].conditions[0].value, processName);
 });
 

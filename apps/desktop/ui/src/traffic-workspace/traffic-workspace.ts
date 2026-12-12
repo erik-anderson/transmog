@@ -660,7 +660,7 @@ export class TrafficWorkspace extends WorkspaceElement {
         return;
       }
       // Hold our own membership snapshot while live refreshes replace the displayed view.
-      view = await invoke<TrafficView>("query_traffic_view", { query: this.trafficQuery() });
+      view = await this.queryTrafficView(this.trafficQuery(), current);
       if (!current()) {
         return;
       }
@@ -889,7 +889,7 @@ export class TrafficWorkspace extends WorkspaceElement {
         this.timelineError = "";
         let view: TrafficView | null = null;
         try {
-          view = await invoke<TrafficView>("query_traffic_view", { query: this.trafficQuery() });
+          view = await this.queryTrafficView(this.trafficQuery(), current);
           // Only a List request started after this snapshot can prove these IDs were evicted.
           const listRequestAtSnapshot = this.listRequest;
           const rows: TrafficTimelineRow[] = [];
@@ -949,11 +949,18 @@ export class TrafficWorkspace extends WorkspaceElement {
         generation === this.inspectionGeneration &&
         this.selectedSessionId === id
       ) {
-        const head =
-          detail.requests.find((head) => head.boundary === "client-request") ?? detail.requests[0];
-        this.inspectionSummaryId = id;
-        this.selectedMethodText = head?.method ?? "Unavailable";
-        this.selectedUrlText = head?.target ?? "Unavailable";
+        if (row) {
+          this.setInspectionSummary(row);
+        } else {
+          const head =
+            detail.requests.find((head) => head.boundary === "client-request") ??
+            detail.requests[0];
+          this.inspectionSummaryId = id;
+          this.selectedMethodText = head?.method ?? "Unavailable";
+          // The detail view can contain only a prefix. Resolve the exact address
+          // on demand when the Traffic summary is unavailable.
+          this.setInspectionUrl(head?.target ?? "Unavailable", head?.target ? head.boundary : "");
+        }
         this.applyDetail(detail, row);
       }
     } catch (error: unknown) {
@@ -1094,8 +1101,8 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.markerNavigation++;
     if (!this.incidentReturn) {
       this.incidentReturn = {
-        scroll: this.sessionScroller.scrollTop,
-        anchor: this.virtualList.anchor(this.sessionScroller.scrollTop),
+        scroll: this.listOffset,
+        anchor: this.virtualList.anchor(this.listOffset),
         selection: this.trafficSelection.clone(),
         follow: this.followLatest,
       };
@@ -1168,8 +1175,7 @@ export class TrafficWorkspace extends WorkspaceElement {
         }
         this.updateTrafficSelection();
         if (!previous.follow) {
-          this.sessionScroller.scrollTop =
-            this.virtualList.restore(previous.anchor) ?? previous.scroll;
+          this.listOffset = this.virtualList.restore(previous.anchor) ?? previous.scroll;
         }
         this.scheduleViewport();
       }
@@ -2509,6 +2515,8 @@ export class TrafficWorkspace extends WorkspaceElement {
   }
   @observable selectedMethodText = "—";
   @observable selectedUrlText = "Select a request";
+  @observable selectedUrlTitle = "Show full URL";
+  @observable previewUrlBoundary = "";
   @observable selectedStatusText = "No response";
   @observable selectedTone = "pending";
   @observable inspectorSide = "response";
@@ -2530,8 +2538,8 @@ export class TrafficWorkspace extends WorkspaceElement {
     if (!this.inspectorExpanded) {
       this.compactInspection = {
         id: this.selectedSessionId,
-        listTop: this.sessionScroller.scrollTop,
-        listAnchor: this.virtualList.anchor(this.sessionScroller.scrollTop),
+        listTop: this.listOffset,
+        listAnchor: this.virtualList.anchor(this.listOffset),
         listLeft: this.sessionScroller.scrollLeft,
         scroll: Array.from(this.querySelectorAll<HTMLElement>(".details-pane *"))
           .filter(
@@ -2571,8 +2579,7 @@ export class TrafficWorkspace extends WorkspaceElement {
         return;
       }
       if (previous) {
-        this.sessionScroller.scrollTop =
-          this.virtualList.restore(previous.listAnchor) ?? previous.listTop;
+        this.listOffset = this.virtualList.restore(previous.listAnchor) ?? previous.listTop;
         this.sessionScroller.scrollLeft = previous.listLeft;
         if (previous.id === this.selectedSessionId) {
           for (const position of previous.scroll) {
@@ -4688,7 +4695,7 @@ export class TrafficWorkspace extends WorkspaceElement {
         return;
       }
       this.pauseFollowingForScroll();
-      const anchor = this.virtualList.anchor(this.sessionScroller.scrollTop);
+      const anchor = this.virtualList.anchor(this.listOffset);
       let changed = false;
       for (const entry of entries) {
         const element = entry.target as HTMLElement;
@@ -4716,7 +4723,7 @@ export class TrafficWorkspace extends WorkspaceElement {
         }
         const top = this.virtualList.restore(anchor);
         if (top !== null) {
-          this.sessionScroller.scrollTop = top;
+          this.listOffset = top;
         }
         this.scrollToLatest();
         this.scheduleViewport();
@@ -5986,12 +5993,44 @@ export class TrafficWorkspace extends WorkspaceElement {
         })),
       };
     });
+    this.updateSelectionLabels();
+  }
+  private updateSelectionLabels(): void {
     this.selectedTrafficCount = this.trafficSelection.ids.size;
     this.trafficSelectionText = `${this.selectedTrafficCount.toLocaleString()} selected`;
     this.trafficCreateLabel = `Create ${this.selectedTrafficCount} saved response${this.selectedTrafficCount === 1 ? "" : "s"}…`;
     this.activeRowId = this.sessions.some((row) => row.id === this.trafficSelection.focused)
       ? "session-" + this.trafficSelection.focused
       : "";
+  }
+  private async queryTrafficView(
+    query: Partial<TrafficQuery> & { focusId?: string },
+    current: () => boolean,
+  ): Promise<TrafficView> {
+    const view = await invoke<TrafficView>("query_traffic_view", { query });
+    try {
+      // Each response fits the WebView even when the complete order cannot
+      // fit in a single JSON string. All pages use the same frozen ordering.
+      while (view.ids.length < view.page.totalMatched) {
+        if (!current()) {
+          throw new Error("Traffic query superseded.");
+        }
+        const ids = await invoke<string[]>("traffic_view_ids", {
+          viewId: view.id,
+          offset: view.ids.length,
+        });
+        if (!ids.length || ids.length > view.page.totalMatched - view.ids.length) {
+          throw new Error("Traffic ordering could not be loaded.");
+        }
+        for (const id of ids) {
+          view.ids.push(id);
+        }
+      }
+      return view;
+    } catch (error) {
+      this.releaseView(view);
+      throw error;
+    }
   }
   private releaseView(view: TrafficView | null): void {
     if (view) {
@@ -6043,10 +6082,27 @@ export class TrafficWorkspace extends WorkspaceElement {
   private rowNeedsRefresh(id: string): boolean {
     return !this.rowCache.has(id) || this.staleRows.has(id);
   }
+  private get listHeight(): number {
+    return Math.max(
+      1,
+      this.sessionScroller.clientHeight -
+        (this.trafficTable.tHead?.getBoundingClientRect().height ?? 35),
+    );
+  }
+  private get listOffset(): number {
+    return this.virtualList.scrollRange.contentOffset(this.sessionScroller.scrollTop);
+  }
+  private set listOffset(offset: number) {
+    this.sessionScroller.scrollTop = this.virtualList.scrollRange.scrollOffset(offset);
+  }
   private updateSpacers(): void {
-    this.topSpace = this.virtualList.offset(this.viewportStart) + "px";
-    this.bottomSpace =
-      Math.max(0, this.virtualList.total - this.virtualList.offset(this.viewportEnd)) + "px";
+    const { top, bottom } = this.virtualList.scrollRange.spacers(
+      this.virtualList.offset(this.viewportStart),
+      this.virtualList.offset(this.viewportEnd),
+      this.sessionScroller.scrollTop,
+    );
+    this.topSpace = top + "px";
+    this.bottomSpace = bottom + "px";
   }
   private scheduleViewport(): void {
     if (this.view !== "traffic" || !this.sessionScroller || this.renderFrame !== undefined) {
@@ -6077,7 +6133,7 @@ export class TrafficWorkspace extends WorkspaceElement {
     const rootFont = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
     const estimate = rootFont * (this.preferences.compactRows ? 2.05 : 2.6);
     if (estimate !== this.rowEstimate) {
-      const anchor = this.virtualList.anchor(this.sessionScroller.scrollTop);
+      const anchor = this.virtualList.anchor(this.listOffset);
       this.rowEstimate = estimate;
       if (this.virtualList.uniformSize(estimate)) {
         this.viewportRowsDirty = true;
@@ -6090,13 +6146,12 @@ export class TrafficWorkspace extends WorkspaceElement {
       }
       const restored = this.virtualList.restore(anchor);
       if (restored !== null && this.sessionScroller.scrollTop === scrollTop) {
-        this.sessionScroller.scrollTop = restored;
+        this.listOffset = restored;
       }
     }
     this.scrollToLatest();
-    const header = this.trafficTable.tHead?.getBoundingClientRect().height ?? 35;
-    const offset = this.sessionScroller.scrollTop,
-      height = Math.max(1, this.sessionScroller.clientHeight - header),
+    const offset = this.listOffset,
+      height = this.listHeight,
       buffered = this.virtualList.range(offset, height, ROW_OVERSCAN / 2);
     // Keep the mounted window until scrolling uses half of its overscan.
     const range =
@@ -6154,8 +6209,9 @@ export class TrafficWorkspace extends WorkspaceElement {
             } as SessionSummary),
         ),
       );
-      this.updateSpacers();
     }
+    // The same mounted rows can move within a compressed scroll track.
+    this.updateSpacers();
     await this.$whenRendered();
     if (!current()) {
       return;
@@ -6226,7 +6282,7 @@ export class TrafficWorkspace extends WorkspaceElement {
   private async applyView(view: TrafficView, resetScroll = false, listRequest = 0): Promise<void> {
     const scrollTop = this.sessionScroller.scrollTop,
       navigation = this.scrollGeneration;
-    const anchor = resetScroll ? null : this.virtualList.anchor(this.sessionScroller.scrollTop);
+    const anchor = resetScroll ? null : this.virtualList.anchor(this.listOffset);
     this.releaseView(this.trafficView);
     this.trafficView = view;
     this.appliedListRequest = listRequest;
@@ -6265,6 +6321,11 @@ export class TrafficWorkspace extends WorkspaceElement {
     ) {
       this.trafficSelection.anchor = null;
     }
+    // A large Clear can omit removed IDs. Pruning the new view updates the
+    // selection even when Timeline is visible and the table won't render.
+    if (this.selectedTrafficCount !== this.trafficSelection.ids.size) {
+      this.updateSelectionLabels();
+    }
     this.viewportStart = Math.min(this.viewportStart, view.ids.length);
     this.viewportEnd = Math.min(this.viewportEnd, view.ids.length);
     this.updateSpacers();
@@ -6274,7 +6335,7 @@ export class TrafficWorkspace extends WorkspaceElement {
       return;
     }
     if (this.sessionScroller.scrollTop === scrollTop && navigation === this.scrollGeneration) {
-      this.sessionScroller.scrollTop = resetScroll ? 0 : (this.virtualList.restore(anchor) ?? 0);
+      this.listOffset = resetScroll ? 0 : (this.virtualList.restore(anchor) ?? 0);
     }
     this.scrollToLatest();
     await this.renderViewport();
@@ -6283,7 +6344,7 @@ export class TrafficWorkspace extends WorkspaceElement {
     if (!this.sessionScroller.clientHeight || this.view !== "traffic" || this.timelineMode) {
       return true;
     }
-    const anchor = this.virtualList.anchor(this.sessionScroller.scrollTop),
+    const anchor = this.virtualList.anchor(this.listOffset),
       visible = Math.ceil(this.sessionScroller.clientHeight / this.virtualList.size) + 20,
       index = this.followLatest
         ? Math.max(0, view.ids.length - visible)
@@ -6341,18 +6402,13 @@ export class TrafficWorkspace extends WorkspaceElement {
       if (index === undefined || !view) {
         return null;
       }
-      const height = Math.max(
-        1,
-        this.sessionScroller.clientHeight -
-          (this.trafficTable.tHead?.getBoundingClientRect().height ?? 35),
+      const top = this.virtualList.offset(index);
+      this.sessionScroller.scrollTop = this.virtualList.scrollRange.reveal(
+        top,
+        top + this.virtualList.size,
+        this.sessionScroller.scrollTop,
+        this.listHeight,
       );
-      const top = this.virtualList.offset(index),
-        bottom = top + this.virtualList.size;
-      if (top < this.sessionScroller.scrollTop) {
-        this.sessionScroller.scrollTop = top;
-      } else if (bottom > this.sessionScroller.scrollTop + height) {
-        this.sessionScroller.scrollTop = Math.max(0, bottom - height);
-      }
       await this.renderViewport();
       if (this.rowNeedsRefresh(id)) {
         await this.loadWindow(Math.floor(index / 100) * 100);
@@ -6984,9 +7040,10 @@ export class TrafficWorkspace extends WorkspaceElement {
       let view: TrafficView, revision: number;
       do {
         revision = this.queryRevision;
-        view = await invoke<TrafficView>("query_traffic_view", {
-          query: this.trafficQuery({ ...this.headerProjection(), searchResultId: result.id }),
-        });
+        view = await this.queryTrafficView(
+          this.trafficQuery({ ...this.headerProjection(), searchResultId: result.id }),
+          () => this.isConnected && this.searchOperation === operationId,
+        );
         if (!this.isConnected || this.searchOperation !== operationId) {
           this.releaseView(view);
           return;
@@ -7247,14 +7304,9 @@ export class TrafficWorkspace extends WorkspaceElement {
 
   private async applySearchSelection(): Promise<void> {
     this.trafficSelection.ids = new Set(this.searchMatchIds);
-    const first = this.virtualList.indexAt(this.sessionScroller.scrollTop),
+    const first = this.virtualList.indexAt(this.listOffset),
       visible = this.virtualList.ids[first];
-    const height = Math.max(
-      1,
-      this.sessionScroller.clientHeight -
-        (this.trafficTable.tHead?.getBoundingClientRect().height ?? 35),
-    );
-    const last = this.virtualList.indexAt(this.sessionScroller.scrollTop + height),
+    const last = this.virtualList.indexAt(this.listOffset + this.listHeight),
       selectedIndex = this.virtualList.indexes.get(this.selectedSessionId ?? "");
     const keepInspector =
       selectedIndex !== undefined &&
@@ -7558,14 +7610,15 @@ export class TrafficWorkspace extends WorkspaceElement {
     try {
       const listRequest = ++this.listRequest;
       this.lastQueryStarted = performance.now();
-      const view = await invoke<TrafficView>("query_traffic_view", {
-        query: this.trafficQuery({
+      const view = await this.queryTrafficView(
+        this.trafficQuery({
           ...this.headerProjection(),
           headerSearch: pendingSearch ?? this.headerSearch,
           latest: this.followLatest,
           offset: Math.floor(this.viewportStart / 100) * 100,
         }),
-      });
+        current,
+      );
       if (!current()) {
         this.releaseView(view);
         retryPendingSearch();
@@ -8100,6 +8153,7 @@ export class TrafficWorkspace extends WorkspaceElement {
     try {
       const result = await invoke<{
         ids: string[];
+        clearedCount: number;
         bytes: number;
         undoable: boolean;
         undoSeconds: number | null;
@@ -8183,9 +8237,9 @@ export class TrafficWorkspace extends WorkspaceElement {
         });
       }
 
-      this.trafficUndoText = result.ids.length
+      this.trafficUndoText = result.clearedCount
         ? "Cleared " +
-          result.ids.length.toLocaleString() +
+          result.clearedCount.toLocaleString() +
           " entries." +
           (undoExpired
             ? " Clear Undo expired."
@@ -8233,17 +8287,47 @@ export class TrafficWorkspace extends WorkspaceElement {
         [...this.trafficSelection.ids].filter((id) => !removedIds.has(id)),
       );
       this.updateTrafficSelection();
+      this.queryRevision++;
+      await this.refreshSessions(undefined, true);
+      if (result.clearedCount > result.ids.length) {
+        // A large irreversible clear omits IDs. Wait until stale rows can no
+        // longer be clicked, then check any inspectors, including filtered
+        // WebSockets that survived the clear.
+        const inspected = [
+          this.selectedSessionId,
+          this.metadataRequestOrigin?.id,
+          this.timingId,
+        ].filter((id): id is string => !!id);
+        if (inspected.length) {
+          const retained = await invoke<SessionSummary[]>("session_summaries", {
+            ids: inspected,
+          }).catch(() => null);
+          for (const id of inspected) {
+            const present = retained
+              ? retained.some((row) => row.id === id)
+              : this.virtualList.indexes.has(id);
+            if (!present) {
+              removedIds.add(id);
+            }
+          }
+        }
+      }
+      if (!this.isConnected) {
+        return;
+      }
+      // Only dismiss identities confirmed removed. A new selection can arrive
+      // while the inventory, list or inspector lookup is pending.
+      this.dismissClearedRequestDetails(removedIds);
       if (this.selectedSessionId && removedIds.has(this.selectedSessionId)) {
         this.inspectionGeneration++;
         this.selectedSessionId = null;
         this.selectedDetail = null;
+        this.inspectionSummaryId = "";
         this.selectedMethodText = "—";
-        this.selectedUrlText = "Select a request";
+        this.setInspectionUrl("Select a request");
         this.selectedStatusText = "No response";
         this.$emit("selection-changed", null);
       }
-      this.queryRevision++;
-      await this.refreshSessions(undefined, true);
       if (resume && this.selectedSessionId && !this.selectedDetail) {
         await this.refreshInspection();
       }
@@ -8617,10 +8701,18 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.$emit("selection-changed", null);
     return generation;
   }
+  private setInspectionUrl(text: string, previewBoundary = ""): void {
+    this.selectedUrlText = text;
+    this.previewUrlBoundary = previewBoundary;
+    this.selectedUrlTitle = previewBoundary ? "Show URL preview" : "Show full URL";
+  }
   private setInspectionSummary(session?: SessionSummary): void {
     this.inspectionSummaryId = session?.id ?? "";
     this.selectedMethodText = session?.method ?? "…";
-    this.selectedUrlText = session?.url ?? "Loading request…";
+    this.setInspectionUrl(
+      session?.url ?? "Loading request…",
+      session?.urlTruncated ? "client-request" : "",
+    );
     this.selectedStatusText = session ? statusText(session) : "Loading…";
     this.selectedTone = session ? statusTone(session) : "";
   }
@@ -8802,9 +8894,10 @@ export class TrafficWorkspace extends WorkspaceElement {
       inspection === this.inspectionGeneration &&
       selection === this.trafficSelectionRevision;
     try {
-      const view = await invoke<TrafficView>("query_traffic_view", {
-        query: { ...this.headerProjection(), sort: this.sort, focusId: id },
-      });
+      const view = await this.queryTrafficView(
+        { ...this.headerProjection(), sort: this.sort, focusId: id },
+        current,
+      );
       if (!current()) {
         this.releaseView(view);
         return false;
@@ -8925,15 +9018,32 @@ export class TrafficWorkspace extends WorkspaceElement {
     }
   }
   async copyUrl(): Promise<void> {
-    if (!this.selectedSessionId || this.inspectionSummaryId !== this.selectedSessionId) {
+    const id = this.selectedSessionId;
+    if (!id || this.inspectionSummaryId !== id) {
       this.diagnostic = "The request URL is still loading.";
       return;
     }
+    const generation = this.inspectionGeneration;
+    const current = () =>
+      this.isConnected && generation === this.inspectionGeneration && this.selectedSessionId === id;
+    const boundary = this.previewUrlBoundary;
     try {
-      await navigator.clipboard.writeText(this.selectedUrlText);
-      this.diagnostic = "URL copied.";
+      const url = boundary
+        ? await invoke<string>("copy_message_url", { id, boundary })
+        : this.selectedUrlText;
+      if (!current()) {
+        return;
+      }
+      await navigator.clipboard.writeText(url);
+      if (current()) {
+        this.diagnostic = "URL copied.";
+      }
     } catch {
-      this.diagnostic = "Select the URL and use Copy.";
+      if (current()) {
+        this.diagnostic = boundary
+          ? "The full URL could not be copied. The displayed URL is shortened."
+          : "Select the URL and use Copy.";
+      }
     }
   }
   async replaySelected(inspected = false): Promise<void> {
@@ -9057,12 +9167,25 @@ export class TrafficWorkspace extends WorkspaceElement {
     if (!id) {
       return;
     }
+    const current = () => this.isConnected && this.actionSource(inspected) === id;
     try {
       const detail = await invoke<SessionDetail>("session_detail", { id });
-      await navigator.clipboard.writeText(detail.requests[0]?.target ?? "");
-      this.diagnostic = "URL copied.";
+      if (!current()) {
+        return;
+      }
+      const boundary = detail.requests[0]?.boundary ?? "client-request";
+      const url = await invoke<string>("copy_message_url", { id, boundary });
+      if (!current()) {
+        return;
+      }
+      await navigator.clipboard.writeText(url);
+      if (current()) {
+        this.diagnostic = "URL copied.";
+      }
     } catch (error: unknown) {
-      this.diagnostic = "URL could not be copied: " + describeError(error);
+      if (current()) {
+        this.diagnostic = "URL could not be copied: " + describeError(error);
+      }
     }
   }
   async copyRequestSummary(inspected = false): Promise<void> {

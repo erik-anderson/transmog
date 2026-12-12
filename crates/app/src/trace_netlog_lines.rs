@@ -1,5 +1,8 @@
 //! Chromium's document and typed newline-delimited `NetLog` readers.
-use super::{AppError, AtomicBool, Ordering, Value, invalid, unavailable};
+use super::{
+    AppError, AtomicBool, CancelReader, JSON_READ_CHUNK_BYTES, Ordering, Value, invalid,
+    read_buffered_json, unavailable,
+};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, value::RawValue};
 use std::{
@@ -8,10 +11,6 @@ use std::{
     fmt,
     io::{self, Read},
 };
-
-// A record is inspected independently of the capture size. This also bounds
-// serde's scratch buffer on an unterminated string.
-const MAX_RECORD_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Stream {
@@ -34,11 +33,10 @@ fn parse_error(canceled: &AtomicBool) -> AppError {
     }
 }
 
-struct RecordLimit<'a, R> {
+struct RecordInput<'a, R> {
     input: R,
-    remaining: &'a Cell<usize>,
+    canceled: &'a AtomicBool,
     position: &'a Cell<u64>,
-    exceeded: &'a Cell<bool>,
     whitespace_only: &'a Cell<bool>,
     prefix: &'a Cell<bool>,
     tail: &'a Tail,
@@ -66,9 +64,13 @@ struct DiscardedValue {
 }
 
 impl DiscardedValue {
-    fn finish_number(&mut self, allow_incomplete: bool) -> Result<bool, &'static str> {
+    fn finish_number(
+        &mut self,
+        allow_incomplete: bool,
+        canceled: &AtomicBool,
+    ) -> Result<bool, &'static str> {
         if !self.number.is_empty() {
-            let parsed = serde_json::from_slice::<serde_json::Number>(&self.number);
+            let parsed = read_buffered_json::<serde_json::Number>(&self.number, canceled);
             self.number.clear();
             if let Err(error) = parsed {
                 if allow_incomplete && error.is_eof() {
@@ -115,7 +117,7 @@ impl DiscardedValue {
         Ok(())
     }
 
-    fn inspect(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+    fn inspect(&mut self, bytes: &[u8], canceled: &AtomicBool) -> Result<(), &'static str> {
         for &byte in bytes {
             if self.utf8_len != 0 || !byte.is_ascii() {
                 if !self.string || self.escaped || self.escape_len != 0 {
@@ -148,12 +150,9 @@ impl DiscardedValue {
                 || byte == b'-'
                 || (!self.number.is_empty() && matches!(byte, b'+' | b'.' | b'e' | b'E'))
             {
-                if self.number.len() == MAX_RECORD_BYTES {
-                    return Err("Ignored JSON number exceeds its byte limit");
-                }
                 self.number.push(byte);
             } else {
-                self.finish_number(false)?;
+                self.finish_number(false, canceled)?;
                 match byte {
                     b'"' => self.string = true,
                     b'[' | b'{' if self.nesting == 127 => {
@@ -181,42 +180,110 @@ impl Tail {
         self.recording.set(true);
     }
 
-    fn valid_prefix(&self) -> bool {
+    fn valid_prefix(&self, canceled: &AtomicBool) -> bool {
         // serde_json can report EOF before validating the bytes of an
         // unfinished string, including its UTF-8 and Unicode escapes.
+        let mut state = DiscardedValue::default();
         !self.recording.get()
-            || DiscardedValue::default()
-                .inspect(&self.bytes.borrow())
-                .is_ok()
+            || self
+                .bytes
+                .borrow()
+                .chunks(JSON_READ_CHUNK_BYTES)
+                .all(|chunk| {
+                    !canceled.load(Ordering::Acquire) && state.inspect(chunk, canceled).is_ok()
+                })
     }
 
-    fn recoverable(&self) -> bool {
-        self.valid_prefix()
+    fn recoverable(&self, canceled: &AtomicBool) -> bool {
+        self.valid_prefix(canceled)
             && (!self.recording.get()
-                || !serde_json::from_slice::<Value>(&self.bytes.borrow())
+                || !read_buffered_json::<Value>(&self.bytes.borrow(), canceled)
                     .is_err_and(|error| !error.is_eof()))
     }
 }
 
-impl<R: Read> Read for RecordLimit<'_, R> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let remaining = self.remaining.get();
-        if remaining == 0 && !buffer.is_empty() {
-            self.exceeded.set(true);
-            return Err(io::Error::other(
-                "Browser log record exceeds its byte limit",
-            ));
+struct PositionInput<'a, R> {
+    input: R,
+    position: &'a Cell<usize>,
+}
+
+impl<R: Read> Read for PositionInput<'_, R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let count = self.input.read(bytes)?;
+        self.position.set(self.position.get() + count);
+        Ok(count)
+    }
+}
+
+struct EventSpan<'a> {
+    raw: &'a str,
+    position: &'a Cell<usize>,
+}
+
+impl<'de> Visitor<'de> for EventSpan<'_> {
+    type Value = Option<std::ops::Range<usize>>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a NetLog JSONL event record")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut event = None;
+        while let Some(key) = map.next_key::<String>()? {
+            let start = self.position.get();
+            // All values have already been validated. Only the event's byte range is needed.
+            map.next_value::<IgnoredAny>()?;
+            if key == "event" {
+                let end = self.position.get();
+                let value = self.raw[start..end].trim_start_matches([' ', '\n', '\r', '\t', ':']);
+                event = Some(end - value.len()..end);
+            }
         }
-        let maximum = remaining.min(buffer.len());
-        let count = self.input.read(&mut buffer[..maximum])?;
-        if count == 0 && maximum != 0 {
+        Ok(event)
+    }
+}
+
+fn raw_jsonl_event<'a>(raw: &'a str, canceled: &AtomicBool) -> Result<&'a str, AppError> {
+    let error = || parse_error(canceled);
+    if raw.len() <= JSON_READ_CHUNK_BYTES {
+        let members: BTreeMap<String, &RawValue> =
+            serde_json::from_str(raw).map_err(|_| error())?;
+        return members
+            .get("event")
+            .map(|value| value.get())
+            .ok_or_else(error);
+    }
+    let position = Cell::new(0);
+    let mut deserializer = serde_json::Deserializer::from_reader(PositionInput {
+        input: io::BufReader::with_capacity(
+            JSON_READ_CHUNK_BYTES,
+            CancelReader {
+                reader: raw.as_bytes(),
+                canceled,
+            },
+        ),
+        position: &position,
+    });
+    let span = (&mut deserializer)
+        .deserialize_map(EventSpan {
+            raw,
+            position: &position,
+        })
+        .map_err(|_| error())?;
+    Ok(&raw[span.ok_or_else(error)?])
+}
+
+impl<R: Read> Read for RecordInput<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.input.read(buffer)?;
+        if count == 0 && !buffer.is_empty() {
             self.eof.set(true);
         }
         if self.discarded.active.get() {
             self.discarded
                 .state
                 .borrow_mut()
-                .inspect(&buffer[..count])
+                .inspect(&buffer[..count], self.canceled)
                 .map_err(io::Error::other)?;
         }
         if self.whitespace_only.get()
@@ -228,7 +295,7 @@ impl<R: Read> Read for RecordLimit<'_, R> {
                 "NetLog JSONL contains records after its end marker",
             ));
         }
-        let charged = if self.prefix.get() {
+        let record_bytes = if self.prefix.get() {
             let start = buffer[..count]
                 .iter()
                 .position(|byte| !matches!(byte, b' ' | b'\r' | b'\n' | b'\t' | b',' | b':'));
@@ -237,13 +304,12 @@ impl<R: Read> Read for RecordLimit<'_, R> {
         } else {
             count
         };
-        if charged != 0 && self.tail.recording.get() {
+        if record_bytes != 0 && self.tail.recording.get() {
             self.tail
                 .bytes
                 .borrow_mut()
-                .extend_from_slice(&buffer[count - charged..count]);
+                .extend_from_slice(&buffer[count - record_bytes..count]);
         }
-        self.remaining.set(remaining - charged);
         self.position.set(self.position.get() + count as u64);
         Ok(count)
     }
@@ -263,8 +329,6 @@ pub(super) fn read(
     if canceled.load(Ordering::Acquire) {
         return Err(parse_error(canceled));
     }
-    let remaining = Cell::new(MAX_RECORD_BYTES);
-    let exceeded = Cell::new(false);
     let position = Cell::new(0);
     let whitespace_only = Cell::new(false);
     let prefix = Cell::new(true);
@@ -277,7 +341,7 @@ pub(super) fn read(
         count: 0,
         candidate: false,
         trace_candidate: false,
-        remaining: &remaining,
+        canceled,
         position: &position,
         prefix: &prefix,
         tail: &tail,
@@ -286,11 +350,10 @@ pub(super) fn read(
         sink,
         error: None,
     };
-    let mut deserializer = serde_json::Deserializer::from_reader(RecordLimit {
+    let mut deserializer = serde_json::Deserializer::from_reader(RecordInput {
         input: reader,
-        remaining: &remaining,
+        canceled,
         position: &position,
-        exceeded: &exceeded,
         whitespace_only: &whitespace_only,
         prefix: &prefix,
         tail: &tail,
@@ -298,13 +361,7 @@ pub(super) fn read(
         eof: &eof,
     });
     let first = (&mut document).deserialize(&mut deserializer);
-    let error = || {
-        if exceeded.get() {
-            invalid("A browser log record exceeds its byte limit")
-        } else {
-            parse_error(canceled)
-        }
-    };
+    let error = || parse_error(canceled);
     if let Err(problem) = first {
         if let Some(problem) = document.error {
             return Err(problem);
@@ -317,7 +374,7 @@ pub(super) fn read(
                 .get("constants")
                 .is_some_and(Value::is_object)
             && !document.fields.contains_key("type")
-            && tail.valid_prefix()
+            && tail.valid_prefix(canceled)
         {
             return document.finish(vec!["NetLog JSON ended before the document was complete. Complete preceding events were recovered; any incomplete final event was ignored.".into()]);
         }
@@ -327,7 +384,6 @@ pub(super) fn read(
     if document.fields.get("type").and_then(Value::as_str) != Some("constants") {
         // Whitespace after the root does not form part of a record. `end`
         // validates it without allocating while still reading to container EOF.
-        remaining.set(usize::MAX);
         deserializer.end().map_err(|_| error())?;
         return document.finish(notes);
     }
@@ -349,7 +405,6 @@ pub(super) fn read(
     let mut ended = false;
     let mut polled = false;
     loop {
-        remaining.set(if ended { usize::MAX } else { MAX_RECORD_BYTES });
         prefix.set(true);
         if !ended {
             tail.start();
@@ -361,7 +416,7 @@ pub(super) fn read(
                 if (problem.is_eof() || eof.get())
                     && !ended
                     && !canceled.load(Ordering::Acquire)
-                    && tail.recoverable() =>
+                    && tail.recoverable(canceled) =>
             {
                 notes.push("NetLog JSONL ended inside its final record. Complete preceding records were recovered; the incomplete tail was ignored.".into());
                 break;
@@ -375,15 +430,14 @@ pub(super) fn read(
         }
         let raw = record.get();
         // Validate every member. The RawValue parser only validates lexical structure.
-        let mut decoded: Value = serde_json::from_str(raw).map_err(|_| error())?;
+        let mut decoded: Value =
+            read_buffered_json(raw.as_bytes(), canceled).map_err(|_| error())?;
         match decoded["type"].as_str() {
             Some("event") if !polled => {
-                let members: BTreeMap<String, &RawValue> =
-                    serde_json::from_str(raw).map_err(|_| error())?;
-                let event = members.get("event").ok_or_else(error)?;
-                let relative = event.get().as_ptr() as usize - raw.as_ptr() as usize;
+                let event = raw_jsonl_event(raw, canceled)?;
+                let relative = event.as_ptr() as usize - raw.as_ptr() as usize;
                 let offset = position.get() - raw.len() as u64 + relative as u64;
-                document.record(Stream::Netlog, offset, event.get(), &decoded["event"])?;
+                document.record(Stream::Netlog, offset, event, &decoded["event"])?;
             }
             Some("polledData") if !polled && decoded.get("polledData").is_some() => {
                 document
@@ -415,7 +469,7 @@ struct Reader<'a> {
     count: usize,
     candidate: bool,
     trace_candidate: bool,
-    remaining: &'a Cell<usize>,
+    canceled: &'a AtomicBool,
     position: &'a Cell<u64>,
     prefix: &'a Cell<bool>,
     tail: &'a Tail,
@@ -502,14 +556,12 @@ impl<'de> Visitor<'de> for &mut Reader<'_> {
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
         loop {
-            self.remaining.set(MAX_RECORD_BYTES);
             self.prefix.set(true);
             self.tail.start();
             let Some(key) = map.next_key::<String>()? else {
                 self.tail.recording.set(false);
                 return Ok(());
             };
-            self.remaining.set(MAX_RECORD_BYTES);
             self.prefix.set(true);
             match key.as_str() {
                 "events" | "traceEvents" => {
@@ -537,7 +589,6 @@ impl<'de> Visitor<'de> for &mut Reader<'_> {
                     // The ignored-value parser checks JSON syntax without
                     // retaining the metadata. The reader validates scalars and
                     // limits nesting since the ignored path skips those checks.
-                    self.remaining.set(usize::MAX);
                     self.tail.recording.set(false);
                     self.discarded.active.set(true);
                     let skipped = map.next_value::<IgnoredAny>();
@@ -546,7 +597,7 @@ impl<'de> Visitor<'de> for &mut Reader<'_> {
                         .discarded
                         .state
                         .take()
-                        .finish_number(skipped.is_err() && self.eof.get())
+                        .finish_number(skipped.is_err() && self.eof.get(), self.canceled)
                         .map_err(serde::de::Error::custom)?;
                     self.discarded.interrupted_number.set(interrupted_number);
                     skipped?;
@@ -576,7 +627,6 @@ impl<'de> Visitor<'de> for Events<'_, '_> {
     fn visit_seq<S: SeqAccess<'de>>(self, mut sequence: S) -> Result<(), S::Error> {
         self.0.streams[self.1 as usize] = true;
         loop {
-            self.0.remaining.set(MAX_RECORD_BYTES);
             self.0.prefix.set(true);
             self.0.tail.start();
             let Some(value) = sequence.next_element::<Value>()? else {
@@ -736,20 +786,20 @@ mod tests {
     }
 
     #[test]
-    fn document_trailing_whitespace_is_not_part_of_the_record_budget() {
+    fn document_accepts_long_whitespace_and_rejects_trailing_records() {
         let input = format!(
             r#"{{"constants":{{}},"events":[]}}{}"#,
-            " ".repeat(MAX_RECORD_BYTES + 1)
+            " ".repeat(1024 * 1024 + 1)
         );
         assert!(parse(&input).is_ok());
         assert!(parse(&(input + "{} ")).is_err());
         let lines = format!(
             "{{\"type\":\"constants\",\"constants\":{{}}}}\n{{\"type\":\"end\"}}{}",
-            " ".repeat(MAX_RECORD_BYTES + 1)
+            " ".repeat(1024 * 1024 + 1)
         );
         assert!(parse(&lines).is_ok());
         assert!(parse(&(lines + "{} ")).is_err());
-        let spaces = " ".repeat(MAX_RECORD_BYTES + 1);
+        let spaces = " ".repeat(1024 * 1024 + 1);
         let document =
             format!(r#"{{"constants":{{}},"events":[{{"type":4}},{spaces}{{"type":5}}]}}"#);
         let (_, events) = parse(&document).unwrap();
@@ -768,7 +818,7 @@ mod tests {
         let event = r#"{"cat":"netlog","ph":"X","name":"SSL_CONNECT","id":"1","ts":10,"dur":5}"#;
         let block = format!(
             r#""systemTraceEvents":"{} \uD83D\uDE00 ✅""#,
-            r"ftrace record\n".repeat(MAX_RECORD_BYTES / 5)
+            r"ftrace record\n".repeat(220_000)
         );
         for value in [
             format!("{{{block},\"traceEvents\":[{event}]}}"),

@@ -69,17 +69,24 @@ fn check_source(source: &SourceReader) -> Result<(), AppError> {
 }
 
 impl TraceRegistry {
-    pub(crate) fn archive_members(&self, operation_id: &str) -> Result<Vec<String>, AppError> {
+    pub(crate) fn archive_members(
+        &self,
+        operation_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<String>, bool), AppError> {
         self.lock()
             .archive_choices
             .get(operation_id)
             .filter(|choice| choice.expires > Instant::now())
             .map(|choice| {
-                choice
-                    .members
+                let remaining = choice.members.get(offset..).unwrap_or_default();
+                let names = remaining
                     .iter()
+                    .take(limit)
                     .map(|member| member.name.clone())
-                    .collect()
+                    .collect();
+                (names, remaining.len() > limit)
             })
             .ok_or_else(choice_expired)
     }

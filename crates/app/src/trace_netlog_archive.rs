@@ -7,18 +7,12 @@ use crate::trace_format::{is_gzip, is_zip};
 use flate2::read::MultiGzDecoder;
 use sha2::{Digest, Sha256};
 use std::{
-    cell::Cell,
     collections::BTreeMap,
     io::{self, Read, Seek, SeekFrom},
 };
 use zip::{CompressionMethod, ZipArchive};
 
 const TEMPORARY_STORAGE_MIN_BYTES: u64 = 500_000_000;
-const MAX_DECODED_LOG: u64 = 256 * 1024 * 1024;
-const MAX_COMPRESSED_LOG: u64 = MAX_DECODED_LOG + 1024 * 1024;
-const MAX_ZIP_SCAN: u64 = 2 * MAX_DECODED_LOG;
-const MAX_ZIP_METADATA: u64 = 16 * 1024 * 1024;
-const MAX_ZIP_ENTRIES: usize = 4096;
 
 pub(super) enum Container {
     Plain,
@@ -60,8 +54,7 @@ pub(super) fn read(
     let magic = container_magic(&reader, canceled)?;
     selection.netlog_disk_allowed &= reader.length() >= TEMPORARY_STORAGE_MIN_BYTES;
     if is_zip(&magic) {
-        let compressed = Cell::new(MAX_ZIP_METADATA);
-        let mut archive = BrowserZip::open(reader, canceled, &compressed)?;
+        let mut archive = BrowserZip::open(reader, canceled)?;
         return archive.select(selection);
     }
     if selection.member.is_some() {
@@ -85,82 +78,34 @@ pub(super) fn read(
         input.finish(decoded.records.as_mut().expect("plain log records"));
         return Ok((decoded, Container::Plain));
     }
-    if reader.length() > MAX_COMPRESSED_LOG {
-        return Err(invalid("The compressed browser log exceeds its byte limit"));
-    }
     let gzip = MultiGzDecoder::new(CancelReader { reader, canceled });
-    let remaining = Cell::new(MAX_DECODED_LOG);
-    let mut bounded = OutputReader::new(gzip, MAX_DECODED_LOG, &remaining);
     let records = super::netlog_store::Records::select(selection.netlog_disk_allowed)?;
-    let decoded = decode_netlog(&mut bounded, canceled, Some(records));
-    if bounded.overflow {
-        return Err(invalid(
-            "The decompressed browser log exceeds its byte limit",
-        ));
-    }
-    Ok((decoded?, Container::Gzip))
-}
-
-// Bound the effective work during both the metadata and decompression passes.
-struct ZipSource<'a> {
-    reader: SourceReader,
-    compressed: &'a Cell<u64>,
-}
-impl Read for ZipSource<'_> {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let remaining = self.compressed.get();
-        if remaining == 0 && !bytes.is_empty() {
-            return Err(io::Error::other("Browser ZIP exceeds its read limit"));
-        }
-        let max = bytes
-            .len()
-            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
-        let count = self.reader.read(&mut bytes[..max])?;
-        self.compressed.set(remaining - count as u64);
-        Ok(count)
-    }
-}
-impl Seek for ZipSource<'_> {
-    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        self.reader.seek(position)
-    }
+    Ok((
+        decode_netlog(gzip, canceled, Some(records))?,
+        Container::Gzip,
+    ))
 }
 
 struct BrowserZip<'a> {
-    archive: ZipArchive<CancelReader<'a, ZipSource<'a>>>,
+    archive: ZipArchive<CancelReader<'a, SourceReader>>,
     entries: BTreeMap<String, (usize, u64)>,
     canceled: &'a AtomicBool,
-    compressed: &'a Cell<u64>,
-    remaining: Cell<u64>,
 }
 
 impl<'a> BrowserZip<'a> {
-    fn open(
-        reader: SourceReader,
-        canceled: &'a AtomicBool,
-        compressed: &'a Cell<u64>,
-    ) -> Result<Self, AppError> {
+    fn open(reader: SourceReader, canceled: &'a AtomicBool) -> Result<Self, AppError> {
         let archive_error = || json_error(canceled, "The browser ZIP is invalid or unreadable");
-        let mut archive = ZipArchive::new(CancelReader {
-            reader: ZipSource { reader, compressed },
-            canceled,
-        })
-        .map_err(|_| archive_error())?;
-        if archive.len() > MAX_ZIP_ENTRIES {
-            return Err(invalid("The browser ZIP contains too many files"));
-        }
+        let mut archive =
+            ZipArchive::new(CancelReader { reader, canceled }).map_err(|_| archive_error())?;
         archive
             .validate_header_consistency()
             .map_err(|_| archive_error())?;
-        compressed.set(2 * MAX_COMPRESSED_LOG);
         let mut entries = BTreeMap::new();
         for index in 0..archive.len() {
             check_canceled(canceled)?;
             let entry = archive.by_index_data(index).map_err(|_| archive_error())?;
             if !entry.is_file()
                 || entry.encrypted()
-                || entry.size() > MAX_DECODED_LOG
-                || entry.compressed_size() > MAX_COMPRESSED_LOG
                 || !matches!(
                     entry.compression(),
                     CompressionMethod::Stored | CompressionMethod::Deflated
@@ -181,8 +126,6 @@ impl<'a> BrowserZip<'a> {
             archive,
             entries,
             canceled,
-            compressed,
-            remaining: Cell::new(MAX_ZIP_SCAN),
         })
     }
 
@@ -201,8 +144,6 @@ impl<'a> BrowserZip<'a> {
                     name: name.clone(),
                     digest,
                 });
-            } else if self.remaining.get() == 0 || self.compressed.get() == 0 {
-                return Err(invalid("The browser ZIP exceeds its scan limit"));
             }
         }
         self.entries = entries;
@@ -239,8 +180,6 @@ impl<'a> BrowserZip<'a> {
             .entries
             .get(&selected)
             .ok_or_else(|| invalid("The selected browser log is unavailable in this ZIP"))?;
-        self.compressed.set(MAX_COMPRESSED_LOG);
-        self.remaining.set(MAX_DECODED_LOG);
         let (decoded, digest) = self.decode(
             index,
             size,
@@ -268,11 +207,12 @@ impl<'a> BrowserZip<'a> {
             .by_index(index)
             .map_err(|_| json_error(self.canceled, "The browser ZIP member is unreadable"))?;
         let mut reader = DigestReader {
-            inner: OutputReader::new(entry, size, &self.remaining),
+            inner: entry,
+            bytes: 0,
             digest: Sha256::new(),
         };
         let document = decode_netlog(&mut reader, self.canceled, records)?;
-        if reader.inner.remaining != 0 || reader.inner.overflow {
+        if reader.bytes != size {
             return Err(invalid(
                 "The browser ZIP member does not match its stored length",
             ));
@@ -289,12 +229,14 @@ impl<'a> BrowserZip<'a> {
 
 struct DigestReader<R> {
     inner: R,
+    bytes: u64,
     digest: Sha256,
 }
 
 impl<R: Read> Read for DigestReader<R> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let count = self.inner.read(bytes)?;
+        self.bytes += count as u64;
         self.digest.update(&bytes[..count]);
         Ok(count)
     }
@@ -309,55 +251,9 @@ fn check_canceled(canceled: &AtomicBool) -> Result<(), AppError> {
 }
 
 fn safe_member_name(name: &str) -> bool {
-    name.len() <= 1024
-        && !name.contains(['\\', ':'])
+    !name.contains(['\\', ':'])
         && !name.chars().any(char::is_control)
         && name.split('/').all(|part| !matches!(part, "" | "." | ".."))
-}
-
-struct OutputReader<'a, R> {
-    reader: R,
-    remaining: u64,
-    total: &'a Cell<u64>,
-    overflow: bool,
-}
-
-impl<'a, R> OutputReader<'a, R> {
-    const fn new(reader: R, remaining: u64, total: &'a Cell<u64>) -> Self {
-        Self {
-            reader,
-            remaining,
-            total,
-            overflow: false,
-        }
-    }
-}
-
-impl<R: Read> Read for OutputReader<'_, R> {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        if bytes.is_empty() {
-            return Ok(0);
-        }
-        let total = self.total.get();
-        let limit = self.remaining.min(total);
-        if limit == 0 {
-            // A synthetic EOF would turn a size-limit error into successful truncated recovery.
-            if self.reader.read(&mut [0])? == 0 {
-                return Ok(0);
-            }
-            self.overflow = true;
-            return Err(io::Error::other(
-                "Decompressed browser log exceeds its byte limit",
-            ));
-        }
-        let max = bytes
-            .len()
-            .min(usize::try_from(limit).unwrap_or(usize::MAX));
-        let count = self.reader.read(&mut bytes[..max])?;
-        self.remaining -= count as u64;
-        self.total.set(total - count as u64);
-        Ok(count)
-    }
 }
 
 #[cfg(test)]
@@ -437,6 +333,29 @@ mod tests {
     }
 
     #[test]
+    fn netlog_compressed_spools_keep_oversized_records() {
+        let payload = "x".repeat(2 * 1024 * 1024);
+        let log = format!(
+            r#"{{"constants":{{}},"events":[{{"type":"SOCKET_ALIVE","source":{{"id":1,"type":"SOCKET"}},"params":{{"details":"{payload}"}}}}]}}"#
+        );
+        for archive in [
+            gzip(log.as_bytes()),
+            zip(&[("netlog.json", CompressionMethod::Deflated, &log)]),
+        ] {
+            let (decoded, _) = read(
+                source(&archive),
+                ArchiveSelection::default(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(
+                decoded.records.unwrap().test_first()["params"]["details"],
+                payload
+            );
+        }
+    }
+
+    #[test]
     fn netlog_gzip_checks_integrity_and_recovers_only_valid_uncompressed_prefixes() {
         let canceled = AtomicBool::new(false);
         let mut bytes = gzip(format!("\u{feff}{JSONL}").as_bytes());
@@ -459,6 +378,20 @@ mod tests {
         let trailing = gzip(format!("{LOG} {{\"type\":").as_bytes());
         assert!(read(source(&trailing), ArchiveSelection::default(), &canceled).is_err());
         assert!(read(source(LOG.as_bytes()), selected("inside.json"), &canceled).is_err());
+    }
+
+    #[test]
+    fn netlog_zip_accepts_long_safe_member_paths() {
+        let name = format!("{}log.jsonl", "browser/".repeat(150));
+        let archive = zip(&[(&name, CompressionMethod::Deflated, JSONL)]);
+        let (_, container) = read(
+            source(&archive),
+            ArchiveSelection::default(),
+            &AtomicBool::default(),
+        )
+        .unwrap();
+        assert!(matches!(container, Container::Zip(path) if path == name));
+        assert!(!safe_member_name(&format!("../{name}")));
     }
 
     #[test]
@@ -558,36 +491,14 @@ mod tests {
     }
 
     #[test]
-    fn netlog_zip_accepts_a_candidate_at_the_exact_scan_limit() {
+    fn netlog_zip_rejects_a_member_with_the_wrong_decoded_length() {
         let canceled = AtomicBool::new(false);
-        let compressed = Cell::new(MAX_ZIP_METADATA);
         let mut archive = BrowserZip::open(
-            source(&zip(&[
-                ("capture.json", CompressionMethod::Stored, LOG),
-                ("empty.txt", CompressionMethod::Stored, ""),
-            ])),
+            source(&zip(&[("capture.json", CompressionMethod::Stored, LOG)])),
             &canceled,
-            &compressed,
         )
         .unwrap();
-        archive.remaining.set(LOG.len() as u64);
-        let candidates = archive.candidates().unwrap();
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].name, "capture.json");
-        archive.remaining.set(LOG.len() as u64 - 1);
-        let error = archive.candidates().err().unwrap();
-        assert!(error.message.contains("scan limit"));
-    }
-
-    #[test]
-    fn output_limit_cannot_look_like_a_recoverable_json_eof() {
-        let bytes = format!(
-            r#"{{"constants":{{}},"events":[{}],"#,
-            serde_json::from_str::<Value>(LOG).unwrap()["events"][0]
-        );
-        let remaining = Cell::new(bytes.len() as u64 - 1);
-        let mut limited = OutputReader::new(bytes.as_bytes(), u64::MAX, &remaining);
-        assert!(decode_netlog(&mut limited, &AtomicBool::new(false), None).is_err());
-        assert!(limited.overflow);
+        let error = archive.decode(0, LOG.len() as u64 - 1, None).err().unwrap();
+        assert!(error.message.contains("stored length"));
     }
 }

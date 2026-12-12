@@ -1,9 +1,9 @@
 //! Interpret named `NetLog` constants rather than hard-coding Chromium event IDs.
 use super::{
     AppError, AtomicBool, BTreeMap, BodySnapshot, ClientIdentity, Duration, ExchangeBoundary,
-    ExchangeId, HashMap, HeaderBlock, HeaderField, ImportData, MAX_SESSIONS, ResponseHead,
-    SessionTerminal, SystemTime, TraceEntry, TransportObservation, Value, charge, empty,
-    empty_snapshot, invalid, metadata, native_request, protocol, string, version,
+    ExchangeId, HashMap, HeaderBlock, HeaderField, ImportData, ResponseHead, SessionTerminal,
+    SystemTime, TraceEntry, TransportObservation, Value, charge, empty, empty_snapshot, invalid,
+    metadata, native_request, protocol, string, version,
 };
 use super::{
     BodySpool, STANDARD,
@@ -44,6 +44,7 @@ fn certificate_chain(
     value: &Value,
     cache: &mut HashMap<String, Arc<[u8]>>,
     result: &mut ImportData,
+    canceled: &AtomicBool,
 ) -> Result<Vec<PublicCertificate>, AppError> {
     let Some(values) = value
         .as_array()
@@ -51,49 +52,35 @@ fn certificate_chain(
     else {
         return Ok(Vec::new());
     };
-    if values.len() > 32 {
-        return Err(invalid("NetLog certificate chain exceeds its limit"));
-    }
     let mut chain = Vec::new();
+    let mut seen = HashSet::new();
     for value in values {
+        disk::check(canceled)?;
         let Some(pem) = value.as_str() else {
             return Err(invalid("Invalid NetLog certificate"));
         };
-        if pem.len() > 2 * 1024 * 1024 {
-            return Err(invalid("NetLog certificate exceeds its limit"));
-        }
         let parsed = boring::x509::X509::from_pem(pem.as_bytes())
             .map_err(|_| invalid("Invalid NetLog public certificate"))?;
         let der = parsed
             .to_der()
             .map_err(|_| invalid("Invalid NetLog public certificate"))?;
-        let digest = Sha256::digest(&der)
-            .iter()
-            .fold(String::new(), |mut output, byte| {
-                use std::fmt::Write as _;
-                let _ = write!(output, "{byte:02x}");
-                output
-            });
+        let digest: [u8; 32] = Sha256::digest(&der).into();
+        if !seen.insert(digest) {
+            continue;
+        }
+        let digest = hex::encode(digest);
         if !cache.contains_key(&digest) {
             result.index_bytes = result.index_bytes.saturating_add(der.len());
-            if result.index_bytes > super::MAX_HEAD_BYTES {
-                return Err(invalid("NetLog certificate index exceeds its limit"));
-            }
         }
         let der = cache
             .entry(digest.clone())
             .or_insert_with(|| der.into())
             .clone();
-        if !chain
-            .iter()
-            .any(|certificate: &PublicCertificate| certificate.sha256 == digest)
-        {
-            chain.push(PublicCertificate {
-                sha256: digest,
-                der,
-                ..Default::default()
-            });
-        }
+        chain.push(PublicCertificate {
+            sha256: digest,
+            der,
+            ..Default::default()
+        });
     }
     Ok(chain)
 }
@@ -314,7 +301,7 @@ fn fields(
                 if headers_may_be_redacted && let Some(bytes) = stripped_header_size(name, value) {
                     HeaderField::from_redacted(name, Some(bytes))
                 } else {
-                    HeaderField::try_new(name, value)
+                    HeaderField::from_recorded(name, value)
                 };
             headers.push(field.map_err(|_| invalid("NetLog contains an invalid HTTP header"))?);
         }
@@ -485,6 +472,7 @@ fn first_job_evidence_start(
 
 fn decode_chunk(
     params: &Value,
+    canceled: &AtomicBool,
     mut write: impl FnMut(&[u8]) -> Result<(), AppError>,
 ) -> Result<Option<u64>, AppError> {
     let (Some(text), Some(expected)) = (params["bytes"].as_str(), params["byte_count"].as_u64())
@@ -495,6 +483,7 @@ fn decode_chunk(
     let mut buffer = [0; 16 * 1024];
     let mut written = 0;
     loop {
+        disk::check(canceled)?;
         match decoder.read(&mut buffer) {
             Ok(0) if written == expected => return Ok(Some(written)),
             Ok(0) | Err(_) => break,
@@ -508,6 +497,25 @@ fn decode_chunk(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+#[test]
+fn netlog_body_chunk_honors_cancellation_between_decoded_blocks() {
+    use base64::Engine as _;
+
+    let canceled = AtomicBool::default();
+    let count = 48 * 1024;
+    let params = serde_json::json!({"bytes": STANDARD.encode(vec![1; count]), "byte_count": count});
+    let mut writes = 0;
+    let error = decode_chunk(&params, &canceled, |_| {
+        writes += 1;
+        canceled.store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(writes, 1);
+    assert_eq!(error.message, "Trace import canceled");
 }
 
 #[allow(clippy::too_many_lines)]
@@ -560,7 +568,6 @@ pub(super) fn import(
         None
     };
     index.finish_events(writer, trace, canceled)?;
-    let index_bytes = index.resident_bytes();
     let headers_may_be_redacted = !matches!(
         constants["logCaptureMode"].as_str(),
         Some("IncludeSensitive" | "Everything")
@@ -570,7 +577,7 @@ pub(super) fn import(
         serde_json::json!({"constants":constants,"polledData":document["polledData"],"userComments":document["userComments"],"fileFormat":document["fileFormat"]}),
     );
     let offset = number(&constants["timeTickOffset"]);
-    let mut position = 0;
+    let mut position = 0_u64;
     let mut spool = BodySpool::in_capture(index.directory().cloned())?;
     let mut certificates = HashMap::new();
     let mut request_order = HashMap::new();
@@ -610,9 +617,6 @@ pub(super) fn import(
             };
             while let Some(begin) = pending {
                 disk::check(canceled)?;
-                if position >= MAX_SESSIONS {
-                    return Err(invalid("NetLog exceeds the viewer session limit"));
-                }
                 pending = if has_jobs {
                     start(&index, &reader, source_info, true, Some(begin))?
                 } else {
@@ -647,7 +651,7 @@ pub(super) fn import(
                     continue;
                 };
                 position += 1;
-                let id = ExchangeId(u128::from(prefix) << 64 | position as u128);
+                let id = ExchangeId(u128::from(prefix) << 64 | u128::from(position));
                 let original_id = format!("{source}:{hop}");
                 let exchange_id = format!("{:032x}", id.0);
                 let start_ticks = number(&first["time"]);
@@ -816,7 +820,7 @@ pub(super) fn import(
                             body_recorded = has_jobs || response.is_some();
                         }
                         filtered_seen = true;
-                        if let Some(bytes) = decode_chunk(params, |_| Ok(()))? {
+                        if let Some(bytes) = decode_chunk(params, canceled, |_| Ok(()))? {
                             decoded_bytes += bytes;
                         } else {
                             body_recorded = false;
@@ -1252,6 +1256,7 @@ pub(super) fn import(
                                     &params["certificates"],
                                     &mut certificates,
                                     &mut result,
+                                    canceled,
                                 )?;
                                 tls.chain_source = Some("peer-presented".into());
                             }
@@ -1260,6 +1265,7 @@ pub(super) fn import(
                                     &params["verified_cert"],
                                     &mut certificates,
                                     &mut result,
+                                    canceled,
                                 )?;
                                 if !chain.is_empty() {
                                     tls.server_chain = chain;
@@ -1528,14 +1534,6 @@ pub(super) fn import(
                 )?;
                 let body_offset = spool.position()?;
                 if recovered_bytes != 0 {
-                    if index.directory().is_none() {
-                        disk::check_resident_bytes(
-                            index_bytes
-                                + result.index_bytes as u64
-                                + requests.payload_bytes()
-                                + spool.resident_bytes().max(body_offset + recovered_bytes),
-                        )?;
-                    }
                     spool.reserve_recovered_body(recovered_bytes)?;
                     // Replay only a body whose completion was established during the first pass.
                     let mut remaining = recovered_bytes;
@@ -1544,7 +1542,7 @@ pub(super) fn import(
                         if !stored.synthetic
                             && names.event(&stored.value) == "URL_REQUEST_JOB_FILTERED_BYTES_READ"
                         {
-                            decode_chunk(&stored.value["params"], |bytes| {
+                            decode_chunk(&stored.value["params"], canceled, |bytes| {
                                 remaining =
                                     remaining.checked_sub(bytes.len() as u64).ok_or_else(|| {
                                         invalid(
@@ -1631,11 +1629,7 @@ pub(super) fn import(
                         *link = None;
                     }
                 }
-                requests.push(
-                    recorded_request,
-                    endpoint_links,
-                    index_bytes + result.index_bytes as u64 + spool.resident_bytes(),
-                )?;
+                requests.push(recorded_request, endpoint_links);
                 result.entries.insert(exchange_id, TraceEntry { marker_anchor: None, trace_id: trace_id.into(), original_id, original_number: None, saz_source: None, raw_headers: None, timings, protocol_known: !request_protocol.is_empty(), target_known: true, request_head_gaps, request_body_utf8: false, response_body_utf8: false, saz_response_flattened: false, request_ended_before_breakpoints: false, breakpoint_effects: transmog_capture::BreakpointPreviewEffects::default(), client_ip: None, diagnostics: vec![if complete { "Response body recovered from Chromium's complete filtered-byte events. Request body bytes are unavailable." } else { "Complete HTTP body bytes are unavailable; socket bytes are not reconstructed as HTTP bodies." }.into()] });
                 result.sessions.push(snapshot);
             }

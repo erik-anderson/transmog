@@ -111,6 +111,7 @@ pub(super) fn viewer_command_allowed(command: &str) -> bool {
             | "query_sessions"
             | "session_summaries"
             | "query_traffic_view"
+            | "traffic_view_ids"
             | "traffic_facets"
             | "traffic_favorites"
             | "change_traffic_favorites"

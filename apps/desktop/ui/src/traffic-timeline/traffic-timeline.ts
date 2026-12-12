@@ -13,6 +13,7 @@ import initialState from "../initial-state.json";
 import { markerGroups, type TraceMarker, type MarkerGroup } from "../markers.js";
 import { isTextEditing } from "../list-selection.js";
 import { stateText } from "../table-model.js";
+import { ScrollRange } from "../virtual-list.js";
 
 type DisplayRow = TrafficTimelineRow & {
   label: string;
@@ -157,6 +158,9 @@ export class TrafficTimeline extends WebUIElement {
     await this.renderRange();
   }
   private async renderRange(): Promise<void> {
+    // The current scrollbar still describes the previous result. Preserve the
+    // logical position when live arrivals change the compression ratio.
+    const previousRange = this.scrollRange;
     this.matching = this.scoped
       .filter((row) => overlaps(row, this.from, this.to))
       .sort((a, b) =>
@@ -243,7 +247,7 @@ export class TrafficTimeline extends WebUIElement {
       ...g,
       selected: g.markers.some((m) => m.key === this.markerCurrent),
     }));
-    await this.renderRows();
+    await this.renderRows(previousRange);
   }
   closeMarkerPicker(): void {
     this.markerPicker.close();
@@ -318,7 +322,7 @@ export class TrafficTimeline extends WebUIElement {
     if (id) {
       const index = this.matching.findIndex((row) => row.id === id);
       if (index >= 0) {
-        this.viewport.scrollTop = index * this.rowHeight;
+        this.viewport.scrollTop = Math.floor(this.scrollRange.scrollOffset(index * this.rowHeight));
         await this.renderRows();
         if (focus) {
           await this.reveal(id);
@@ -346,10 +350,15 @@ export class TrafficTimeline extends WebUIElement {
       await this.reveal(id);
     }
   }
-  async renderRows(scroll = this.viewport?.scrollTop ?? 0): Promise<void> {
+  private get scrollRange(): ScrollRange {
+    return new ScrollRange(this.matching.length * this.rowHeight);
+  }
+  async renderRows(previousRange = this.scrollRange): Promise<void> {
     if (!this.ready) {
       return;
     }
+    const previousTop = this.viewport?.scrollTop ?? 0;
+    let scroll = previousRange.contentOffset(previousTop);
     // The CSS metric tracks rem-based density even when only text size changes.
     const measured = this.rowMetric?.getClientRects().length
       ? parseFloat(getComputedStyle(this.rowMetric).height)
@@ -361,6 +370,7 @@ export class TrafficTimeline extends WebUIElement {
     }
     const height = this.viewport?.clientHeight ?? 300,
       rowHeight = this.rowHeight;
+    scroll = Math.min(scroll, Math.max(0, this.matching.length * rowHeight - height));
     const start = Math.max(0, Math.min(this.matching.length, Math.floor(scroll / rowHeight) - 5)),
       end = Math.min(this.matching.length, start + Math.ceil(height / rowHeight) + 11);
     const extent = this.to - this.from,
@@ -414,19 +424,26 @@ export class TrafficTimeline extends WebUIElement {
         description: `#${row.requestNumber} ${row.method} ${row.url} · ${milliseconds(row.durationMicros)} · ${stateText(row.terminal)} · ${source} · ${row.basis}${row.startMillis == null ? " · Start time unavailable" : " · " + timestamp(row.startMillis)}`,
       };
     });
+    const range = this.scrollRange,
+      scrollTop = range.scrollOffset(scroll),
+      { top, bottom } = range.spacers(start * rowHeight, end * rowHeight, scrollTop);
     this.timelineDisplay = {
       ...this.timelineDisplay,
       rows,
-      top: start * rowHeight + "px",
-      bottom: Math.max(0, this.matching.length - end) * rowHeight + "px",
+      top: top + "px",
+      bottom: bottom + "px",
     };
-    if (resized) {
+    if (resized || Math.abs(scrollTop - previousTop) > 0.01) {
       await this.$whenRendered();
       if (this.viewport) {
-        this.viewport.scrollTop = scroll;
+        this.viewport.scrollTop = scrollTop;
       }
     }
-    this.lastViewport = { scroll: this.viewport?.scrollTop ?? scroll, height, rowHeight };
+    this.lastViewport = {
+      scroll: range.contentOffset(this.viewport?.scrollTop ?? scrollTop),
+      height,
+      rowHeight,
+    };
   }
   inspect(id: string): void {
     this.revealRevision++;
@@ -552,11 +569,12 @@ export class TrafficTimeline extends WebUIElement {
       return;
     }
     const top = index * this.rowHeight;
-    if (top < this.viewport.scrollTop) {
-      this.viewport.scrollTop = top;
-    } else if (top + this.rowHeight > this.viewport.scrollTop + this.viewport.clientHeight) {
-      this.viewport.scrollTop = top + this.rowHeight - this.viewport.clientHeight;
-    }
+    this.viewport.scrollTop = this.scrollRange.reveal(
+      top,
+      top + this.rowHeight,
+      this.viewport.scrollTop,
+      this.viewport.clientHeight,
+    );
     await this.renderRows();
     if (!current()) {
       return;

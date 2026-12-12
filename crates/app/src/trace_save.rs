@@ -2,7 +2,8 @@
 use crate::{
     AppError, Application, BodyStore, ErrorCategory,
     traces::{
-        OBSERVED_CLIENT_IP_KIND, RequestHeadGaps, TraceEntry, TraceRegistry, recorded_socket_ip,
+        MAX_SESSIONS, OBSERVED_CLIENT_IP_KIND, RequestHeadGaps, TraceEntry, TraceMetadataView,
+        TraceRegistry, recorded_socket_ip,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -425,6 +426,11 @@ fn write(
                     .is_some_and(|markers| !markers.is_empty())
         });
     }
+    check_native_netlog_copy_size(format, sessions.len(), &original_sources, scope)?;
+    let native_netlog_copy = format == TraceSaveFormat::Native
+        && original_sources
+            .iter()
+            .any(|source| source.format == "netlog");
     let includes_browser_details = options.include_original_context
         && format == TraceSaveFormat::Native
         && original_sources.iter().any(|source| {
@@ -492,7 +498,13 @@ fn write(
         )?,
     )?;
     let (placeholder_entries, connection_entries) = if let Some(native) = native {
-        write_saz(native, temporary.as_file_mut(), format, password, progress)?
+        write_saz(
+            native,
+            temporary.as_file_mut(),
+            format,
+            password.clone(),
+            progress,
+        )?
     } else {
         (0, 0)
     };
@@ -513,6 +525,24 @@ fn write(
         drop(sessions);
         publish_checkpoint(temporary, &destination)?;
     } else {
+        if native_netlog_copy {
+            drop(sessions);
+            let file = temporary
+                .reopen()
+                .map_err(|_| error("The staged TMCap copy could not be opened"))?;
+            TraceRegistry::validate_staged_native(file, destination.clone(), password).map_err(
+                |failure| {
+                    AppError::new(
+                        failure.category,
+                        format!(
+                            "The TMCap copy could not be reopened in the viewer. {}",
+                            failure.message
+                        ),
+                        failure.retryable,
+                    )
+                },
+            )?;
+        }
         policy.publish(temporary, &destination)?;
     }
     if matches!(scope, SaveScope::Traffic | SaveScope::Workspace)
@@ -533,6 +563,30 @@ fn write(
         connection_entries,
         omitted_incident_markers: omitted_markers,
     })
+}
+
+fn check_native_netlog_copy_size(
+    format: TraceSaveFormat,
+    entries: usize,
+    sources: &[TraceMetadataView],
+    scope: &SaveScope,
+) -> Result<(), AppError> {
+    if format == TraceSaveFormat::Native
+        && entries > MAX_SESSIONS
+        && sources.iter().any(|source| source.format == "netlog")
+    {
+        let message = if matches!(scope, SaveScope::Checkpoint) {
+            format!(
+                "“Keep traffic between launches” covers the whole workspace and can save up to {MAX_SESSIONS} entries. Use Traffic → Files → Save copy… to save smaller selections separately."
+            )
+        } else {
+            format!(
+                "The viewer can reopen up to {MAX_SESSIONS} entries from a TMCap copy. Select fewer entries in Traffic and try again."
+            )
+        };
+        return Err(AppError::new(ErrorCategory::Limit, message, false));
+    }
+    Ok(())
 }
 
 fn publish_checkpoint(
@@ -632,15 +686,12 @@ fn write_records(
             source.path = std::path::PathBuf::new();
             source.notes=vec!["Original notes, profile/incident and optional context omitted from this exported copy.".into()];
         }
-        append(
+        append_source(
             &mut writer,
-            0,
-            0,
-            CaptureRecordKind::Unknown {
-                kind: "trace-source".into(),
-                payload: serde_json::to_value(source)
-                    .map_err(|_| error("Source metadata could not be saved"))?,
-            },
+            serde_json::to_value(source)
+                .map_err(|_| error("Source metadata could not be saved"))?,
+            sessions.is_empty(),
+            scope,
         )?;
     }
     let live_source_count = sessions
@@ -738,6 +789,74 @@ pub(crate) fn append<W: Write>(
     writer
         .append(&record)
         .map_err(|_| error("Trace output exceeded its limit or could not be written"))
+}
+
+fn append_source<W: Write>(
+    writer: &mut CaptureWriter<W>,
+    payload: serde_json::Value,
+    diagnostics_only: bool,
+    scope: &SaveScope,
+) -> Result<(), AppError> {
+    let netlog_details = payload["format"] == "netlog" && payload["context"].is_object();
+    let mut record = CaptureRecord {
+        exchange_id: 0,
+        sequence: 0,
+        kind: CaptureRecordKind::Unknown {
+            kind: "trace-source".into(),
+            payload,
+        },
+    };
+    // A failed append poisons the writer, so project oversized metadata first.
+    if netlog_details
+        && !writer
+            .metadata_record_fits(&record)
+            .map_err(|_| error("NetLog capture details could not be encoded"))?
+    {
+        // The original session count can be nonzero after the last request
+        // was dismissed. Only the current selection controls the context toggle.
+        if !diagnostics_only {
+            let reason = if matches!(scope, SaveScope::Checkpoint) {
+                "“Keep traffic between launches” could not update the automatic copy because the NetLog details are too large."
+            } else {
+                "The NetLog details are too large for this copy."
+            };
+            return Err(AppError::new(
+                ErrorCategory::Limit,
+                format!(
+                    "{reason} To save the requests separately, open Traffic → Files → Save copy… and turn off Include capture details."
+                ),
+                false,
+            ));
+        }
+        if let CaptureRecordKind::Unknown { payload, .. } = &mut record.kind
+            && !omit_oversized_netlog_details(payload)
+        {
+            return Err(error("The NetLog diagnostics are too large for this copy"));
+        }
+    }
+    writer
+        .append(&record)
+        .map_err(|_| error("Trace output exceeded its limit or could not be written"))
+}
+
+fn omit_oversized_netlog_details(source: &mut serde_json::Value) -> bool {
+    let Some(context) = source["context"].as_object_mut() else {
+        return false;
+    };
+    let mut omitted = false;
+    for key in ["constants", "polledData", "userComments"] {
+        omitted |= context.remove(key).is_some();
+    }
+    if omitted {
+        let note = "Original constants, polled data or comments exceeded the TMCap metadata size. The original NetLog contains the full metadata.";
+        if let Some(notes) = source["notes"].as_array_mut() {
+            notes.insert(0, note.into());
+            notes.truncate(128);
+        } else {
+            source["notes"] = serde_json::json!([note]);
+        }
+    }
+    omitted
 }
 pub(crate) fn source_entry(application: &Application, session: &SessionSnapshot) -> TraceEntry {
     let id = session.exchange_id.0;
@@ -1138,6 +1257,46 @@ fn error(message: &str) -> AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_netlog_copy_advises_selection_when_over_the_reopen_limit() {
+        let source = TraceMetadataView {
+            id: "netlog-example".into(),
+            format: "netlog",
+            name: "Example".into(),
+            path: PathBuf::new(),
+            sessions: MAX_SESSIONS + 1,
+            imported_at: 0,
+            context: serde_json::Value::Null,
+            notes: vec![],
+        };
+        check_native_netlog_copy_size(
+            TraceSaveFormat::Native,
+            MAX_SESSIONS,
+            std::slice::from_ref(&source),
+            &SaveScope::Traffic,
+        )
+        .unwrap();
+        let sources = [source];
+        let error = check_native_netlog_copy_size(
+            TraceSaveFormat::Native,
+            MAX_SESSIONS + 1,
+            &sources,
+            &SaveScope::Traffic,
+        )
+        .unwrap_err();
+        assert_eq!(error.category, ErrorCategory::Limit);
+        assert!(error.message.contains("Select fewer entries"));
+        let checkpoint = check_native_netlog_copy_size(
+            TraceSaveFormat::Native,
+            MAX_SESSIONS + 1,
+            &sources,
+            &SaveScope::Checkpoint,
+        )
+        .unwrap_err();
+        assert!(checkpoint.message.contains("whole workspace"));
+        assert!(checkpoint.message.contains("Save copy"));
+    }
 
     #[test]
     fn checkpoint_preserves_the_previous_copy_if_restore_would_exceed_its_limit() {

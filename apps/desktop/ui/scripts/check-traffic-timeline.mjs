@@ -1335,4 +1335,52 @@ async function checkUncachedTimelineContext(page, traffic, timeline, root) {
   await timeline.getByRole("button", { name: "Reset range", exact: true }).click();
   await timeline.locator(".timeline-viewport").evaluate((el) => (el.scrollTop = el.scrollHeight));
   await timeline.locator("#timeline-tl-load-9999").waitFor({ state: "visible" });
+
+  // Exercise a Timeline taller than the browser's maximum layout height.
+  // Let the preceding filter change finish replacing the timeline snapshot.
+  await page.waitForFunction(() => {
+    const t = document.querySelector("app-shell").traffic;
+    return t.timelineTimer === undefined && !t.timelinePending && !t.queryPending;
+  });
+  await timeline.evaluate(async (element) => {
+    const sample = element.matching[0];
+    element.matching = Array.from({ length: 1_200_000 }, (_, index) => ({
+      ...sample,
+      id: "large-timeline-" + index,
+    }));
+    await element.renderRows();
+    await element.$whenRendered();
+    element.viewport.scrollTop = element.viewport.scrollHeight;
+    await element.renderRows();
+    await element.$whenRendered();
+  });
+  assert.equal(
+    await timeline.locator(".timeline-row").last().getAttribute("data-id"),
+    "large-timeline-1199999",
+  );
+  for (const index of [0, 1_199_999, 600_000]) {
+    const id = "large-timeline-" + index;
+    const focused = await timeline.evaluate(async (element, id) => {
+      await element.reveal(id);
+      await element.$whenRendered();
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return element.getRootNode().activeElement?.dataset.id;
+    }, id);
+    assert.equal(focused, id);
+  }
+  // Appending rows changes the scrollbar scale, but should keep the focused row in place.
+  const afterAppend = await timeline.evaluate(async (element) => {
+    const original = element.entries,
+      sample = element.matching[0];
+    element.entries = element.matching.concat(
+      Array.from({ length: 100 }, (_, index) => ({ ...sample, id: "appended-" + index })),
+    );
+    await element.$whenRendered();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const result = [element.matching.length, element.getRootNode().activeElement?.dataset.id];
+    element.entries = original;
+    await element.$whenRendered();
+    return result;
+  });
+  assert.deepEqual(afterAppend, [1_200_100, "large-timeline-600000"]);
 }

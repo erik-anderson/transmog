@@ -576,6 +576,133 @@ export async function checkTrafficFollowing(page, root) {
   );
   assert.equal((await position()).follow, false);
 
+  // A row can still be clicked while Clear refreshes the capture inventory.
+  // Large irreversible clears send a count, without the deleted ID list.
+  for (const id of ["cleared-request", "timeline-selection", "kept-socket"]) {
+    await page.evaluate(async () => {
+      const t = document.querySelector("app-shell").traffic,
+        state = globalThis.__workspaceFixture,
+        seed = state.sessions[0];
+      state.sessions = [
+        { ...seed, id: "cleared-request", terminal: "completed", streamProtocol: null },
+        {
+          ...seed,
+          id: "kept-socket",
+          terminal: "active",
+          streamProtocol: "web-socket",
+          traceId: null,
+        },
+      ];
+      state.clearBytes = 1_000_000_000;
+      state.largeClearCount = 16_000_000;
+      state.dismissedIds = [];
+      await t.refreshSessions(undefined, true);
+    });
+    await settle();
+    if (id === "timeline-selection") {
+      await page.evaluate(() => document.querySelector("app-shell").traffic.setTimeline(true));
+      await traffic.locator(".timeline-row").nth(1).waitFor();
+    }
+    await page.evaluate(() => {
+      const state = globalThis.__workspaceFixture;
+      state.releaseTraceMetadata = null;
+      state.deferTraceMetadata = true;
+    });
+    await traffic.getByRole("button", { name: "Clear all", exact: true }).click();
+    await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseTraceMetadata);
+    if (id === "timeline-selection") {
+      await traffic.locator(".timeline-viewport").press("Control+a");
+      const selected = () =>
+        page.evaluate(() => document.querySelector("app-shell").traffic.selectedTrafficCount);
+      assert.equal(await selected(), 2);
+      await page.evaluate(() => globalThis.__workspaceFixture.releaseTraceMetadata());
+      await page.waitForFunction(
+        () => !document.querySelector("app-shell").traffic.removingTraffic,
+      );
+      assert.equal(await selected(), 1, "Only the surviving WebSocket should remain selected");
+      await page.evaluate(async () => {
+        const t = document.querySelector("app-shell").traffic;
+        t.clearTrafficSelection();
+        await t.setTimeline(false);
+      });
+      continue;
+    }
+    await table.locator(`tr[data-session-id="${id}"]`).click();
+    assert.equal((await position()).selected, id);
+    await page.evaluate(() => globalThis.__workspaceFixture.releaseTraceMetadata());
+    await page.waitForFunction(() => !document.querySelector("app-shell").traffic.removingTraffic);
+    assert.equal((await position()).selected, id === "kept-socket" ? id : null);
+  }
+
+  // A large NetLog can exceed Chromium's layout range even at compact density.
+  // Supply IDs like a real view and materialize only the requested row windows.
+  await page.evaluate(() => {
+    const t = document.querySelector("app-shell").traffic,
+      state = globalThis.__workspaceFixture,
+      seed = state.sessions[0],
+      ids = Array.from({ length: 1_200_000 }, (_, index) => "large-" + index),
+      view = {
+        id: "large-netlog",
+        ids,
+        page: {
+          ...t.trafficView.page,
+          retainedCount: ids.length,
+          totalMatched: ids.length,
+          sessions: [],
+        },
+      };
+    state.pagedTrafficView = view;
+    state.rowMap = { get: (id) => ({ ...seed, id }) };
+  });
+  await follow.click();
+  await atBottom("large-1199999");
+  assert.equal(
+    await page.evaluate(() => document.querySelector("app-shell").traffic.virtualList.ids.length),
+    1_200_000,
+  );
+  const nearEdge = await page.evaluate(() => {
+    const t = document.querySelector("app-shell").traffic;
+    return Math.floor(t.listHeight / t.virtualList.size) + 5;
+  });
+  for (const index of [600_000, nearEdge, 0, 1_199_999 - nearEdge, 1_199_999]) {
+    const id = "large-" + index;
+    await page.evaluate(async (id) => {
+      const t = document.querySelector("app-shell").traffic;
+      t.followLatest = false;
+      await t.revealCurrent(id);
+      // Include the scroll event and render caused by scrollIntoView.
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    }, id);
+    await settle();
+    await page.waitForFunction((id) => {
+      const t = document.querySelector("app-shell").traffic,
+        row = t.trafficTable.querySelector("#session-" + id)?.getBoundingClientRect();
+      return (
+        row &&
+        row.top >= t.trafficTable.tHead.getBoundingClientRect().bottom - 1 &&
+        row.bottom <= t.sessionScroller.getBoundingClientRect().bottom + 1
+      );
+    }, id);
+    if (index === 600_000) {
+      const reading = () =>
+        page.evaluate(() => {
+          const t = document.querySelector("app-shell").traffic;
+          return { height: t.listHeight, first: t.virtualList.anchor(t.listOffset).id };
+        });
+      const before = await reading();
+      const size = page.viewportSize();
+      await page.setViewportSize({ ...size, height: size.height + 300 });
+      await page.waitForFunction(
+        (height) => document.querySelector("app-shell").traffic.listHeight > height,
+        before.height,
+      );
+      await settle();
+      assert.equal((await reading()).first, before.first, "Resizing moved the paused Traffic list");
+      await page.setViewportSize(size);
+      await settle();
+    }
+  }
+
   await page.goto("https://workspace.test/");
   await page.waitForFunction(() => document.querySelector("app-shell").traffic.queryLoaded);
 }

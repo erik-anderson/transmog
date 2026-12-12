@@ -2578,7 +2578,10 @@ await page.addInitScript(
             if (state.deferNetlogArchiveMembers) {
               await new Promise((resolve) => (state.releaseNetlogArchiveMembers = resolve));
             }
-            return members;
+            return [
+              members.slice(args.offset, args.offset + 64),
+              args.offset + 64 < members.length,
+            ];
           }
           case "netlog_cancel_search":
             state.lastCanceledNetlogRead = { traceId: args.traceId, searchId: args.searchId };
@@ -3376,6 +3379,12 @@ await page.addInitScript(
             );
           case "query_sessions":
           case "query_traffic_view": {
+            if (command === "query_traffic_view" && state.pagedTrafficView) {
+              const view = state.pagedTrafficView;
+              state.pagedTrafficView = null;
+              state.trafficViews.set(view.id, { ...view, headerCells: new Map() });
+              return { ...view, ids: view.ids.slice(0, 65_536) };
+            }
             if (state.deferResultQuery && args.query.searchResultId) {
               state.deferResultQuery = false;
               state.resultQueryPending = true;
@@ -3483,6 +3492,11 @@ await page.addInitScript(
           case "release_traffic_view":
             state.trafficViews?.delete(args.viewId);
             return;
+          case "traffic_view_ids": {
+            const snapshot = state.trafficViews?.get(args.viewId);
+            if (!snapshot) throw new Error("Traffic view expired");
+            return snapshot.ids.slice(args.offset, args.offset + 65_536);
+          }
           case "traffic_view_rows": {
             const snapshot = state.trafficViews?.get(args.viewId);
             if (!snapshot) throw new Error("Traffic view expired");
@@ -4215,7 +4229,8 @@ await page.addInitScript(
             );
             state.dismissedIds = undoable ? ids : [];
             return {
-              ids,
+              ids: state.largeClearCount ? [] : ids,
+              clearedCount: state.largeClearCount ?? ids.length,
               clearedBrowserLogs: clearedNetlogs.size,
               clearedNetlogs: [...clearedNetlogs],
               removedNetlogs,

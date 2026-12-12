@@ -524,6 +524,8 @@
   "trafficUndoText": "",
   "selectedMethodText": "\u2014",
   "selectedUrlText": "Select a request",
+  "selectedUrlTitle": "Show full URL",
+  "previewUrlBoundary": "",
   "selectedStatusText": "No response",
   "selectedSuccess": false,
   "selectedAutoResponded": false,

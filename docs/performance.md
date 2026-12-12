@@ -209,7 +209,7 @@ rare-term, absent-term and scoped-search latency. It opens the late event from
 search and from the associated request finding. The disk samples include temporary
 record, body and index files, including intermediate runs used to order sources.
 
-Plain imports keep 24 bytes of event metadata and reserve up to four bytes
+Plain imports keep 34 bytes of event metadata and reserve up to eight bytes
 per record for source order, plus one byte per record for the substring prefilter.
 Search projects candidate rows from the original bytes and checks the complete
 substring. Compressed inputs also retain decoded records in memory mode.

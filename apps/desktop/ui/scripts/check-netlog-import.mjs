@@ -667,8 +667,59 @@ export async function checkNetlogImport(page, root, view) {
     }),
     origin,
   );
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    const imported = state.sessions.find((session) => session.id === "imported-trace-0");
+    imported.url = "https://example.test/long?…";
+    imported.urlTruncated = true;
+    state.completeCopiedUrl = "https://example.test/long?" + "q".repeat(70_000);
+  });
   await traffic.getByRole("searchbox", { name: "Filter or search traffic" }).fill("");
   await traffic.locator("#session-imported-trace-0").click();
+  await page.waitForFunction(
+    () =>
+      document.querySelector("app-shell").traffic.selectedUrlText === "https://example.test/long?…",
+  );
+  await traffic.getByTitle("Show URL preview", { exact: true }).click();
+  const urlPopover = traffic.locator("#selected-url-full");
+  await urlPopover.getByText(/Use Copy URL for the full address/).waitFor();
+  await urlPopover.getByRole("button", { name: "Copy URL", exact: true }).click();
+  await page.waitForFunction(
+    async () =>
+      (await navigator.clipboard.readText()) === globalThis.__workspaceFixture.completeCopiedUrl,
+  );
+  await page.keyboard.press("Escape");
+  assert.equal(
+    await page.evaluate(async () => {
+      const state = globalThis.__workspaceFixture;
+      const workspace = document.querySelector("app-shell").traffic;
+      state.completeCopiedUrl += "&from=menu";
+      await workspace.copySelectedUrl(true);
+      const copied = (await navigator.clipboard.readText()) === state.completeCopiedUrl;
+      delete state.completeCopiedUrl;
+      return copied;
+    }),
+    true,
+    "The request menu copied the inspector preview",
+  );
+  assert.equal(
+    await page.evaluate(async () => {
+      const workspace = document.querySelector("app-shell").traffic;
+      const id = "imported-trace-0";
+      const row = workspace.rowCache.get(id);
+      const url = "https://example.test/long?" + "x".repeat(4000);
+      workspace.rowCache.set(id, { ...row, url, urlTruncated: false });
+      try {
+        await workspace.inspectTimeline(new CustomEvent("inspect", { detail: id }));
+        await workspace.copyUrl();
+        return (await navigator.clipboard.readText()) === url;
+      } finally {
+        workspace.rowCache.set(id, row);
+      }
+    }),
+    true,
+    "Timeline copied the inspector preview instead of the complete row URL",
+  );
   await traffic.getByRole("button", { name: "Details…", exact: true }).click();
   await request.getByRole("tab", { name: "Capture source", exact: true }).click();
   const sourceAction = request.getByRole("button", { name: "View capture details", exact: true });
@@ -1033,10 +1084,29 @@ export async function checkNetlogImport(page, root, view) {
   await intakeIdle();
   assert.equal(await chooser.isVisible(), false);
   await receipt.getByText("Import canceled. Traffic is unchanged.", { exact: true }).waitFor();
+  await page.evaluate(() => {
+    globalThis.__workspaceFixture.netlogArchiveMembers = [
+      ...Array.from({ length: 64 }, (_, i) => "archive/" + i + ".json"),
+      "failing/netlog.json",
+    ];
+  });
   await importFile("C:/captures/netlog.zip");
+  await chooser.getByRole("radio", { name: "archive/0.json", exact: true }).check();
+  await chooser.getByRole("button", { name: "Next files" }).click();
+  await chooser.getByText("Page 2 of 2").waitFor();
+  assert.equal(await chooser.getByRole("button", { name: "Open file" }).isDisabled(), true);
+  await chooser.getByRole("button", { name: "Previous files" }).click();
+  await chooser.getByText("Page 1 of 2").waitFor();
+  await chooser.getByRole("button", { name: "Next files" }).click();
   await chooser.getByRole("radio", { name: "failing/netlog.json", exact: true }).check();
   await chooser.getByRole("button", { name: "Open file", exact: true }).click();
   await receipt.getByText(/netlog\.zip · failing\/netlog\.json/).waitFor();
+  await page.evaluate(() => {
+    globalThis.__workspaceFixture.netlogArchiveMembers = [
+      "successful/netlog.json",
+      "failing/netlog.json",
+    ];
+  });
   await action.click();
   const sources = captures.getByLabel("Source capture", { exact: true });
   await sources.waitFor();
@@ -1414,6 +1484,7 @@ export async function checkNetlogImport(page, root, view) {
   await page.evaluate(() => {
     const state = globalThis.__workspaceFixture;
     state.clearBytes = 1000000000;
+    state.largeClearCount = 16_000_000;
     state.failClearTraceMetadata = true;
   });
   await holdRemoval("clear_traffic");
@@ -1426,6 +1497,11 @@ export async function checkNetlogImport(page, root, view) {
   await openCaptureRaw();
   await releaseRemoval();
   await captureRaw.waitFor({ state: "detached" });
+  await page.waitForFunction(() =>
+    document
+      .querySelector("app-shell")
+      .traffic.trafficUndoText.includes((16_000_000).toLocaleString()),
+  );
   await captures.getByRole("heading", { name: "annotated.netlog", exact: true }).waitFor();
   await captures.getByText("Original capture information", { exact: true }).click();
   const context = captures.locator(".capture-provenance pre");

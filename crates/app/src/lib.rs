@@ -2204,6 +2204,14 @@ impl Application {
         )
     }
 
+    /// Reads the next desktop page of IDs from the same ordering snapshot.
+    ///
+    /// # Errors
+    /// Returns an error if the view has expired.
+    pub fn traffic_view_ids(&self, view_id: &str, offset: usize) -> Result<Vec<String>, AppError> {
+        sessions::traffic_ids(&self.traffic_views, view_id, offset)
+    }
+
     /// Reads current metadata for a bounded window in a previously ordered view.
     ///
     /// # Errors
@@ -3030,7 +3038,22 @@ impl Application {
     /// # Errors
     /// The operation must still have a pinned archive choice in this workspace.
     pub fn netlog_archive_choices(&self, operation_id: &str) -> Result<Vec<String>, AppError> {
-        self.traces.archive_members(operation_id)
+        self.traces
+            .archive_members(operation_id, 0, usize::MAX)
+            .map(|(names, _)| names)
+    }
+
+    /// Returns a desktop page of ZIP paths and whether another page follows.
+    ///
+    /// # Errors
+    /// The operation must still have a pinned archive choice in this workspace.
+    pub fn netlog_archive_choice_page(
+        &self,
+        operation_id: &str,
+        offset: usize,
+    ) -> Result<(Vec<String>, bool), AppError> {
+        // ZIP member paths can each be tens of kilobytes long.
+        self.traces.archive_members(operation_id, offset, 64)
     }
 
     /// Checks whether a local operation is waiting for a browser ZIP member selection.
@@ -3225,12 +3248,31 @@ impl Application {
         self.traces.list()
     }
 
+    /// Lists saved sources with their desktop metadata previews.
+    pub fn trace_metadata_previews(&self) -> Vec<TraceMetadataView> {
+        self.traces.list_previews()
+    }
+
     /// Resolves one saved source's context, including its original network data.
     ///
     /// # Errors
     /// Returns an unavailable error for a stale or unknown trace identity.
     pub fn trace_metadata(&self, id: &str) -> Result<TraceMetadataView, AppError> {
         self.traces.metadata(id).ok_or_else(|| {
+            AppError::new(
+                ErrorCategory::Unavailable,
+                "Trace metadata is unavailable",
+                false,
+            )
+        })
+    }
+
+    /// Resolves a saved source with a bounded desktop `NetLog` metadata preview.
+    ///
+    /// # Errors
+    /// Returns an unavailable error for a stale or unknown trace identity.
+    pub fn trace_metadata_preview(&self, id: &str) -> Result<TraceMetadataView, AppError> {
+        self.traces.metadata_preview(id).ok_or_else(|| {
             AppError::new(
                 ErrorCategory::Unavailable,
                 "Trace metadata is unavailable",

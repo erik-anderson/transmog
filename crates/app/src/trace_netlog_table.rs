@@ -1,10 +1,7 @@
 //! Fixed-width rows for a single capture. Disk writers and merge passes have
 //! fixed buffers, even when all rows belong to the same source.
 
-use super::{
-    AppError, AtomicBool, MAX_RESIDENT_INDEX_BYTES, TempDir, check, disk, reserve_index,
-    unavailable,
-};
+use super::{AppError, AtomicBool, TempDir, check, disk, unavailable};
 use std::{
     cmp::Ordering,
     fs::File,
@@ -15,6 +12,7 @@ use tempfile::NamedTempFile;
 
 const BUFFER: usize = 64 * 1024;
 const SORT_BYTES: usize = 512 * 1024;
+const MEMORY_SORT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(in crate::traces::json) enum Table<const N: usize> {
@@ -112,23 +110,6 @@ impl<const N: usize> Writer<N> {
         Ok(())
     }
 
-    pub(in crate::traces::json) fn push_bounded(
-        &mut self,
-        row: [u8; N],
-        other_bytes: u64,
-        equal_tables: u64,
-    ) -> Result<(), AppError> {
-        let Self::Memory(rows) = self else {
-            return self.push(row);
-        };
-        // Mirrored tables grow together. Give each the same capacity limit so
-        // spare capacity in one cannot consume the other's share.
-        let available = MAX_RESIDENT_INDEX_BYTES.saturating_sub(other_bytes) / equal_tables;
-        reserve_index(rows, 1, MAX_RESIDENT_INDEX_BYTES - available)?;
-        rows.push(row);
-        Ok(())
-    }
-
     pub(in crate::traces::json) fn finish(self) -> Result<Table<N>, AppError> {
         match self {
             Self::Memory(rows) => Ok(Table::Memory(rows)),
@@ -193,7 +174,7 @@ impl<const N: usize> Scratch<N> {
     }
 }
 
-fn allocation(_: std::collections::TryReserveError) -> AppError {
+pub(super) fn allocation(_: std::collections::TryReserveError) -> AppError {
     unavailable("The browser log index could not be allocated")
 }
 
@@ -220,8 +201,7 @@ pub(in crate::traces::json) fn sort<const N: usize>(
 ) -> Result<Table<N>, AppError> {
     check(canceled)?;
     if let Table::Memory(mut rows) = input {
-        rows.sort_unstable_by(&compare);
-        check(canceled)?;
+        sort_memory(&mut rows, canceled, compare)?;
         return Ok(Table::Memory(rows));
     }
     let count = input.len();
@@ -286,18 +266,68 @@ pub(in crate::traces::json) fn sort<const N: usize>(
     Ok(input)
 }
 
+pub(in crate::traces::json) fn sort_memory<T: Copy>(
+    rows: &mut [T],
+    canceled: &AtomicBool,
+    compare: impl Fn(&T, &T) -> Ordering,
+) -> Result<(), AppError> {
+    let block_size = (MEMORY_SORT_BYTES / size_of::<T>().max(1)).max(1);
+    let mut width = block_size;
+    for run in rows.chunks_mut(width) {
+        check(canceled)?;
+        run.sort_unstable_by(&compare);
+    }
+    check(canceled)?;
+    if rows.len() <= width {
+        return Ok(());
+    }
+    let mut merged = Vec::new();
+    merged.try_reserve_exact(rows.len()).map_err(allocation)?;
+    while width < rows.len() {
+        let next_width = width.saturating_mul(2);
+        merged.clear();
+        for runs in rows.chunks(next_width) {
+            let (left, right) = runs.split_at(width.min(runs.len()));
+            let mut left = left.iter().peekable();
+            let mut right = right.iter().peekable();
+            for row in 0..runs.len() {
+                if row.is_multiple_of(4096) {
+                    check(canceled)?;
+                }
+                let next = if right.peek().is_none()
+                    || left
+                        .peek()
+                        .zip(right.peek())
+                        .is_some_and(|(a, b)| compare(a, b).is_le())
+                {
+                    left.next()
+                } else {
+                    right.next()
+                };
+                merged.push(*next.expect("a sorted run has a row"));
+            }
+        }
+        for (target, source) in rows.chunks_mut(block_size).zip(merged.chunks(block_size)) {
+            check(canceled)?;
+            target.copy_from_slice(source);
+        }
+        width = next_width;
+    }
+    check(canceled)
+}
+
 pub(in crate::traces::json) fn word<const N: usize>(row: &[u8], byte: usize) -> [u8; N] {
     row[byte..byte + N]
         .try_into()
         .expect("fixed-width index row")
 }
 
-pub(in crate::traces::json) fn u32_at(row: &[u8], byte: usize) -> u32 {
-    u32::from_le_bytes(word(row, byte))
-}
-
 pub(in crate::traces::json) fn u64_at(row: &[u8], byte: usize) -> u64 {
     u64::from_le_bytes(word(row, byte))
+}
+
+pub(in crate::traces::json) fn usize_at(row: &[u8], byte: usize) -> usize {
+    usize::try_from(u64_at(row, byte)).expect("stored browser index was encoded from usize")
 }
 
 pub(in crate::traces::json) fn f64_at(row: &[u8], byte: usize) -> f64 {
@@ -309,25 +339,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn netlog_bounded_table_limits_reserved_capacity() {
-        for equal_tables in [1, 2] {
-            let capacity_bytes = 5 * 85;
-            let other_bytes = MAX_RESIDENT_INDEX_BYTES - capacity_bytes * equal_tables;
-            let mut table = Writer::<85>::new(None, 0).unwrap();
-            for byte in 0..5 {
-                table
-                    .push_bounded([byte; 85], other_bytes, equal_tables)
-                    .unwrap();
-            }
-            assert!(
-                table
-                    .push_bounded([5; 85], other_bytes, equal_tables)
-                    .is_err()
-            );
-            let table = table.finish().unwrap();
-            assert_eq!(table.len(), 5);
-            assert_eq!(table.bytes(), capacity_bytes);
-        }
+    fn netlog_memory_sort_merges_an_uneven_final_run() {
+        let count = MEMORY_SORT_BYTES / size_of::<[usize; 32]>() + 7;
+        let mut rows = (0..count)
+            .rev()
+            .map(|index| [index; 32])
+            .collect::<Vec<_>>();
+        sort_memory(&mut rows, &AtomicBool::default(), Ord::cmp).unwrap();
+        assert!(rows.iter().enumerate().all(|(index, row)| row[0] == index));
     }
 
     #[test]

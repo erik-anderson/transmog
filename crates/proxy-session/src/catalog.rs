@@ -23,6 +23,8 @@ use transmog_runtime::WebSocketSessionEvidence;
 #[path = "catalog_views.rs"]
 mod views;
 
+const MAX_IMPORTED_ENTRIES: usize = 100_000;
+
 /// Finite memory and fan-out policy for one live catalog.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SessionLimits {
@@ -345,13 +347,20 @@ struct MutableBody {
     trailers: Option<HeaderBlock>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionOrigin {
+    Live,
+    LocalEvidence,
+    Imported,
+    UnboundedImport,
+}
+
 #[derive(Debug)]
 struct MutableSession {
     run_ended: bool,
     request_number: u64,
     performance: transmog_core::performance::PerformanceEvidence,
-    imported: bool,
-    local_evidence: bool,
+    origin: SessionOrigin,
     metadata: Arc<ExchangeMetadata>,
     last_sequence: u64,
     sequence_loss: u64,
@@ -419,8 +428,12 @@ impl SessionSnapshot {
 }
 
 impl MutableSession {
+    fn is_imported(&self) -> bool {
+        self.origin != SessionOrigin::Live
+    }
+
     fn live_websocket(&self) -> bool {
-        !self.imported
+        !self.is_imported()
             && (self.stream.as_ref().is_some_and(|stream| {
                 stream.protocol == transmog_core::stream::StreamProtocol::WebSocket
                     && stream.status.is_active()
@@ -448,8 +461,8 @@ impl MutableSession {
         SessionSnapshot {
             request_number: self.request_number,
             performance: self.performance.clone(),
-            imported: self.imported,
-            local_evidence: self.local_evidence,
+            imported: self.is_imported(),
+            local_evidence: self.origin == SessionOrigin::LocalEvidence,
             exchange_id: self.metadata.exchange_id,
             metadata: Arc::clone(&self.metadata),
             last_sequence: self.last_sequence,
@@ -481,10 +494,10 @@ impl MutableSession {
             websocket: self.websocket.clone(),
             stream: self.stream.clone(),
             stream_history: if content {
-                self.stream_history.snapshot(!self.imported)
+                self.stream_history.snapshot(!self.is_imported())
             } else {
                 self.stream_history
-                    .metadata_snapshot(!self.imported, now, cutoff_millis)
+                    .metadata_snapshot(!self.is_imported(), now, cutoff_millis)
             },
         }
     }
@@ -497,6 +510,7 @@ struct CatalogState {
     retain_stream_content: [bool; 2],
     max_live_entries: Option<NonZeroUsize>,
     imported_count: usize,
+    unbounded_import_count: usize,
     dismissed: HashSet<ExchangeId>,
     dismissal_versions: HashMap<ExchangeId, u64>,
     next_dismissal: u64,
@@ -594,8 +608,7 @@ impl SessionCatalog {
                     run_ended: false,
                     request_number: admission,
                     performance: transmog_core::performance::PerformanceEvidence::default(),
-                    imported: false,
-                    local_evidence: false,
+                    origin: SessionOrigin::Live,
                     metadata: Arc::clone(metadata),
                     last_sequence: 0,
                     sequence_loss: 0,
@@ -622,7 +635,7 @@ impl SessionCatalog {
                 state.counters.unknown_exchange_events.saturating_add(1);
             return CatalogApply::UnknownExchange;
         };
-        if session.imported {
+        if session.is_imported() {
             return CatalogApply::PostTerminal;
         }
         if session.run_ended {
@@ -668,7 +681,7 @@ impl SessionCatalog {
         for session in state
             .by_id
             .values_mut()
-            .filter(|session| !session.imported && !session.run_ended)
+            .filter(|session| !session.is_imported() && !session.run_ended)
         {
             let mut kinds = Vec::new();
             if let Some(stream) = &session.stream
@@ -775,7 +788,7 @@ impl SessionCatalog {
             project(SessionHeads {
                 metadata: &entry.metadata,
                 request_number: entry.request_number,
-                imported: entry.imported,
+                imported: entry.is_imported(),
                 request_heads: &entry.request_heads,
                 response_heads: &entry.response_heads,
                 route_selection: entry.route_selection.as_ref(),
@@ -900,7 +913,20 @@ impl SessionCatalog {
         sessions: Vec<SessionSnapshot>,
         prepare: impl FnOnce() -> Result<(), CatalogError>,
     ) -> Result<(), CatalogError> {
-        self.publish_immutable_sessions(sessions, false, prepare)
+        self.publish_immutable_sessions(sessions, SessionOrigin::Imported, prepare)
+    }
+
+    /// Imports a capture whose entry count may grow with the source file.
+    ///
+    /// # Errors
+    /// Returns an identifier collision, exhausted request numbers, or the
+    /// preparation callback's error without publishing the batch.
+    pub fn try_import_unbounded_sessions_with(
+        &self,
+        sessions: Vec<SessionSnapshot>,
+        prepare: impl FnOnce() -> Result<(), CatalogError>,
+    ) -> Result<(), CatalogError> {
+        self.publish_immutable_sessions(sessions, SessionOrigin::UnboundedImport, prepare)
     }
 
     /// Publishes a completed local exchange whose retention is managed by its owner.
@@ -913,7 +939,7 @@ impl SessionCatalog {
         session: SessionSnapshot,
         prepare: impl FnOnce(),
     ) -> Result<(), CatalogError> {
-        self.publish_immutable_sessions(vec![session], true, || {
+        self.publish_immutable_sessions(vec![session], SessionOrigin::LocalEvidence, || {
             prepare();
             Ok(())
         })
@@ -922,12 +948,17 @@ impl SessionCatalog {
     fn publish_immutable_sessions(
         &self,
         sessions: Vec<SessionSnapshot>,
-        local_evidence: bool,
+        origin: SessionOrigin,
         prepare: impl FnOnce() -> Result<(), CatalogError>,
     ) -> Result<(), CatalogError> {
         let mut state = self.lock_state();
         let mut ids = HashSet::new();
-        if state.imported_count.saturating_add(sessions.len()) > 100_000
+        let bounded_imports = state
+            .imported_count
+            .saturating_sub(state.unbounded_import_count);
+        let unbounded_import = origin == SessionOrigin::UnboundedImport;
+        if (!unbounded_import
+            && bounded_imports.saturating_add(sessions.len()) > MAX_IMPORTED_ENTRIES)
             || sessions.iter().any(|session| {
                 state.by_id.contains_key(&session.exchange_id)
                     || state.borrowed.contains_key(&session.exchange_id)
@@ -949,6 +980,7 @@ impl SessionCatalog {
             let id = snapshot.exchange_id;
             state.order.insert(admission, id);
             state.imported_count += 1;
+            state.unbounded_import_count += usize::from(unbounded_import);
             let bodies = snapshot
                 .bodies
                 .into_iter()
@@ -965,8 +997,7 @@ impl SessionCatalog {
                 MutableSession {
                     run_ended: true,
                     request_number: admission,
-                    imported: true,
-                    local_evidence,
+                    origin,
                     performance: snapshot.performance,
                     metadata: snapshot.metadata,
                     last_sequence: snapshot.last_sequence,
@@ -1026,7 +1057,7 @@ impl SessionCatalog {
         state
             .by_id
             .iter()
-            .any(|(id, session)| !session.imported && !state.dismissed.contains(id))
+            .any(|(id, session)| !session.is_imported() && !state.dismissed.contains(id))
     }
 
     /// Removes entries from the managed view, preserving open live `WebSockets` unless explicitly terminated.
@@ -1151,7 +1182,7 @@ impl SessionCatalog {
         let Some(entry) = state
             .by_id
             .get(&id)
-            .filter(|session| session.local_evidence)
+            .filter(|session| session.origin == SessionOrigin::LocalEvidence)
         else {
             return false;
         };
@@ -1258,11 +1289,19 @@ impl SessionCatalog {
             .collect::<Vec<_>>();
         let pinned = state.pins.keys().copied().collect::<HashSet<_>>();
         state.by_id.retain(|id, _| pinned.contains(id));
-        state.dismissed.extend(pinned.iter().copied());
         state.order.retain(|_, id| pinned.contains(id));
-        state.dismissed.retain(|id| !ids.contains(id));
+        state.dismissed = pinned;
         state.dismissal_versions.clear();
-        state.imported_count = 0;
+        state.imported_count = state
+            .by_id
+            .values()
+            .filter(|session| session.is_imported())
+            .count();
+        state.unbounded_import_count = state
+            .by_id
+            .values()
+            .filter(|session| session.origin == SessionOrigin::UnboundedImport)
+            .count();
         ids
     }
 
@@ -1556,7 +1595,7 @@ fn evict_oldest_terminal(state: &mut CatalogState) -> bool {
         state
             .by_id
             .get(exchange_id)
-            .filter(|session| !session.imported)
+            .filter(|session| !session.is_imported())
             .filter(|_| !state.pins.contains_key(exchange_id))
             .filter(|session| !session.is_active())
             .map(|_| (*admission, *exchange_id))
@@ -1749,7 +1788,7 @@ fn apply_kind(
         ObserverEventKind::StreamState(stream) => {
             session
                 .stream_history
-                .observe_state(&stream, !session.imported);
+                .observe_state(&stream, !session.is_imported());
             session.stream = Some(stream);
         }
         ObserverEventKind::Performance(evidence) => session.performance.merge(&evidence),
@@ -1817,7 +1856,7 @@ fn apply_kind(
                 stream.at_millis = transmog_core::stream::observed_millis();
                 session
                     .stream_history
-                    .observe_state(stream, !session.imported);
+                    .observe_state(stream, session.origin == SessionOrigin::Live);
             }
         }
         ObserverEventKind::Failed(failure) => {
@@ -1839,7 +1878,7 @@ fn apply_kind(
                 stream.at_millis = transmog_core::stream::observed_millis();
                 session
                     .stream_history
-                    .observe_state(stream, !session.imported);
+                    .observe_state(stream, session.origin == SessionOrigin::Live);
             }
         }
     }
@@ -1990,7 +2029,10 @@ fn forget_dismissed(state: &mut CatalogState, ids: &[ExchangeId]) -> Vec<Exchang
         if let Some(session) = state.by_id.remove(id) {
             state.imported_count = state
                 .imported_count
-                .saturating_sub(usize::from(session.imported));
+                .saturating_sub(usize::from(session.is_imported()));
+            state.unbounded_import_count = state.unbounded_import_count.saturating_sub(
+                usize::from(session.origin == SessionOrigin::UnboundedImport),
+            );
         }
         state.dismissed.remove(id);
         state.dismissal_versions.remove(id);
@@ -2267,6 +2309,65 @@ mod tests {
             catalog.ordered_ids(None, None, false, 4),
             [(1, ExchangeId(90)), (3, ExchangeId(50))]
         );
+    }
+
+    #[test]
+    fn unbounded_import_preserves_capacity_for_regular_entries() {
+        let source = SessionCatalog::new(limits(4));
+        start(&source, 20, "one.test");
+        start(&source, 21, "two.test");
+        start(&source, 22, "local.test");
+        start(&source, 23, "regular.test");
+        let [first, second, local, regular]: [_; 4] =
+            source.project_retained(Clone::clone).try_into().unwrap();
+        let catalog = SessionCatalog::new(limits(1));
+        catalog.lock_state().imported_count = MAX_IMPORTED_ENTRIES - 1;
+        catalog
+            .try_import_unbounded_sessions_with(vec![first, second], || Ok(()))
+            .unwrap();
+        assert_eq!(catalog.get(ExchangeId(20)).unwrap().request_number, 1);
+        catalog.publish_local_session_with(local, || {}).unwrap();
+        assert_eq!(
+            catalog.import_sessions(vec![regular.clone()]),
+            Err(CatalogError::ImportLimit)
+        );
+        let ids = [ExchangeId(20)];
+        catalog.dismiss(&ids, &[]);
+        assert_eq!(catalog.forget_dismissed(&ids), ids);
+        assert_eq!(
+            catalog.import_sessions(vec![regular.clone()]),
+            Err(CatalogError::ImportLimit)
+        );
+        assert!(catalog.expire_local_session(ExchangeId(22)));
+        catalog.import_sessions(vec![regular]).unwrap();
+    }
+
+    #[test]
+    fn discarding_an_unbounded_import_only_keeps_pinned_entries_hidden() {
+        let source = SessionCatalog::new(limits(4));
+        start(&source, 20, "dismissed.test");
+        start(&source, 21, "pinned.test");
+        let catalog = SessionCatalog::new(limits(2));
+        catalog
+            .try_import_unbounded_sessions_with(source.project_retained(Clone::clone), || Ok(()))
+            .unwrap();
+        let view = SessionCatalog::new(limits(1));
+        view.reference_exchanges(&catalog, &[ExchangeId(21)], Arc::new(|_| {}))
+            .unwrap();
+        catalog.dismiss(&[ExchangeId(20)], &[]);
+        assert_eq!(catalog.discard_all(), [ExchangeId(20)]);
+        {
+            let state = catalog.lock_state();
+            assert_eq!(state.dismissed, HashSet::from([ExchangeId(21)]));
+            assert_eq!(state.imported_count, 1);
+            assert_eq!(state.unbounded_import_count, 1);
+        }
+        assert!(view.get(ExchangeId(21)).is_some());
+        view.discard_all();
+        let state = catalog.lock_state();
+        assert!(state.dismissed.is_empty());
+        assert_eq!(state.imported_count, 0);
+        assert_eq!(state.unbounded_import_count, 0);
     }
 
     #[test]

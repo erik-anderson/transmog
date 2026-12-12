@@ -99,9 +99,10 @@ filename containing `converted`. Conversion leaves the source unchanged.
 through **Traffic → Files → Save copy…**. **Open Traffic Files** goes to Traffic
 and opens that menu, preserving the current selection and filters.
 
-Imports bound the index for each source and the combined index and metadata
-across merged files. Publication is atomic: rejected files add neither partial
-traffic nor partial source metadata. Removing an entry keeps evidence available
+TMCap, SAZ and HAR imports check index and metadata budgets. [Chromium NetLog
+imports](json-archives.md#accepted-files-and-recovery) can use memory in proportion
+to the capture. An import publishes traffic and source metadata together after
+validation succeeds. Removing an entry keeps evidence available
 for Undo, so its imported index remains retained until Clear releases it or its window
 closes. Large Clear operations expire Undo and release source context too.
 

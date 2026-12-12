@@ -22,6 +22,8 @@ mod netlog_lines;
 #[path = "trace_netlog_store.rs"]
 pub(crate) mod netlog_store;
 
+const JSON_READ_CHUNK_BYTES: usize = 64 * 1024;
+
 struct CancelReader<'a, R> {
     reader: R,
     canceled: &'a AtomicBool,
@@ -45,6 +47,23 @@ impl<R> CancelReader<'_, R> {
         } else {
             Ok(())
         }
+    }
+}
+
+fn read_buffered_json<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    canceled: &AtomicBool,
+) -> serde_json::Result<T> {
+    if bytes.len() <= JSON_READ_CHUNK_BYTES {
+        serde_json::from_slice(bytes)
+    } else {
+        serde_json::from_reader(io::BufReader::with_capacity(
+            JSON_READ_CHUNK_BYTES,
+            CancelReader {
+                reader: bytes,
+                canceled,
+            },
+        ))
     }
 }
 fn without_fields(value: &Value, excluded: &[&str]) -> Value {
@@ -254,9 +273,6 @@ fn charge(result: &mut ImportData, value: &Value) -> Result<(), AppError> {
             .map_err(|_| invalid("Invalid trace metadata"))?
             .len(),
     );
-    if result.index_bytes > MAX_HEAD_BYTES || result.sessions.len() >= MAX_SESSIONS {
-        return Err(invalid("Trace exceeds the viewer index limit"));
-    }
     Ok(())
 }
 
@@ -328,6 +344,7 @@ impl SavedBodySource for PendingBody {
     }
 }
 impl BodySpool {
+    #[cfg(test)]
     fn resident_bytes(&self) -> u64 {
         match &self.output {
             BodyOutput::Disk(_) => 0,
@@ -546,11 +563,15 @@ fn har(
             without_fields(&entry["request"], &["postData", "_transmogBodyBase64"]);
         evidence["response"] = without_fields(&entry["response"], &["content"]);
         charge(&mut result, &evidence)?;
+        if result.index_bytes > MAX_HEAD_BYTES || result.sessions.len() >= MAX_SESSIONS {
+            return Err(invalid("Trace exceeds the viewer index limit"));
+        }
         let id = ExchangeId(u128::from(prefix) << 64 | (position as u128 + 1));
         let req = &entry["request"];
         let resp = &entry["response"];
         let request_headers = headers(&req["headers"])?;
-        let mut request = native_request(string(req, "method"), string(req, "url"), vec![])?;
+        let mut request =
+            super::archive_request(string(req, "method"), string(req, "url"), vec![])?;
         if transmog_har
             && req["_transmogRequestTarget"].as_str() == Some("*")
             && request.method == "OPTIONS"
@@ -959,6 +980,47 @@ mod tests {
             assert_eq!(spool.resident_bytes(), capacity);
         }
         assert_eq!(spool.position().unwrap(), 12 * 768);
+    }
+
+    #[tokio::test]
+    async fn netlog_imports_oversized_jsonl_records_and_keeps_following_offsets() {
+        let root = tempfile::tempdir().unwrap();
+        let app = application(root.path());
+        let path = root.path().join("oversized.jsonl");
+        let payload = "x".repeat(2 * 1024 * 1024);
+        let later = r#"{"type":"SOCKET_ALIVE","source":{"id":2,"type":"SOCKET"}}"#;
+        std::fs::write(
+            &path,
+            format!(
+                "\u{feff}{{\"type\":\"constants\",\"constants\":{{\"clientInfo\":{{\"name\":\"{payload}\"}}}}}}\r\n\
+                 {{\"type\":\"event\",\"ev\\u0065nt\" : {{\"type\":\"SOCKET_ALIVE\",\"source\":{{\"id\":1,\"type\":\"SOCKET\"}},\"params\":{{\"details\":\"{payload}\"}}}} ,\"extra\":true}}\r\n\
+                 {{\"type\":\"event\",\"event\":{later}}}\r\n\
+                 {{\"type\":\"end\"}}\r\n"
+            ),
+        )
+        .unwrap();
+
+        let trace = import_trace(&app, path, "oversized-jsonl").await.trace;
+        assert_eq!(trace.context["constants"]["clientInfo"]["name"], payload);
+        assert_eq!(trace.context["partial"], false);
+        let preview = app.trace_metadata_preview(&trace.id).unwrap();
+        assert!(preview.context.get("constants").is_none());
+        assert_eq!(preview.context["netlog"]["eventCount"], 2);
+        assert!(
+            preview
+                .notes
+                .iter()
+                .any(|note| note.contains("Open the original NetLog"))
+        );
+        assert_eq!(app.trace_metadata_previews()[0].context, preview.context);
+        assert_eq!(
+            app.trace_metadata(&trace.id).unwrap().context,
+            trace.context
+        );
+        let first = app.netlog_raw_event(&trace.id, 0).unwrap();
+        assert!(first.truncated);
+        assert!(first.json.starts_with(r#"{"type":"SOCKET_ALIVE""#));
+        assert_eq!(app.netlog_raw_event(&trace.id, 1).unwrap().json, later);
     }
 
     #[tokio::test]

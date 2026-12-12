@@ -33,8 +33,30 @@ impl HeaderField {
         value: impl Into<Vec<u8>>,
     ) -> Result<Self, HeaderError> {
         let name = name.into();
-        let value = value.into();
         HeaderName::from_bytes(&name).map_err(|_| HeaderError::InvalidName)?;
+        Self::with_validated_name(name, value.into())
+    }
+
+    /// Restores a recorded field, including names too long for a live HTTP header map.
+    ///
+    /// # Errors
+    /// Returns [`HeaderError`] for an empty name, invalid token bytes or an invalid value.
+    pub fn from_recorded(
+        name: impl Into<Vec<u8>>,
+        value: impl Into<Vec<u8>>,
+    ) -> Result<Self, HeaderError> {
+        let name = name.into();
+        if name.is_empty() {
+            return Err(HeaderError::InvalidName);
+        }
+        // Each byte of an HTTP field name independently has to be a token character.
+        for part in name.chunks(32 * 1024) {
+            HeaderName::from_bytes(part).map_err(|_| HeaderError::InvalidName)?;
+        }
+        Self::with_validated_name(name, value.into())
+    }
+
+    fn with_validated_name(name: Vec<u8>, value: Vec<u8>) -> Result<Self, HeaderError> {
         HeaderValue::from_bytes(&value).map_err(|_| HeaderError::InvalidValue)?;
         Ok(Self {
             name,
@@ -185,6 +207,17 @@ pub enum HeaderError {
 #[cfg(test)]
 mod tests {
     use super::{HeaderBlock, HeaderField};
+
+    #[test]
+    fn recorded_names_keep_token_checks_past_the_wire_length_limit() {
+        let name = "Ab".repeat(40_000);
+        assert!(HeaderField::try_new(name.as_str(), "value").is_err());
+        let field = HeaderField::from_recorded(name.as_str(), "value").unwrap();
+        assert_eq!(field.name(), name.as_bytes());
+        assert!(HeaderField::from_recorded("", "value").is_err());
+        assert!(HeaderField::from_recorded(format!("{name} "), "value").is_err());
+        assert!(HeaderField::from_recorded(name, "bad\nvalue").is_err());
+    }
 
     #[test]
     fn duplicates_and_order_are_preserved() {

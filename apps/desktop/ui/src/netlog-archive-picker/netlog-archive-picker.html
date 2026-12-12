@@ -3,10 +3,15 @@
     <h2>Choose a NetLog file</h2>
     <p>{{filename}} contains multiple NetLog files.</p>
     <form @submit="{submit(e)}">
-      <fieldset>
+      <fieldset w-ref="{choices}">
         <legend>File in the archive</legend>
         <for each="member in members"><label key="{{member}}"><input type="radio" name="member" ?checked="{{member == selected}}" @change="{select(member)}"><span>{{member}}</span></label></for>
       </fieldset>
+      <if condition="pageCount > 1"><div class="actions">
+        <button type="button" class="secondary" ?disabled="{{page == 1}}" @click="{previousPage()}">Previous files</button>
+        <span role="status">Page {{page}} of {{pageCount}}</span>
+        <button type="button" class="secondary" ?disabled="{{page == pageCount}}" @click="{nextPage()}">Next files</button>
+      </div></if>
       <footer class="actions"><button type="submit" ?disabled="{{!selected}}">Open file</button><button type="button" class="secondary" @click="{cancel()}">Cancel</button></footer>
     </form>
   </dialog>

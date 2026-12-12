@@ -45,8 +45,12 @@ NetLog is import-only. To save the browser summary and observations for selected
 requests, choose **Save copy… → TMCap** and enable **Include capture details**.
 The bounded summary gives cookie decisions, redirects, Early Hints, and network
 failures priority over routine HTTP outcomes. This also works when a log has no
-requests. Keep the original NetLog to search its events or inspect their JSON
-again. **Clear all** hides the original events
+requests. For a TMCap copy, select up to 100,000 entries. Turn off
+**Include capture details** if the NetLog details exceed the copy's metadata
+size. Diagnostics-only copies keep their browser summary and record any omitted
+original metadata in the capture notes. When sharing HAR or SAZ with other tools,
+the exported archive can exceed the Transmog viewer's import limits. Keep the
+original NetLog to search its events or inspect their JSON again. **Clear all** hides the original events
 immediately. Undo restores access when the request entries can be restored.
 Logs with no requests can be reopened from the original file.
 
@@ -60,7 +64,11 @@ containing NetLogs directly. If the ZIP contains multiple recognized logs,
 choose one by its full path in the archive.
 [Chromium’s NetLog writer](https://chromium.googlesource.com/chromium/src/+/1793f994a9d0e0d2597375b6db8c8e9b0b7d190b/net/log/file_net_log_observer.cc)
 
-Browser log imports keep their working data in memory. For plain
+Browser log imports have no fixed cap on file size, record size, decoded archive
+size, or request count. Large imports can use substantial memory. Capture details
+shows a bounded preview of the original constants, polled data and comments.
+Traffic shortens exceptionally long URLs in the list. **Copy URL** requests
+the complete address. The original file contains the full metadata. For plain
 files, original events are read from their positions in the open source file.
 Keep that file unchanged while inspecting it. Reopen it after an edit to
 refresh the recorded events and request findings.
@@ -68,7 +76,6 @@ refresh the recorded events and request findings.
 If a recording stopped in the JSON events array, after a partial JSONL record,
 or before the JSONL end marker, the importer can recover earlier complete
 events. The import result reports recovery. Other syntax errors fail the import.
-Records and retained top-level metadata values may each occupy up to 1 MiB.
 The reader streams through auxiliary data such as system tracing output.
 
 Transmog checks the first 4 KiB for file signatures or a recognized first

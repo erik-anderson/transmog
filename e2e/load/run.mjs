@@ -486,19 +486,21 @@ async function verifyDesktop(client, site, root) {
     return null;
   }, "Retained traffic completion");
   try {
-    assert.equal(view.ids.length, site.stats.completed);
+    // Desktop returns only the first page of IDs. Row windows address the full view.
+    const entries = view.page.totalMatched;
+    assert.equal(entries, site.stats.completed);
     assert.equal(view.page.evicted, 0);
     assert.equal(view.page.sequenceGaps, 0);
     let requestBytes = 0,
       responseBytes = 0;
     const samples = [];
-    for (let offset = 0; offset < view.ids.length; offset += 100) {
+    for (let offset = 0; offset < entries; offset += 100) {
       const rows = await client.invoke("traffic_view_rows", {
         viewId: view.id,
         offset,
         limit: 100,
       });
-      assert.ok(rows.length > 0);
+      assert.equal(rows.length, Math.min(100, entries - offset));
       for (const row of rows) {
         assert.equal(row.terminal, "completed");
         assert.equal(row.loss, false);
@@ -555,7 +557,7 @@ async function verifyDesktop(client, site, root) {
     await waitFor(
       () =>
         client.evaluate(
-          `document.querySelector('app-shell').traffic.selectedTrafficCount===${view.ids.length}`,
+          `document.querySelector('app-shell').traffic.selectedTrafficCount===${entries}`,
         ),
       "Select all retained entries",
     );
@@ -564,9 +566,9 @@ async function verifyDesktop(client, site, root) {
     const rendered = await client.evaluate(
       `(()=>{const w=document.querySelector('app-shell').traffic;return {total:w.totalMatched,rows:w.sessions.length,selected:w.selectedSessionId,selectedCount:w.selectedTrafficCount,scrollTop:w.sessionScroller.scrollTop};})()`,
     );
-    assert.equal(rendered.total, view.ids.length);
+    assert.equal(rendered.total, entries);
     assert.ok(rendered.rows < 150, "Traffic DOM grew with the full catalog");
-    if (view.ids.length >= 10000)
+    if (entries >= 10000)
       assert.ok(
         rendered.scrollTop > 100000,
         "End did not scroll across the full retained collection",
@@ -576,7 +578,7 @@ async function verifyDesktop(client, site, root) {
     await writeFile(join(root, "desktop-populated.png"), Buffer.from(image.data, "base64"));
     assert.deepEqual(client.errors, []);
     return {
-      entries: view.ids.length,
+      entries,
       requestBytes,
       responseBytes,
       buffer,
@@ -751,10 +753,10 @@ async function runTarget(kind, config, runRoot, ca) {
         const active = await desktop.invoke("query_traffic_view", { query: { terminal: false } });
         result.diagnostics = {
           expectedCompleted: site?.stats.completed,
-          retainedCount: view.ids.length,
+          retainedCount: view.page.retainedCount,
           sequenceGaps: view.page.sequenceGaps,
           evicted: view.page.evicted,
-          pendingCount: active.ids.length,
+          pendingCount: active.page.totalMatched,
           pendingEntries: active.page.sessions,
         };
         await desktop.invoke("release_traffic_view", { viewId: view.id });

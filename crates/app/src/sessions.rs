@@ -228,8 +228,11 @@ pub struct SessionSummary {
     pub capturing: bool,
     /// Winning local autoresponse, when the origin was bypassed.
     pub auto_response: Option<AutoResponseMatchView>,
-    /// Complete original request target.
+    /// Original request target, shortened only for oversized desktop rows.
     pub url: String,
+    /// The desktop row shows a preview. Use the request for the complete URL.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub url_truncated: bool,
     /// Start timestamp in Unix milliseconds.
     pub started_at: u64,
     /// Client-facing response content type, without parameters.
@@ -238,6 +241,37 @@ pub struct SessionSummary {
     pub top_level_navigation: bool,
     /// Original client Sec-Fetch-Dest value, when unambiguous and recorded.
     pub fetch_destination: Option<String>,
+}
+
+impl SessionSummary {
+    /// Bounds the imported fields repeated across a desktop Traffic page after
+    /// filtering and sorting. Keep the full request in the catalog for inspection.
+    pub fn prepare_desktop_rows(rows: &mut [Self]) {
+        const PREVIEW_BYTES: usize = 64 * 1024;
+        fn shorten(text: &mut String) -> bool {
+            if text.len() <= PREVIEW_BYTES {
+                return false;
+            }
+            text.truncate(text.floor_char_boundary(PREVIEW_BYTES));
+            text.push('…');
+            true
+        }
+        for row in rows.iter_mut().filter(|row| row.trace_id.is_some()) {
+            row.url_truncated |= shorten(&mut row.url);
+            shorten(&mut row.path);
+            shorten(&mut row.method);
+            if row
+                .client_method
+                .as_ref()
+                .is_some_and(|method| method.len() > PREVIEW_BYTES)
+            {
+                row.client_method = None;
+            }
+            if let Some(content_type) = &mut row.content_type {
+                shorten(content_type);
+            }
+        }
+    }
 }
 
 /// Presentation-safe caller identity for one downstream connection.
@@ -307,6 +341,19 @@ pub struct TrafficView {
     /// Repeated-value highlighting exceeded its budget. Row values remain available.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub header_highlight_limited: bool,
+}
+
+// Keep each desktop IPC response independent of the capture size. The
+// immutable snapshot still holds the entire ordering for subsequent pages.
+const DESKTOP_ID_PAGE: usize = 65_536;
+
+impl TrafficView {
+    /// Prepare the initial ID page and visible summaries for desktop transport.
+    /// The total number of IDs is available in `page.total_matched`.
+    pub fn prepare_desktop_page(&mut self) {
+        self.ids.truncate(DESKTOP_ID_PAGE);
+        SessionSummary::prepare_desktop_rows(&mut self.page.sessions);
+    }
 }
 
 /// Compact request interval for a shared traffic timeline; contains no body data.
@@ -608,6 +655,7 @@ fn summarize(snapshot: &SessionSnapshot, now: SystemTime, capturing: bool) -> Se
         fetch_destination,
         trace_id: None,
         url: crate::request_actions::target_url(target),
+        url_truncated: false,
         started_at: u64::try_from(
             snapshot
                 .metadata
@@ -1141,6 +1189,24 @@ pub(crate) fn traffic_view(
         page,
         header_highlight_limited,
     })
+}
+
+pub(crate) fn traffic_ids(
+    views: &Mutex<TrafficViews>,
+    id: &str,
+    offset: usize,
+) -> Result<Vec<String>, AppError> {
+    let view = views
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(id)?;
+    Ok(view
+        .ids
+        .iter()
+        .skip(offset)
+        .take(DESKTOP_ID_PAGE)
+        .cloned()
+        .collect())
 }
 
 pub(crate) fn traffic_rows(
@@ -1868,6 +1934,30 @@ mod tests {
         assert!(traffic_timeline_rows(&service, &views, &view.id, 0, 0, &traces).is_err());
         views.lock().unwrap().release(&view.id);
         assert!(traffic_timeline_rows(&service, &views, &view.id, 0, 100, &traces).is_err());
+    }
+
+    #[test]
+    fn desktop_id_pages_share_the_original_order_and_expire_with_the_view() {
+        let mut views = TrafficViews::default();
+        let ids = (0..=DESKTOP_ID_PAGE)
+            .rev()
+            .map(|id| format!("{id:032x}"))
+            .collect::<Vec<_>>();
+        let id = views
+            .insert(ids.clone(), HeaderColumnView::default())
+            .unwrap();
+        let views = Mutex::new(views);
+        assert_eq!(traffic_ids(&views, &id, 0).unwrap(), ids[..DESKTOP_ID_PAGE]);
+        assert_eq!(
+            traffic_ids(&views, &id, DESKTOP_ID_PAGE).unwrap(),
+            ids[DESKTOP_ID_PAGE..]
+        );
+        assert_eq!(
+            traffic_ids(&views, &id, ids.len()).unwrap(),
+            [] as [String; 0]
+        );
+        views.lock().unwrap().release(&id);
+        assert!(traffic_ids(&views, &id, 0).is_err());
     }
 
     #[test]

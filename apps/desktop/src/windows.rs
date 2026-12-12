@@ -952,6 +952,7 @@ fn response_set_overlaps(
 struct ClearTrafficResult {
     #[serde(flatten)]
     cleared: transmog_app::TrafficClearResult,
+    cleared_count: usize,
     retention_error: Option<String>,
 }
 
@@ -962,9 +963,15 @@ async fn clear_traffic(
     state: WorkspaceState,
 ) -> Result<ClearTrafficResult, AppError> {
     let app = state.window_application(&window)?;
-    let cleared = app
+    let mut cleared = app
         .clear_traffic_replacing_undo(superseded_undo.as_deref().unwrap_or_default())
         .await?;
+    let cleared_count = cleared.ids.len();
+    // Irreversible clears need no per-entry undo history. A large list of IDs
+    // can exceed the WebView's JSON string length after the clear commits.
+    if !cleared.undoable && cleared_count > 65_536 {
+        cleared.ids = Vec::new();
+    }
     let retention_error = state
         .named
         .checkpoint_after_clear(window.label(), &app)
@@ -972,6 +979,7 @@ async fn clear_traffic(
         .err();
     Ok(ClearTrafficResult {
         cleared,
+        cleared_count,
         retention_error,
     })
 }
@@ -2101,7 +2109,9 @@ fn query_sessions(
     state: WorkspaceState,
 ) -> Result<SessionPage, AppError> {
     let application = state.window_application(&window)?;
-    application.query_sessions(query)
+    let mut page = application.query_sessions(query)?;
+    SessionSummary::prepare_desktop_rows(&mut page.sessions);
+    Ok(page)
 }
 
 #[tauri::command]
@@ -2110,7 +2120,9 @@ fn session_summaries(
     window: tauri::WebviewWindow,
     state: WorkspaceState,
 ) -> Result<Vec<transmog_app::SessionSummary>, AppError> {
-    state.window_application(&window)?.session_summaries(&ids)
+    let mut rows = state.window_application(&window)?.session_summaries(&ids)?;
+    SessionSummary::prepare_desktop_rows(&mut rows);
+    Ok(rows)
 }
 
 #[tauri::command]
@@ -2161,13 +2173,36 @@ async fn query_traffic_view(
     state: WorkspaceState,
 ) -> Result<TrafficView, AppError> {
     let application = state.window_application(&window)?;
-    tauri::async_runtime::spawn_blocking(move || application.query_traffic_view(&query))
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut view = application.query_traffic_view(&query)?;
+        view.prepare_desktop_page();
+        Ok(view)
+    })
+    .await
+    .map_err(|_| AppError {
+        exception: None,
+        logs: Vec::new(),
+        category: transmog_app::ErrorCategory::Internal,
+        message: "Traffic query worker failed".into(),
+        retryable: true,
+    })?
+}
+
+#[tauri::command]
+async fn traffic_view_ids(
+    view_id: String,
+    offset: usize,
+    window: tauri::WebviewWindow,
+    state: WorkspaceState,
+) -> Result<Vec<String>, AppError> {
+    let application = state.window_application(&window)?;
+    tauri::async_runtime::spawn_blocking(move || application.traffic_view_ids(&view_id, offset))
         .await
         .map_err(|_| AppError {
             exception: None,
             logs: Vec::new(),
             category: transmog_app::ErrorCategory::Internal,
-            message: "Traffic query worker failed".into(),
+            message: "Traffic ordering worker failed".into(),
             retryable: true,
         })?
 }
@@ -2182,7 +2217,9 @@ async fn traffic_view_rows(
 ) -> Result<Vec<SessionSummary>, AppError> {
     let application = state.window_application(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
-        application.traffic_view_rows(&view_id, offset, limit)
+        let mut rows = application.traffic_view_rows(&view_id, offset, limit)?;
+        SessionSummary::prepare_desktop_rows(&mut rows);
+        Ok(rows)
     })
     .await
     .map_err(|_| AppError {
@@ -2499,7 +2536,10 @@ async fn import_trace(
             progress,
         )
         .await;
-    desktop_trace_result(&application, &operation_id, result)
+    desktop_trace_result(&application, &operation_id, result).map(|mut result| {
+        result.trace = result.trace.into_desktop_preview();
+        result
+    })
 }
 
 #[derive(serde::Serialize)]
@@ -2540,12 +2580,13 @@ fn desktop_trace_result<T>(
 #[tauri::command]
 fn netlog_archive_members(
     operation_id: String,
+    offset: usize,
     window: tauri::WebviewWindow,
     state: WorkspaceState,
-) -> Result<Vec<String>, AppError> {
+) -> Result<(Vec<String>, bool), AppError> {
     state
         .window_application(&window)?
-        .netlog_archive_choices(&operation_id)
+        .netlog_archive_choice_page(&operation_id, offset)
 }
 
 #[tauri::command]
@@ -2630,7 +2671,7 @@ fn trace_metadata_list(
     window: tauri::WebviewWindow,
     state: WorkspaceState,
 ) -> Result<Vec<transmog_app::TraceMetadataView>, AppError> {
-    Ok(state.window_application(&window)?.trace_metadata_list())
+    Ok(state.window_application(&window)?.trace_metadata_previews())
 }
 
 #[tauri::command]
@@ -2639,7 +2680,9 @@ fn trace_metadata(
     window: tauri::WebviewWindow,
     state: WorkspaceState,
 ) -> Result<transmog_app::TraceMetadataView, AppError> {
-    state.window_application(&window)?.trace_metadata(&id)
+    state
+        .window_application(&window)?
+        .trace_metadata_preview(&id)
 }
 
 #[tauri::command]
@@ -3161,6 +3204,7 @@ async fn inspect_trace_metadata(
             .inspect_trace_with_archive_picker(request, operation_id.clone(), archive_member)
             .await;
         desktop_trace_result(&application, &operation_id, result)
+            .map(transmog_app::TraceInspection::into_desktop_preview)
     } else if archive_member.is_some() {
         Err(AppError {
             exception: None,
@@ -3171,7 +3215,10 @@ async fn inspect_trace_metadata(
         }
         .into())
     } else {
-        Ok(application.inspect_trace_metadata(request).await?)
+        Ok(application
+            .inspect_trace_metadata(request)
+            .await?
+            .into_desktop_preview())
     }
 }
 
@@ -3654,6 +3701,7 @@ pub fn run() {
                 query_sessions,
                 session_summaries,
                 query_traffic_view,
+                traffic_view_ids,
                 traffic_facets,
                 traffic_favorites,
                 change_traffic_favorites,
