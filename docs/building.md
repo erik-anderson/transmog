@@ -92,11 +92,27 @@ Preview build caches and completed test-run bulk data together, then add
 python scripts/clean-disk.py
 python scripts/clean-disk.py --apply
 python scripts/clean-disk.py --conservative
+python scripts/clean-disk.py --keep-release
 ```
 
-The default policy retains one build variant, removes eligible older variants
+GitHub pipelines produce releases. Both policies clear all recognized Cargo
+release builds, including cross-target builds and the last variant. They clear
+SDK Release installations identified by their build receipts and .NET Release
+directories identified by their project assemblies. They also
+remove downloaded installers, symbols, pipeline archives, extracted binaries
+and generated UI assets in versioned `artifacts/release-review-*/signed-assets`
+and recognized local canary staging directories. Verification reports, logs
+and screenshots outside the payloads remain. Pin a review before working with
+its files. Use `--keep-release` to skip these removals and shared V8 maintenance.
+`--include-release` remains accepted for compatibility.
+
+The default policy retains one development build variant, removes eligible older variants
 without an age delay, and clears unpinned incremental caches and completed-run
-captures/profiles. It removes obsolete native build outputs only when their
+captures/profiles. For classic Cargo layouts with both `.fingerprint` records
+and `deps`, it clears the generated profile as a unit after 14 days without
+output modifications. This can require a full rebuild. Use `--conservative`
+to skip this whole-profile reset. For ordinary development builds it removes
+obsolete native build outputs only when their
 fingerprint dependency graph proves they are unused. Reports, logs, screenshots
 and diagnostic JSON from test runs remain, including failure evidence.
 
@@ -113,9 +129,11 @@ When Cargo truncates a completion marker, any dependencies recorded in its
 readable fingerprint remain protected. Unrecognized layouts and unreadable
 dependency records still prevent native pruning.
 
-Cleanup also covers Cargo caches in the existing `transmog-linux-target` and
-`transmog-sdk-linux-local` Docker volumes. Use `--exclude-docker` for a host-only
-run:
+Cleanup also covers Cargo caches in the existing `transmog-linux-target`,
+`transmog-sdk-linux-local` and `transmog-content-fuzz-target` Docker volumes.
+SDK cleanup includes the sample and binding `bin` and `obj` volumes mounted
+by `scripts/test-sdk-linux-docker.py`. Run cleanup between SDK builds.
+Use `--exclude-docker` for a host-only run:
 
 ```text
 python scripts/clean-disk.py --exclude-docker
@@ -124,26 +142,25 @@ python scripts/clean-disk.py --exclude-docker --apply
 
 The Docker pass skips unavailable Docker installations, missing volumes, and
 volumes attached to running containers. It uses the same Cargo retention,
-lock, and pin rules, including `--conservative` and `--include-release`. It runs
+lock, and pin rules, including `--conservative` and `--keep-release`. It runs
 with the local Linux tools image from `scripts/test-linux-docker.py`. Use
 `--docker-image` to select a different local Linux image with Python 3.11 or
 newer.
 
-`--conservative` retains three variants and recent test-run bulk data under the
+`--conservative` retains three development variants and recent test-run bulk data under the
 age and space budgets described below. Both policies clear unpinned incremental
-caches. `--deep` is an alias for the default aggressive policy; `--include-release`
-also considers recognized release caches. Every policy previews unless `--apply`
+caches. `--deep` is an alias for the default aggressive policy. Every policy previews unless `--apply`
 is supplied. Removed caches may need rebuilding and fixtures may need rerunning.
 
-Active builds, incomplete or unknown runs, pins, installed tools and signed
-bundles are protected. A `.transmog-cache-pin` file in a target root, profile,
+Active Cargo builds, incomplete or unknown test runs, pins and installed tools
+are protected. A `.transmog-cache-pin` file in a target root, profile,
 fingerprint or incremental/build directory protects that scope; a parent pin also
 protects nested caches, including a target triple or a per-package build directory.
 A pin anywhere inside a native output unit retains that complete unit.
 Pin release qualification caches while needed. There is
 no blanket cleanup of `.local`, `.tools` or unregistered `artifacts` directories.
 
-With `--include-release`, cleanup also finds shared V8 archives under registered
+By default, cleanup also finds shared V8 archives under registered
 `target/native-v8/<triple>/<key>` caches and verified prepared sources under
 `.tools/rusty-v8/sources`, including the older archive-named source folders.
 It retains the current prepared source and one native variant per target

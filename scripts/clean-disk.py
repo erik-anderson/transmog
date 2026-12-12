@@ -12,14 +12,17 @@ def main():
     parser.add_argument("--apply", action="store_true", help="Delete previewed data; default is preview.")
     policy = parser.add_mutually_exclusive_group()
     policy.add_argument("--conservative", dest="deep", action="store_false",
-                        help="Retain three build variants and recent completed-run bulk data instead of the aggressive default.")
+                        help="Retain three development variants and recent test data. Release builds are still cleared.")
     policy.add_argument("--deep", dest="deep", action="store_true",
-                        help="Use the default aggressive policy: keep one build variant, trim obsolete native outputs, and clear completed-run bulk data; keep reports, logs and screenshots.")
+                        help="Default: keep one development variant, reset stale classic Cargo profiles and clear completed-run bulk data.")
     parser.set_defaults(deep=True)
-    parser.add_argument("--include-release", action="store_true",
-                        help="Also trim recognized release groups, shared V8 native outputs and older prepared sources; preserve current sources, installed tools and signed bundles.")
+    release = parser.add_mutually_exclusive_group()
+    release.add_argument("--include-release", action="store_true", default=True,
+                         help="Default: clear release builds and downloaded review binaries, and trim shared V8 caches.")
+    release.add_argument("--keep-release", dest="include_release", action="store_false",
+                         help="Skip release builds, review assets and shared V8 caches.")
     parser.add_argument("--exclude-docker", action="store_true",
-                        help="Skip Cargo caches in the Transmog Linux and SDK Docker volumes.")
+                        help="Skip the Transmog Linux, fuzz and SDK Docker volumes.")
     parser.add_argument("--docker-image", default=LINUX_TOOLS_IMAGE,
                         help="Use this local Linux image for Docker cache cleanup (requires Python 3.11+).")
     args = parser.parse_args()

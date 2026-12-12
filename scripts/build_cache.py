@@ -188,14 +188,21 @@ def related_profiles(target: Path, root: Path) -> list[Path]:
     for parent in parents:
         for name in PROFILES:
             profile = checked(parent / name, root)
-            if has_artifacts(profile):
+            if has_artifacts(profile, root):
                 result.append(profile)
     return sorted(result)
 
 
-def has_artifacts(profile: Path) -> bool:
-    """Recognize the pinned Cargo toolchain's per-unit build layout."""
-    return (profile / "build").is_dir()
+def has_artifacts(profile: Path, root: Path) -> bool:
+    """Also discover classic Cargo and unfinished whole-profile deletions."""
+    if not profile.is_dir():
+        return False
+    if checked(profile / "build", root).is_dir():
+        return True
+    if checked(profile / ".fingerprint", root).is_dir() and checked(profile / "deps", root).is_dir():
+        return True
+    trash = checked(profile / ".transmog-cache-trash", root)
+    return trash.is_dir() and any(trash.iterdir())
 
 
 def fingerprint_dirs(profile: Path, root: Path):
@@ -435,6 +442,22 @@ def variants(profile: Path, root: Path, retained=None, pinned_paths=None, interr
     return groups
 
 
+def delete_staged(path: Path):
+    def retry_readonly(function, name, error):
+        if os.name == "nt" and function is os.unlink and isinstance(error[1], PermissionError):
+            info = os.lstat(name)
+            # Read-only Git packs are common in native build outputs. Changing
+            # the attribute on a shared inode would affect the retained copy.
+            if (info.st_nlink == 1 and info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY
+                    and not info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                os.chmod(name, stat.S_IWRITE)
+                function(name)
+                return
+        raise error[1]
+
+    shutil.rmtree(path, onerror=retry_readonly)
+
+
 def remove_variant(paths: list[Path], profile: Path, root: Path) -> int:
     """Move the complete group before deletion; roll back a failed move.
 
@@ -462,7 +485,7 @@ def remove_variant(paths: list[Path], profile: Path, root: Path) -> int:
         shutil.rmtree(trash)
         raise
     tree_files(trash, root)
-    shutil.rmtree(checked(trash, root))
+    delete_staged(checked(trash, root))
     return size
 
 
@@ -477,7 +500,7 @@ def recover_trash(profile: Path, root: Path) -> tuple[int, list[str]]:
                 try:
                     files = tree_files(directory, root)
                     item_size = sum(file.stat().st_size for file in files)
-                    shutil.rmtree(checked(directory, root))
+                    delete_staged(checked(directory, root))
                     size += item_size
                 except (OSError, ValueError) as error:
                     errors.append(str(error))
@@ -656,7 +679,7 @@ def maintain(root: Path, target: Path | None = None, *, apply=False, daily=False
     report = {"status": "missing", "profile": str(profile.relative_to(root)), "variants": 0,
               "bytes": 0, "logicalBytes": 0, "uniqueBytes": 0, "reclaimableBytesEstimate": 0,
               "removedLogicalBytes": 0, "errors": [], "candidates": [], "details": [], "retained": []}
-    if not has_artifacts(profile):
+    if not has_artifacts(profile, root):
         return report
     now = time.time() if now is None else now
     emergency = shutil.disk_usage(target).free < min_free_gib * 1024**3

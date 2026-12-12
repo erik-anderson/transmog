@@ -72,7 +72,7 @@ class DiskCleanupTests(unittest.TestCase):
             module.main()
         return json.loads(output.getvalue())
 
-    def test_default_cleanup_finds_experiments_and_preserves_evidence_and_release(self):
+    def test_default_cleanup_finds_experiments_and_preserves_evidence(self):
         target = self.target("target")
         regular = self.variants(target)
         experiment = self.target("target/debugger-qualification")
@@ -86,10 +86,11 @@ class DiskCleanupTests(unittest.TestCase):
         result = self.cli("--exclude-docker", "--apply")
         self.assertFalse(result["errors"])
         self.assertTrue(all(not path.exists() for group in regular[:2] + isolated[:2] for path in group))
-        self.assertTrue(all(path.exists() for group in regular[2:] + isolated[2:] + release for path in group))
+        self.assertTrue(all(path.exists() for group in regular[2:] + isolated[2:] for path in group))
+        self.assertTrue(all(not path.exists() for group in release for path in group))
         self.assertFalse(bulk.exists())
         self.assertTrue(all((run / name).exists() for name in ["report.json", "stderr.txt", "failure.png", test_run_cache.MANIFEST]))
-        self.assertTrue(result["preservedProfiles"])
+        self.assertFalse(result["preservedProfiles"])
         self.assertEqual(clean_disk(self.root, apply=True)["removedLogicalBytes"], 0)
 
     def test_conservative_retains_variants_and_failure_bulk(self):
@@ -180,9 +181,10 @@ class DiskCleanupTests(unittest.TestCase):
             ]
             report = self.cli("--apply", "--conservative", "--include-release",
                               "--docker-image", "custom-tools")
-        self.assertEqual(report["docker"]["volumes"], {
-            "transmog-linux-target": "busy", "transmog-sdk-linux-local": "selected",
-        })
+        volumes = report["docker"]["volumes"]
+        self.assertEqual(volumes["transmog-linux-target"], "busy")
+        self.assertEqual(volumes["transmog-sdk-linux-local"], "selected")
+        self.assertEqual(list(volumes.values()).count("missing"), 5)
         self.assertEqual(report["removedLogicalBytes"], 100)
         self.assertEqual(report["reclaimableBytesEstimate"], 80)
         arguments = command.call_args.args[0]
@@ -198,9 +200,8 @@ class DiskCleanupTests(unittest.TestCase):
             result = self.cli()["docker"]
         command.assert_called_once()
         self.assertEqual(result["status"], "skipped")
-        self.assertEqual(result["volumes"], {
-            "transmog-linux-target": "missing", "transmog-sdk-linux-local": "missing",
-        })
+        self.assertEqual(len(result["volumes"]), 7)
+        self.assertEqual(set(result["volumes"].values()), {"missing"})
         self.assertEqual(result["reclaimableBytesEstimate"], 0)
 
     def test_unavailable_docker_does_not_stop_host_cleanup(self):
@@ -252,22 +253,131 @@ class DiskCleanupTests(unittest.TestCase):
             self.assertTrue(bulk.exists())
             self.assertTrue(all(path.exists() for group in groups for path in group))
 
-    def test_release_requires_explicit_selection(self):
+    def test_keep_release_opts_out_and_include_release_removes_every_variant(self):
         target = self.target("target")
         groups = self.variants(target, "release")
+        self.cli("--keep-release", "--exclude-docker", "--apply")
+        self.assertTrue(all(path.exists() for group in groups for path in group))
         result = clean_disk(self.root, apply=True, deep=True, include_release=True)
         self.assertFalse(result["errors"])
         self.assertTrue(all(not path.exists() for group in groups[:2] for path in group))
-        self.assertTrue(all(path.exists() for path in groups[2]))
+        self.assertTrue(all(not path.exists() for path in groups[2]))
 
-    def test_cleanup_includes_test_light_and_preserves_release_by_default(self):
+    def test_cleanup_includes_test_light_and_release_by_default(self):
         target = self.target("target")
         tests = self.variants(target, "test-light")
         release = self.variants(target, "release")
         result = clean_disk(self.root, apply=True)
         self.assertFalse(result["errors"])
         self.assertTrue(all(not path.exists() for group in tests[:2] for path in group))
-        self.assertTrue(all(path.exists() for group in [tests[-1], *release] for path in group))
+        self.assertTrue(all(path.exists() for path in tests[-1]))
+        self.assertTrue(all(not path.exists() for group in release for path in group))
+
+    def test_release_pins_cross_profile_locks_and_read_only_native_files(self):
+        target = self.target("target")
+        self.variants(target)
+        profile = target / "x86_64-pc-windows-msvc/release"
+        artifact = self.variants(profile.parent, "release")[0][1]
+        pack = artifact.parent / "native.pack"
+        pack.write_bytes(b"packed")
+        pin = artifact.parent / build_cache.PIN
+        pin.touch()
+        self.assertEqual(clean_disk(self.root, apply=True)["profiles"][-1]["status"], "pinned")
+        pin.unlink()
+        with build_cache.cargo_locks(target / "debug", self.root):
+            self.assertEqual(clean_disk(self.root, apply=True)["profiles"][-1]["status"], "busy")
+        self.assertTrue(pack.exists())
+        pack.chmod(0o444)
+        binary = profile / "decode_stream"
+        binary.touch()
+        binary.with_suffix(".d").touch()
+        (profile / "notes.txt").touch()
+        result = clean_disk(self.root, apply=True, deep=False)
+        self.assertFalse(result["errors"])
+        self.assertFalse(pack.exists() or binary.exists())
+        self.assertTrue((profile / "notes.txt").exists())
+
+    def test_legacy_debug_requires_classic_fingerprints_and_inactivity(self):
+        profile = self.target("target") / "debug"
+        for name in ["deps", ".fingerprint/example-0123456789abcdef"]:
+            (profile / name).mkdir(parents=True)
+        library = profile / "deps/libexample.rlib"
+        marker = profile / ".fingerprint/example-0123456789abcdef/lib-example"
+        library.write_bytes(b"library")
+        clean_disk(self.root, apply=True)
+        self.assertTrue(library.exists())
+        marker.touch()
+        clean_disk(self.root, apply=True)
+        self.assertTrue(library.exists())
+        for path in [marker, library]:
+            os.utime(path, (1, 1))
+        clean_disk(self.root, apply=True, deep=False)
+        self.assertTrue(library.exists())
+        preview = clean_disk(self.root)
+        self.assertEqual(preview["reclaimableBytesEstimate"], 7)
+        self.assertTrue(library.exists())
+        clean_disk(self.root, apply=True)
+        self.assertFalse(library.exists() or marker.exists())
+
+    def test_release_recovery_without_build_directory_and_unknown_layout(self):
+        profile = self.target("target") / "release"
+        self.variants(profile.parent, "release")
+        with patch("build_cache.delete_staged", side_effect=PermissionError("in use")):
+            failed = clean_disk(self.root, apply=True)
+        self.assertTrue(failed["errors"])
+        self.assertFalse((profile / "build").exists())
+        retry = clean_disk(self.root, apply=True)
+        self.assertFalse(retry["errors"])
+        self.assertGreater(retry["profiles"][0]["recoveredTrashLogicalBytes"], 0)
+        self.assertFalse(any((profile / ".transmog-cache-trash").iterdir()))
+        (profile / "build").mkdir()
+        unknown = profile / "build/private.txt"
+        unknown.touch()
+        clean_disk(self.root, apply=True)
+        self.assertTrue(unknown.exists())
+
+    def test_sdk_release_requires_matching_install_receipt_or_managed_assembly(self):
+        host = self.root / ".local/sdk/x86_64-unknown-linux-gnu"
+        receipt = host / "Release/install/share/transmog/build.json"
+        receipt.parent.mkdir(parents=True)
+        receipt.write_text('{"configuration":"Debug"}')
+        managed = self.root / "sdk/managed/bin"
+        for config in ("Release", "Debug"):
+            directory = managed / config / "net10.0"
+            directory.mkdir(parents=True)
+            (directory / "Transmog.Sdk.dll").write_bytes(b"sdk")
+        pin = managed / "Release" / build_cache.PIN
+        pin.touch()
+        self.assertEqual(clean_disk(self.root, apply=True)["removedLogicalBytes"], 0)
+        pin.unlink()
+        receipt.write_text(json.dumps({"configuration": "Release", "target": host.name}))
+        self.assertEqual(clean_disk(self.root, apply=True, include_release=False)["removedLogicalBytes"], 0)
+        self.assertGreater(clean_disk(self.root)["reclaimableBytesEstimate"], 3)
+        self.assertTrue(receipt.exists())
+        self.assertFalse(clean_disk(self.root, apply=True)["errors"])
+        self.assertFalse((host / "Release").exists() or (managed / "Release").exists())
+        self.assertTrue((managed / "Debug/net10.0/Transmog.Sdk.dll").exists())
+
+    def test_review_cleanup_preserves_reports_pins_and_unrelated_files(self):
+        parent = self.root / "artifacts/release-review-0.1.35-final/signed-assets"
+        parent.mkdir(parents=True)
+        remove = ["immutable-123.zip", "Transmog_0.1.35_x64-setup.exe",
+                  "pipeline-stages/x64/Package/target/release/transmog.exe"]
+        keep = ["signature-report.json", "stderr.log", "personal.zip", "unrelated.exe", "screen.png"]
+        for name in remove + keep:
+            (parent / name).parent.mkdir(parents=True, exist_ok=True)
+            (parent / name).write_bytes(b"x")
+        pin = parent / "pipeline-stages" / build_cache.PIN
+        pin.touch()
+        self.assertEqual(clean_disk(self.root, apply=True)["removedLogicalBytes"], 0)
+        pin.unlink()
+        self.assertEqual(clean_disk(self.root, apply=True, include_release=False)["removedLogicalBytes"], 0)
+        self.assertEqual(clean_disk(self.root)["reclaimableBytesEstimate"], len(remove))
+        self.assertTrue(all((parent / name).exists() for name in remove))
+        self.assertEqual(clean_disk(self.root, apply=True)["removedLogicalBytes"], len(remove))
+        self.assertTrue(all((parent / name).exists() for name in keep))
+        self.assertTrue(all(not (parent / name).exists() for name in remove))
+        self.assertEqual(clean_disk(self.root, apply=True)["removedLogicalBytes"], 0)
 
     def test_containing_target_pin_protects_discovered_and_explicit_experiments(self):
         target = self.target("target/debugger-qualification")
