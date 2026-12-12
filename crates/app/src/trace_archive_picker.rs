@@ -244,12 +244,13 @@ impl PickerOperation {
             request,
             source.clone(),
             request.path.clone(),
-            json::ArchiveSelection {
+            json::SourceOptions {
                 member: member.map(|member| member.name.as_str()),
                 expected_digest: member.map(|member| &member.digest),
                 choices: Some(&mut choices),
                 required: None,
                 netlog_disk_allowed: netlog_temporary_files,
+                ..Default::default()
             },
             &self.canceled,
             progress,

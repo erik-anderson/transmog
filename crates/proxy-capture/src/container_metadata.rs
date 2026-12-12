@@ -23,7 +23,29 @@ pub(super) struct RawEntry {
 impl RawEntry {
     pub fn decode(self, limits: CaptureLimits) -> Result<Entry, CaptureError> {
         check_record(self.stored.get().as_bytes(), limits)?;
-        let stored: StoredRecord = serde_json::from_str(self.stored.get())?;
+        let stored: StoredRecord = match serde_json::from_str(self.stored.get()) {
+            Ok(record) => record,
+            Err(_) if limits.uses_format_maximum() => {
+                // Parse the saved source separately when archive wrappers
+                // push otherwise valid context beyond the JSON depth limit.
+                let raw: StoredRecord<&RawValue> = serde_json::from_str(self.stored.get())?;
+                let payload = if raw.kind == "trace-source" {
+                    crate::decode_trace_source(raw.payload.get())?
+                } else {
+                    serde_json::from_str(raw.payload.get())?
+                };
+                StoredRecord {
+                    revision: raw.revision,
+                    sequence: raw.sequence,
+                    exchange_id: raw.exchange_id,
+                    kind: raw.kind,
+                    payload,
+                    body_index: raw.body_index,
+                    stream_id: raw.stream_id,
+                }
+            }
+            Err(error) => return Err(error.into()),
+        };
         Ok(Entry {
             index: self.index,
             stored,
@@ -42,6 +64,11 @@ pub(super) fn check_record(bytes: &[u8], limits: CaptureLimits) -> Result<(), Ca
             actual: bytes.len(),
             limit: limits.max_record_bytes,
         });
+    }
+    // The heap estimate is a policy for bounded readers. Desktop imports opt
+    // into the full wire range, including metadata with many small JSON values.
+    if limits.uses_format_maximum() {
+        return Ok(());
     }
     let maximum = limits
         .max_record_bytes

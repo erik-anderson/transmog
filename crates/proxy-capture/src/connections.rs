@@ -1,5 +1,7 @@
 //! Shared immutable transport facts; per-request measurements remain in snapshots.
-use crate::{CaptureError, CaptureRecord, CaptureRecordKind, FrameCodec, StoredRecord};
+use crate::{
+    CaptureError, CaptureLimits, CaptureRecord, CaptureRecordKind, FrameCodec, StoredRecord,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -16,6 +18,7 @@ use transmog_core::{
 };
 
 pub(crate) const DEFINITION_KIND: &str = "connection-context";
+#[cfg(test)]
 const MAX_CONTEXT_BYTES: usize = 256 * 1024 * 1024;
 pub(crate) type Definitions = HashMap<String, Arc<ConnectionContext>>;
 
@@ -97,7 +100,10 @@ pub fn connection_context_index_bytes(
     charge(&ConnectionContext::split(transport))
 }
 
-fn validate_definition(record: &StoredRecord) -> Result<Definition, CaptureError> {
+fn validate_definition(
+    record: &StoredRecord,
+    limits: CaptureLimits,
+) -> Result<Definition, CaptureError> {
     if record.exchange_id != 0 || record.sequence != 0 || record.body_index.is_some() {
         return Err(CaptureError::MalformedRecord(
             "connection context is not global metadata",
@@ -108,7 +114,9 @@ fn validate_definition(record: &StoredRecord) -> Result<Definition, CaptureError
         transports: vec![definition.context.combine(TransportSample::default())],
         ..Default::default()
     };
-    if !evidence.valid() || identity(&definition.context)? != definition.sha256 {
+    if !evidence.valid_for_capture(limits.uses_format_maximum())
+        || identity(&definition.context)? != definition.sha256
+    {
         return Err(CaptureError::MalformedRecord(
             "invalid connection context definition",
         ));
@@ -164,8 +172,9 @@ impl ConnectionContext {
 pub(crate) fn split(
     record: &CaptureRecord,
     evidence: &PerformanceEvidence,
+    limits: CaptureLimits,
 ) -> Result<(Vec<CaptureRecord>, CaptureRecord), CaptureError> {
-    if !evidence.valid() {
+    if !evidence.valid_for_capture(limits.uses_format_maximum()) {
         return Err(CaptureError::MalformedRecord(
             "invalid performance evidence",
         ));
@@ -227,8 +236,12 @@ pub(crate) struct WriterContexts {
     bytes: usize,
 }
 impl WriterContexts {
-    pub(crate) fn insert(&mut self, record: &CaptureRecord) -> Result<bool, CaptureError> {
-        let definition = validate_definition(&crate::store(record)?)?;
+    pub(crate) fn insert(
+        &mut self,
+        record: &CaptureRecord,
+        limits: CaptureLimits,
+    ) -> Result<bool, CaptureError> {
+        let definition = validate_definition(&crate::store(record)?, limits)?;
         if self.seen.contains(&definition.sha256) {
             return Ok(false);
         }
@@ -236,7 +249,7 @@ impl WriterContexts {
             .bytes
             .checked_add(charge(&definition.context)?)
             .ok_or(CaptureError::QuotaExceeded)?;
-        if bytes > MAX_CONTEXT_BYTES {
+        if bytes > limits.dictionary_bytes() {
             return Err(CaptureError::QuotaExceeded);
         }
         self.seen.insert(definition.sha256);
@@ -255,18 +268,19 @@ impl ReaderContexts {
         &mut self,
         stored: &StoredRecord,
         base: &FrameCodec,
+        limits: CaptureLimits,
     ) -> Result<FrameCodec, CaptureError> {
         if stored.revision != crate::CAPTURE_FORMAT_REVISION {
             return Err(CaptureError::UnsupportedRevision(stored.revision));
         }
         if stored.kind == DEFINITION_KIND {
-            let definition = validate_definition(stored)?;
+            let definition = validate_definition(stored, limits)?;
             if !self.definitions.contains_key(&definition.sha256) {
                 let bytes = self
                     .bytes
                     .checked_add(charge(&definition.context)?)
                     .ok_or(CaptureError::QuotaExceeded)?;
-                if bytes > MAX_CONTEXT_BYTES {
+                if bytes > limits.dictionary_bytes() {
                     return Err(CaptureError::QuotaExceeded);
                 }
                 self.definitions
@@ -298,9 +312,10 @@ impl ReaderContexts {
 pub(crate) fn expand(
     stored: &StoredRecord,
     definitions: &Definitions,
+    limits: CaptureLimits,
 ) -> Result<Option<PerformanceEvidence>, CaptureError> {
     if stored.kind == DEFINITION_KIND {
-        validate_definition(stored)?;
+        validate_definition(stored, limits)?;
     } else if stored.kind == "performance" {
         let referenced: ReferencedPerformance = serde_json::from_value(stored.payload.clone())?;
         if referenced.transports.len() > 16 {
@@ -318,7 +333,7 @@ pub(crate) fn expand(
                 .ok_or(CaptureError::MalformedRecord("missing connection context"))?;
             evidence.transports.push(context.combine(sample));
         }
-        if !evidence.valid() {
+        if !evidence.valid_for_capture(limits.uses_format_maximum()) {
             return Err(CaptureError::MalformedRecord(
                 "invalid performance evidence",
             ));
@@ -347,6 +362,7 @@ mod tests {
                 kind: CaptureRecordKind::Performance(evidence.clone()),
             },
             &evidence,
+            CaptureLimits::default(),
         )
         .unwrap()
         .0
@@ -359,9 +375,13 @@ mod tests {
         let (base, _) =
             FrameCodec::create(&mut Vec::new(), &crate::CaptureEncoding::default()).unwrap();
         let mut reader = ReaderContexts::default();
-        reader.prepare(&stored, &base).unwrap();
+        reader
+            .prepare(&stored, &base, CaptureLimits::default())
+            .unwrap();
         let charged = reader.bytes;
-        reader.prepare(&stored, &base).unwrap();
+        reader
+            .prepare(&stored, &base, CaptureLimits::default())
+            .unwrap();
         assert_eq!(reader.bytes, charged);
         assert_eq!(reader.definitions.len(), 1);
         let mut reader = ReaderContexts {
@@ -369,7 +389,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            reader.prepare(&stored, &base),
+            reader.prepare(&stored, &base, CaptureLimits::default()),
             Err(CaptureError::QuotaExceeded)
         ));
         assert!(reader.definitions.is_empty());
@@ -378,13 +398,13 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            writer.insert(&record),
+            writer.insert(&record, CaptureLimits::default()),
             Err(CaptureError::QuotaExceeded)
         ));
         assert!(writer.seen.is_empty());
         let mut writer = WriterContexts::default();
-        assert!(writer.insert(&record).unwrap());
-        assert!(!writer.insert(&record).unwrap());
+        assert!(writer.insert(&record, CaptureLimits::default()).unwrap());
+        assert!(!writer.insert(&record, CaptureLimits::default()).unwrap());
         assert_eq!(writer.bytes, charged);
     }
     #[test]
@@ -394,7 +414,11 @@ mod tests {
         let mut reader = ReaderContexts::default();
         let mut stored = crate::store(&definition()).unwrap();
         stored.revision += 1;
-        assert!(reader.prepare(&stored, &base).is_err());
+        assert!(
+            reader
+                .prepare(&stored, &base, CaptureLimits::default())
+                .is_err()
+        );
         assert!(reader.definitions.is_empty());
         stored.revision = crate::CAPTURE_FORMAT_REVISION;
         stored.body_index = Some(crate::StoredBodyIndex {
@@ -402,7 +426,11 @@ mod tests {
             bytes: 0,
             digest: [0; 32],
         });
-        assert!(reader.prepare(&stored, &base).is_err());
+        assert!(
+            reader
+                .prepare(&stored, &base, CaptureLimits::default())
+                .is_err()
+        );
         assert!(reader.definitions.is_empty());
     }
 }

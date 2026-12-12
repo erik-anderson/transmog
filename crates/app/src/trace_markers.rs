@@ -146,6 +146,7 @@ impl TraceRegistry {
             .metadata
             .entry("live".into())
             .or_insert_with(|| TraceMetadataView {
+                context_truncated: false,
                 id: "live".into(),
                 name: "Live traffic".into(),
                 format: "live",

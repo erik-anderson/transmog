@@ -4,8 +4,6 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use crate::{CaptureError, CapturedHeader};
 
-const MAX_HEADER_BYTES: usize = 16 * 1024 * 1024;
-
 /// A serialized header list using either byte arrays or compact Base64 strings.
 #[derive(Deserialize, Serialize)]
 #[serde(transparent)]
@@ -38,7 +36,6 @@ impl SavedHeaderFields {
     /// # Errors
     /// Returns a size error if a header exceeds the encoding limit.
     pub fn compact(fields: &[CapturedHeader], limit: usize) -> Result<Self, CaptureError> {
-        let limit = limit.min(MAX_HEADER_BYTES);
         let encode = |bytes: &[u8]| {
             if bytes.len() > limit {
                 return Err(CaptureError::RecordTooLarge {
@@ -66,7 +63,6 @@ impl SavedHeaderFields {
     /// # Errors
     /// Returns a size or encoding error for invalid compact data.
     pub fn into_decoded(self, limit: usize) -> Result<Vec<CapturedHeader>, CaptureError> {
-        let limit = limit.min(MAX_HEADER_BYTES);
         let decode = |text: &str| {
             if text.len() > limit {
                 return Err(CaptureError::RecordTooLarge {
@@ -97,6 +93,7 @@ pub(crate) fn read_native_fields<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<CapturedHeader>, D::Error> {
     SavedHeaderFields::deserialize(deserializer)?
-        .into_decoded(MAX_HEADER_BYTES)
+        // The enclosing native record was checked before deserialization.
+        .into_decoded(u32::MAX as usize)
         .map_err(D::Error::custom)
 }

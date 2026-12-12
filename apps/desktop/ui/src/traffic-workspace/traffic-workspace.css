@@ -219,6 +219,7 @@ traffic-workspace { display:contents; }
 .traffic-view .traffic-search-kind { width:auto; max-width:9rem; flex:0 0 auto; }
 .traffic-view .view-toolbar .files-menu-trigger { margin:0; border-radius:.3rem; }
 .details-dialog { height:min(42rem,calc(100dvh - 2rem)); }
+.method-badge { max-width:9rem; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
 .details-dialog .details-url { color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .details-tabs { display:flex; gap:.25rem; border-bottom:1px solid var(--line); flex-wrap:wrap; }
 .details-tabs button { min-height:2rem; padding:.35rem .65rem; background:transparent; color:var(--muted); border-color:transparent; font-size:.8rem; }

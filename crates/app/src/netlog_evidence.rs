@@ -18,7 +18,7 @@ const MAX_EVENT_PAGE: usize = 50;
 const MAX_PAGE_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_LINKS: usize = 32;
 const MAX_RECENT_CANCELLATIONS: usize = 128;
-const MAX_REQUEST_EVIDENCE_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_REQUEST_EVIDENCE_BYTES: usize = 512 * 1024;
 pub(crate) const FOLLOWED_BROWSER_REDIRECT: &str = "Browser followed the redirect";
 
 #[derive(Deserialize, Serialize)]
@@ -655,35 +655,31 @@ impl NetlogEvidence {
         &self,
         included: &HashSet<String>,
     ) -> Result<(serde_json::Map<String, Value>, bool), AppError> {
-        let mut rows = BTreeMap::new();
-        let mut budget = RequestEvidenceBudget::default();
+        let mut rows = serde_json::Map::new();
+        let mut limited = false;
         for request in self
             .lease
             .requests()
             .iter()
             .filter(|request| included.contains(&request.original))
         {
-            budget.limited |= request.observations_limited;
+            limited |= request.observations_limited;
             let row: Value = serde_json::from_str(&request.observations).map_err(|_| {
                 crate::traces::invalid("The recorded request observations are invalid")
             })?;
-            if let Some(priority) = RequestEvidencePriority::for_observations(
+            if RequestEvidencePriority::for_observations(
                 request.diagnostic_observations,
                 row["cookies"]
                     .as_array()
                     .is_some_and(|cookies| !cookies.is_empty()),
                 !row["outcome"].is_null(),
-            ) {
-                budget.insert(
-                    &mut rows,
-                    &request.original,
-                    row,
-                    request.observations.len(),
-                    priority,
-                );
+            )
+            .is_some()
+            {
+                rows.insert(request.original.clone(), row);
             }
         }
-        Ok((rows.into_iter().collect(), budget.limited))
+        Ok((rows, limited))
     }
 
     #[cfg(test)]
@@ -708,16 +704,18 @@ impl NetlogEvidence {
 
     #[cfg(test)]
     pub(crate) fn raw_event(&self, index: usize) -> Option<NetlogRawEvent> {
-        self.preview(index, &Arc::default()).ok()
+        self.preview(index, None, &Arc::default()).ok()
     }
 
     pub(crate) fn preview(
         &self,
         index: usize,
+        offset: Option<usize>,
         canceled: &Arc<AtomicBool>,
     ) -> Result<NetlogRawEvent, AppError> {
-        self.lease
-            .read(canceled, |reader, _| self.lease.preview(reader, index))
+        self.lease.read(canceled, |reader, _| {
+            self.lease.preview(reader, index, offset)
+        })
     }
 }
 

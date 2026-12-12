@@ -33,6 +33,14 @@ const FOOTER: u8 = 3;
 const FANOUT: usize = 32;
 const INDEX_BATCH: usize = 128 * 1024;
 const INDEX_LIMIT: usize = 16 * 1024 * 1024;
+
+fn index_limit(limits: CaptureLimits) -> usize {
+    if limits.uses_format_maximum() {
+        u32::MAX as usize
+    } else {
+        INDEX_LIMIT
+    }
+}
 const LOCATOR_BYTES: usize = 256;
 pub(crate) const LOCATORS: usize = 2 * LOCATOR_BYTES;
 
@@ -124,8 +132,11 @@ fn check_metadata_record(
     stored: &mut StoredRecord,
     limits: CaptureLimits,
 ) -> Result<(), CaptureError> {
-    let original = metadata::check_record(&serde_json::to_vec(stored)?, limits);
-    if original.is_ok() {
+    let bytes = serde_json::to_vec(stored)?;
+    let original = metadata::check_record(&bytes, limits);
+    // Keep using compact header encoding for large records even when the
+    // desktop's wire-size allowance would admit the expanded byte arrays.
+    if original.is_ok() && bytes.len() <= CaptureLimits::default().max_record_bytes {
         return original;
     }
     let (CaptureRecordKind::RequestHead { headers, .. }
@@ -279,7 +290,7 @@ impl<W: Write> CaptureWriter<W> {
                     sha256: certificate.sha256.clone(),
                     der: certificate.der.to_vec(),
                 };
-                definition.validate()?;
+                definition.validate_for_capture(self.limits.uses_format_maximum())?;
                 self.append_inner(&CaptureRecord {
                     sequence: 0,
                     exchange_id: 0,
@@ -290,7 +301,7 @@ impl<W: Write> CaptureWriter<W> {
                 })?;
             }
         }
-        let (definitions, snapshot) = crate::connections::split(record, evidence)?;
+        let (definitions, snapshot) = crate::connections::split(record, evidence, self.limits)?;
         for definition in definitions {
             self.append_inner(&definition)?;
         }
@@ -302,7 +313,7 @@ impl<W: Write> CaptureWriter<W> {
             return self.append_performance(record, evidence);
         }
         if matches!(&record.kind, CaptureRecordKind::Unknown { kind, .. } if kind == crate::connections::DEFINITION_KIND)
-            && !self.connections.insert(record)?
+            && !self.connections.insert(record, self.limits)?
         {
             return Ok(());
         }
@@ -313,7 +324,7 @@ impl<W: Write> CaptureWriter<W> {
                 return Err(CaptureError::InvalidMagic);
             }
             let definition: CertificateDefinition = serde_json::from_value(payload.clone())?;
-            definition.validate()?;
+            definition.validate_for_capture(self.limits.uses_format_maximum())?;
             if !self.certificates.insert(definition.sha256) {
                 return Ok(());
             }
@@ -563,6 +574,9 @@ impl<W: Write> CaptureWriter<W> {
             body: reference,
         };
         let charge = serde_json::to_vec(&entry)?.len() + 1;
+        if charge >= INDEX_BATCH && !self.entries.is_empty() {
+            self.flush_index()?;
+        }
         if self
             .small
             .as_ref()
@@ -745,10 +759,10 @@ impl<W: Write> CaptureWriter<W> {
         count: u64,
         level: u8,
     ) -> Result<Node, CaptureError> {
-        if bytes.len() > INDEX_LIMIT {
+        if bytes.len() > index_limit(self.limits) {
             return Err(CaptureError::RecordTooLarge {
                 actual: bytes.len(),
-                limit: INDEX_LIMIT,
+                limit: index_limit(self.limits),
             });
         }
         let chunk = self.compressor.metadata(bytes)?;
@@ -1099,6 +1113,7 @@ impl<R: Read + Seek> CaptureReader<R> {
                 commit.count,
                 start + index * codec.block_bytes() as u64,
                 &codec,
+                limits,
             )?;
             found = Some(commit);
             break;
@@ -1136,7 +1151,7 @@ impl<R: Read + Seek> CaptureReader<R> {
             node.offset,
             u64::from(node.bytes),
             if node.level == 0 { LEAF } else { BRANCH },
-            INDEX_LIMIT,
+            index_limit(self.limits),
             None,
             None,
         )
@@ -1146,13 +1161,13 @@ impl<R: Read + Seek> CaptureReader<R> {
             && kind == "public-certificate"
         {
             let definition: CertificateDefinition = serde_json::from_value(payload.clone())?;
-            definition.validate()?;
+            definition.validate_for_capture(self.limits.uses_format_maximum())?;
             if record.exchange_id != 0 {
                 return Err(CaptureError::InvalidMagic);
             }
             if !self.certificates.contains_key(&definition.sha256) {
                 self.certificate_bytes += definition.der.len();
-                if self.certificate_bytes > 256 * 1024 * 1024 {
+                if self.certificate_bytes > self.limits.dictionary_bytes() {
                     return Err(CaptureError::QuotaExceeded);
                 }
                 self.certificates
@@ -1194,7 +1209,14 @@ impl<R: Read + Seek> CaptureReader<R> {
                 {
                     return Err(CaptureError::InvalidMagic);
                 }
-                validate_nodes(&children, node.first, node.count, node.offset, &self.codec)?;
+                validate_nodes(
+                    &children,
+                    node.first,
+                    node.count,
+                    node.offset,
+                    &self.codec,
+                    self.limits,
+                )?;
                 children.reverse();
                 self.stack.extend(children);
             } else {
@@ -1224,7 +1246,9 @@ impl<R: Read + Seek> CaptureReader<R> {
             (None, None) => (page.offset, u64::from(page.bytes)),
             _ => return Err(CaptureError::InvalidMagic),
         };
-        let mut frame_codec = self.connections.prepare(&entry.stored, &self.codec)?;
+        let mut frame_codec = self
+            .connections
+            .prepare(&entry.stored, &self.codec, self.limits)?;
         self.stream_ids
             .prepare(&entry.stored, entry.index, &mut frame_codec)?;
         frame_codec.record = Some(RecordLocation {
@@ -1233,7 +1257,9 @@ impl<R: Read + Seek> CaptureReader<R> {
             offset,
             frame_bytes,
         });
-        let (mut record, body) = entry.stored.load_container_metadata(&frame_codec)?;
+        let (mut record, body) = entry
+            .stored
+            .load_container_metadata(&frame_codec, self.limits)?;
         self.resolve_certificates(&mut record)?;
         if let CaptureRecordKind::Seal { record_count } = record.kind {
             if !self.sealed || record_count != entry.index || entry.index + 1 != self.count {
@@ -1331,6 +1357,7 @@ fn validate_nodes(
     count: u64,
     before: u64,
     codec: &FrameCodec,
+    limits: CaptureLimits,
 ) -> Result<(), CaptureError> {
     let mut next = first;
     let mut previous_end = codec.container_start();
@@ -1340,7 +1367,7 @@ fn validate_nodes(
             || node.count == 0
             || node.level > 15
             || (node.level == 0 && node.count > metadata::LEAF_ENTRIES as u64)
-            || node.bytes as usize > INDEX_LIMIT + packed::OBJECT_HEADER
+            || node.bytes as usize > index_limit(limits).saturating_add(packed::OBJECT_HEADER)
             || node.offset < previous_end
             || end > before
         {
@@ -1391,7 +1418,7 @@ pub fn read_indexed_frame_with_codec(
         page.offset,
         u64::from(page.bytes),
         LEAF,
-        INDEX_LIMIT,
+        index_limit(limits),
         None,
         None,
     )?;
@@ -1415,7 +1442,7 @@ pub fn read_indexed_frame_with_codec(
     }
     validate_entry(&entry, codec, page.offset, limits)?;
     let reference = entry.body.clone();
-    let (mut record, descriptor) = entry.stored.load_container_metadata(codec)?;
+    let (mut record, descriptor) = entry.stored.load_container_metadata(codec, limits)?;
     match (reference, descriptor, &mut record.kind) {
         (Some(reference), Some(descriptor), kind) => {
             if reference.offset != location.offset || descriptor.frame_bytes != frame_bytes {

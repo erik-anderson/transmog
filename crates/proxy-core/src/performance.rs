@@ -332,6 +332,12 @@ impl PerformanceEvidence {
     }
     /// Validates the finite shape before storing evidence from a saved file.
     pub fn valid(&self) -> bool {
+        self.valid_for_capture(false)
+    }
+    /// Verify the shape of recorded observations. Local archives can contain
+    /// longer text than live observers or clients with explicit quotas.
+    #[must_use]
+    pub fn valid_for_capture(&self, local: bool) -> bool {
         self.points.len() <= 24
             && self.transports.len() <= 16
             && self.protocols.len() <= 4
@@ -350,7 +356,7 @@ impl PerformanceEvidence {
             })
             && self.transports.iter().all(|transport| {
                 matches!(transport.leg.as_str(), "client" | "upstream")
-                    && transport.connection_id.len() <= 128
+                    && (local || transport.connection_id.len() <= 128)
                     && transport.setup_timings.len() <= 4
                     && transport.setup_timings.iter().all(|timing| {
                         matches!(
@@ -364,20 +370,24 @@ impl PerformanceEvidence {
                                     && timing.request_wait_micros <= elapsed.cast_unsigned()
                             })
                     })
-                    && [
-                        &transport.peer,
-                        &transport.local,
-                        &transport.tls_version,
-                        &transport.cipher,
-                        &transport.alpn,
-                    ]
-                    .into_iter()
-                    .all(|field| field.as_ref().is_none_or(|value| value.len() <= 512))
+                    && (local
+                        || [
+                            &transport.peer,
+                            &transport.local,
+                            &transport.tls_version,
+                            &transport.cipher,
+                            &transport.alpn,
+                        ]
+                        .into_iter()
+                        .all(|field| field.as_ref().is_none_or(|value| value.len() <= 512))
+                            && transport
+                                .tunnel_destination
+                                .as_ref()
+                                .is_none_or(|value| value.len() <= MAX_TUNNEL_DESTINATION_BYTES))
                     && transport
-                        .tunnel_destination
+                        .tls
                         .as_ref()
-                        .is_none_or(|value| value.len() <= MAX_TUNNEL_DESTINATION_BYTES)
-                    && transport.tls.as_ref().is_none_or(crate::TlsEvidence::valid)
+                        .is_none_or(|tls| tls.valid_for_capture(local))
             })
             && self.protocols.iter().all(|protocol| {
                 matches!(
@@ -386,18 +396,29 @@ impl PerformanceEvidence {
                 ) && matches!(
                     protocol.version.as_str(),
                     "HTTP/1.0" | "HTTP/1.1" | "HTTP/2" | "HTTP/2.0" | "HTTP/3" | "HTTP/3.0"
-                ) && protocol
-                    .reason
-                    .as_ref()
-                    .is_none_or(|reason| reason.len() <= 1024)
+                ) && (local
+                    || protocol
+                        .reason
+                        .as_ref()
+                        .is_none_or(|reason| reason.len() <= 1024))
             })
     }
     /// Merges coalesced snapshots without allowing a delayed observer update to
     /// erase later milestones or replace newer physical counter samples.
     pub fn merge(&mut self, incoming: &Self) {
-        if !incoming.valid() {
-            return;
+        if incoming.valid() {
+            self.merge_validated(incoming);
         }
+    }
+
+    /// Merge a recorded snapshot without applying the live text quotas.
+    pub fn merge_recorded(&mut self, incoming: &Self) {
+        if incoming.valid_for_capture(true) {
+            self.merge_validated(incoming);
+        }
+    }
+
+    fn merge_validated(&mut self, incoming: &Self) {
         for point in &incoming.points {
             if self.points.len() < 24
                 && !self

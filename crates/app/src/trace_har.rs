@@ -132,7 +132,7 @@ pub(crate) fn write(
     .map_err(|_| error("HAR output could not be created"))?;
     for certificate in certificates.values() {
         certificate
-            .validate()
+            .validate_for_capture(true)
             .map_err(|_| error("Invalid retained public certificate"))?;
     }
     temporary

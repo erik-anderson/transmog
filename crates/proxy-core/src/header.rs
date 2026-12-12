@@ -101,7 +101,7 @@ impl HeaderField {
         name: impl Into<Vec<u8>>,
         value_bytes: Option<usize>,
     ) -> Result<Self, HeaderError> {
-        let mut field = Self::try_new(name, Vec::new())?;
+        let mut field = Self::from_recorded(name, Vec::new())?;
         field.redacted = true;
         field.redacted_value_bytes = value_bytes;
         Ok(field)

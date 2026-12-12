@@ -224,6 +224,7 @@ export interface SessionDetail {
   routeSelection: string | null;
   routeAttempts: string[];
   terminal: string;
+  rawDataTruncated?: boolean;
   terminalState: SessionSummary["terminal"];
   websocket: string | null;
   sequenceLoss: number;
@@ -243,6 +244,7 @@ export interface HeaderPage {
   nextOffset: number | null;
 }
 export interface HeaderView {
+  truncated?: boolean;
   index?: number;
   name: string;
   value: string;
@@ -252,6 +254,8 @@ export interface HeaderView {
   fieldBytes?: number | null;
 }
 export interface HeadView {
+  targetTruncated?: boolean;
+  methodTruncated?: boolean;
   summary?: HeaderSummary;
   boundary: string;
   method: string | null;
@@ -496,6 +500,7 @@ export interface CaptureExportResult {
   fidelity: string;
 }
 export interface TraceMetadata {
+  contextTruncated?: boolean;
   id: string;
   name: string;
   format: string;
@@ -513,6 +518,8 @@ export interface TraceImportIntent {
   paths: string[];
 }
 export interface TraceInspection {
+  inspectionId?: string;
+  preview?: string;
   path: string;
   format: string;
   sessions: number;

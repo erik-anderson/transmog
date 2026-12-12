@@ -2586,6 +2586,8 @@ await page.addInitScript(
           case "netlog_cancel_search":
             state.lastCanceledNetlogRead = { traceId: args.traceId, searchId: args.searchId };
             return;
+          case "netlog_saved_observation":
+            return state.savedBrowserRows[args.originalId] ?? null;
           case "netlog_request_context":
             state.lastNetlogContextRead = { traceId: args.traceId, searchId: args.searchId };
             if (state.deferNetlogContext) {
@@ -2651,14 +2653,63 @@ await page.addInitScript(
               events: page,
             };
           }
+          case "capture_body_page": {
+            if (args.boundary !== "client-response") throw new Error("Unexpected body boundary");
+            if (args.offset === 0)
+              return { text: "First body page", truncated: true, nextOffset: 77 };
+            if (args.offset === 77) return { text: "Final text <literal>", truncated: false };
+            throw new Error("Wrong body offset");
+          }
+          case "capture_text_page": {
+            if (
+              args.source.kind === "header" &&
+              args.source.boundary === "client-request" &&
+              args.source.index === 0
+            ) {
+              return { text: "X-Long: Full <literal> header", truncated: false };
+            }
+            if (args.source.kind === "inspection" && args.source.id === "inspection-1") {
+              return { text: "Full inspection ✓", truncated: false };
+            }
+            if (args.source.kind === "raw" && args.source.id === "imported-trace-0") {
+              return { text: "Failed at <proxy> · end of message", truncated: false };
+            }
+            if (args.source.kind === "method") {
+              return { text: "EXTENSION-" + args.source.boundary, truncated: false };
+            }
+            if (
+              args.source.kind === "url" &&
+              state.shortRequestStages &&
+              args.source.boundary !== "original"
+            ) {
+              return {
+                text: "https://example.test/" + args.source.boundary + "/end",
+                truncated: false,
+              };
+            }
+            const text = args.source.kind === "url" ? state.completeCopiedUrl : state.fullMetadata;
+            if (state.failTextPage) {
+              state.failTextPage = false;
+              throw new Error("Page temporarily unavailable");
+            }
+            if (args.offset === 0) return { text, truncated: false };
+            throw new Error("Unexpected page offset");
+          }
           case "netlog_raw_event":
             state.lastNetlogRawRead = { traceId: args.traceId, searchId: args.searchId };
             if (state.deferNetlogRawEvent) {
               await new Promise((resolve) => (state.releaseNetlogRawEvent = resolve));
             }
+            if (args.offset != null) {
+              const page = "Full original event ✓";
+              if (!args.offset) return { json: page, truncated: true };
+              if (args.offset !== new TextEncoder().encode(page).length)
+                throw new Error("Invalid UTF-8 offset");
+              return { json: "Final <literal> page", truncated: false };
+            }
             return {
               json: JSON.stringify({ params: { original: "<literal event>" } }, null, 2),
-              truncated: false,
+              truncated: !!state.shortEvent,
             };
           case "netlog_request_link":
             return (
@@ -2668,6 +2719,7 @@ await page.addInitScript(
             );
           case "import_trace": {
             state.lastImport = structuredClone(args.request);
+            state.batchImports?.push(args.request.path);
             state.lastNetlogStorage = args.netlogTemporaryFiles;
             state.importCanceled = false;
             const netlog = state.netlogImport;
@@ -2711,6 +2763,7 @@ await page.addInitScript(
                     ...(args.archiveMember ? { archiveMember: args.archiveMember } : {}),
                   }
                 : { networkContext: "Captured machine IP configuration" },
+              contextTruncated: !!netlog && !!state.fullMetadata,
               notes: netlog ? [] : ["Original trace note"],
             };
             const row = {
@@ -3666,6 +3719,15 @@ await page.addInitScript(
               await new Promise((resolve) => setTimeout(resolve, 100));
             if (state.evictedIds?.includes(args.id) || state.dismissedIds?.includes(args.id))
               throw new Error("Session is unavailable or has been evicted");
+            if (state.shortRequestStages && args.id === "imported-trace-0") {
+              const session = detail(args.id);
+              const first = session.requests[0];
+              session.rawDataTruncated = true;
+              first.targetTruncated = true;
+              first.methodTruncated = true;
+              session.requests.push({ ...first, boundary: "upstream-request" });
+              return session;
+            }
             return detail(args.id);
           case "save_response_body": {
             state.lastSave = structuredClone(args);
@@ -3791,7 +3853,9 @@ await page.addInitScript(
                   : args.request.representation;
             const bytes = composer
               ? state.composerBodies[args.request.sessionId][args.request.boundary]
-              : (state.hexBytes ?? [0, 0x41, 0xff, 0x20]);
+              : state.decodedHexSize
+                ? new Uint8Array(Math.min(state.decodedHexSize, args.request.maxBytes)).fill(0xff)
+                : (state.hexBytes ?? [0, 0x41, 0xff, 0x20]);
             const chunks = [];
             if (representation === "bytes")
               for (let start = 0; start < bytes.length; start += 8192)
@@ -3811,7 +3875,9 @@ await page.addInitScript(
               displayBytes: representation === "bytes" || composer ? bytes.length : 4,
               bytesBase64: representation === "bytes" ? btoa(chunks.join("")) : null,
               byteOffset: 0,
-              truncated: composer ? false : (state.hexTruncated ?? false),
+              truncated: composer
+                ? false
+                : state.shortTextBody || state.hexTruncated || state.decodedHexSize > bytes.length,
               nextOffset: null,
               warning: null,
               previewHandle: representation === "image" ? "pixel.png" : null,
@@ -5000,6 +5066,9 @@ await page.addInitScript(
                   : "native",
               sessions: 3,
               bytes: 4096,
+              ...(args.request.path === "large.tmcap"
+                ? { inspectionId: "inspection-1", preview: "Short inspection…" }
+                : {}),
               context: args.archiveMember
                 ? { archiveMember: args.archiveMember }
                 : { networkContext: "Original fixture network context" },

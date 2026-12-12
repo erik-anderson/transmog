@@ -59,8 +59,33 @@ const fn no_file_limit() -> u64 {
     u64::MAX
 }
 
-pub(crate) const MAX_SESSIONS: usize = 100_000;
+const MAX_SESSIONS: usize = 100_000;
 const MAX_HEAD_BYTES: usize = 256 * 1024 * 1024;
+/// The desktop can materialize the entire capture, including native evidence
+/// embedded in a case. Prepared agent imports keep their own budgets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ImportLimits {
+    #[default]
+    Local,
+    Restricted,
+}
+
+impl ImportLimits {
+    const fn sessions(self) -> usize {
+        match self {
+            Self::Local => usize::MAX,
+            Self::Restricted => MAX_SESSIONS,
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Local => usize::MAX,
+            Self::Restricted => MAX_HEAD_BYTES,
+        }
+    }
+}
+
 const MAX_SAZ_RAW_HEADERS_BYTES: usize = 2 * 1024 * 1024 + 6;
 const MAX_SAVED_TIMERS: usize = 512;
 const MAX_SAVED_EVIDENCE_NAME_BYTES: usize = 255;
@@ -194,17 +219,19 @@ pub struct TraceMetadataView {
     pub imported_at: u64,
     /// Original capture-level metadata, including optional network context.
     pub context: Value,
+    /// True only on a desktop preview with additional context available on demand.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub context_truncated: bool,
     /// Bounded source-fidelity and recovery notes.
     pub notes: Vec<String>,
 }
 
 impl TraceMetadataView {
-    /// Capture details for the desktop viewer with bounded `NetLog` metadata previews.
+    /// Capture details for the desktop viewer with paged metadata previews.
     #[must_use]
     pub fn desktop_preview(&self) -> Self {
         let mut notes = self.notes.clone();
-        let context = netlog_metadata_preview(&self.context, &mut notes)
-            .unwrap_or_else(|| self.context.clone());
+        let context = metadata_preview(&self.context, &mut notes);
         Self {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -212,16 +239,18 @@ impl TraceMetadataView {
             path: self.path.clone(),
             sessions: self.sessions,
             imported_at: self.imported_at,
-            context,
+            context_truncated: context.is_some() || self.context_truncated,
+            context: context.unwrap_or_else(|| self.context.clone()),
             notes,
         }
     }
 
-    /// Limits the `NetLog` context sent to the desktop viewer.
+    /// Prepares capture details for the desktop viewer.
     #[must_use]
     pub fn into_desktop_preview(mut self) -> Self {
-        if let Some(context) = netlog_metadata_preview(&self.context, &mut self.notes) {
+        if let Some(context) = metadata_preview(&self.context, &mut self.notes) {
             self.context = context;
+            self.context_truncated = true;
         }
         self
     }
@@ -263,23 +292,15 @@ pub struct TraceInspection {
     pub sources: Vec<TraceMetadataView>,
     /// Recovery and fidelity notes.
     pub notes: Vec<String>,
+    /// Snapshot identifier when the desktop inspector displays a shortened result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inspection_id: Option<String>,
+    /// First part of the formatted inspector text for large results.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 impl TraceInspection {
-    /// Limits `NetLog` metadata in the desktop file inspector.
-    #[must_use]
-    pub fn into_desktop_preview(mut self) -> Self {
-        if let Some(context) = netlog_metadata_preview(&self.context, &mut self.notes) {
-            self.context = context;
-        }
-        self.sources = self
-            .sources
-            .into_iter()
-            .map(TraceMetadataView::into_desktop_preview)
-            .collect();
-        self
-    }
-
     fn from_import(data: ImportData, mut trace: TraceMetadataView, bytes: u64) -> Self {
         if let Some(summary) = trace
             .context
@@ -296,6 +317,8 @@ impl TraceInspection {
             context: trace.context,
             sources: data.sources.into_values().collect(),
             notes: trace.notes,
+            inspection_id: None,
+            preview: None,
         }
     }
 }
@@ -316,7 +339,7 @@ pub(crate) async fn inspect(
             &source.request,
             source.reader,
             source.request.path.clone(),
-            json::ArchiveSelection {
+            json::SourceOptions {
                 member: member.as_deref(),
                 ..Default::default()
             },
@@ -398,14 +421,14 @@ impl SazRawHeaders {
         }
     }
 
-    fn valid(&self) -> bool {
+    fn valid(&self, local: bool) -> bool {
         match self {
-            Self::Text(text) => text.len() <= MAX_SAZ_RAW_HEADERS_BYTES,
+            Self::Text(text) => local || text.len() <= MAX_SAZ_RAW_HEADERS_BYTES,
             Self::Binary { base64 } => {
-                base64.len() <= MAX_SAZ_RAW_HEADERS_BYTES.div_ceil(3) * 4
+                (local || base64.len() <= MAX_SAZ_RAW_HEADERS_BYTES.div_ceil(3) * 4)
                     && STANDARD
                         .decode(base64)
-                        .is_ok_and(|bytes| bytes.len() <= MAX_SAZ_RAW_HEADERS_BYTES)
+                        .is_ok_and(|bytes| local || bytes.len() <= MAX_SAZ_RAW_HEADERS_BYTES)
             }
         }
     }
@@ -541,7 +564,7 @@ impl State {
     fn bounded_index_bytes(&self) -> usize {
         self.index_batches
             .iter()
-            .filter(|batch| batch.evidence_owner.is_some())
+            .filter(|batch| batch.unbounded)
             .fold(
                 self.index_bytes.saturating_sub(self.stream_index_bytes),
                 |total, batch| total.saturating_sub(batch.bytes.saturating_sub(batch.stream_bytes)),
@@ -569,6 +592,7 @@ impl State {
 }
 
 struct ImportCharge {
+    unbounded: bool,
     entries: HashSet<String>,
     // A request-free browser log still owns its original event index.
     evidence_owner: Option<String>,
@@ -1077,7 +1101,12 @@ impl TraceRegistry {
                     &request,
                     reader,
                     request.path.clone(),
-                    json::ArchiveSelection {
+                    json::SourceOptions {
+                        limits: if options.index_limit.is_some() {
+                            ImportLimits::Restricted
+                        } else {
+                            ImportLimits::Local
+                        },
                         member: options.archive_member.as_deref(),
                         required: Some(&options.archive_member_required),
                         ..Default::default()
@@ -1148,7 +1177,7 @@ impl TraceRegistry {
             request,
             reader,
             path,
-            json::ArchiveSelection {
+            json::SourceOptions {
                 ..Default::default()
             },
             canceled,
@@ -1160,7 +1189,7 @@ impl TraceRegistry {
         request: &TraceImportRequest,
         reader: SourceReader,
         path: PathBuf,
-        selection: json::ArchiveSelection<'_>,
+        selection: json::SourceOptions<'_>,
         canceled: &AtomicBool,
         progress: &(dyn Fn(TraceImportProgress) + Send + Sync),
     ) -> Result<(ImportData, TraceMetadataView, u64), AppError> {
@@ -1189,12 +1218,19 @@ impl TraceRegistry {
         if selection.member.is_some() && format != Some(crate::TraceFormat::Netlog) {
             return Err(invalid("Select a browser log from a ZIP archive"));
         }
+        let limits = selection.limits;
         let mut imported = match format {
             Some(crate::TraceFormat::Saz) => import_saz(
                 reader,
                 prefix,
                 &trace_id,
-                request.max_file_bytes,
+                SazImportLimits {
+                    max_archive_bytes: request.max_file_bytes,
+                    ..match limits {
+                        ImportLimits::Local => SazImportLimits::format_maximum(),
+                        ImportLimits::Restricted => SazImportLimits::default(),
+                    }
+                },
                 canceled,
                 &report,
                 request.password.clone(),
@@ -1203,7 +1239,7 @@ impl TraceRegistry {
                 &reader,
                 prefix,
                 &trace_id,
-                bytes,
+                limits,
                 canceled,
                 &report,
                 request.password.as_ref(),
@@ -1239,6 +1275,7 @@ impl TraceRegistry {
             }
         }
         let trace = TraceMetadataView {
+            context_truncated: false,
             id: trace_id.clone(),
             name,
             format: imported.format,
@@ -1277,7 +1314,7 @@ impl TraceRegistry {
             &request,
             reader,
             path,
-            json::ArchiveSelection::default(),
+            json::SourceOptions::default(),
             &AtomicBool::new(false),
             &|_| {},
         )?;
@@ -1329,7 +1366,7 @@ impl TraceRegistry {
             request,
             reader,
             PathBuf::new(),
-            json::ArchiveSelection::default(),
+            json::SourceOptions::default(),
             canceled,
             &|_| {},
         )?;
@@ -1407,6 +1444,7 @@ impl TraceRegistry {
             .map(|session| session.exchange_id)
             .collect::<Vec<_>>();
         let index_charge = ImportCharge {
+            unbounded: imported.unbounded,
             entries: imported.entries.keys().cloned().collect(),
             evidence_owner: imported.netlog_evidence.as_ref().map(|_| trace_id.clone()),
             bytes: imported.index_bytes,
@@ -1440,7 +1478,7 @@ impl TraceRegistry {
         }
         // Catalog publication is atomic. All fallible source/index work precedes
         // it, so canceling or a bad file never leaves half an import in Traffic.
-        let unbounded = imported.format == "netlog";
+        let unbounded = imported.unbounded;
         let prepare = || {
             let mut state = self.lock();
             // Recheck after acquiring the catalog lock. This is the commit
@@ -1467,9 +1505,14 @@ impl TraceRegistry {
             state.index_batches.push(index_charge);
             state.metadata_bytes = state.metadata_bytes.saturating_add(extra_metadata);
             if unbounded {
-                state
-                    .unbounded_metadata_charges
-                    .insert(trace_id.clone(), extra_metadata);
+                // Imported TMCap files may include many original sources. Charge
+                // each independently so editing or removing one keeps totals exact.
+                for source in std::iter::once(&retained_trace).chain(imported.sources.values()) {
+                    state.unbounded_metadata_charges.insert(
+                        source.id.clone(),
+                        trace_metadata_bytes(source).unwrap_or(usize::MAX),
+                    );
+                }
             }
             state
                 .groups
@@ -1526,7 +1569,6 @@ fn restore_case_context(
     canceled: &AtomicBool,
 ) -> Result<(), AppError> {
     use std::io::Read as _;
-    let mut context_bytes = 0_usize;
     for (key, body) in contexts {
         if canceled.load(Ordering::Acquire) {
             return Err(unavailable("Case evidence opening canceled"));
@@ -1540,18 +1582,6 @@ fn restore_case_context(
         }
         let payload: Value =
             serde_json::from_slice(&bytes).map_err(|_| invalid("Invalid source context JSON"))?;
-        context_bytes = context_bytes
-            .checked_add(bytes.len())
-            .and_then(|sum| sum.checked_add(json_heap_bytes(&payload)))
-            .filter(|sum| *sum <= MAX_HEAD_BYTES)
-            .ok_or_else(|| {
-                AppError::new(
-                    ErrorCategory::Limit,
-                    "Case contexts exceed the viewer metadata limit",
-                    false,
-                )
-            })?;
-
         let context = payload
             .get("context")
             .ok_or_else(|| invalid("Invalid capture-metadata context object"))?;
@@ -1654,6 +1684,7 @@ struct ImportedBody {
     complete: bool,
 }
 struct ImportData {
+    unbounded: bool,
     netlog_evidence: Option<crate::netlog_evidence::NetlogEvidence>,
     sealed_native: bool,
     native_loss: Arc<Vec<Value>>,
@@ -1713,11 +1744,9 @@ fn check_import_capacity(
     imported: &ImportData,
     extra_metadata: usize,
 ) -> Result<(), AppError> {
-    if imported.format == "netlog" {
+    if imported.unbounded {
         return Ok(());
     }
-    // Only direct NetLog imports own an unbounded charge. A NetLog source
-    // embedded in a native copy still counts against that copy's budgets.
     let bounded_sources = state
         .metadata
         .len()
@@ -1748,20 +1777,13 @@ fn import_saz(
     reader: SourceReader,
     prefix: u64,
     trace_id: &str,
-    max_bytes: u64,
+    limits: SazImportLimits,
     canceled: &AtomicBool,
     progress: &dyn Fn(u64, u64),
     password: Option<transmog_capture::CapturePassword>,
 ) -> Result<ImportData, AppError> {
-    let mut archive = SazArchive::with_password(
-        reader,
-        SazImportLimits {
-            max_archive_bytes: max_bytes,
-            ..SazImportLimits::default()
-        },
-        password,
-    )
-    .map_err(AppError::from)?;
+    let mut archive =
+        SazArchive::with_password(reader, limits, password).map_err(AppError::from)?;
     let index = archive
         .index(
             |done, total| progress(done as u64, total as u64),
@@ -1769,6 +1791,7 @@ fn import_saz(
         )
         .map_err(AppError::from)?;
     let mut result = ImportData {
+        unbounded: limits.max_index_bytes == usize::MAX,
         sealed_native: false,
         netlog_evidence: None,
         netlog_import_slot: None,
@@ -1816,13 +1839,14 @@ fn import_saz(
             .as_str()
             .ok_or_else(|| invalid("Missing source identity"))?
             .to_owned();
-        let source = saved_source(source, trace_id)?;
+        let source = saved_source(source, trace_id, limits.max_sessions)?;
         result.source_keys.insert(source.id.clone(), original_key);
         if result.sources.insert(source.id.clone(), source).is_some() {
             return Err(invalid("Duplicate SAZ source metadata"));
         }
     }
-    let generated_outcomes = generated_connection_outcomes(&index.sessions);
+    let generated_outcomes =
+        generated_connection_outcomes(&index.sessions, limits.max_index_bytes == usize::MAX);
     for (position, mut session) in index.sessions.into_iter().enumerate() {
         if session
             .metadata
@@ -1853,7 +1877,10 @@ fn import_saz(
             .map(serde_json::from_value::<SavedEntry>)
             .transpose()
             .map_err(|_| invalid("Invalid SAZ entry association"))?;
-        if saved.as_ref().is_some_and(|saved| !saved.valid()) {
+        if saved
+            .as_ref()
+            .is_some_and(|saved| !saved.valid(result.unbounded))
+        {
             return Err(invalid("SAZ entry association exceeds its limits"));
         }
         let generated_connect_headers = session
@@ -2083,7 +2110,7 @@ fn import_saz(
             evidence
                 .as_ref()
                 .and_then(|evidence| evidence.client_identity.clone())
-                .or_else(|| session.metadata.client_identity())
+                .or_else(|| session.metadata.client_identity_with_limits(limits))
                 .unwrap_or_else(|| {
                     if match client.ip() {
                         IpAddr::V6(ip) => ip
@@ -2111,7 +2138,7 @@ fn import_saz(
                     std::mem::size_of::<HeaderField>() + field.name().len() + field.value().len(),
                 );
             }
-            if head_bytes > MAX_HEAD_BYTES {
+            if head_bytes > limits.max_index_bytes {
                 return Err(invalid("Saved trace headers exceed the viewer index limit"));
             }
             snapshot.response_heads.push(ObservedResponseHead {
@@ -2131,9 +2158,10 @@ fn import_saz(
                 prefix,
                 &generated_outcomes,
                 fiddler_connect,
+                result.unbounded,
             )?;
             if !transports.is_empty() {
-                charge_saz_transport_index(&mut head_bytes, &transports)?;
+                charge_saz_transport_index(&mut head_bytes, &transports, limits.max_index_bytes)?;
                 snapshot.performance.transports.extend(transports);
             }
         }
@@ -2233,7 +2261,11 @@ fn import_saz(
                     archive.read_websocket(
                         member,
                         websocket_headers,
-                        MAX_HEAD_BYTES.saturating_sub(websocket_bytes),
+                        if limits.max_index_bytes == usize::MAX {
+                            usize::MAX
+                        } else {
+                            limits.max_index_bytes.saturating_sub(websocket_bytes)
+                        },
                         || canceled.load(Ordering::Acquire),
                     )
                 }) {
@@ -2304,9 +2336,14 @@ fn import_saz(
             }
         }
         if evidence.is_none()
-            && let Some(diagnostic) = session
-                .metadata
-                .flag(transmog_saz::FIDDLER_CONNECT_DIAGNOSTIC_FLAG, 8192)
+            && let Some(diagnostic) = session.metadata.flag(
+                transmog_saz::FIDDLER_CONNECT_DIAGNOSTIC_FLAG,
+                if result.unbounded {
+                    usize::MAX
+                } else {
+                    MAX_SAVED_EVIDENCE_VALUE_BYTES
+                },
+            )
         {
             head_bytes = head_bytes.saturating_add(diagnostic.len());
             diagnostics.push(diagnostic.to_owned());
@@ -2393,7 +2430,7 @@ fn import_saz(
                 }
             }
             head_bytes = head_bytes.saturating_add(message.raw_head.len());
-            if head_bytes > MAX_HEAD_BYTES {
+            if head_bytes > limits.max_index_bytes {
                 return Err(invalid("Saved trace headers exceed the viewer index limit"));
             }
             if !missing_head
@@ -2413,10 +2450,12 @@ fn import_saz(
                     Some(saz_transport::FiddlerConnect::Established)
                 );
             if has_connect_diagnostic {
-                let diagnostic =
-                    saz_transport::read_connect_diagnostic(&mut archive, &message.body, || {
-                        canceled.load(Ordering::Acquire)
-                    });
+                let diagnostic = saz_transport::read_connect_diagnostic(
+                    &mut archive,
+                    &message.body,
+                    result.unbounded,
+                    || canceled.load(Ordering::Acquire),
+                );
                 if canceled.load(Ordering::Acquire) {
                     return Err(unavailable("Trace import canceled"));
                 }
@@ -2432,7 +2471,7 @@ fn import_saz(
                     note.into()
                 });
                 head_bytes = head_bytes.saturating_add(diagnostic.len());
-                if head_bytes > MAX_HEAD_BYTES {
+                if head_bytes > limits.max_index_bytes {
                     return Err(invalid(
                         "Saved trace diagnostics exceed the viewer index limit",
                     ));
@@ -2490,7 +2529,7 @@ fn import_saz(
             }
             complete &= has_connect_diagnostic || !message.body.dropped;
             if let Some(trailers) = &trailers {
-                charge_trailers(&mut head_bytes, trailers)?;
+                charge_trailers(&mut head_bytes, trailers, limits.max_index_bytes)?;
             }
             snapshot.bodies.push(BodySnapshot {
                 boundary,
@@ -2547,7 +2586,7 @@ fn import_saz(
             });
         }
         if let Some(evidence) = &evidence {
-            snapshot.performance.merge(&evidence.performance);
+            snapshot.performance.merge_recorded(&evidence.performance);
             if saved.as_ref().is_some_and(|entry| {
                 entry
                     .source
@@ -2584,6 +2623,7 @@ fn import_saz(
                     leg: "upstream".into(),
                     connection_id: format!("saz-{}-tunnel", session.source_id),
                     tunnel_destination: saz_tunnel_destination(
+                        result.unbounded,
                         request
                             .as_ref()
                             .map(|request| request.target.authority.as_str()),
@@ -2597,11 +2637,13 @@ fn import_saz(
         let breakpoint_effects = session.metadata.breakpoint_preview_effects();
         let fiddler_parent = session.metadata.fiddler_connect_session();
         let mut metrics = std::mem::take(&mut session.metadata.metrics);
-        let omitted_metrics = bound_saz_evidence(
-            &mut metrics,
-            MAX_SAVED_SAZ_METRICS,
-            MAX_SAVED_SAZ_METRIC_BYTES,
-        ) || session.metadata.metrics_truncated;
+        let omitted_metrics = !result.unbounded
+            && bound_saz_evidence(
+                &mut metrics,
+                MAX_SAVED_SAZ_METRICS,
+                MAX_SAVED_SAZ_METRIC_BYTES,
+            )
+            || session.metadata.metrics_truncated;
         let mut saz_source = if evidence.is_none() {
             session
                 .source_id
@@ -2640,13 +2682,18 @@ fn import_saz(
             .flag(transmog_saz::ORIGINAL_SAZ_SESSION_FLAG, 20)
             .and_then(|number| number.parse::<u64>().ok())
             .or_else(|| saz_source.as_ref().and_then(|source| source.session));
-        let annotations = session.metadata.annotations();
+        let annotations = if result.unbounded {
+            session.metadata.annotations_with_limit(usize::MAX)
+        } else {
+            session.metadata.annotations()
+        };
         let mut timings = session.metadata.timers;
-        let omitted_timers = bound_saz_evidence(
-            &mut timings,
-            MAX_SAVED_TIMERS - usize::from(fiddler_parent.is_some()),
-            usize::MAX,
-        );
+        let omitted_timers = !result.unbounded
+            && bound_saz_evidence(
+                &mut timings,
+                MAX_SAVED_TIMERS - usize::from(fiddler_parent.is_some()),
+                usize::MAX,
+            );
         if let Some(parent) = fiddler_parent {
             timings.insert(
                 transmog_saz::FIDDLER_CONNECT_SESSION_EVIDENCE.into(),
@@ -2683,7 +2730,7 @@ fn import_saz(
                         .map(|(name, value)| name.len() + value.len())
                         .sum::<usize>(),
                 );
-                if head_bytes > MAX_HEAD_BYTES {
+                if head_bytes > limits.max_index_bytes {
                     return Err(invalid(
                         "Saved trace metadata exceeds the viewer index limit",
                     ));
@@ -2710,7 +2757,7 @@ fn import_saz(
                     .map(|(name, value)| name.len() + value.len())
                     .sum::<usize>(),
             );
-            if head_bytes > MAX_HEAD_BYTES {
+            if head_bytes > limits.max_index_bytes {
                 return Err(invalid(
                     "Saved trace metadata exceeds the viewer index limit",
                 ));
@@ -2729,7 +2776,7 @@ fn import_saz(
                         .stored_len()
                         .saturating_sub(raw_blocks.iter().map(Vec::len).sum()),
                 );
-                if head_bytes > MAX_HEAD_BYTES {
+                if head_bytes > limits.max_index_bytes {
                     return Err(invalid("Saved trace headers exceed the viewer index limit"));
                 }
             }
@@ -2770,10 +2817,12 @@ fn import_saz(
         };
         entry.client_ip = recorded_client_ip;
         for mut note in diagnostics {
-            if entry.diagnostics.len() >= MAX_SAVED_DIAGNOSTICS {
-                break;
+            if !result.unbounded {
+                if entry.diagnostics.len() >= MAX_SAVED_DIAGNOSTICS {
+                    break;
+                }
+                note.truncate(note.floor_char_boundary(MAX_SAVED_EVIDENCE_VALUE_BYTES));
             }
-            note.truncate(note.floor_char_boundary(MAX_SAVED_EVIDENCE_VALUE_BYTES));
             if !entry.diagnostics.contains(&note) {
                 entry.diagnostics.push(note);
             }
@@ -2804,7 +2853,7 @@ fn import_saz(
                             .map_err(|_| invalid("Invalid SAZ annotations"))?
                             .len(),
                     );
-                    if head_bytes > MAX_HEAD_BYTES {
+                    if head_bytes > limits.max_index_bytes {
                         return Err(invalid(
                             "Saved trace metadata exceeds the viewer index limit",
                         ));
@@ -2871,6 +2920,7 @@ fn import_saz(
 fn charge_saz_transport_index(
     budget: &mut usize,
     transports: &[transmog_core::performance::TransportObservation],
+    limit: usize,
 ) -> Result<(), AppError> {
     let encoded = serde_json::to_vec(transports)
         .map_err(|_| invalid("Invalid SAZ transport metadata"))?
@@ -2884,7 +2934,7 @@ fn charge_saz_transport_index(
         context_bytes = context_bytes.saturating_add(bytes);
     }
     *budget = budget.saturating_add(encoded.saturating_mul(2).max(context_bytes));
-    if *budget > MAX_HEAD_BYTES {
+    if *budget > limit {
         return Err(invalid(
             "Saved trace transport metadata exceeds the viewer index limit",
         ));
@@ -2892,9 +2942,14 @@ fn charge_saz_transport_index(
     Ok(())
 }
 
-fn saz_tunnel_destination(destination: Option<&str>) -> Result<Option<String>, AppError> {
-    if destination
-        .is_some_and(|value| value.len() > transmog_core::performance::MAX_TUNNEL_DESTINATION_BYTES)
+fn saz_tunnel_destination(
+    local: bool,
+    destination: Option<&str>,
+) -> Result<Option<String>, AppError> {
+    if !local
+        && destination.is_some_and(|value| {
+            value.len() > transmog_core::performance::MAX_TUNNEL_DESTINATION_BYTES
+        })
     {
         return Err(invalid(
             "The saved CONNECT destination exceeds its 1,024-byte limit",
@@ -2905,6 +2960,7 @@ fn saz_tunnel_destination(destination: Option<&str>) -> Result<Option<String>, A
 
 fn generated_connection_outcomes(
     sessions: &[transmog_saz::ArchiveSession],
+    local: bool,
 ) -> BTreeMap<String, Option<transmog_core::performance::TransportOutcome>> {
     use transmog_core::performance::TransportOutcome;
     let mut outcomes = BTreeMap::new();
@@ -2921,7 +2977,7 @@ fn generated_connection_outcomes(
             .metadata
             .flags
             .get("x-transmog-server-connection-id")
-            .filter(|id| !id.is_empty() && id.len() <= 128)
+            .filter(|id| !id.is_empty() && (local || id.len() <= 128))
         else {
             continue;
         };
@@ -3009,6 +3065,7 @@ struct NativeSession {
     performance_bytes: usize,
     performance: transmog_core::performance::PerformanceEvidence,
     route_selection: Option<(Arc<str>, Arc<str>)>,
+    route_attempts: Vec<transmog_core::observe::ObservedRouteAttempt>,
     client: Option<SocketAddr>,
     explicit_client_ip: Option<IpAddr>,
     client_body_length: Option<u64>,
@@ -3043,17 +3100,20 @@ fn import_native(
     reader: &SourceReader,
     prefix: u64,
     trace_id: &str,
-    max_bytes: u64,
+    limits: ImportLimits,
     canceled: &AtomicBool,
     progress: &dyn Fn(u64, u64),
     password: Option<&transmog_capture::CapturePassword>,
 ) -> Result<ImportData, AppError> {
+    let max_bytes = reader.length();
     let mut capture = CaptureReader::with_password(
         reader.clone(),
         CaptureLimits {
             max_file_bytes: max_bytes,
-            max_record_bytes: 8 * 1024 * 1024,
-            max_records: usize::MAX,
+            ..match limits {
+                ImportLimits::Local => CaptureLimits::format_maximum(),
+                ImportLimits::Restricted => CaptureLimits::default(),
+            }
         },
         password,
     )
@@ -3065,8 +3125,11 @@ fn import_native(
     let mut global_loss = Vec::new();
     let mut sources = BTreeMap::new();
     let mut source_keys = HashMap::new();
-    let mut budget = 0_usize;
-    let mut saz_evidence = NativeSazEvidenceBudget::new(MAX_HEAD_BYTES);
+    let mut budget = NativeIndex {
+        used: 0,
+        limit: limits.index(),
+    };
+    let mut saz_evidence = NativeSazEvidenceBudget::new(budget.limit);
     let mut certificates = HashSet::new();
     while let Some(frame) = capture
         .read_next_indexed()
@@ -3099,10 +3162,11 @@ fn import_native(
                 let bytes = serde_json::to_vec(&payload)
                     .map_err(|_| invalid("Invalid trace metadata"))?
                     .len();
-                budget = budget
+                budget.used = budget
+                    .used
                     .saturating_add(bytes)
                     .saturating_add(json_heap_bytes(&payload));
-                if budget > MAX_HEAD_BYTES {
+                if budget.used > budget.limit {
                     return Err(invalid("Trace source metadata exceeds its index limit"));
                 }
                 if kind == transmog_capture::support::MARKER_KIND {
@@ -3126,9 +3190,9 @@ fn import_native(
                         .as_str()
                         .ok_or_else(|| invalid("Missing source identity"))?
                         .to_owned();
-                    let source = saved_source(payload, trace_id)?;
+                    let source = saved_source(payload, trace_id, limits.sessions())?;
                     source_keys.insert(source.id.clone(), original_key);
-                    if sources.len() >= MAX_SESSIONS
+                    if sources.len() >= limits.sessions()
                         || sources.insert(source.id.clone(), source).is_some()
                     {
                         return Err(invalid(
@@ -3163,7 +3227,7 @@ fn import_native(
             &mut saz_evidence,
             &mut certificates,
         )?;
-        if rows.len() > MAX_SESSIONS || budget > MAX_HEAD_BYTES {
+        if rows.len() > limits.sessions() || budget.used > budget.limit {
             return Err(invalid(
                 "Native trace metadata exceeds the viewer index limit",
             ));
@@ -3204,6 +3268,7 @@ fn import_native(
     }
     transmog_capture::support::validate_context(&context).map_err(|e| invalid(&e.to_string()))?;
     let mut result = ImportData {
+        unbounded: limits == ImportLimits::Local,
         sealed_native: capture.sealed(),
         netlog_evidence: None,
         netlog_import_slot: None,
@@ -3245,7 +3310,7 @@ fn import_native(
     } else {
         result.notes.push("Request order follows first surviving exchange appearance in this file; it does not establish complete original sequencing.".into());
     }
-    let mut saz_publication = NativeSazEvidenceBudget::new(MAX_HEAD_BYTES - budget);
+    let mut saz_publication = NativeSazEvidenceBudget::new(budget.limit - budget.used);
     for (position, original) in appearance.into_iter().enumerate() {
         let mut row = rows.remove(&original).expect("indexed exchange");
         if let Some(provenance) = &mut row.provenance {
@@ -3258,7 +3323,7 @@ fn import_native(
         append_native(&mut result, reader, trace_id, id, original, row)?;
     }
     result.index_bytes =
-        (MAX_HEAD_BYTES - saz_publication.remaining).saturating_add(result.stream_index_bytes);
+        (budget.limit - saz_publication.remaining).saturating_add(result.stream_index_bytes);
     if saz_evidence.omitted_raw_headers || saz_publication.omitted_raw_headers {
         result.notes.push("Some original SAZ header text exceeded the viewer index limit. Structured message headers remain available.".into());
     }
@@ -3353,7 +3418,7 @@ impl NativeSazEvidenceBudget {
 
 fn read_native_provenance(
     mut payload: Value,
-    budget: &mut usize,
+    budget: &mut NativeIndex,
     saz_evidence: &mut NativeSazEvidenceBudget,
 ) -> Result<SavedEntry, AppError> {
     // Charge optional evidence by its retained size. JSON escaping is temporary,
@@ -3391,7 +3456,7 @@ fn read_native_provenance(
             .expect("decoded SAZ source")
             .annotations = serde_json::from_value(annotations).map_err(invalid_provenance)?;
     }
-    if !saved.valid() {
+    if !saved.valid(budget.limit == usize::MAX) {
         return Err(invalid("Saved entry provenance exceeds its limits"));
     }
     charge_native_index(budget, bytes)?;
@@ -3404,11 +3469,13 @@ fn apply_native_frame(
     row: &mut NativeSession,
     frame: transmog_capture::CaptureFrame,
     reader: &SourceReader,
-    budget: &mut usize,
+    budget: &mut NativeIndex,
     saz_evidence: &mut NativeSazEvidenceBudget,
     certificates: &mut HashSet<String>,
 ) -> Result<(), AppError> {
     let old_diagnostics = row.diagnostics.len();
+    let local = budget.limit == usize::MAX;
+    let keep_diagnostic = local || old_diagnostics < MAX_SAVED_DIAGNOSTICS;
     row.request_ended_before_breakpoints |=
         transmog_capture::request_ended_before_breakpoints(&frame.record.kind);
     if row.breakpoint_request_body.observe(&frame.record.kind) {
@@ -3514,7 +3581,7 @@ fn apply_native_frame(
             let bytes = serde_json::to_vec(&payload)
                 .map_err(|_| invalid("Invalid body representation"))?
                 .len();
-            if bytes > 16 * 1024 {
+            if budget.limit != usize::MAX && bytes > 16 * 1024 {
                 return Err(invalid("Body representation exceeds its limit"));
             }
             charge_native_index(budget, bytes.saturating_add(json_heap_bytes(&payload)))?;
@@ -3525,7 +3592,8 @@ fn apply_native_frame(
             if body.representation.is_some()
                 || !payload["contentCodings"].is_array()
                 || payload["contentCodings"].as_array().is_some_and(|codings| {
-                    codings.len() > transmog_capture::MAX_SAVED_BODY_CONTENT_CODINGS
+                    (budget.limit != usize::MAX
+                        && codings.len() > transmog_capture::MAX_SAVED_BODY_CONTENT_CODINGS)
                         || codings.iter().any(|value| !value.is_string())
                 })
                 || payload["observedBytes"].as_u64().is_none()
@@ -3613,7 +3681,7 @@ fn apply_native_frame(
                 .map_err(|_| invalid("Invalid breakpoint local response evidence"))?;
             if evidence.version != 1
                 || !(200..=599).contains(&evidence.status)
-                || evidence.headers.len() > 1024
+                || (budget.limit != usize::MAX && evidence.headers.len() > 1024)
                 || row.breakpoint_local_response.is_some()
             {
                 return Err(invalid(
@@ -3632,7 +3700,7 @@ fn apply_native_frame(
             });
         }
         CaptureRecordKind::Performance(evidence) => {
-            if !evidence.valid() {
+            if !evidence.valid_for_capture(budget.limit == usize::MAX) {
                 return Err(invalid(
                     "Saved performance evidence exceeds its limits or has invalid fields",
                 ));
@@ -3651,11 +3719,12 @@ fn apply_native_frame(
                     }
                 }
             }
-            row.performance.merge(&evidence);
+            row.performance.merge_recorded(&evidence);
             let bytes = serde_json::to_vec(&row.performance)
                 .map_err(|_| invalid("Invalid saved performance evidence"))?
                 .len();
-            *budget = budget
+            budget.used = budget
+                .used
                 .saturating_sub(row.performance_bytes)
                 .saturating_add(bytes);
             row.performance_bytes = bytes;
@@ -3705,7 +3774,7 @@ fn apply_native_frame(
                     source_version: HttpLegVersion::Http1,
                 }
             } else {
-                native_request(&method, &target, headers)?
+                archive_request(&method, &target, headers)?
             };
             let target = &head.target;
             let target_bytes = target.scheme.len()
@@ -3801,18 +3870,20 @@ fn apply_native_frame(
                     frame_bytes: frame.frame_bytes,
                     digest,
                 });
-                *budget = budget.saturating_add(std::mem::size_of::<NativeBodyPiece>());
+                budget.used = budget
+                    .used
+                    .saturating_add(std::mem::size_of::<NativeBodyPiece>());
             }
         }
         CaptureRecordKind::Completed => row.completed = true,
         CaptureRecordKind::Failed { category, message } => {
             row.failed = true;
-            *budget = budget.saturating_add(category.len() + message.len());
-            if row.diagnostics.len() < 64 {
+            budget.used = budget.used.saturating_add(category.len() + message.len());
+            if keep_diagnostic {
                 let mut diagnostic = format!("Saved failure ({category}): {message}");
-                if diagnostic.len() > 8192 {
+                if !local && diagnostic.len() > MAX_SAVED_EVIDENCE_VALUE_BYTES {
                     let suffix = "… (full explanation retained in failure metadata)";
-                    let mut end = 8192 - suffix.len();
+                    let mut end = MAX_SAVED_EVIDENCE_VALUE_BYTES - suffix.len();
                     while !diagnostic.is_char_boundary(end) {
                         end -= 1;
                     }
@@ -3825,7 +3896,7 @@ fn apply_native_frame(
         }
         CaptureRecordKind::Trailers { boundary, headers } => {
             let trailers = native_headers(headers)?;
-            charge_trailers(budget, &trailers)?;
+            charge_trailers(&mut budget.used, &trailers, budget.limit)?;
             row.bodies
                 .entry(crate::inspector::boundary(boundary))
                 .or_default()
@@ -3897,7 +3968,7 @@ fn apply_native_frame(
                 {
                     return Err(invalid("Saved script annotations are invalid"));
                 }
-                *budget = budget.saturating_add(
+                budget.used = budget.used.saturating_add(
                     serde_json::to_vec(&report)
                         .map_err(|_| invalid("Invalid script annotations"))?
                         .len()
@@ -3954,7 +4025,9 @@ fn apply_native_frame(
                 {
                     return Err(invalid("Saved body-edit evidence is invalid"));
                 }
-                *budget = budget.saturating_add(hook_id.len() + hook_name.len() + 512);
+                budget.used = budget
+                    .used
+                    .saturating_add(hook_id.len() + hook_name.len() + 512);
                 row.response_effects.push(HookEffect {
                     sequence: effect_sequence,
                     interceptor: InterceptorIdentity {
@@ -3997,7 +4070,7 @@ fn apply_native_frame(
                 {
                     return Err(invalid("Saved header-edit evidence is invalid"));
                 }
-                *budget = budget.saturating_add(
+                budget.used = budget.used.saturating_add(
                     hook_id.len()
                         + hook_name.len()
                         + names.iter().map(|name| name.len()).sum::<usize>()
@@ -4040,7 +4113,9 @@ fn apply_native_frame(
                 {
                     return Err(invalid("Saved local response snapshot metadata is invalid"));
                 }
-                *budget = budget.saturating_add(hook_id.len() + hook_name.len() + 512);
+                budget.used = budget
+                    .used
+                    .saturating_add(hook_id.len() + hook_name.len() + 512);
                 row.response_effects.push(HookEffect {
                     sequence: effect_sequence,
                     interceptor: InterceptorIdentity {
@@ -4058,26 +4133,46 @@ fn apply_native_frame(
                     changed,
                 });
             }
-            if row.diagnostics.len() < 64 {
+            if keep_diagnostic {
                 row.diagnostics.push(format!(
                     "Saved hook {hook_name} / {phase}: {action} (changed: {changed})"
                 ));
             }
         }
         CaptureRecordKind::RouteSelected { policy_id, reason } => {
-            if row.diagnostics.len() < 64 {
+            if keep_diagnostic {
                 row.diagnostics
                     .push(format!("Saved route {policy_id}: {reason}"));
             }
             let previous = row.route_selection.as_ref().map_or(0, |(policy, reason)| {
                 policy.len().saturating_add(reason.len())
             });
-            *budget = budget.saturating_sub(previous);
+            budget.used = budget.used.saturating_sub(previous);
             charge_native_index(budget, policy_id.len().saturating_add(reason.len()))?;
             row.route_selection = Some((policy_id.into(), reason.into()));
         }
         CaptureRecordKind::RouteAttempt { protocol, outcome } => {
-            if row.diagnostics.len() < 64 {
+            let version = match protocol.as_str() {
+                "Http1" | "HTTP/1.0" | "HTTP/1.1" => Some(HttpLegVersion::Http1),
+                "Http2" | "HTTP/2" | "HTTP/2.0" => Some(HttpLegVersion::Http2),
+                "Http3" | "HTTP/3" | "HTTP/3.0" => Some(HttpLegVersion::Http3),
+                _ => None,
+            };
+            if budget.limit == usize::MAX
+                && let Some(protocol) = version
+            {
+                use transmog_core::observe::ObservedRouteAttempt;
+                charge_native_index(
+                    budget,
+                    outcome
+                        .len()
+                        .saturating_add(std::mem::size_of::<ObservedRouteAttempt>()),
+                )?;
+                row.route_attempts.push(ObservedRouteAttempt {
+                    protocol,
+                    outcome: outcome.into(),
+                });
+            } else if keep_diagnostic {
                 row.diagnostics
                     .push(format!("Saved upstream attempt {protocol}: {outcome}"));
             }
@@ -4085,10 +4180,11 @@ fn apply_native_frame(
         CaptureRecordKind::Loss { count, .. } => row.loss = row.loss.saturating_add(count),
         _ => {}
     }
-    row.diagnostics.truncate(64);
     for value in row.diagnostics.iter_mut().skip(old_diagnostics) {
-        *value = value.chars().take(2048).collect();
-        *budget = budget.saturating_add(value.len());
+        if !local {
+            *value = value.chars().take(2048).collect();
+        }
+        budget.used = budget.used.saturating_add(value.len());
     }
     Ok(())
 }
@@ -4232,6 +4328,7 @@ fn append_native(
     }
     snapshot.performance = row.performance;
     snapshot.route_selection = row.route_selection;
+    snapshot.route_attempts = row.route_attempts;
     if !row.completed || row.failed {
         snapshot.terminal = Some(saved_failure(
             snapshot.metadata.clone(),
@@ -4474,7 +4571,7 @@ fn trace_metadata_bytes(source: &TraceMetadataView) -> Result<usize, serde_json:
     Ok(bytes.0.saturating_add(json_heap_bytes(&source.context)))
 }
 
-const NETLOG_METADATA_PREVIEW_BYTES: usize = 256 * 1024;
+pub(crate) const TEXT_PAGE_BYTES: usize = 256 * 1024;
 
 struct PreviewAllowance(usize);
 
@@ -4483,7 +4580,7 @@ impl std::io::Write for PreviewAllowance {
         self.0 = self
             .0
             .checked_sub(buffer.len())
-            .ok_or_else(|| std::io::Error::other("NetLog metadata exceeds its preview size"))?;
+            .ok_or_else(|| std::io::Error::other("Capture metadata exceeds its preview size"))?;
         Ok(buffer.len())
     }
 
@@ -4492,20 +4589,54 @@ impl std::io::Write for PreviewAllowance {
     }
 }
 
-fn netlog_metadata_preview(context: &Value, notes: &mut Vec<String>) -> Option<Value> {
-    let source = context
-        .as_object()
-        .filter(|fields| fields.get("netlog").is_some_and(Value::is_object))?;
-    let mut remaining = NETLOG_METADATA_PREVIEW_BYTES;
+fn metadata_preview(context: &Value, notes: &mut Vec<String>) -> Option<Value> {
+    let shortened = "Capture information is shortened in the preview.";
+    let Some(source) = context.as_object() else {
+        if serde_json::to_writer_pretty(&mut PreviewAllowance(TEXT_PAGE_BYTES), context).is_ok() {
+            return None;
+        }
+        notes.push(shortened.into());
+        return Some(Value::Null);
+    };
+    let mut remaining = TEXT_PAGE_BYTES;
     let mut omitted = false;
     let fields = source
         .iter()
         .filter_map(|(key, value)| {
-            if matches!(key.as_str(), "constants" | "polledData" | "userComments") {
+            // Saved traces can retain observations for every request. Fetch
+            // those individually instead of putting the entire map in each IPC reply.
+            if key == "netlog"
+                && let Some(summary) = value.as_object()
+                && let Some(requests) = summary.get("requests")
+                && serde_json::to_writer(
+                    &mut PreviewAllowance(crate::netlog_evidence::MAX_REQUEST_EVIDENCE_BYTES),
+                    requests,
+                )
+                .is_err()
+            {
+                let mut preview: serde_json::Map<_, _> = summary
+                    .iter()
+                    .filter(|(name, _)| name.as_str() != "requests")
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect();
+                preview.insert("requestEvidencePaged".into(), true.into());
+                omitted = true;
+                return Some((key.clone(), Value::Object(preview)));
+            }
+            if !matches!(
+                key.as_str(),
+                "netlog"
+                    | "incidentMarkers"
+                    | "markerReview"
+                    | "partial"
+                    | "archiveMember"
+                    | "container"
+                    | "fileFormat"
+            ) {
                 // Capture details pretty-prints these values. Count indentation as
                 // well as payload bytes so compact nested arrays stay displayable.
                 let mut allowance = PreviewAllowance(remaining);
-                if serde_json::to_writer_pretty(&mut allowance, value).is_err() {
+                if serde_json::to_writer_pretty(&mut allowance, &(key, value)).is_err() {
                     omitted = true;
                     return None;
                 }
@@ -4514,9 +4645,10 @@ fn netlog_metadata_preview(context: &Value, notes: &mut Vec<String>) -> Option<V
             Some((key.clone(), value.clone()))
         })
         .collect();
-    if omitted {
-        notes.push("Some NetLog metadata exceeds the preview size. Open the original NetLog to read its full metadata.".into());
+    if !omitted {
+        return None;
     }
+    notes.push(shortened.into());
     Some(Value::Object(fields))
 }
 
@@ -4552,9 +4684,14 @@ fn json_heap_bytes(value: &Value) -> usize {
     }
 }
 
-fn charge_native_index(budget: &mut usize, bytes: usize) -> Result<(), AppError> {
-    *budget = budget.saturating_add(bytes);
-    if *budget > MAX_HEAD_BYTES {
+struct NativeIndex {
+    used: usize,
+    limit: usize,
+}
+
+fn charge_native_index(budget: &mut NativeIndex, bytes: usize) -> Result<(), AppError> {
+    budget.used = budget.used.saturating_add(bytes);
+    if budget.used > budget.limit {
         return Err(invalid(
             "Native trace metadata exceeds the viewer index limit",
         ));
@@ -4562,7 +4699,7 @@ fn charge_native_index(budget: &mut usize, bytes: usize) -> Result<(), AppError>
     Ok(())
 }
 
-fn charge_native_headers(budget: &mut usize, headers: &HeaderBlock) -> Result<(), AppError> {
+fn charge_native_headers(budget: &mut NativeIndex, headers: &HeaderBlock) -> Result<(), AppError> {
     for field in headers.iter() {
         let bytes = std::mem::size_of::<HeaderField>()
             .saturating_add(field.name().len())
@@ -4604,53 +4741,16 @@ fn restore_native_version(
     }
 }
 
-fn native_request(
-    method: &str,
-    target: &str,
-    headers: Vec<CapturedHeader>,
-) -> Result<RequestHead, AppError> {
-    // http::Uri stores the query offset in a u16. NetLog and TMCap can
-    // record longer paths and queries, which we store as separate strings.
-    if target.len() < usize::from(u16::MAX) {
-        return archive_request(method, target, headers);
-    }
-    let bad_target = || invalid("Saved trace contains an invalid request target");
-    let address = target
-        .strip_prefix("https://")
-        .or_else(|| target.strip_prefix("http://"))
-        .ok_or_else(bad_target)?;
-    let suffix = &address[address.find(['/', '?', '#']).ok_or_else(bad_target)?..];
-    if target.bytes().any(|byte| byte.is_ascii_whitespace()) {
-        return Err(bad_target());
-    }
-    let mut request = archive_request(method, &target[..target.len() - suffix.len()], headers)?;
-    let suffix = suffix.split('#').next().unwrap_or_default();
-    let (path, query) = suffix
-        .split_once('?')
-        .map_or((suffix, None), |(path, query)| (path, Some(query)));
-    // Apply the same URI character rules to each component without normalizing
-    // escapes, dot segments, repeated query keys or an empty query.
-    for (prefix, mut value) in [("/", path), ("/?", query.unwrap_or_default())] {
-        while !value.is_empty() {
-            let (part, rest) = value.split_at(value.floor_char_boundary(32 * 1024));
-            format!("{prefix}{part}")
-                .parse::<http::uri::PathAndQuery>()
-                .map_err(|_| bad_target())?;
-            value = rest;
-        }
-    }
-    if !path.is_empty() {
-        path.clone_into(&mut request.target.path);
-    }
-    request.target.query = query.map(str::to_owned);
-    Ok(request)
-}
-
 fn archive_request(
     method: &str,
     target: &str,
     headers: Vec<CapturedHeader>,
 ) -> Result<RequestHead, AppError> {
+    // A recorded target is one field. Do not let the start-line parser
+    // normalize trailing whitespace or split it into additional tokens.
+    if target.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        return Err(invalid("Saved trace contains an invalid request target"));
+    }
     let headers = native_headers(headers)?;
     let message = transmog_saz::ArchiveMessage {
         start_line: format!("{method} {target} HTTP/1.1"),
@@ -4882,14 +4982,18 @@ fn bounded_source_notes(notes: impl Iterator<Item = String>) -> Vec<String> {
     }
     result
 }
-fn charge_trailers(budget: &mut usize, trailers: &HeaderBlock) -> Result<(), AppError> {
+fn charge_trailers(
+    budget: &mut usize,
+    trailers: &HeaderBlock,
+    limit: usize,
+) -> Result<(), AppError> {
     for field in trailers.iter() {
         *budget = budget
             .saturating_add(64)
             .saturating_add(field.name().len())
             .saturating_add(field.value().len());
     }
-    if *budget > MAX_HEAD_BYTES {
+    if *budget > limit {
         return Err(invalid(
             "Saved trace trailers exceed the viewer index limit",
         ));
@@ -4908,7 +5012,7 @@ struct SavedEntry {
     terminal_unix_millis: Option<u64>,
 }
 impl SavedEntry {
-    fn valid(&self) -> bool {
+    fn valid(&self, local: bool) -> bool {
         let source = &self.source;
         source.trace_id.len() <= 256
             && source
@@ -4924,33 +5028,41 @@ impl SavedEntry {
                     && number.provenance.len() <= 256
             })
             && source.original_id.len() <= 128
-            && source.raw_headers.as_ref().is_none_or(SazRawHeaders::valid)
-            && source.timings.len() <= MAX_SAVED_TIMERS
-            && source.timings.iter().all(|(name, value)| {
-                name.len() <= 256 && value.len() <= MAX_SAVED_EVIDENCE_VALUE_BYTES
-            })
+            && source
+                .raw_headers
+                .as_ref()
+                .is_none_or(|raw| raw.valid(local))
+            && (local
+                || source.timings.len() <= MAX_SAVED_TIMERS
+                    && source.timings.iter().all(|(name, value)| {
+                        name.len() <= 256 && value.len() <= MAX_SAVED_EVIDENCE_VALUE_BYTES
+                    }))
             && source.saz_source.as_ref().is_none_or(|saz| {
                 saz.annotations.len() <= 6
                     && saz.annotations.iter().all(|(name, value)| {
-                        name.starts_with("ui-") && name.len() <= 32 && value.len() <= 4096
+                        name.starts_with("ui-")
+                            && name.len() <= 32
+                            && (local || value.len() <= 4096)
                     })
-                    && saz.metrics.len() <= MAX_SAVED_SAZ_METRICS
-                    && saz.metrics.iter().all(|(name, value)| {
-                        name.len() <= MAX_SAVED_EVIDENCE_NAME_BYTES
-                            && value.len() <= MAX_SAVED_EVIDENCE_VALUE_BYTES
-                    })
-                    && saz
-                        .metrics
-                        .iter()
-                        .map(|(name, value)| name.len() + value.len())
-                        .sum::<usize>()
-                        <= MAX_SAVED_SAZ_METRIC_BYTES
+                    && (local
+                        || saz.metrics.len() <= MAX_SAVED_SAZ_METRICS
+                            && saz.metrics.iter().all(|(name, value)| {
+                                name.len() <= MAX_SAVED_EVIDENCE_NAME_BYTES
+                                    && value.len() <= MAX_SAVED_EVIDENCE_VALUE_BYTES
+                            })
+                            && saz
+                                .metrics
+                                .iter()
+                                .map(|(name, value)| name.len() + value.len())
+                                .sum::<usize>()
+                                <= MAX_SAVED_SAZ_METRIC_BYTES)
             })
-            && source.diagnostics.len() <= MAX_SAVED_DIAGNOSTICS
-            && source
-                .diagnostics
-                .iter()
-                .all(|note| note.len() <= MAX_SAVED_EVIDENCE_VALUE_BYTES)
+            && (local
+                || source.diagnostics.len() <= MAX_SAVED_DIAGNOSTICS
+                    && source
+                        .diagnostics
+                        .iter()
+                        .all(|note| note.len() <= MAX_SAVED_EVIDENCE_VALUE_BYTES))
             && self
                 .terminal_unix_millis
                 .is_none_or(|millis| millis <= 253_402_300_799_999)
@@ -4978,13 +5090,17 @@ fn source_namespace(parent: &str, source: &str) -> String {
         )
     )
 }
-fn saved_source(value: Value, parent: &str) -> Result<TraceMetadataView, AppError> {
+fn saved_source(
+    value: Value,
+    parent: &str,
+    max_sessions: usize,
+) -> Result<TraceMetadataView, AppError> {
     let source: SavedSource =
         serde_json::from_value(value).map_err(|_| invalid("Invalid saved trace source"))?;
     if source.id.len() > 256
         || source.name.len() > 1024
         || source.path.as_os_str().len() > 32768
-        || (source.format != "netlog" && source.sessions > MAX_SESSIONS)
+        || (source.format != "netlog" && source.sessions > max_sessions)
         || source.notes.len() > 128
         || source.notes.iter().any(|note| note.len() > 8192)
     {
@@ -5001,6 +5117,7 @@ fn saved_source(value: Value, parent: &str) -> Result<TraceMetadataView, AppErro
         _ => return Err(invalid("Unknown saved source format")),
     };
     Ok(TraceMetadataView {
+        context_truncated: false,
         id: source_namespace(parent, &source.id),
         name: source.name,
         format,
@@ -5026,9 +5143,9 @@ mod tests {
             nested = serde_json::json!({"nested": std::mem::take(&mut nested)});
         }
         let context = serde_json::json!({"constants":nested,"polledData":{"small":true},"netlog":{"eventCount":1}});
-        assert!(context.to_string().len() < NETLOG_METADATA_PREVIEW_BYTES);
+        assert!(context.to_string().len() < TEXT_PAGE_BYTES);
         let mut notes = Vec::new();
-        let preview = netlog_metadata_preview(&context, &mut notes).unwrap();
+        let preview = metadata_preview(&context, &mut notes).unwrap();
         assert!(preview.get("constants").is_none());
         assert_eq!(preview["polledData"]["small"], true);
         assert_eq!(preview["netlog"]["eventCount"], 1);
@@ -6387,6 +6504,11 @@ mod tests {
                 };
                 assert_eq!(failure.kind.category(), kind.category());
                 assert_eq!(failure.message, explanation);
+                let id = format!("{:032x}", snapshots[0].exchange_id.0);
+                assert!(workspace.session_detail(&id).unwrap().raw_data_truncated);
+                let raw = workspace.capture_raw_page(&id, 0).unwrap();
+                let data: Value = serde_json::from_str(&raw.text).unwrap();
+                assert!(data["terminal"].as_str().unwrap().ends_with(&explanation));
                 let extension = if format == crate::TraceSaveFormat::Native {
                     "tmcap"
                 } else {
@@ -7670,7 +7792,7 @@ mod tests {
             HeaderField::try_new(b"X-Trailer".to_vec(), b"value".to_vec()).unwrap(),
         ]);
         let mut budget = MAX_HEAD_BYTES - 4;
-        assert!(charge_trailers(&mut budget, &trailers).is_err());
+        assert!(charge_trailers(&mut budget, &trailers, MAX_HEAD_BYTES).is_err());
     }
     #[tokio::test]
     async fn warning_heavy_imports_keep_bounded_reopenable_source_notes() {
@@ -7983,11 +8105,11 @@ mod tests {
             transmog_capture::connection_context_index_bytes(&transports[0]).unwrap();
         assert!(context_charge > old_charge);
         let mut budget = MAX_HEAD_BYTES - context_charge;
-        charge_saz_transport_index(&mut budget, &transports).unwrap();
+        charge_saz_transport_index(&mut budget, &transports, MAX_HEAD_BYTES).unwrap();
         assert_eq!(budget, MAX_HEAD_BYTES);
 
         let mut budget = MAX_HEAD_BYTES - old_charge;
-        assert!(charge_saz_transport_index(&mut budget, &transports).is_err());
+        assert!(charge_saz_transport_index(&mut budget, &transports, MAX_HEAD_BYTES).is_err());
     }
 
     #[test]
@@ -8011,10 +8133,13 @@ mod tests {
         let annotation_bytes =
             "ui-comments".len() + value.len() + std::mem::size_of::<(String, String)>();
         payload["source"]["sazSource"]["annotations"] = serde_json::json!({"ui-comments": value});
-        let mut budget = MAX_HEAD_BYTES - required - 2;
+        let mut budget = NativeIndex {
+            used: MAX_HEAD_BYTES - required - 2,
+            limit: MAX_HEAD_BYTES,
+        };
         let mut optional = NativeSazEvidenceBudget::new(MAX_HEAD_BYTES);
         let mut saved = read_native_provenance(payload, &mut budget, &mut optional).unwrap();
-        assert_eq!(budget, MAX_HEAD_BYTES - 2);
+        assert_eq!(budget.used, MAX_HEAD_BYTES - 2);
         assert_eq!(saved.source.raw_headers.as_ref().unwrap().stored_len(), 4);
         assert_eq!(
             saved.source.saz_source.as_ref().unwrap().metrics["FixtureMetric"],
@@ -8028,7 +8153,7 @@ mod tests {
             optional.remaining,
             MAX_HEAD_BYTES - 4 - metric_bytes - annotation_bytes
         );
-        let mut available = NativeSazEvidenceBudget::new(MAX_HEAD_BYTES - budget);
+        let mut available = NativeSazEvidenceBudget::new(budget.limit - budget.used);
         available.retain(&mut saved.source);
         assert!(available.omitted_raw_headers);
         assert!(available.omitted_metrics);
@@ -8076,7 +8201,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn netlogs_do_not_consume_or_require_a_bounded_source_slot() {
+    async fn local_imports_do_not_require_a_bounded_source_slot() {
         let root = tempfile::tempdir().unwrap();
         let application = app(root.path());
         let capture = root.path().join("source.tmcap");
@@ -8093,6 +8218,7 @@ mod tests {
                 state.metadata.insert(
                     id.clone(),
                     TraceMetadataView {
+                        context_truncated: false,
                         id,
                         ..source.clone()
                     },
@@ -8110,16 +8236,15 @@ mod tests {
             .import_trace(request(capture.clone(), "last-slot"), Arc::new(|_| {}))
             .await
             .unwrap();
-        let rejected = application
+        application
             .import_trace(request(capture, "over-limit"), Arc::new(|_| {}))
             .await
-            .unwrap_err();
-        assert!(rejected.message.contains("combined trace index limit"));
+            .unwrap();
         application
             .import_trace(request(path, "two"), Arc::new(|_| {}))
             .await
             .unwrap();
-        assert_eq!(application.traces.lock().metadata.len(), 10_002);
+        assert_eq!(application.traces.lock().metadata.len(), 10_003);
     }
 
     #[tokio::test]
@@ -8166,25 +8291,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn combined_index_limit_rejects_before_publishing_new_entries_or_sources() {
+    async fn local_import_and_export_review_accept_large_catalogs() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("trace.tmcap");
         native(&path, Some(vec![1]), 1);
         let application = app(root.path());
         application.traces.lock().index_bytes = MAX_HEAD_BYTES * 2;
-        let rejected = application
+        application
             .import_trace(request(path, "full-index"), Arc::new(|_| {}))
             .await
-            .unwrap_err();
-        assert!(rejected.message.contains("combined trace index limit"));
-        assert_eq!(
-            application
-                .query_sessions(SessionQueryInput::default())
-                .unwrap()
-                .sessions,
-            [] as [crate::SessionSummary; 0]
-        );
-        assert!(application.trace_metadata_list().is_empty());
+            .unwrap();
+        assert_eq!(application.review_traffic_export(None).unwrap().entries, 1);
+        assert_eq!(application.trace_metadata_list().len(), 1);
     }
 
     #[tokio::test]

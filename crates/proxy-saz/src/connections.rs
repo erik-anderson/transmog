@@ -20,7 +20,7 @@ pub(crate) fn summaries(sessions: &BTreeMap<u128, Session>) -> Vec<Session> {
         let Some(request) = &session.request else {
             continue;
         };
-        let Ok(target) = request.target.parse::<http::Uri>() else {
+        let Ok(target) = crate::import::request_uri(&request.target) else {
             continue;
         };
         if request.method == "CONNECT" || target.scheme_str() != Some("https") {
@@ -319,7 +319,7 @@ fn captured_connects(sessions: &BTreeMap<u128, Session>) -> HashSet<(String, Str
             if request.method != "CONNECT" {
                 return None;
             }
-            let uri = request.target.parse::<http::Uri>().ok()?;
+            let uri = crate::import::request_uri(&request.target).ok()?;
             Some((
                 namespace(session).to_owned(),
                 session.evidence.client_addr.clone()?,
@@ -923,6 +923,7 @@ pub(crate) mod tests {
                 false,
                 crate::metadata::RequestProjection::default(),
                 crate::SazMode::Strict,
+                crate::SazImportLimits::default().max_metadata_bytes,
             )
             .unwrap();
             assert!(!metadata.contains("<TunnelInfo"), "{leg}");
@@ -962,6 +963,7 @@ pub(crate) mod tests {
             false,
             crate::metadata::RequestProjection::default(),
             crate::SazMode::Strict,
+            crate::SazImportLimits::default().max_metadata_bytes,
         )
         .unwrap();
         assert!(metadata.contains(

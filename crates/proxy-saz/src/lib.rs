@@ -42,7 +42,10 @@ pub use import::{
     ArchiveBody, ArchiveMessage, ArchiveMetadata, ArchiveSession, ArchiveWebSocket, SazArchive,
     SazImportLimits, SazIndex, SazIssue, recorded_asterisk_target, retained_transfer_codings,
 };
-pub use tls::{tls_alps, tls_http3_alps, tls_negotiation_details, tls_network_profile};
+pub use tls::{
+    tls_alps, tls_http3_alps, tls_negotiation_details, tls_negotiation_details_for_capture,
+    tls_network_profile,
+};
 
 /// Label for the recorded Fiddler certificate policy result in TLS details.
 pub const FIDDLER_CERTIFICATE_POLICY: &str = "Fiddler server certificate policy errors";
@@ -84,8 +87,8 @@ pub enum SazMode {
     Extended,
 }
 
-/// Finite SAZ conversion limits.
-#[derive(Clone, Copy, Debug)]
+/// SAZ conversion limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SazLimits {
     /// Maximum exchanges scanned from one native capture.
     pub max_sessions: usize,
@@ -106,6 +109,24 @@ impl Default for SazLimits {
 }
 
 impl SazLimits {
+    /// Export local evidence without a separate session, body or member quota.
+    #[must_use]
+    pub const fn format_maximum() -> Self {
+        Self {
+            max_sessions: usize::MAX,
+            max_body_bytes_per_direction: usize::MAX,
+            max_entries: usize::MAX,
+        }
+    }
+
+    fn metadata_bytes(self) -> usize {
+        if self == Self::format_maximum() {
+            usize::MAX
+        } else {
+            SazImportLimits::default().max_metadata_bytes
+        }
+    }
+
     fn validate(self) -> Result<Self, SazError> {
         if self.max_sessions == 0 || self.max_body_bytes_per_direction == 0 || self.max_entries < 5
         {
@@ -260,11 +281,13 @@ impl<W: Write + Seek> SazExporter<W> {
             entries: 2,
             ..SazReport::default()
         };
+        let metadata_bytes = self.limits.metadata_bytes();
         report.entries += write_trace_context(
             &mut writer,
             capture,
             options,
             self.limits.max_entries.saturating_sub(report.entries),
+            metadata_bytes,
         )?;
         if self.mode == SazMode::Extended {
             report.entries += evidence::write_sources(
@@ -272,6 +295,7 @@ impl<W: Write + Seek> SazExporter<W> {
                 capture,
                 options,
                 self.limits.max_entries.saturating_sub(report.entries),
+                metadata_bytes,
             )?;
         }
         let mut manifest = Vec::new();
@@ -290,6 +314,7 @@ impl<W: Write + Seek> SazExporter<W> {
                 self.mode,
                 options,
                 self.limits.max_entries.saturating_sub(report.entries),
+                metadata_bytes,
             )?;
             report.sessions += 1;
             report.entries += 3;
@@ -311,6 +336,7 @@ impl<W: Write + Seek> SazExporter<W> {
                         options,
                         self.limits.max_entries.saturating_sub(report.entries),
                         certificate_summaries_written,
+                        metadata_bytes,
                     )?;
                 }
                 report.incomplete_bodies += usize::from(incomplete);
@@ -334,7 +360,7 @@ impl<W: Write + Seek> SazExporter<W> {
                 source_truncated_tail: capture.truncated_tail,
                 sessions: &manifest,
             })?;
-            if manifest.len() > 4 * 1024 * 1024 {
+            if manifest.len() > metadata_bytes {
                 return Err(SazError::MetadataLimitExceeded);
             }
             write_member(&mut writer, "transmog/manifest.json", &manifest, options)?;
@@ -367,6 +393,7 @@ struct Session {
     kind: SessionKind,
     projected_connect_id: Option<usize>,
     evidence: SessionEvidence,
+    route_diagnostics: Vec<String>,
     client_ip_without_port: Option<IpAddr>,
     client_body_length: Option<u64>,
     upstream_response_head: Option<(String, bool)>,
@@ -531,7 +558,14 @@ fn collect_sessions(
                 session.started_unix_nanos = Some(*started_unix_nanos);
             }
             CaptureRecordKind::Performance(performance) => {
-                session.evidence.performance.merge(performance);
+                session.evidence.performance.merge_recorded(performance);
+            }
+            CaptureRecordKind::RouteAttempt { protocol, outcome }
+                if mode == SazMode::Extended && limits == SazLimits::format_maximum() =>
+            {
+                session
+                    .route_diagnostics
+                    .push(format!("Saved upstream attempt {protocol}: {outcome}"));
             }
             CaptureRecordKind::Unknown { kind, payload } if kind == "entry-provenance" => {
                 session.evidence.provenance = Some(payload.clone());
@@ -711,6 +745,23 @@ fn collect_sessions(
         }
     }
     for (exchange_id, session) in &mut sessions {
+        // Extended SAZ has no standalone route records. Use its existing
+        // provenance diagnostics after collecting records in either order.
+        if !session.route_diagnostics.is_empty()
+            && let Some(notes) = session
+                .evidence
+                .provenance
+                .as_mut()
+                .and_then(|entry| entry.pointer_mut("/source/diagnostics"))
+                .and_then(serde_json::Value::as_array_mut)
+        {
+            notes.extend(
+                session
+                    .route_diagnostics
+                    .drain(..)
+                    .map(serde_json::Value::String),
+            );
+        }
         if let Some(request) = &mut session.request
             && let Some(target) = recorded_asterisk_target(
                 &request.method,
@@ -741,7 +792,7 @@ fn collect_sessions(
                 && head_terminated.contains(exchange_id)
                 && !bodyless_upstream_requests.contains(exchange_id);
             session.upstream_response_head =
-                evidence::UpstreamResponseEvidence::encode(*status, version, headers)
+                evidence::UpstreamResponseEvidence::encode(*status, version, headers, limits)
                     .map(|encoded| (encoded, ended_at_headers));
         }
     }
@@ -863,10 +914,7 @@ fn render_request(
     let target = if asterisk.is_some() {
         "*".into()
     } else if request.method == "CONNECT" {
-        let uri: http::Uri = request
-            .target
-            .parse()
-            .map_err(|_| SazError::UnsafeWireField)?;
+        let uri = import::request_uri(&request.target).map_err(|_| SazError::UnsafeWireField)?;
         let authority = uri.authority().ok_or(SazError::UnsafeWireField)?;
         format!(
             "{}:{}",
@@ -892,10 +940,8 @@ fn render_request(
         } else if request.method == "CONNECT" {
             std::borrow::Cow::Borrowed(target.as_str())
         } else {
-            let uri: http::Uri = request
-                .target
-                .parse()
-                .map_err(|_| SazError::UnsafeWireField)?;
+            let uri =
+                import::request_uri(&request.target).map_err(|_| SazError::UnsafeWireField)?;
             std::borrow::Cow::Owned(
                 uri.authority()
                     .ok_or(SazError::UnsafeWireField)?
@@ -1217,6 +1263,7 @@ fn write_http_session<W: Write + Seek>(
     mode: SazMode,
     options: FileOptions<'_, '_, ()>,
     remaining: usize,
+    metadata_bytes: usize,
 ) -> Result<(bool, bool), SazError> {
     if remaining < 3 {
         return Err(SazError::EntryLimitExceeded);
@@ -1366,6 +1413,7 @@ fn write_http_session<W: Write + Seek>(
                 .map(|(_, authority)| authority),
         },
         mode,
+        metadata_bytes,
     )?;
     if opaque_response.is_some()
         && websocket_response.is_none()
@@ -1502,6 +1550,7 @@ fn write_trace_context<W: Write + Seek>(
     capture: &RecoveredCapture,
     options: FileOptions<'_, '_, ()>,
     remaining: usize,
+    metadata_bytes: usize,
 ) -> Result<usize, SazError> {
     let metadata = capture
         .records
@@ -1522,7 +1571,7 @@ fn write_trace_context<W: Write + Seek>(
         return Err(SazError::EntryLimitExceeded);
     }
     let bytes = serde_json::to_vec(metadata)?;
-    if bytes.len() > 4 * 1024 * 1024 {
+    if bytes.len() > metadata_bytes {
         return Err(SazError::MetadataLimitExceeded);
     }
     write_member(writer, "transmog/trace-metadata.json", &bytes, options)?;
@@ -1870,12 +1919,50 @@ mod tests {
     }
 
     fn export(mode: SazMode, capture: &RecoveredCapture) -> (Vec<u8>, SazReport) {
-        let mut exporter =
-            SazExporter::new(Cursor::new(Vec::new()), mode, SazLimits::default()).unwrap();
+        export_with_limits(mode, capture, SazLimits::default())
+    }
+
+    fn export_with_limits(
+        mode: SazMode,
+        capture: &RecoveredCapture,
+        limits: SazLimits,
+    ) -> (Vec<u8>, SazReport) {
+        let mut exporter = SazExporter::new(Cursor::new(Vec::new()), mode, limits).unwrap();
         exporter.export(capture).unwrap();
         let report = exporter.report().unwrap();
         let bytes = exporter.into_inner().unwrap().into_inner();
         (bytes, report)
+    }
+
+    #[test]
+    fn local_asterisk_requests_keep_the_long_original_authority() {
+        let host = "a".repeat(70_000);
+        let authority = format!("{}:443", host.to_ascii_uppercase());
+        let mut source = capture(true, false);
+        source.records[0].kind = CaptureRecordKind::RequestHead {
+            boundary: ExchangeBoundary::ClientRequest,
+            method: "OPTIONS".into(),
+            target: format!(
+                "https://{authority}{}",
+                transmog_capture::ASTERISK_TARGET_SUFFIX
+            ),
+            headers: vec![connections::header("Host", &host)],
+        };
+        for mode in [SazMode::Strict, SazMode::Extended] {
+            let (bytes, _) = export_with_limits(mode, &source, SazLimits::format_maximum());
+            let mut archive =
+                SazArchive::open(Cursor::new(bytes), SazImportLimits::format_maximum()).unwrap();
+            let index = archive.index(|_, _| {}, || false).unwrap();
+            let session = &index.sessions[0];
+            let head = session
+                .request
+                .as_ref()
+                .unwrap()
+                .request_head(&session.metadata)
+                .unwrap();
+            assert_eq!(head.target.path, "*");
+            assert_eq!(head.target.authority, authority);
+        }
     }
 
     #[test]
@@ -1915,18 +2002,27 @@ mod tests {
     fn saved_message_admission_is_bounded_and_preserves_header_redaction() {
         use transmog_core::performance::{PerformanceEvidence, ProtocolObservation};
 
-        for (mode, version, value_bytes, expected_end, split_admission) in [
-            (SazMode::Strict, "HTTP/2.0", 4, None, false),
-            (SazMode::Strict, "HTTP/2.0", 4, None, true),
-            (SazMode::Extended, "HTTP/2.0", 4, Some(true), false),
-            (SazMode::Extended, "HTTP/2.0", 4, Some(true), true),
-            (SazMode::Extended, "HTTP/1.1", 4, Some(false), false),
+        for (mode, version, value_bytes, expected_end, split_admission, local) in [
+            (SazMode::Strict, "HTTP/2.0", 4, None, false, false),
+            (SazMode::Strict, "HTTP/2.0", 4, None, true, false),
+            (SazMode::Extended, "HTTP/2.0", 4, Some(true), false, false),
+            (SazMode::Extended, "HTTP/2.0", 4, Some(true), true, false),
+            (SazMode::Extended, "HTTP/1.1", 4, Some(false), false, false),
             (
                 SazMode::Extended,
                 "HTTP/2.0",
                 import::MAX_XML_ATTRIBUTE_BYTES / 2,
                 None,
                 false,
+                false,
+            ),
+            (
+                SazMode::Extended,
+                "HTTP/2.0",
+                import::MAX_XML_ATTRIBUTE_BYTES / 2,
+                Some(true),
+                false,
+                true,
             ),
         ] {
             let mut source = capture(true, true);
@@ -1967,9 +2063,16 @@ mod tests {
                     exchange_id: 42,
                     kind,
                 }));
-            let (bytes, _) = export(mode, &source);
-            let mut archive =
-                SazArchive::open(Cursor::new(bytes), SazImportLimits::default()).unwrap();
+            let (write, read) = if local {
+                (
+                    SazLimits::format_maximum(),
+                    SazImportLimits::format_maximum(),
+                )
+            } else {
+                (SazLimits::default(), SazImportLimits::default())
+            };
+            let (bytes, _) = export_with_limits(mode, &source, write);
+            let mut archive = SazArchive::open(Cursor::new(bytes), read).unwrap();
             let index = archive.index(|_, _| {}, || false).unwrap();
             let metadata = &index.sessions[0].metadata;
             assert_eq!(metadata.client_request_body_length(), Some(3));
@@ -1981,7 +2084,7 @@ mod tests {
                 let cookie = headers.next().unwrap();
                 assert!(cookie.is_redacted());
                 assert_eq!(cookie.original_value_bytes(), Some(11));
-                assert_eq!(headers.next().unwrap().value(), &[0xff; 4]);
+                assert_eq!(headers.next().unwrap().value(), &vec![0xff; value_bytes]);
             }
         }
     }
@@ -1996,7 +2099,12 @@ mod tests {
     #[test]
     fn recorded_process_identity_survives_both_saz_profiles() {
         use transmog_core::ClientIdentity;
+        let long_process = ClientIdentity::LocalProcess {
+            pid: 42,
+            name: Some("n".repeat(16 * 1024)),
+        };
         for identity in [
+            long_process.clone(),
             ClientIdentity::LocalProcess {
                 pid: 42,
                 name: Some("browser & helper.exe".into()),
@@ -2024,9 +2132,16 @@ mod tests {
                         },
                     },
                 );
-                let (bytes, _) = export(mode, &source);
-                let mut archive =
-                    SazArchive::open(Cursor::new(bytes), SazImportLimits::default()).unwrap();
+                let (write, read) = if identity == long_process {
+                    (
+                        SazLimits::format_maximum(),
+                        SazImportLimits::format_maximum(),
+                    )
+                } else {
+                    (SazLimits::default(), SazImportLimits::default())
+                };
+                let (bytes, _) = export_with_limits(mode, &source, write);
+                let mut archive = SazArchive::open(Cursor::new(bytes), read).unwrap();
                 let index = archive.index(|_, _| {}, || false).unwrap();
                 let session = &index.sessions[0];
                 let expected = if let ClientIdentity::LocalProcess { pid, name } = &identity {
@@ -2039,7 +2154,10 @@ mod tests {
                     assert!(!session.metadata.flags.contains_key("x-processinfo"));
                     None
                 };
-                assert_eq!(session.metadata.client_identity(), expected);
+                assert_eq!(session.metadata.client_identity_with_limits(read), expected);
+                if identity == long_process {
+                    assert!(session.metadata.client_identity().is_none());
+                }
                 if mode == SazMode::Extended {
                     assert_eq!(
                         session.evidence.as_ref().unwrap().client_identity.as_ref(),

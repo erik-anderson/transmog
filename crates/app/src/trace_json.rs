@@ -1,10 +1,10 @@
 //! JSON archives map to the existing traffic, header and original-timing models.
 use super::{
     AppError, Arc, AtomicBool, BTreeMap, BodySnapshot, ClientIdentity, Duration, ExchangeBoundary,
-    ExchangeId, HashMap, HeaderBlock, HeaderField, HttpLegVersion, ImportData, ImportedBody,
-    MAX_HEAD_BYTES, MAX_SESSIONS, Ordering, RequestHeadGaps, ResponseHead, SavedBodySource,
-    SessionSnapshot, SessionTerminal, SourceReader, SystemTime, TraceEntry, Value, empty_snapshot,
-    invalid, metadata, native_request, timestamp, unavailable,
+    ExchangeId, HashMap, HeaderBlock, HeaderField, HttpLegVersion, ImportData, ImportLimits,
+    ImportedBody, Ordering, RequestHeadGaps, ResponseHead, SavedBodySource, SessionSnapshot,
+    SessionTerminal, SourceReader, SystemTime, TraceEntry, Value, archive_request, empty_snapshot,
+    invalid, metadata, timestamp, unavailable,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -120,7 +120,8 @@ fn decode_netlog(
 }
 
 #[derive(Default)]
-pub(super) struct ArchiveSelection<'a> {
+pub(super) struct SourceOptions<'a> {
+    pub(super) limits: ImportLimits,
     pub(super) member: Option<&'a str>,
     pub(super) expected_digest: Option<&'a [u8; 32]>,
     pub(super) choices: Option<&'a mut Vec<ValidatedArchiveMember>>,
@@ -138,7 +139,7 @@ pub(super) fn import_selected(
     prefix: u64,
     trace_id: &str,
     format: crate::TraceFormat,
-    selection: ArchiveSelection<'_>,
+    selection: SourceOptions<'_>,
     canceled: &AtomicBool,
     progress: &dyn Fn(u64, u64),
 ) -> Result<ImportData, AppError> {
@@ -152,7 +153,14 @@ pub(super) fn import_selected(
             if canceled.load(Ordering::Acquire) {
                 return Err(unavailable("Trace import canceled"));
             }
-            har(&document, prefix, trace_id, canceled, progress)
+            har(
+                &document,
+                prefix,
+                trace_id,
+                selection.limits,
+                canceled,
+                progress,
+            )
         }
         crate::TraceFormat::Netlog => {
             let writer = netlog_store::import_slot(canceled)?;
@@ -180,6 +188,7 @@ pub(super) fn import_selected(
 
 fn empty(format: &'static str, context: Value) -> ImportData {
     ImportData {
+        unbounded: true,
         sealed_native: false,
         native_loss: Arc::default(),
         source_keys: HashMap::new(),
@@ -238,7 +247,7 @@ fn headers(value: &Value) -> Result<HeaderBlock, AppError> {
                 let value = field["value"]
                     .as_str()
                     .ok_or_else(|| invalid("HAR header value is missing"))?;
-                HeaderField::try_new(name, value)
+                HeaderField::from_recorded(name, value)
                     .map_err(|_| invalid("HAR contains an invalid header"))
             })
             .collect::<Result<Vec<_>, _>>()?,
@@ -256,8 +265,8 @@ fn normalized_har_content_type(mime_type: &str, headers: &HeaderBlock) -> Header
         .filter(|value| {
             // HTTP field names and media type components use the same token grammar.
             value.split_once('/').is_some_and(|(media, subtype)| {
-                http::HeaderName::from_bytes(media.as_bytes()).is_ok()
-                    && http::HeaderName::from_bytes(subtype.as_bytes()).is_ok()
+                HeaderField::from_recorded(media, "").is_ok()
+                    && HeaderField::from_recorded(subtype, "").is_ok()
             })
         })
         .chain(["text/plain"])
@@ -513,6 +522,7 @@ fn har(
     document: &Value,
     prefix: u64,
     trace_id: &str,
+    limits: ImportLimits,
     canceled: &AtomicBool,
     progress: &dyn Fn(u64, u64),
 ) -> Result<ImportData, AppError> {
@@ -525,7 +535,7 @@ fn har(
     let entries = log["entries"]
         .as_array()
         .ok_or_else(|| invalid("HAR entries must be an array"))?;
-    if entries.len() > MAX_SESSIONS {
+    if entries.len() > limits.sessions() {
         return Err(invalid("HAR exceeds the viewer session limit"));
     }
     let transmog_har =
@@ -539,10 +549,10 @@ fn har(
                 .map_err(|_| invalid("Invalid HAR public certificate dictionary"))?;
         for definition in definitions {
             definition
-                .validate()
+                .validate_for_capture(limits == ImportLimits::Local)
                 .map_err(|_| invalid("Invalid HAR public certificate"))?;
             certificate_bytes = certificate_bytes.saturating_add(definition.der.len());
-            if certificate_bytes > super::MAX_HEAD_BYTES
+            if certificate_bytes > limits.index()
                 || certificates
                     .insert(definition.sha256, definition.der.into())
                     .is_some()
@@ -552,6 +562,7 @@ fn har(
         }
     }
     let mut result = empty("har", capture_context);
+    result.unbounded = limits == ImportLimits::Local;
     result.index_bytes = certificate_bytes;
     let mut spool = BodySpool::new()?;
     for (position, entry) in entries.iter().enumerate() {
@@ -563,15 +574,14 @@ fn har(
             without_fields(&entry["request"], &["postData", "_transmogBodyBase64"]);
         evidence["response"] = without_fields(&entry["response"], &["content"]);
         charge(&mut result, &evidence)?;
-        if result.index_bytes > MAX_HEAD_BYTES || result.sessions.len() >= MAX_SESSIONS {
+        if result.index_bytes > limits.index() || result.sessions.len() >= limits.sessions() {
             return Err(invalid("Trace exceeds the viewer index limit"));
         }
         let id = ExchangeId(u128::from(prefix) << 64 | (position as u128 + 1));
         let req = &entry["request"];
         let resp = &entry["response"];
         let request_headers = headers(&req["headers"])?;
-        let mut request =
-            super::archive_request(string(req, "method"), string(req, "url"), vec![])?;
+        let mut request = archive_request(string(req, "method"), string(req, "url"), vec![])?;
         if transmog_har
             && req["_transmogRequestTarget"].as_str() == Some("*")
             && request.method == "OPTIONS"
@@ -643,7 +653,7 @@ fn har(
             let mut performance: transmog_core::performance::PerformanceEvidence =
                 serde_json::from_value(saved.clone())
                     .map_err(|_| invalid("Invalid HAR transport evidence"))?;
-            if !performance.valid() {
+            if !performance.valid_for_capture(result.unbounded) {
                 return Err(invalid("HAR transport evidence exceeds its limits"));
             }
             for certificate in performance
@@ -656,7 +666,7 @@ fn har(
                     certificate.der = der.clone();
                 }
             }
-            snapshot.performance.merge(&performance);
+            snapshot.performance.merge_recorded(&performance);
         }
         if req["_transmogPreparedRequest"].as_bool() == Some(true) {
             crate::composer_response::mark_prepared_request(&mut snapshot);
@@ -672,11 +682,11 @@ fn har(
             };
             if let Some(fields) = security.as_object() {
                 for (name, value) in fields {
-                    if name.len() <= 252 && tls.details.len() < 64 {
+                    if result.unbounded || name.len() <= 252 && tls.details.len() < 64 {
                         let text = value
                             .as_str()
                             .map_or_else(|| value.to_string(), str::to_owned);
-                        if text.len() <= 4096 {
+                        if result.unbounded || text.len() <= 4096 {
                             tls.details.insert(format!("HAR {name}"), text);
                         }
                     }
@@ -700,11 +710,11 @@ fn har(
                 };
                 transport.tls_version = security["protocol"]
                     .as_str()
-                    .filter(|value| value.len() <= 512)
+                    .filter(|value| result.unbounded || value.len() <= 512)
                     .map(str::to_owned);
                 transport.cipher = security["cipher"]
                     .as_str()
-                    .filter(|value| value.len() <= 512)
+                    .filter(|value| result.unbounded || value.len() <= 512)
                     .map(str::to_owned);
                 transport.tls = Some(tls);
             }
@@ -931,7 +941,7 @@ mod tests {
             1,
             "staged-import",
             crate::TraceFormat::Netlog,
-            ArchiveSelection::default(),
+            SourceOptions::default(),
             &AtomicBool::default(),
             &|_, _| {},
         )
@@ -949,7 +959,7 @@ mod tests {
                     1,
                     "queued-import",
                     crate::TraceFormat::Netlog,
-                    ArchiveSelection::default(),
+                    SourceOptions::default(),
                     cancel,
                     &|_, _| {},
                 );
@@ -1010,7 +1020,7 @@ mod tests {
             preview
                 .notes
                 .iter()
-                .any(|note| note.contains("Open the original NetLog"))
+                .any(|note| note.contains("shortened in the preview"))
         );
         assert_eq!(app.trace_metadata_previews()[0].context, preview.context);
         assert_eq!(
@@ -1019,6 +1029,27 @@ mod tests {
         );
         let first = app.netlog_raw_event(&trace.id, 0).unwrap();
         assert!(first.truncated);
+        assert!(preview.context_truncated);
+        let mut json = String::new();
+        loop {
+            let page = app
+                .netlog_event_page(trace.id.clone(), 0, Some(json.len()), None)
+                .await
+                .unwrap();
+            json.push_str(&page.json);
+            if !page.truncated {
+                break;
+            }
+        }
+        assert_eq!(
+            serde_json::from_str::<Value>(&json).unwrap()["params"]["details"],
+            payload
+        );
+        assert!(
+            app.netlog_event_page(trace.id.clone(), 0, Some(json.len() + 1), None)
+                .await
+                .is_err()
+        );
         assert!(first.json.starts_with(r#"{"type":"SOCKET_ALIVE""#));
         assert_eq!(app.netlog_raw_event(&trace.id, 1).unwrap().json, later);
     }
@@ -1264,6 +1295,243 @@ mod tests {
             "Releasing an imported source must preserve the user's file"
         );
     }
+    #[tokio::test]
+    async fn har_text_retains_long_mime_tokens_without_a_content_type_header() {
+        let root = tempfile::tempdir().unwrap();
+        let app = application(root.path());
+        let path = root.path().join("long-type.har");
+        let mut document = har_fixture();
+        let response = &mut document["log"]["entries"][0]["response"];
+        let mime = format!("text/{}", "x".repeat(70_000));
+        response["headers"] = json!([]);
+        response["content"] = json!({"mimeType":mime, "text":"a", "size":1});
+        response["bodySize"] = 1.into();
+        std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let verify = |viewer: &crate::Application, id: &str| {
+            let detail = viewer.session_detail(id).unwrap();
+            let body = detail
+                .stored_bodies
+                .iter()
+                .find(|b| b.boundary == "client-response")
+                .unwrap();
+            assert_eq!(body.media_type.as_deref(), Some(mime.as_str()));
+        };
+        let id = load(&app, path, "long-type").await;
+        verify(&app, &id);
+        for (name, format) in [
+            ("mime.tmcap", crate::TraceSaveFormat::Native),
+            ("mime.har", crate::TraceSaveFormat::Har),
+        ] {
+            let saved = root.path().join(name);
+            app.save_traffic_trace(
+                saved.clone(),
+                TraceSaveOptions {
+                    format,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let viewer = application(root.path());
+            let reopened = load(&viewer, saved, name).await;
+            verify(&viewer, &reopened);
+        }
+        assert_eq!(
+            normalized_har_content_type(&format!("{mime} invalid"), &HeaderBlock::default())
+                .value(),
+            b"text/plain; charset=utf-8"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_byte_preview_can_expand_from_the_first_unicode_character() {
+        let root = tempfile::tempdir().unwrap();
+        let app = application(root.path());
+        let path = root.path().join("tiny-preview.har");
+        let mut document = har_fixture();
+        let response = &mut document["log"]["entries"][0]["response"];
+        let expected = "😊end";
+        response["headers"] = json!([]);
+        response["content"] =
+            json!({"mimeType":"text/plain","text":expected,"size":expected.len()});
+        response["bodySize"] = expected.len().into();
+        std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let id = load(&app, path, "tiny-preview").await;
+        for representation in [
+            crate::BodyRepresentation::Auto,
+            crate::BodyRepresentation::OriginalText,
+        ] {
+            let preview = app
+                .inspect_body(crate::BodyInspectionRequest {
+                    session_id: id.clone(),
+                    boundary: "client-response".into(),
+                    representation,
+                    decode_content: true,
+                    offset: 0,
+                    max_bytes: Some(1),
+                })
+                .await
+                .unwrap();
+            assert!(preview.truncated);
+            assert_eq!(preview.representation, "original-text");
+            assert_eq!(preview.display_bytes, 0);
+            assert_eq!(preview.next_offset, None);
+        }
+        let page = app
+            .capture_body_page(id, "client-response".into(), false, 0)
+            .await
+            .unwrap();
+        assert_eq!(page.text, expected);
+    }
+
+    #[tokio::test]
+    async fn retained_text_pages_keep_unicode_across_the_range_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        let app = application(root.path());
+        let path = root.path().join("text.har");
+        let mut document = har_fixture();
+        let response = &mut document["log"]["entries"][0]["response"];
+        let expected = format!(
+            "\"{}😊end\"",
+            "a".repeat(crate::traces::TEXT_PAGE_BYTES - 2)
+        );
+        response["headers"] = json!([]);
+        response["content"] =
+            json!({"mimeType":"application/json","text":expected,"size":expected.len()});
+        response["bodySize"] = expected.len().into();
+        std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        let id = load(&app, path, "text").await;
+        for representation in [
+            crate::BodyRepresentation::Auto,
+            crate::BodyRepresentation::Formatted,
+            crate::BodyRepresentation::OriginalText,
+        ] {
+            let preview = app
+                .inspect_body(crate::BodyInspectionRequest {
+                    session_id: id.clone(),
+                    boundary: "client-response".into(),
+                    representation,
+                    decode_content: true,
+                    offset: 0,
+                    max_bytes: Some(crate::traces::TEXT_PAGE_BYTES),
+                })
+                .await
+                .unwrap();
+            assert!(preview.truncated);
+            assert_eq!(preview.representation, "original-text");
+            assert_eq!(
+                preview.display,
+                &expected[..crate::traces::TEXT_PAGE_BYTES - 1]
+            );
+        }
+        let first = app
+            .capture_body_page(id.clone(), "client-response".into(), false, 0)
+            .await
+            .unwrap();
+        assert!(first.truncated);
+        let second = app
+            .capture_body_page(
+                id,
+                "client-response".into(),
+                false,
+                first.next_offset.unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(!second.truncated);
+        assert_eq!(first.text + &second.text, expected);
+    }
+
+    #[tokio::test]
+    async fn large_har_fields_survive_native_and_extended_saz_reopening() {
+        let root = tempfile::tempdir().unwrap();
+        let app = application(root.path());
+        let path = root.path().join("large.har");
+        let mut document = har_fixture();
+        let mut nested = serde_json::json!(0);
+        for _ in 0..125 {
+            nested = Value::Array(vec![nested]);
+        }
+        document["log"]["_custom"] = nested.clone();
+        let entry = &mut document["log"]["entries"][0];
+        let url = format!(
+            "https://{}.invalid/{}?q=1",
+            "a".repeat(70_000),
+            "x".repeat(70_000)
+        );
+        let method = "M".repeat(70_000);
+        entry["request"]["method"] = method.clone().into();
+        let issuer = "recorded issuer".repeat(400);
+        let cipher = "cipher".repeat(100);
+        let long_key = "property".repeat(40);
+        let mut security = json!({"protocol": "TLS 1.3", "cipher": cipher, "issuer": issuer});
+        for n in 0..70 {
+            security[format!("{long_key}{n}")] = "recorded".into();
+        }
+        entry["_securityDetails"] = security;
+        entry["request"]["url"] = url.clone().into();
+        entry["comment"] = "large".repeat(4000).into();
+        entry["connection"] = "connection".repeat(100).into();
+        entry["response"]["httpVersion"] = "HTTP/1.1".into();
+        entry["response"]["statusText"] = "Recorded reason".repeat(100).into();
+        entry["response"]["content"]["mimeType"] =
+            format!("application/{}", "x".repeat(18000)).into();
+        std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+        load(&app, path, "large").await;
+        for (name, format) in [
+            ("native.tmcap", crate::TraceSaveFormat::Native),
+            ("extended.saz", crate::TraceSaveFormat::SazExtended),
+        ] {
+            let saved = root.path().join(name);
+            app.save_traffic_trace(
+                saved.clone(),
+                TraceSaveOptions {
+                    format,
+                    ..TraceSaveOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+            let reopened = application(root.path());
+            let id = load(&reopened, saved, name).await;
+            assert_eq!(reopened.copy_message_url(&id, "original").unwrap(), url);
+            let detail = reopened.session_detail(&id).unwrap();
+            let transport = detail
+                .performance
+                .transports
+                .iter()
+                .find(|t| t.tls.is_some())
+                .unwrap();
+            let facts = &transport.tls.as_ref().unwrap().details;
+            assert_eq!(facts["HAR issuer"], issuer);
+            assert_eq!(facts[&format!("HAR {long_key}69")], "recorded");
+            assert_eq!(transport.cipher.as_ref(), Some(&cipher));
+            reopened.inspect_certificates(&id).unwrap();
+            let head = &detail.requests[0];
+            assert!(head.method_truncated && head.target_truncated);
+            assert_eq!(
+                reopened
+                    .capture_method_page(&id, &head.boundary, 0)
+                    .unwrap()
+                    .text,
+                method
+            );
+            assert_eq!(
+                reopened
+                    .capture_url_page(&id, &head.boundary, 0)
+                    .unwrap()
+                    .text,
+                url
+            );
+            let trace_id = reopened.traces.entry(&id).unwrap().trace_id;
+            assert_eq!(
+                reopened.trace_metadata(&trace_id).unwrap().context["_custom"],
+                nested
+            );
+            assert_eq!(read(&reopened, &id), [0, 1, 2, 255]);
+        }
+    }
+
     #[tokio::test]
     async fn compliant_har_preserves_decoded_binary_heads_and_foreign_timers_across_saves() {
         let root = tempfile::tempdir().unwrap();

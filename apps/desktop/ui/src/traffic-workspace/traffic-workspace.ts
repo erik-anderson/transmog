@@ -1,5 +1,7 @@
 import "../portable-case/portable-case.js";
 import "../netlog-diagnostics/netlog-diagnostics.js";
+import { requestTextSources } from "../capture-text/capture-text.js";
+import type { CaptureTextSource } from "../capture-text/capture-text.js";
 import "../netlog-archive-picker/netlog-archive-picker.js";
 import type { NetlogArchivePicker } from "../netlog-archive-picker/netlog-archive-picker.js";
 import type { NetlogDiagnostics } from "../netlog-diagnostics/netlog-diagnostics.js";
@@ -1531,6 +1533,7 @@ export class TrafficWorkspace extends WorkspaceElement {
     );
   }
   @observable detailsUrl = "";
+  @observable detailsRequestFields: CaptureTextSource[] = [];
   @observable detailsHasSource = false;
   @observable detailsFromCapture = false;
   @observable requestCaptureDetails = captureDetails();
@@ -2517,6 +2520,7 @@ export class TrafficWorkspace extends WorkspaceElement {
   @observable selectedUrlText = "Select a request";
   @observable selectedUrlTitle = "Show full URL";
   @observable previewUrlBoundary = "";
+  @observable urlSource: CaptureTextSource | null = null;
   @observable selectedStatusText = "No response";
   @observable selectedTone = "pending";
   @observable inspectorSide = "response";
@@ -4828,7 +4832,9 @@ export class TrafficWorkspace extends WorkspaceElement {
       if (!this.isConnected) {
         return;
       }
-      this.openedFileQueue.push(...files.map((file) => ({ ...file, ask: !this.viewerMode })));
+      for (const file of files) {
+        this.openedFileQueue.push({ ...file, ask: !this.viewerMode });
+      }
       await this.processOpenedTraces();
     } catch (error: unknown) {
       this.importStatus = "Opened capture could not be read: " + describeError(error);
@@ -4885,9 +4891,9 @@ export class TrafficWorkspace extends WorkspaceElement {
     }
   }
   async importPaths(paths: string[], { chooseDestination = false } = {}): Promise<void> {
-    this.openedFileQueue.push(
-      ...paths.slice(0, 16).map((path) => ({ path, ask: chooseDestination })),
-    );
+    for (const path of paths) {
+      this.openedFileQueue.push({ path, ask: chooseDestination });
+    }
     await this.processOpenedTraces();
   }
   async chooseOpenedTrace(separate: boolean): Promise<void> {
@@ -5150,6 +5156,7 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.detailsFromCapture = fromCapture;
     this.showDetailsTab("timings");
     this.detailsUrl = url;
+    this.detailsRequestFields = [];
     this.detailsHasSource = false;
     this.detailsSourceId = "";
     this.requestCaptureDetails = captureDetails();
@@ -5236,6 +5243,7 @@ export class TrafficWorkspace extends WorkspaceElement {
           : "");
       const source = detail.traceId ?? "";
       this.detailsUrl = detail.requests[0]?.target ?? this.detailsUrl;
+      this.detailsRequestFields = requestTextSources(id, detail.requests[0]);
       if (source !== this.detailsSourceId) {
         this.detailsSourceId = source;
         this.detailsHasSource = !!source;
@@ -5442,7 +5450,18 @@ export class TrafficWorkspace extends WorkspaceElement {
         return;
       }
       this.requestCaptureDetails = captureDetails(trace);
-      const evidence = requestEvidence(this.requestCaptureDetails.netlog, originalId);
+      const summary = this.requestCaptureDetails.netlog;
+      if (originalId && summary?.requestEvidencePaged) {
+        const observation = await invoke<unknown>("netlog_saved_observation", {
+          traceId: id,
+          originalId,
+        });
+        if (!current()) {
+          return;
+        }
+        summary.requests = { [originalId]: observation };
+      }
+      const evidence = requestEvidence(summary, originalId);
       this.requestBrowserHop = evidence?.hop ?? 0;
       this.requestBrowserActivity = browserActivity(evidence);
       const outcome = evidence?.outcome;
@@ -8704,6 +8723,10 @@ export class TrafficWorkspace extends WorkspaceElement {
   private setInspectionUrl(text: string, previewBoundary = ""): void {
     this.selectedUrlText = text;
     this.previewUrlBoundary = previewBoundary;
+    this.urlSource =
+      previewBoundary && this.selectedSessionId
+        ? { kind: "url", id: this.selectedSessionId, boundary: previewBoundary }
+        : null;
     this.selectedUrlTitle = previewBoundary ? "Show URL preview" : "Show full URL";
   }
   private setInspectionSummary(session?: SessionSummary): void {
@@ -8711,7 +8734,7 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.selectedMethodText = session?.method ?? "…";
     this.setInspectionUrl(
       session?.url ?? "Loading request…",
-      session?.urlTruncated ? "client-request" : "",
+      session?.urlTruncated ? "original" : "",
     );
     this.selectedStatusText = session ? statusText(session) : "Loading…";
     this.selectedTone = session ? statusTone(session) : "";

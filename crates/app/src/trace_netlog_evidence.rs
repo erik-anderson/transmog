@@ -1344,11 +1344,11 @@ mod tests {
             .unwrap()
             .saved_observations(&included)
             .unwrap();
-        assert!(limited);
+        assert!(!limited);
         assert_eq!(&rows["5999:1"], included_cookie);
         assert_eq!(&rows["6000:1"], late);
         assert_eq!(rows["1:1"]["outcome"]["status"], 200);
-        assert!(!rows.contains_key("5998:1"));
+        assert!(rows.contains_key("5998:1"));
     }
 
     #[test]

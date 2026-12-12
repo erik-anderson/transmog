@@ -170,6 +170,17 @@ pub fn tls_negotiation_details(
     flags: &BTreeMap<String, String>,
     leg: &str,
 ) -> BTreeMap<String, String> {
+    tls_negotiation_details_for_capture(flags, leg, false)
+}
+
+/// Restore recognized negotiation facts with the archive reader's metadata policy.
+/// Conflicting aliases cannot establish a negotiated value at any size.
+#[must_use]
+pub fn tls_negotiation_details_for_capture(
+    flags: &BTreeMap<String, String>,
+    leg: &str,
+    local: bool,
+) -> BTreeMap<String, String> {
     let Some(prefix) = flag_prefix(leg) else {
         return BTreeMap::new();
     };
@@ -183,7 +194,7 @@ pub fn tls_negotiation_details(
                 .map(|(_, value)| value);
             let value = values.next()?;
             // Ambiguous casing aliases cannot establish a negotiated fact.
-            (value.len() <= 4096 && values.all(|other| other == value))
+            ((local || value.len() <= 4096) && values.all(|other| other == value))
                 .then(|| ((*label).to_owned(), value.clone()))
         })
         .collect::<BTreeMap<_, _>>();

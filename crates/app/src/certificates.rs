@@ -283,10 +283,10 @@ impl Application {
                 }) {
                     connection.title = recorded_title.into();
                 }
-                if !tls.valid() {
+                if !tls.valid_for_capture(detail.trace_id.is_some()) {
                     return Err(AppError::new(
                         ErrorCategory::InvalidInput,
-                        "The saved TLS evidence exceeds its limits",
+                        "The recorded TLS evidence is invalid",
                         false,
                     ));
                 }
@@ -515,11 +515,17 @@ mod tests {
             .collect::<Vec<_>>();
         let client_chain = configured_client_chain(&ca, &leaf);
         assert_eq!(client_chain, chain);
-        let mut writer = CaptureWriter::new(
-            std::fs::File::create(path).unwrap(),
-            CaptureLimits::default(),
-        )
-        .unwrap();
+        write_fixture(path, chain.clone(), client_chain, CaptureLimits::default());
+        (chain, ca.private_key_pem_pkcs8().unwrap())
+    }
+
+    fn write_fixture(
+        path: &std::path::Path,
+        server_chain: Vec<PublicCertificate>,
+        client_chain: Vec<PublicCertificate>,
+        limits: CaptureLimits,
+    ) {
+        let mut writer = CaptureWriter::new(std::fs::File::create(path).unwrap(), limits).unwrap();
         let evidence = PerformanceEvidence {
             transports: vec![TransportObservation {
                 leg: "upstream".into(),
@@ -527,7 +533,7 @@ mod tests {
                 outcome: TransportOutcome::TlsFailed,
                 tls: Some(TlsEvidence {
                     server_name: Some("localhost".into()),
-                    server_chain: chain.clone(),
+                    server_chain,
                     client_chain,
                     verification: Some(VerificationResult::Rejected {
                         error_code: 20,
@@ -575,7 +581,6 @@ mod tests {
         }
         writer.seal().unwrap();
         drop(writer);
-        (chain, ca.private_key_pem_pkcs8().unwrap())
     }
     async fn open(path: std::path::PathBuf, cache: std::path::PathBuf) -> Application {
         let app = Application::new(AppConfig {
@@ -691,6 +696,84 @@ mod tests {
             );
         }
     }
+    #[tokio::test]
+    async fn large_canonical_public_certificate_survives_desktop_save_and_inspection() {
+        use boring::hash::MessageDigest;
+        use std::fmt::Write as _;
+        let ca = ProxyCa::generate("Large certificate test", 1).unwrap();
+        let leaf = ca
+            .issue(EndpointIdentity::parse("localhost").unwrap(), 1)
+            .unwrap();
+        let template = &leaf.certificate;
+        let mut builder = X509::builder().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_serial_number(template.serial_number()).unwrap();
+        builder.set_subject_name(template.subject_name()).unwrap();
+        builder.set_issuer_name(template.subject_name()).unwrap();
+        builder.set_pubkey(&leaf.private_key).unwrap();
+        builder.set_not_before(template.not_before()).unwrap();
+        builder.set_not_after(template.not_after()).unwrap();
+        // A private, non-critical extension holding a one MiB OCTET STRING.
+        let data = format!("DER:0483100000{}", "00".repeat(1024 * 1024));
+        builder
+            .append_extension(
+                &boring::x509::X509Extension::new(None, None, "1.2.3.4.5", &data).unwrap(),
+            )
+            .unwrap();
+        builder
+            .sign(&leaf.private_key, MessageDigest::sha256())
+            .unwrap();
+        let certificate = builder.build();
+        let der = certificate.to_der().unwrap();
+        assert!(der.len() > 1024 * 1024);
+        let sha256 = certificate
+            .digest(MessageDigest::sha256())
+            .unwrap()
+            .iter()
+            .fold(String::new(), |mut output, byte| {
+                let _ = write!(output, "{byte:02x}");
+                output
+            });
+        let public = PublicCertificate {
+            sha256,
+            der: der.clone().into(),
+            ..Default::default()
+        };
+        assert!(!public.valid());
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("large.tmcap");
+        write_fixture(&path, vec![public], vec![], CaptureLimits::format_maximum());
+        let app = open(path, root.path().join("cache")).await;
+        for (name, format) in [
+            ("saved.har", TraceSaveFormat::Har),
+            ("saved.tmcap", TraceSaveFormat::Native),
+            ("extended.saz", TraceSaveFormat::SazExtended),
+        ] {
+            let saved = root.path().join(name);
+            app.save_traffic_trace(
+                saved.clone(),
+                TraceSaveOptions {
+                    format,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let reopened = open(saved, root.path().join(format!("{name}-cache"))).await;
+            let rows = reopened
+                .query_sessions(crate::SessionQueryInput::default())
+                .unwrap();
+            let inspection = reopened.inspect_certificates(&rows.sessions[0].id).unwrap();
+            assert_eq!(inspection.certificates.len(), 1);
+            assert_eq!(
+                STANDARD
+                    .decode(&inspection.certificates[0].der_base64)
+                    .unwrap(),
+                der
+            );
+        }
+    }
+
     #[test]
     fn ml_dsa_public_keys_have_parameter_set_names() {
         let ca = ProxyCa::generate("ML-DSA viewer root", 2).unwrap();
@@ -734,19 +817,15 @@ mod tests {
                 let _ = write!(output, "{byte:02x}");
                 output
             });
-            assert!(
-                transmog_capture::CertificateDefinition { sha256, der }
-                    .validate()
-                    .is_err()
-            );
+            let definition = transmog_capture::CertificateDefinition { sha256, der };
+            assert!(definition.validate().is_err());
+            assert!(definition.validate_for_capture(true).is_err());
         }
-        assert!(
-            transmog_capture::CertificateDefinition {
-                sha256: "0".repeat(64),
-                der: chain[0].der.to_vec()
-            }
-            .validate()
-            .is_err()
-        );
+        let wrong_digest = transmog_capture::CertificateDefinition {
+            sha256: "0".repeat(64),
+            der: chain[0].der.to_vec(),
+        };
+        assert!(wrong_digest.validate().is_err());
+        assert!(wrong_digest.validate_for_capture(true).is_err());
     }
 }

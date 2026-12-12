@@ -1,4 +1,6 @@
 import { captureFocus, captureRenderScope } from "../rendering.js";
+import "../capture-text/capture-text.js";
+import type { CaptureTextSource } from "../capture-text/capture-text.js";
 import initialState from "../initial-state.json";
 import { attr, observable } from "@microsoft/webui-framework";
 import { invoke } from "@tauri-apps/api/core";
@@ -79,6 +81,7 @@ export class CaptureWorkspace extends WorkspaceElement {
   @observable captureStateText = "Not recording";
   @observable capturePathText = "";
   @observable captureDetails = "";
+  @observable inspectionSource: CaptureTextSource | null = null;
   @observable captureFacts: Array<{ label: string; value: string }> = [];
   @observable captureMetadataExpanded = false;
   @observable canExportInspected = false;
@@ -335,6 +338,15 @@ export class CaptureWorkspace extends WorkspaceElement {
       const source = this.inspectionForm.elements.namedItem("source") as HTMLInputElement;
       const path = source.value;
       const operationId = crypto.randomUUID();
+      // A new inspection replaces the native snapshot even if its reply arrives
+      // after the source changes. Retire the old receipt before dispatch.
+      if (this.inspectionSource) {
+        this.inspectionSource = null;
+        this.captureDetails = "";
+        this.captureFacts = [];
+        this.canExportInspected = false;
+        this.inspectedPath = "";
+      }
       this.inspectionOperation = operationId;
       const current = () =>
         this.isConnected &&
@@ -382,11 +394,16 @@ export class CaptureWorkspace extends WorkspaceElement {
           { label: "Exchanges", value: metadata.sessions.toLocaleString() },
           { label: "File size", value: storageSize(metadata.bytes) },
         ];
-        this.captureDetails = JSON.stringify(
-          { context: metadata.context, sources: metadata.sources, notes: metadata.notes },
-          null,
-          2,
-        );
+        this.inspectionSource = metadata.inspectionId
+          ? { kind: "inspection", id: metadata.inspectionId }
+          : null;
+        this.captureDetails =
+          metadata.preview ??
+          JSON.stringify(
+            { context: metadata.context, sources: metadata.sources, notes: metadata.notes },
+            null,
+            2,
+          );
         this.captureMetadataExpanded = true;
         this.inspectedPath = metadata.path;
         this.canExportInspected = metadata.format === "native";
@@ -490,6 +507,7 @@ export class CaptureWorkspace extends WorkspaceElement {
               : "Unsealed",
         },
       ];
+      this.inspectionSource = null;
       this.captureDetails = JSON.stringify(report, null, 2);
       this.captureText = "Converted copy saved to a new file.";
     });

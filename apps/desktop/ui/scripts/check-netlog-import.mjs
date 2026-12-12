@@ -198,6 +198,14 @@ export async function checkNetlogImport(page, root, view) {
     () => document.querySelector("app-shell").traffic.liveFilter === "/first",
   );
   await page.evaluate(() => (globalThis.__workspaceFixture.deferImport = true));
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    const summary = state.netlogImport.context.netlog;
+    state.savedBrowserRows = summary.requests;
+    summary.requests = {};
+    summary.requestEvidencePaged = true;
+    globalThis.__workspaceFixture.fullMetadata = '{"polledData":"complete metadata"}';
+  });
   await importFile("C:/captures/netlog.json.gz");
   await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseImport);
   await filter.focus();
@@ -224,6 +232,18 @@ export async function checkNetlogImport(page, root, view) {
   await captures.getByText("1 HTTP request · 29 recorded events", { exact: true }).waitFor();
   await captures.getByText(/3 lookup starts recorded/).waitFor();
   assert.equal(await captures.getByLabel("Source capture", { exact: true }).count(), 0);
+  const originalInfo = captures.getByText("Original capture information", { exact: true });
+  await originalInfo.click();
+  const expandInfo = captures.getByRole("button", { name: "Show full metadata" });
+  await page.evaluate(() => {
+    globalThis.__workspaceFixture.failTextPage = true;
+  });
+  await expandInfo.click();
+  await captures.getByText(/Page temporarily unavailable/).waitFor();
+  await expandInfo.press("Enter");
+  await captures.getByText(/complete metadata/).waitFor();
+  await captures.getByRole("button", { name: "Show preview", exact: true }).click();
+  await originalInfo.click();
   await captures.getByText("Browser details", { exact: true }).click();
   await captures.getByText("Chromium fixture", { exact: true }).waitFor();
   const dns = captures.getByRole("button", { name: "1 DNS failure event", exact: true });
@@ -403,8 +423,39 @@ export async function checkNetlogImport(page, root, view) {
     state.releaseNetlogRawEvent();
     state.releaseNetlogRawEvent = null;
   });
+  await page.evaluate(() => {
+    globalThis.__workspaceFixture.shortEvent = true;
+  });
   await rawToggle.click();
   await row.getByText(/<literal event>/).waitFor();
+  const more = row.getByRole("button", { name: "Show full event" });
+  await page.evaluate(() => (globalThis.__workspaceFixture.deferNetlogRawEvent = true));
+  await more.click();
+  await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseNetlogRawEvent);
+  const pending = await page.evaluate(() => globalThis.__workspaceFixture.lastNetlogRawRead);
+  await row.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.waitForFunction(
+    ({ searchId }) => globalThis.__workspaceFixture.lastCanceledNetlogRead?.searchId === searchId,
+    pending,
+  );
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.deferNetlogRawEvent = false;
+    state.releaseNetlogRawEvent();
+    state.releaseNetlogRawEvent = null;
+  });
+  await more.press("Enter");
+  await row.getByText("Full original event ✓").waitFor();
+  await row.getByRole("button", { name: "Next page" }).click();
+  await row.getByText("Final <literal> page").waitFor();
+  await page.screenshot({ path: resolve(root, "../../../target/ui-check/netlog-expanded.png") });
+  await row.getByRole("button", { name: "Previous page" }).press("Enter");
+  await row.getByText("Full original event ✓").waitFor();
+  await row.getByRole("button", { name: "Show preview" }).click();
+  await row.getByText(/<literal event>/).waitFor();
+  await page.evaluate(() => {
+    globalThis.__workspaceFixture.shortEvent = false;
+  });
   assert.equal(
     await row
       .getByRole("button", { name: "Hide original event", exact: true })
@@ -672,6 +723,20 @@ export async function checkNetlogImport(page, root, view) {
     const imported = state.sessions.find((session) => session.id === "imported-trace-0");
     imported.url = "https://example.test/long?…";
     imported.urlTruncated = true;
+    state.shortTextBody = true;
+    state.shortRequestStages = true;
+    state.fullHeaders = [
+      {
+        index: 0,
+        name: "X-Long",
+        value: "Short header",
+        truncated: true,
+        binary: false,
+        sensitive: false,
+        valueBytes: 3000,
+        fieldBytes: 3010,
+      },
+    ];
     state.completeCopiedUrl = "https://example.test/long?" + "q".repeat(70_000);
   });
   await traffic.getByRole("searchbox", { name: "Filter or search traffic" }).fill("");
@@ -680,9 +745,83 @@ export async function checkNetlogImport(page, root, view) {
     () =>
       document.querySelector("app-shell").traffic.selectedUrlText === "https://example.test/long?…",
   );
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const headers = traffic.locator('message-inspector[side="request"]').first();
+  await headers.getByRole("button", { name: "Show full header", exact: true }).press("Enter");
+  await headers.getByText("X-Long: Full <literal> header", { exact: true }).waitFor();
+  await page.screenshot({ path: resolve(root, "../../../target/ui-check/header-expanded.png") });
+  await headers.evaluate((inspector) => inspector.updateMessage());
+  await headers.getByText("X-Long: Full <literal> header", { exact: true }).waitFor();
+  await headers.getByRole("button", { name: "Show preview", exact: true }).click();
+  const stage = headers.getByRole("combobox", { name: "Message stage" });
+  await stage.selectOption("upstream-request");
+  await headers.getByRole("button", { name: "Show full URL", exact: true }).click();
+  await headers.getByText("https://example.test/upstream-request/end", { exact: true }).waitFor();
+  await stage.selectOption("client-request");
+  await headers.getByRole("button", { name: "Show full method", exact: true }).press("Enter");
+  await headers.getByText("EXTENSION-client-request", { exact: true }).waitFor();
+  assert.equal(
+    await headers.getByText("https://example.test/upstream-request/end", { exact: true }).count(),
+    0,
+  );
+  await headers.getByRole("button", { name: "Show preview", exact: true }).click();
+  await headers.getByRole("button", { name: "Raw data", exact: true }).click();
+  await headers.getByRole("button", { name: "Show full raw data", exact: true }).press("Enter");
+  await headers.getByText("Failed at <proxy> · end of message", { exact: true }).waitFor();
+  await headers.getByRole("button", { name: "Headers", exact: true }).click();
+  const body = traffic.locator('message-inspector[side="response"]').first();
+  await body.getByRole("button", { name: "Show full text", exact: true }).press("Enter");
+  await body.getByText("First body page", { exact: true }).waitFor();
+  await body.getByRole("button", { name: "Next page" }).click();
+  await body.getByText("Final text <literal>", { exact: true }).waitFor();
+  assert.equal(await body.locator("body-source-viewer").isVisible(), false);
+  await page.screenshot({ path: resolve(root, "../../../target/ui-check/body-expanded.png") });
+  await body.getByRole("button", { name: "Show preview", exact: true }).click();
+  await body.evaluate(async (inspector) => {
+    const state = globalThis.__workspaceFixture;
+    delete state.shortTextBody;
+    state.bodyOverride = {
+      mediaType: "application/octet-stream",
+      contentCodings: ["gzip"],
+      availability: "complete",
+    };
+    state.decodedHexSize = 512 * 1024;
+    await inspector.inspectBody();
+  });
+  const expandHex = body.getByRole("button", { name: "Show full hex", exact: true });
+  await expandHex.press("Enter");
+  const collapseHex = body.getByRole("button", { name: "Show preview", exact: true });
+  await collapseHex.waitFor();
+  assert.deepEqual(
+    await body.evaluate((inspector) => [
+      inspector.hexPreview.bytes.length,
+      globalThis.__workspaceFixture.lastBodyRequest.decodeContent,
+      inspector.bodyLimit.value,
+    ]),
+    [524288, true, "262144"],
+  );
+  await page.screenshot({
+    path: resolve(root, "../../../target/ui-check/decoded-hex-expanded.png"),
+  });
+  await collapseHex.click();
+  await expandHex.waitFor();
+  assert.equal(await body.evaluate((inspector) => inspector.hexPreview.bytes.length), 262144);
+  await body.evaluate(async (inspector) => {
+    delete globalThis.__workspaceFixture.decodedHexSize;
+    delete globalThis.__workspaceFixture.bodyOverride;
+    await inspector.inspectBody();
+  });
+  await page.evaluate(() => {
+    delete globalThis.__workspaceFixture.fullHeaders;
+  });
   await traffic.getByTitle("Show URL preview", { exact: true }).click();
   const urlPopover = traffic.locator("#selected-url-full");
-  await urlPopover.getByText(/Use Copy URL for the full address/).waitFor();
+  await urlPopover.getByRole("button", { name: "Show full URL", exact: true }).click();
+  await urlPopover.getByRole("button", { name: "Show preview" }).waitFor();
+  assert.equal(
+    await urlPopover.locator("pre").textContent(),
+    "https://example.test/long?" + "q".repeat(70_000),
+  );
   await urlPopover.getByRole("button", { name: "Copy URL", exact: true }).click();
   await page.waitForFunction(
     async () =>
@@ -721,6 +860,16 @@ export async function checkNetlogImport(page, root, view) {
     "Timeline copied the inspector preview instead of the complete row URL",
   );
   await traffic.getByRole("button", { name: "Details…", exact: true }).click();
+  await request.getByRole("button", { name: "Show full URL", exact: true }).click();
+  await request.getByText("https://example.test/client-request/end", { exact: true }).waitFor();
+  await request.getByRole("button", { name: "Show preview", exact: true }).click();
+  await request.getByRole("button", { name: "Show full method", exact: true }).click();
+  await request.getByText("EXTENSION-client-request", { exact: true }).waitFor();
+  await page.screenshot({
+    path: resolve(root, "../../../target/ui-check/details-method-expanded.png"),
+  });
+  await request.getByRole("button", { name: "Show preview", exact: true }).click();
+  await page.evaluate(() => delete globalThis.__workspaceFixture.shortRequestStages);
   await request.getByRole("tab", { name: "Capture source", exact: true }).click();
   const sourceAction = request.getByRole("button", { name: "View capture details", exact: true });
   const reviewRelatedRequest = async () => {

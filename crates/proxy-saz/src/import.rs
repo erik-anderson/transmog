@@ -51,6 +51,24 @@ pub struct SazImportLimits {
     pub max_metadata_bytes: usize,
 }
 
+impl SazImportLimits {
+    /// Allow local archives up to the limits of ZIP and the platform.
+    #[must_use]
+    pub const fn format_maximum() -> Self {
+        Self {
+            max_archive_bytes: u64::MAX,
+            max_sessions: usize::MAX,
+            max_members: usize::MAX,
+            max_directory_bytes: u64::MAX,
+            max_member_bytes: u64::MAX,
+            max_total_bytes: u64::MAX,
+            max_head_bytes: usize::MAX,
+            max_index_bytes: usize::MAX,
+            max_metadata_bytes: usize::MAX,
+        }
+    }
+}
+
 impl Default for SazImportLimits {
     fn default() -> Self {
         Self {
@@ -187,7 +205,7 @@ impl ArchiveMessage {
                 if asterisk {
                     let target = asterisk_target(scheme, host)?;
                     if let Some(authority) =
-                        metadata.flag(crate::metadata::ASTERISK_AUTHORITY, MAX_XML_ATTRIBUTE_BYTES)
+                        metadata.flag(crate::metadata::ASTERISK_AUTHORITY, usize::MAX)
                         && let Ok(original) = asterisk_target(scheme, authority)
                         && same_host(&target.host, &original.host)
                         && target.port == original.port
@@ -346,11 +364,17 @@ impl ArchiveMetadata {
     /// Recorded display annotations, kept as inert metadata.
     #[must_use]
     pub fn annotations(&self) -> BTreeMap<String, String> {
+        self.annotations_with_limit(MAX_ANNOTATION_BYTES)
+    }
+
+    /// Restore inert display notes within the caller's annotation allowance.
+    #[must_use]
+    pub fn annotations_with_limit(&self, limit: usize) -> BTreeMap<String, String> {
         ANNOTATION_FLAGS
             .into_iter()
             .filter_map(|name| {
                 let value = if name == "ui-comments" {
-                    let value = self.flag(name, MAX_ANNOTATION_BYTES * 2 + 1)?;
+                    let value = self.flag(name, limit.saturating_mul(2).saturating_add(1))?;
                     match self.flag(GENERATED_UI_COMMENT_FLAG, MAX_ANNOTATION_BYTES) {
                         Some(note) if value == note => return None,
                         Some(note) => value
@@ -363,9 +387,9 @@ impl ArchiveMetadata {
                         None => value,
                     }
                 } else {
-                    self.flag(name, MAX_ANNOTATION_BYTES)?
+                    self.flag(name, limit)?
                 };
-                (value.len() <= MAX_ANNOTATION_BYTES).then(|| (name.into(), value.into()))
+                (value.len() <= limit).then(|| (name.into(), value.into()))
             })
             .collect()
     }
@@ -460,13 +484,21 @@ impl ArchiveMetadata {
     /// Reads the recorded name and PID from the conventional process flag.
     /// Missing or malformed values do not imply a process on the current host.
     pub fn client_identity(&self) -> Option<transmog_core::ClientIdentity> {
+        self.client_identity_with_limits(SazImportLimits::default())
+    }
+
+    /// Reads the recorded process identity under the archive's metadata limits.
+    pub fn client_identity_with_limits(
+        &self,
+        limits: SazImportLimits,
+    ) -> Option<transmog_core::ClientIdentity> {
         let value = self
             .flags
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("x-processinfo"))?
             .1;
         let (name, pid) = value.rsplit_once(':')?;
-        if name.len() > 4096 {
+        if limits.max_metadata_bytes != usize::MAX && name.len() > 4096 {
             return None;
         }
         let pid = pid.parse::<u32>().ok().filter(|pid| *pid != 0)?;
@@ -600,7 +632,7 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
         let mut total = 0_u64;
         for index in 0..archive.len() {
             let member = archive.by_index_raw(index)?;
-            let name = safe_name(&member.name()?)?;
+            let name = safe_name(&member.name()?, limits.max_members == usize::MAX)?;
             if !names.insert(name) {
                 return Err(SazError::UnsafeMember);
             }
@@ -661,7 +693,7 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
                 return Err(SazError::Canceled);
             }
             let member = self.archive.by_index_raw(index)?;
-            let name = safe_name(&member.name()?)?;
+            let name = safe_name(&member.name()?, self.limits.max_members == usize::MAX)?;
             let encrypted = member.encrypted();
             let expected = member.size();
             drop(member);
@@ -688,7 +720,7 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
                 let definition: transmog_capture::CertificateDefinition =
                     serde_json::from_slice(&bytes)?;
                 definition
-                    .validate()
+                    .validate_for_capture(self.limits.max_metadata_bytes == usize::MAX)
                     .map_err(|_| SazError::InvalidArchive)?;
                 if digest != definition.sha256
                     || certificates
@@ -704,7 +736,18 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
             } else if name == "transmog/trace-sources.json" {
                 let bytes = self.read_metadata(index)?;
                 metadata_bytes += bytes.len();
-                trace_sources = serde_json::from_slice(&bytes)?;
+                trace_sources = match serde_json::from_slice(&bytes) {
+                    Ok(sources) => sources,
+                    Err(_) if self.limits.max_metadata_bytes == usize::MAX => {
+                        // The list wrapper must not reduce the available JSON
+                        // nesting depth of a source retained from another file.
+                        serde_json::from_slice::<Vec<&serde_json::value::RawValue>>(&bytes)?
+                            .into_iter()
+                            .map(|raw| transmog_capture::decode_trace_source(raw.get()))
+                            .collect::<Result<_, _>>()?
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 if trace_sources.len() > self.limits.max_sessions {
                     return Err(SazError::ImportLimitExceeded);
                 }
@@ -764,7 +807,7 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
                     let bytes = self.read_metadata(index)?;
                     index_bytes = index_bytes.saturating_add(bytes.len());
                     let mut evidence: crate::SessionEvidence = serde_json::from_slice(&bytes)?;
-                    if !evidence.valid() {
+                    if !evidence.valid(self.limits.max_metadata_bytes) {
                         return Err(SazError::InvalidArchive);
                     }
                     for certificate in evidence
@@ -788,8 +831,12 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
             let metadata = parts
                 .metadata
                 .map(|index| {
-                    self.read_metadata(index)
-                        .and_then(|bytes| parse_metadata(&bytes))
+                    self.read_metadata(index).and_then(|bytes| {
+                        parse_metadata_with_limits(
+                            &bytes,
+                            self.limits.max_metadata_bytes == usize::MAX,
+                        )
+                    })
                 })
                 .transpose();
             let metadata = if let Ok(metadata) = metadata {
@@ -967,7 +1014,9 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
             return Err(SazError::ImportLimitExceeded);
         }
         let mut bytes = Vec::new();
-        member.take(bound as u64 + 1).read_to_end(&mut bytes)?;
+        member
+            .take((bound as u64).saturating_add(1))
+            .read_to_end(&mut bytes)?;
         if bytes.len() > self.limits.max_metadata_bytes {
             return Err(SazError::ImportLimitExceeded);
         }
@@ -1084,7 +1133,12 @@ fn read_archive_message(
         (BTreeMap::new(), fields)
     };
     let regular_fields = fields;
-    let mut raw_headers = vec![httparse::EMPTY_HEADER; size_policy.wire_field_bound()];
+    let capacity = if captured_bound == usize::MAX {
+        fields.split_inclusive(|&byte| byte == b'\n').count()
+    } else {
+        size_policy.wire_field_bound()
+    };
+    let mut raw_headers = vec![httparse::EMPTY_HEADER; capacity];
     let httparse::Status::Complete((_, fields)) =
         httparse::parse_headers(fields, &mut raw_headers).map_err(|_| SazError::InvalidArchive)?
     else {
@@ -1095,7 +1149,7 @@ fn read_archive_message(
         fields
             .iter()
             .map(|field| {
-                HeaderField::try_new(field.name.as_bytes(), field.value)
+                HeaderField::from_recorded(field.name.as_bytes(), field.value)
                     .map_err(|_| SazError::InvalidArchive)
             })
             .collect::<Result<Vec<_>, _>>()?,
@@ -1116,7 +1170,7 @@ fn read_archive_message(
     let transfer = if empty_without_entity {
         Ok((false, Vec::new()))
     } else {
-        transfer_codings(&headers, request)
+        transfer_codings(&headers, request, captured_bound == usize::MAX)
     };
     let unsupported_transfer = transfer.is_err();
     let (chunked, transfer_codings) = transfer.unwrap_or_default();
@@ -1262,7 +1316,9 @@ impl<'a> HeadSizePolicy<'a> {
         let captured_fields = fields
             .len()
             .saturating_sub(usize::from(self.generated_host));
-        if base_size <= self.captured_bound && captured_fields <= MAX_CAPTURED_HEADER_FIELDS {
+        if self.captured_bound == usize::MAX
+            || (base_size <= self.captured_bound && captured_fields <= MAX_CAPTURED_HEADER_FIELDS)
+        {
             return Ok(());
         }
         let Some(version @ ("HTTP/1.0" | "HTTP/1.1")) =
@@ -1557,9 +1613,9 @@ fn split_pseudo_headers(
     Ok((pseudo, fields))
 }
 
-fn safe_name(name: &str) -> Result<String, SazError> {
+fn safe_name(name: &str, local: bool) -> Result<String, SazError> {
     let name = name.replace('\\', "/").to_ascii_lowercase();
-    if name.len() > 1024
+    if (!local && name.len() > 1024)
         || name.starts_with('/')
         || name.contains(':')
         || name.contains('\0')
@@ -1577,7 +1633,7 @@ fn check_directory_bounds(
 ) -> Result<(), SazError> {
     let length = reader.seek(SeekFrom::End(0))?;
     let tail_length =
-        usize::try_from(length.min(65_557)).map_err(|_| SazError::ImportLimitExceeded)?;
+        usize::try_from(length.min(65_557 + 20)).map_err(|_| SazError::ImportLimitExceeded)?;
     reader.seek(SeekFrom::Start(length - tail_length as u64))?;
     let mut tail = vec![0_u8; tail_length];
     reader.read_exact(&mut tail)?;
@@ -1611,10 +1667,11 @@ fn check_directory_bounds(
             .try_into()
             .map_err(|_| SazError::InvalidArchive)?,
     ));
-    if entries == u64::from(u16::MAX) || directory_bytes == u64::from(u32::MAX) {
-        if end < 20 || &tail[end - 20..end - 16] != b"PK\x06\x07" {
-            return Err(SazError::InvalidArchive);
-        }
+    // The maximum classic count is also a ZIP64 sentinel. At exactly
+    // 65,535 members our writer still uses the classic directory. Include
+    // space for the locator even when the archive comment is full length.
+    let has_locator = end >= 20 && &tail[end - 20..end - 16] == b"PK\x06\x07";
+    if has_locator && (entries == u64::from(u16::MAX) || directory_bytes == u64::from(u32::MAX)) {
         let offset = u64::from_le_bytes(
             tail[end - 12..end - 4]
                 .try_into()
@@ -1646,6 +1703,10 @@ fn check_directory_bounds(
     {
         return Err(SazError::ImportLimitExceeded);
     }
+    // Even an empty filename requires a 46-byte central directory record.
+    if entries > directory_bytes / 46 {
+        return Err(SazError::InvalidArchive);
+    }
     Ok(())
 }
 
@@ -1674,8 +1735,65 @@ fn protocol(value: &str) -> Result<HttpLegVersion, SazError> {
     }
 }
 
+// http::Uri stores its query offset in a u16. Validate long recorded paths and
+// queries separately, retaining the authority parser and exact original spelling.
+fn long_target(value: &str) -> Result<(Uri, &str, Option<&str>), SazError> {
+    let bad_target = || SazError::InvalidArchive;
+    let (scheme, address) = value.split_once("://").ok_or_else(bad_target)?;
+    if value.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        return Err(bad_target());
+    }
+    let scheme = if scheme.eq_ignore_ascii_case("https") {
+        http::uri::Scheme::HTTPS
+    } else if scheme.eq_ignore_ascii_case("http") {
+        http::uri::Scheme::HTTP
+    } else {
+        return Err(bad_target());
+    };
+    let (authority, suffix) =
+        address.split_at(address.find(['/', '?', '#']).unwrap_or(address.len()));
+    // Parsing the whole origin as Uri would reapply the same length check to
+    // the host. Keep Authority's syntax checks and build from validated parts.
+    let authority = authority.parse::<Authority>().map_err(|_| bad_target())?;
+    let origin = Uri::builder()
+        .scheme(scheme)
+        .authority(authority)
+        .path_and_query("/")
+        .build()
+        .map_err(|_| bad_target())?;
+    let suffix = suffix.split('#').next().unwrap_or_default();
+    let (path, query) = suffix
+        .split_once('?')
+        .map_or((suffix, None), |(path, query)| (path, Some(query)));
+    // Apply the same URI character rules to each component without normalizing
+    // escapes, dot segments, repeated query keys or an empty query.
+    for (prefix, mut value) in [("/", path), ("/?", query.unwrap_or_default())] {
+        while !value.is_empty() {
+            let (part, rest) = value.split_at(value.floor_char_boundary(32 * 1024));
+            format!("{prefix}{part}")
+                .parse::<http::uri::PathAndQuery>()
+                .map_err(|_| bad_target())?;
+            value = rest;
+        }
+    }
+    Ok((origin, if path.is_empty() { "/" } else { path }, query))
+}
+
+pub(crate) fn request_uri(value: &str) -> Result<Uri, SazError> {
+    if value.len() >= usize::from(u16::MAX) {
+        return long_target(value).map(|(origin, _, _)| origin);
+    }
+    value.parse().map_err(|_| SazError::InvalidArchive)
+}
+
 fn parse_target(value: &str) -> Result<Target, SazError> {
-    let uri: Uri = value.parse().map_err(|_| SazError::InvalidArchive)?;
+    let (uri, suffix) = if value.len() >= usize::from(u16::MAX) {
+        let (uri, path, query) = long_target(value)?;
+        (uri, Some((path, query)))
+    } else {
+        (request_uri(value)?, None)
+    };
+    let (path, query) = suffix.unwrap_or_else(|| (uri.path(), uri.query()));
     let scheme = uri
         .scheme_str()
         .filter(|scheme| matches!(*scheme, "http" | "https"))
@@ -1691,12 +1809,12 @@ fn parse_target(value: &str) -> Result<Target, SazError> {
         port: authority
             .port_u16()
             .unwrap_or(if scheme == "https" { 443 } else { 80 }),
-        path: if uri.path().is_empty() {
+        path: if path.is_empty() {
             "/".into()
         } else {
-            uri.path().into()
+            path.into()
         },
-        query: uri.query().map(str::to_owned),
+        query: query.map(str::to_owned),
     })
 }
 
@@ -1793,6 +1911,10 @@ struct MetadataElement {
 }
 
 fn parse_metadata(bytes: &[u8]) -> Result<ArchiveMetadata, SazError> {
+    parse_metadata_with_limits(bytes, false)
+}
+
+fn parse_metadata_with_limits(bytes: &[u8], local: bool) -> Result<ArchiveMetadata, SazError> {
     let mut reader = Reader::from_reader(bytes);
     let mut result = ArchiveMetadata::default();
     let mut stack: Vec<MetadataElement> = Vec::new();
@@ -1809,21 +1931,22 @@ fn parse_metadata(bytes: &[u8]) -> Result<ArchiveMetadata, SazError> {
                     _ => unreachable!(),
                 };
                 count += 1;
-                if count > 8192 || stack.len() > 64 {
+                if !local && (count > 8192 || stack.len() > 64) {
                     return Err(SazError::ImportLimitExceeded);
                 }
                 let name = element.name().as_ref().to_owned();
-                let mut attributes = metadata_attributes(&element, version)?;
+                let mut attributes = metadata_attributes(&element, version, local)?;
                 restore_metadata_attributes(
                     &name,
                     &mut attributes,
                     stack.is_empty(),
                     &mut projected,
+                    local,
                 )?;
                 if name == "CertificateInfo" && in_certificate(&stack) {
-                    record_certificate_field(&mut certificate, attributes);
+                    record_certificate_field(&mut certificate, attributes, local);
                 } else {
-                    apply_metadata_attributes(&mut result, &name, attributes)?;
+                    apply_metadata_attributes(&mut result, &name, attributes, local)?;
                 }
                 if !empty {
                     let in_metrics = stack
@@ -1839,8 +1962,8 @@ fn parse_metadata(bytes: &[u8]) -> Result<ArchiveMetadata, SazError> {
             Event::End(_) => {
                 if in_certificate(&stack) {
                     let fields = std::mem::take(&mut certificate);
-                    if result.certificate_chain.len() < 32
-                        && let Some(summary) = certificate_summary(fields)
+                    if (local || result.certificate_chain.len() < 32)
+                        && let Some(summary) = certificate_summary(fields, local)
                     {
                         result.certificate_chain.push(summary);
                     }
@@ -1855,11 +1978,11 @@ fn parse_metadata(bytes: &[u8]) -> Result<ArchiveMetadata, SazError> {
             }
             Event::Text(value) => {
                 result.metrics_truncated |=
-                    append_metric(&mut stack, || value.xml_content(version));
+                    append_metric(&mut stack, local, || value.xml_content(version));
             }
             Event::CData(value) => {
                 result.metrics_truncated |=
-                    append_metric(&mut stack, || value.xml_content(version));
+                    append_metric(&mut stack, local, || value.xml_content(version));
             }
             Event::DocType(_) => return Err(SazError::InvalidArchive),
             Event::Decl(declaration) => {
@@ -1878,7 +2001,7 @@ fn parse_metadata(bytes: &[u8]) -> Result<ArchiveMetadata, SazError> {
                         .ok_or(SazError::InvalidArchive)?
                         .to_owned()
                 };
-                result.metrics_truncated |= append_metric(&mut stack, || value.into());
+                result.metrics_truncated |= append_metric(&mut stack, local, || value.into());
             }
             Event::Eof => break,
             _ => {}
@@ -1893,12 +2016,13 @@ fn parse_metadata(bytes: &[u8]) -> Result<ArchiveMetadata, SazError> {
 fn metadata_attributes(
     element: &BytesStart<'_>,
     version: XmlVersion,
+    local: bool,
 ) -> Result<BTreeMap<String, String>, SazError> {
     let mut attributes = BTreeMap::new();
     for attribute in element.attributes() {
         let attribute = attribute.map_err(|_| SazError::InvalidArchive)?;
         let key = attribute.key.as_ref();
-        if key.len() > 255 || attributes.len() >= MAX_XML_METADATA_ATTRIBUTES {
+        if !local && (key.len() > 255 || attributes.len() >= MAX_XML_METADATA_ATTRIBUTES) {
             return Err(SazError::ImportLimitExceeded);
         }
         let value = attribute
@@ -1912,6 +2036,7 @@ fn metadata_attributes(
 
 fn append_metric<'a>(
     stack: &mut [MetadataElement],
+    local: bool,
     value: impl FnOnce() -> std::borrow::Cow<'a, str>,
 ) -> bool {
     let Some(element) = stack.last_mut() else {
@@ -1921,7 +2046,7 @@ fn append_metric<'a>(
         return false;
     };
     let value = value();
-    if metric.len().saturating_add(value.len()) > MAX_XML_ATTRIBUTE_BYTES {
+    if !local && metric.len().saturating_add(value.len()) > MAX_XML_ATTRIBUTE_BYTES {
         element.metric = None;
         return true;
     }
@@ -1940,21 +2065,24 @@ fn in_certificate(stack: &[MetadataElement]) -> bool {
 fn record_certificate_field(
     fields: &mut BTreeMap<String, String>,
     mut attributes: BTreeMap<String, String>,
+    local: bool,
 ) {
     if let (Some(key), Some(value)) = (attributes.remove("Key"), attributes.remove("Value"))
         && !key.is_empty()
-        && key.len() <= 64
-        && value.len() <= 4096
+        && (local || key.len() <= 64 && value.len() <= 4096)
     {
         let key = key.to_ascii_lowercase();
         let allowance = 16 + usize::from(fields.contains_key("sha256thumbprint"));
-        if key == "sha256thumbprint" || fields.len() < allowance {
+        if local || key == "sha256thumbprint" || fields.len() < allowance {
             fields.entry(key).or_insert(value);
         }
     }
 }
 
-fn certificate_summary(mut recorded_fields: BTreeMap<String, String>) -> Option<PublicCertificate> {
+fn certificate_summary(
+    mut recorded_fields: BTreeMap<String, String>,
+    local: bool,
+) -> Option<PublicCertificate> {
     let sha256 = recorded_fields
         .remove("sha256thumbprint")?
         .to_ascii_lowercase();
@@ -1963,7 +2091,7 @@ fn certificate_summary(mut recorded_fields: BTreeMap<String, String>) -> Option<
         recorded_fields,
         ..Default::default()
     };
-    certificate.valid().then_some(certificate)
+    certificate.valid_for_capture(local).then_some(certificate)
 }
 
 pub(crate) const MAX_XML_ATTRIBUTE_BYTES: usize = 16 * 1024;
@@ -2002,6 +2130,7 @@ fn restore_metadata_attributes(
     attributes: &mut BTreeMap<String, String>,
     root: bool,
     projected: &mut bool,
+    local: bool,
 ) -> Result<(), SazError> {
     if name == "Session"
         && let Some(mode) = attributes.get(crate::xml_text::ATTRIBUTE)
@@ -2011,12 +2140,16 @@ fn restore_metadata_attributes(
         }
         *projected = true;
     }
-    validate_metadata_attribute_sizes(name, attributes, *projected)?;
+    if !local {
+        validate_metadata_attribute_sizes(name, attributes, *projected)?;
+    }
     if *projected {
         for value in attributes.values_mut() {
             *value = crate::xml_text::restore(value)?;
         }
-        validate_metadata_attribute_sizes(name, attributes, false)?;
+        if !local {
+            validate_metadata_attribute_sizes(name, attributes, false)?;
+        }
     }
     Ok(())
 }
@@ -2025,6 +2158,7 @@ fn apply_metadata_attributes(
     result: &mut ArchiveMetadata,
     name: &str,
     mut attributes: BTreeMap<String, String>,
+    local: bool,
 ) -> Result<(), SazError> {
     match name {
         "Session" => {
@@ -2033,7 +2167,7 @@ fn apply_metadata_attributes(
                 .is_some_and(|value| value.eq_ignore_ascii_case("true") || value == "1");
             result.certificate_policy_errors = attributes
                 .remove("ServerCertificatePolicyErrors")
-                .filter(|value| !value.is_empty() && value.len() <= 512);
+                .filter(|value| !value.is_empty() && (local || value.len() <= 512));
             if let Some(value) = attributes.get("BitFlags") {
                 result.bit_flags = u64::from_str_radix(
                     value
@@ -2065,6 +2199,7 @@ fn apply_metadata_attributes(
 fn transfer_codings(
     headers: &HeaderBlock,
     request: bool,
+    local: bool,
 ) -> Result<(bool, Vec<&'static str>), SazError> {
     let mut fields = headers.values("transfer-encoding");
     let Some(first) = fields.next() else {
@@ -2105,8 +2240,9 @@ fn transfer_codings(
         if headers
             .values("content-encoding")
             .any(|value| std::str::from_utf8(value).is_err())
-            || existing.saturating_add(codings.len())
-                > transmog_capture::MAX_SAVED_BODY_CONTENT_CODINGS
+            || (!local
+                && existing.saturating_add(codings.len())
+                    > transmog_capture::MAX_SAVED_BODY_CONTENT_CODINGS)
         {
             return Err(SazError::InvalidArchive);
         }
@@ -2120,7 +2256,7 @@ pub fn retained_transfer_codings(
     headers: &HeaderBlock,
     request: bool,
 ) -> Option<Vec<&'static str>> {
-    let (_, codings) = transfer_codings(headers, request).ok()?;
+    let (_, codings) = transfer_codings(headers, request, true).ok()?;
     (!codings.is_empty()).then_some(codings)
 }
 
@@ -2206,11 +2342,13 @@ fn copy_chunked(
     canceled: impl Fn() -> bool,
 ) -> Result<(u64, HeaderBlock), SazError> {
     let mut total = 0_u64;
+    let local = limit == u64::MAX;
+    let trailer_limit = if local { usize::MAX } else { 64 * 1024 };
     loop {
         if canceled() {
             return Err(SazError::Canceled);
         }
-        let line = bounded_line(reader, 8192)?;
+        let line = bounded_line(reader, if local { usize::MAX } else { 8192 })?;
         let length = line
             .split(|byte| *byte == b';')
             .next()
@@ -2225,16 +2363,21 @@ fn copy_chunked(
         if count == 0 {
             let mut trailers = Vec::new();
             loop {
-                let line = bounded_line(reader, 64 * 1024)?;
+                let line = bounded_line(reader, trailer_limit)?;
                 trailers.extend_from_slice(&line);
-                if trailers.len() > 64 * 1024 {
+                if trailers.len() > trailer_limit {
                     return Err(SazError::ImportLimitExceeded);
                 }
                 if line == b"\r\n" {
                     break;
                 }
             }
-            let mut fields = [httparse::EMPTY_HEADER; 256];
+            let count = if local {
+                trailers.split_inclusive(|&byte| byte == b'\n').count()
+            } else {
+                256
+            };
+            let mut fields = vec![httparse::EMPTY_HEADER; count];
             let Ok(httparse::Status::Complete((_, fields))) =
                 httparse::parse_headers(&trailers, &mut fields)
             else {
@@ -2243,7 +2386,7 @@ fn copy_chunked(
             let fields = fields
                 .iter()
                 .map(|field| {
-                    HeaderField::try_new(field.name.as_bytes().to_vec(), field.value.to_vec())
+                    HeaderField::from_recorded(field.name.as_bytes().to_vec(), field.value.to_vec())
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| SazError::InvalidArchive)?;
@@ -2280,7 +2423,9 @@ fn copy_chunked(
 
 fn bounded_line(reader: &mut impl BufRead, limit: usize) -> Result<Vec<u8>, SazError> {
     let mut line = Vec::new();
-    reader.take(limit as u64 + 1).read_until(b'\n', &mut line)?;
+    reader
+        .take((limit as u64).saturating_add(1))
+        .read_until(b'\n', &mut line)?;
     if line.len() > limit || !line.ends_with(b"\r\n") {
         return Err(SazError::InvalidArchive);
     }
@@ -2543,6 +2688,18 @@ mod tests {
             .request_head(&ArchiveMetadata::default())
             .unwrap();
         assert_eq!(head.target.authority, "[2001:0db8:0:0:0:0:0:1]");
+    }
+
+    #[test]
+    fn long_recorded_authority_preserves_host_and_validates_syntax() {
+        let host = "a".repeat(70_000);
+        let target = parse_target(&format!("HTTPS://{host}")).unwrap();
+        assert_eq!(target.host, host);
+        assert_eq!(target.path, "/");
+        assert_eq!(target.port, 443);
+        assert!(parse_target(&format!("https://name@{host}/")).is_err());
+        assert!(parse_target(&format!("https://[{host}/")).is_err());
+        assert!(parse_target(&format!("https://{host} bad/")).is_err());
     }
 
     #[test]
@@ -3011,6 +3168,42 @@ mod tests {
             )
             .unwrap();
         assert_eq!(output, body);
+    }
+
+    #[test]
+    fn exact_classic_member_count_opens_without_a_zip64_locator() {
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        writer.start_file("raw/1_c.txt", options).unwrap();
+        writer
+            .write_all(b"GET http://example.invalid/ HTTP/1.1\r\n\r\n")
+            .unwrap();
+        for index in 1..u16::MAX {
+            writer
+                .start_file(format!("extras/{index}"), options)
+                .unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+        let end = bytes.len() - 22;
+        assert_eq!(&bytes[end + 10..end + 12], &u16::MAX.to_le_bytes());
+        assert_ne!(&bytes[end - 20..end - 16], b"PK\x06\x07");
+        let mut reader = Cursor::new(&bytes);
+        let limits = SazImportLimits::format_maximum();
+        assert!(matches!(
+            check_directory_bounds(
+                &mut reader,
+                SazImportLimits {
+                    max_members: usize::from(u16::MAX) - 1,
+                    ..limits
+                }
+            ),
+            Err(SazError::ImportLimitExceeded)
+        ));
+        let mut archive = SazArchive::open(Cursor::new(bytes), limits).unwrap();
+        assert_eq!(
+            archive.index(|_, _| {}, || false).unwrap().sessions.len(),
+            1
+        );
     }
 
     #[test]

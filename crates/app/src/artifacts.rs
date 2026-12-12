@@ -16,7 +16,6 @@ use crate::{AppError, ErrorCategory};
 const fn no_file_limit() -> u64 {
     u64::MAX
 }
-const MAX_RECORD_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RECORDS: usize = usize::MAX;
 
 /// Native capture start settings; no file-size maximum by default.
@@ -194,7 +193,7 @@ pub(crate) async fn start_capture(
             path: request.path,
             limits: CaptureLimits {
                 max_file_bytes: request.max_file_bytes,
-                max_record_bytes: MAX_RECORD_BYTES,
+                max_record_bytes: CaptureLimits::format_maximum().max_record_bytes,
                 max_records: MAX_RECORDS,
             },
             policy,
@@ -345,7 +344,7 @@ fn export_native(
 ) -> ExportOutcome {
     let limits = CaptureLimits {
         max_file_bytes: no_file_limit(),
-        max_record_bytes: MAX_RECORD_BYTES,
+        max_record_bytes: CaptureLimits::format_maximum().max_record_bytes,
         max_records: MAX_RECORDS,
     };
     let mut writer = CaptureWriter::with_encoding(
@@ -389,8 +388,8 @@ fn export_saz(
     capture: &transmog_capture::RecoveredCapture,
     password: Option<transmog_capture::CapturePassword>,
 ) -> ExportOutcome {
-    let mut exporter =
-        SazExporter::new(file, mode, SazLimits::default()).map_err(|error| error.to_string())?;
+    let mut exporter = SazExporter::new(file, mode, SazLimits::format_maximum())
+        .map_err(|error| error.to_string())?;
     if let Some(password) = password {
         exporter = exporter
             .encrypted(password)
@@ -449,7 +448,7 @@ fn recover_path(
         file,
         CaptureLimits {
             max_file_bytes: requested_max_bytes,
-            max_record_bytes: MAX_RECORD_BYTES,
+            max_record_bytes: CaptureLimits::format_maximum().max_record_bytes,
             max_records: MAX_RECORDS,
         },
         password,

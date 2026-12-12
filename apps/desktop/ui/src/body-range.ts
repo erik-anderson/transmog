@@ -1,7 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { BodyBytePage, StoredBodyMetadata } from "./models.js";
 
-const MAX_METADATA_BYTES = 256 * 1024;
 const MAX_BODY_READ_BYTES = 16 * 1024 * 1024;
 const U64_MAX = (1n << 64n) - 1n;
 const exactOffset = (value: unknown): value is string =>
@@ -43,15 +42,11 @@ export function decodeBodyPage(
   const invalid = (): never => {
     throw new Error("The returned body byte page is invalid");
   };
-  if (
-    !(buffer instanceof ArrayBuffer) ||
-    buffer.byteLength < 4 ||
-    buffer.byteLength > 4 + MAX_METADATA_BYTES + MAX_BODY_READ_BYTES
-  ) {
+  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < 4) {
     return invalid();
   }
   const size = new DataView(buffer).getUint32(0, true);
-  if (size > MAX_METADATA_BYTES || size > buffer.byteLength - 4) {
+  if (size > buffer.byteLength - 4 || buffer.byteLength - 4 - size > MAX_BODY_READ_BYTES) {
     return invalid();
   }
   let header: unknown;

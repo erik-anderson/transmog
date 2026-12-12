@@ -162,8 +162,19 @@ export async function checkTraceImport(page, root, view) {
     await page.evaluate(() => globalThis.__workspaceFixture.lastImport.path),
     "C:/captures/chosen.saz",
   );
+  const batch = Array.from({ length: 20 }, (_, index) => "C:/captures/batch-" + index + ".saz");
+  await page.evaluate(() => (globalThis.__workspaceFixture.batchImports = []));
+  await drag(trafficDrop, "drop", batch);
+  await page.waitForFunction(
+    (count) =>
+      globalThis.__workspaceFixture.batchImports.length === count &&
+      !document.querySelector("app-shell").traffic.importingTrace,
+    batch.length,
+  );
+  assert.deepEqual(await page.evaluate(() => globalThis.__workspaceFixture.batchImports), batch);
   await page.evaluate(async () => {
     const state = globalThis.__workspaceFixture;
+    delete state.batchImports;
     state.sessions = state.beforeDrop.sessions;
     state.traces = state.beforeDrop.traces;
     state.pickedTrace = null;

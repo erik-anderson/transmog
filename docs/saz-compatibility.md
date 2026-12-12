@@ -47,15 +47,15 @@ Opening a SAZ restores decoded WebSocket messages from the frame list, including
 direction, available observation timestamps and control frames. The archive
 reader assembles fragmented messages and uses recorded per-message compression
 parameters. The viewer checks that the frame list matches the saved handshake.
-It bounds each frame and decoded message to 64 MiB and charges retained messages
-against a separate aggregate history budget. If a verified archive ends between
+The desktop retains frames and messages without a fixed history budget.
+If a verified archive ends between
 fragments, complete messages remain available and the viewer reports incomplete
 coverage. The archive can record stream activity without recording its lifetime.
 
 The import adapter accepts stored and Deflate-compressed ZIP/ZIP64 archives.
-It bounds compressed input, central-directory size and counts before the ZIP
-index allocates, plus individual and aggregate declared uncompressed sizes,
-HTTP heads and XML metadata. It rejects unsafe member names, collisions,
+The desktop checks directory structure and sizes against the archive itself.
+Clients with explicit budgets can further restrict sizes and counts. The reader
+rejects unsafe member names, collisions,
 unsupported compression and encryption schemes. It never extracts archive paths.
 Password imports accept the ZIP library’s ZipCrypto and WinZip AES-128/192/256
 (AE-1/AE-2) readers. Opt-in encrypted exports use AES-256 for every file member;
@@ -126,11 +126,15 @@ Transmog HAR also retains recorded pipe reuse, explicit CONNECT modes and
 failed DNS tunnel classification. SAZ and TMCap retain the original CONNECT
 references. The certificate inspector shows the certificate policy result and
 summaries keyed by recorded SHA-256 fingerprints. Fingerprints and certificate
-properties can be inspected when the archive omits public DER.
+properties can be inspected when the archive omits public DER. Desktop imports
+and saves retain long certificate properties and TLS details, including properties
+beyond the first 16. Public DER must match its fingerprint and parse as a
+canonical X.509 certificate.
 Successful Fiddler CONNECT records with zero response transfer bytes show their
-saved diagnostic text with the session diagnostics. Oversized diagnostic text
-stays in the original archive. An unreadable diagnostic gets its own import
-issue. A Fiddler CONNECT DNS error
+saved UTF-8 diagnostic text with the session diagnostics. Choose **Show full raw
+data** to read a long diagnostic. TMCap and both SAZ export profiles retain it.
+Non-UTF-8 diagnostic bytes stay in the original archive. An unreadable diagnostic
+gets its own import issue. A Fiddler CONNECT DNS error
 shows the saved proxy response and a failed connection outcome.
 Exports preserve the source CONNECT number and remap the conventional reference
 when the associated CONNECT session is included in the copy.
@@ -169,6 +173,8 @@ inferring an algorithm from a certificate, cipher or preference. TLS 1.2 resumed
 sessions retain their original group and explicitly report no fresh exchange.
 Missing algorithm evidence remains unavailable. Complete public DER and additional
 connection evidence remain part of the Extended profile and native TMCap.
+When saving Traffic in the Extended profile, recorded upstream attempts appear
+as session diagnostics in **Raw data**. Native TMCap keeps structured attempts.
 
 Characters that XML 1.0 cannot represent, including NUL, are displayed as visible
 Unicode escapes such as `\u{0000}` in metadata and generated negotiation summaries.
@@ -177,13 +183,9 @@ and include the matching `x-transmog-xml-character-projection` SessionFlag. In t
 documents, literal backslashes in attribute values are doubled. Transmog restores
 the original attribute text on import; an unmarked literal `\u{0000}` stays literal.
 Native captures and Extended evidence retain the original values unchanged.
-Only marked attributes receive an allowance for up to eightfold encoded expansion;
-the existing limits are enforced again after decoding. The overall metadata size
-limit and the 64-entry TLS diagnostic bound stay unchanged.
-
-Imported CONNECT destinations must fit the shared 1,024-byte transport bound.
-An oversized destination is rejected before the imported sessions are published,
-with an explanation of that bound, so it cannot prevent saving retained traffic.
+Readers using explicit metadata budgets account for the encoded expansion of
+marked attributes and recheck the decoded values. Desktop imports and saves
+preserve long comments, timers, metric values and CONNECT destinations.
 
 Captured opaque CONNECT exchanges retain their original request headers and body
 bytes. Successful responses use `200 Connection Established` and Transmog-labeled
@@ -267,23 +269,14 @@ captured messages and retained body prefixes stay unchanged. Namespaced
 on reimport. Extended evidence records the original optional headers, excluding
 placeholder headers. Save reports and CLI output count placeholder sessions.
 TMCap remains the complete original evidence format. Unsafe line breaks, invalid
-statuses, body-limit overflow, entry-limit overflow, and ZIP failures stop the
-conversion rather than producing ambiguous wire text.
+statuses and ZIP failures stop conversion to prevent ambiguous wire text.
 
-SAZ exports from native captures retain fields in conventional heads above the
-SAZ viewer's 1 MiB and 1,024-field limits. The viewer applies those limits when
-reopening an archive. Generated Fiddler formatting receives a bounded allowance.
-
-Metadata members are bounded to 4 MiB, with the existing aggregate index and ZIP
-budgets enforced before publication. Extended SAZ can encode structured header
-bytes as Base64 when the ordinary JSON arrays would exceed that limit. It can
-also omit extra original header text or optional metrics to fit the member.
-An oversized native provenance record can also omit the duplicate header text
-or optional metrics while retaining the structured request and response headers.
-Native import gives structured headers priority when original SAZ header text
-or optional metrics would exceed the aggregate viewer index limit.
-Native TMCap remains the complete persistence choice for very large captures
-or all four HTTP boundaries.
+Desktop import, save and conversion accept large archives, headers, bodies and
+metadata without fixed application quotas. The ZIP container and individual
+encoded fields must still be representable. Extended SAZ preserves additional
+structured evidence alongside conventional Fiddler headers. Use native TMCap
+to preserve all four HTTP boundaries. Tools using a configured SAZ budget
+can reject oversized members or omit optional evidence to fit the budget.
 
 Use the standalone release CLI with a new destination path (no Cargo or
 repository checkout is required):

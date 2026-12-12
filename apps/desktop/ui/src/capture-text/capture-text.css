@@ -1,0 +1,6 @@
+capture-text { display:block; min-width:0; white-space:normal; }
+@scope (capture-text) {
+  .inline-actions { display:flex; flex-wrap:wrap; align-items:center; gap:.4rem; margin-block:.4rem; }
+  button[aria-disabled="true"] { opacity:.6; cursor:default; }
+  pre { max-height:35dvh; overflow:auto; overflow-wrap:anywhere; white-space:pre-wrap; margin:.4rem 0; padding:.6rem; border:1px solid var(--line); background:var(--panel-subtle); font:.8rem/1.5 var(--font-mono,monospace); }
+}

@@ -1,7 +1,7 @@
 //! SAZ display projections and transport bounds across the public application APIs.
 use std::{collections::BTreeMap, io::Read, path::Path, sync::Arc};
 use transmog_app::{
-    AppConfig, Application, BodyStoreConfig, ErrorCategory, SessionQueryInput, TraceImportRequest,
+    AppConfig, Application, BodyStoreConfig, SessionQueryInput, TraceImportRequest,
     TraceSaveFormat, TraceSaveOptions,
 };
 use transmog_capture::{
@@ -10,9 +10,7 @@ use transmog_capture::{
 use transmog_core::{
     TlsEvidence,
     observe::ExchangeBoundary,
-    performance::{
-        MAX_TUNNEL_DESTINATION_BYTES, PerformanceEvidence, TransportObservation, TransportOutcome,
-    },
+    performance::{PerformanceEvidence, TransportObservation, TransportOutcome},
 };
 
 const PASSWORD: &str = "SAZ metadata regression password";
@@ -207,7 +205,7 @@ fn assert_xml_projection(path: &Path, encrypted: bool, projected: bool) {
 }
 
 #[tokio::test]
-async fn connect_destinations_enforce_the_shared_byte_bound_before_publishing() {
+async fn long_connect_destinations_survive_native_round_trip() {
     let root = tempfile::tempdir().unwrap();
     let native = root.path().join("source.tmcap");
     write_capture(&native, "X25519MLKEM768");
@@ -236,34 +234,21 @@ async fn connect_destinations_enforce_the_shared_byte_bound_before_publishing() 
         let altered = root.path().join(format!("destination-{case}.saz"));
         rewrite_destination(&saved, &altered, destination);
         let app = configured(&root.path().join(format!("cache-destination-{case}")));
-        if destination.len() > MAX_TUNNEL_DESTINATION_BYTES {
-            import(&app, &saved, false).await.unwrap();
-            let original_id = only_id(&app);
-            let error = import(&app, &altered, false).await.unwrap_err();
-            assert_eq!(error.category, ErrorCategory::InvalidInput);
-            assert_eq!(
-                error.message,
-                "The saved CONNECT destination exceeds its 1,024-byte limit"
-            );
-            assert!(!error.retryable);
-            assert_eq!(only_id(&app), original_id);
-        } else {
-            import(&app, &altered, false).await.unwrap();
-            let snapshot = app.session_detail(&only_id(&app)).unwrap();
-            assert!(snapshot.performance.valid());
-            assert_eq!(
-                snapshot.performance.transports[0]
-                    .tunnel_destination
-                    .as_deref(),
-                Some(destination.as_str())
-            );
-        }
-        app.save_traffic_trace(
-            root.path().join(format!("destination-{case}.tmcap")),
-            TraceSaveOptions::default(),
-        )
-        .await
-        .unwrap();
+        import(&app, &altered, false).await.unwrap();
+        let saved = root.path().join(format!("destination-{case}.tmcap"));
+        app.save_traffic_trace(saved.clone(), TraceSaveOptions::default())
+            .await
+            .unwrap();
+        let reopened = configured(&root.path().join(format!("reopen-destination-{case}")));
+        import(&reopened, &saved, false).await.unwrap();
+        let snapshot = reopened.session_detail(&only_id(&reopened)).unwrap();
+        assert!(snapshot.performance.valid_for_capture(true));
+        assert_eq!(
+            snapshot.performance.transports[0]
+                .tunnel_destination
+                .as_deref(),
+            Some(destination.as_str())
+        );
     }
 }
 

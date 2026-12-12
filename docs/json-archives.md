@@ -28,8 +28,8 @@ can explain a failed name lookup, connection or TLS handshake.
 1. Choose **View capture details** after importing, or open **Files → Capture
    details** later.
 2. Use **Recorded events** to search the accepted capture. Choose **Show
-   original event** to see its JSON. Previews are limited to 32 KiB per event.
-   The viewer labels shortened previews. In a lookup or connection summary,
+   original event** to see its JSON. For events longer than the 32 KiB preview,
+   choose **Show full event** and page through the JSON. In a lookup or connection summary,
    **View source events** searches the full history recorded for that source.
 3. Open a related request to see its timings, connection and browser activity.
    Cookie decisions, redirects and early response hints appear on the request
@@ -43,14 +43,11 @@ errors or a count of client certificates without their contents.
 
 NetLog is import-only. To save the browser summary and observations for selected
 requests, choose **Save copy… → TMCap** and enable **Include capture details**.
-The bounded summary gives cookie decisions, redirects, Early Hints, and network
-failures priority over routine HTTP outcomes. This also works when a log has no
-requests. For a TMCap copy, select up to 100,000 entries. Turn off
-**Include capture details** if the NetLog details exceed the copy's metadata
-size. Diagnostics-only copies keep their browser summary and record any omitted
-original metadata in the capture notes. When sharing HAR or SAZ with other tools,
-the exported archive can exceed the Transmog viewer's import limits. Keep the
-original NetLog to search its events or inspect their JSON again. **Clear all** hides the original events
+The on-screen summary prioritizes cookie decisions, redirects, Early Hints and
+network failures. Saving includes retained observations for all selected requests
+and also works when a log has no requests. Desktop TMCap copies preserve the selected capture details even for
+large logs. Keep the original NetLog to search its events or inspect their JSON
+again. **Clear all** hides the original events
 immediately. Undo restores access when the request entries can be restored.
 Logs with no requests can be reopened from the original file.
 
@@ -66,10 +63,10 @@ choose one by its full path in the archive.
 
 Browser log imports have no fixed cap on file size, record size, decoded archive
 size, or request count. Large imports can use substantial memory. Capture details
-shows a bounded preview of the original constants, polled data and comments.
-Traffic shortens exceptionally long URLs in the list. **Copy URL** requests
-the complete address. The original file contains the full metadata. For plain
-files, original events are read from their positions in the open source file.
+previews the original constants, polled data and comments. Choose **Show full
+metadata** to read the remaining information. For long addresses, open the URL
+in Traffic and choose **Show full URL**. **Copy URL** copies the complete
+address. For plain files, original events are read from their positions in the open source file.
 Keep that file unchanged while inspecting it. Reopen it after an edit to
 refresh the recorded events and request findings.
 

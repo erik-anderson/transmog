@@ -8,7 +8,7 @@ use transmog_core::{
 };
 use transmog_saz::{
     ArchiveBody, ArchiveMetadata, ArchiveSession, FIDDLER_CONNECT_DIAGNOSTIC, SazArchive, tls_alps,
-    tls_http3_alps, tls_negotiation_details, tls_network_profile,
+    tls_http3_alps, tls_negotiation_details_for_capture, tls_network_profile,
 };
 
 use super::saz_tunnel_destination;
@@ -58,11 +58,12 @@ impl FiddlerConnect {
 pub(super) fn read_connect_diagnostic(
     archive: &mut SazArchive<SourceReader>,
     body: &ArchiveBody,
+    local: bool,
     canceled: impl Fn() -> bool,
 ) -> Result<String, transmog_saz::SazError> {
     let in_original =
         || format!("{FIDDLER_CONNECT_DIAGNOSTIC} is available in the original archive.");
-    if body.wire_bytes > 7900 {
+    if !local && body.wire_bytes > 7900 {
         return Ok(in_original());
     }
     // Fiddler appends the diagnostic to the archive member beyond the HTTP
@@ -86,6 +87,7 @@ pub(super) fn observations(
     import_id: u64,
     generated_outcomes: &BTreeMap<String, Option<TransportOutcome>>,
     fiddler_connect: Option<FiddlerConnect>,
+    local: bool,
 ) -> Result<Vec<TransportObservation>, AppError> {
     let mut transports = Vec::new();
     let metadata = &session.metadata;
@@ -95,8 +97,9 @@ pub(super) fn observations(
     for leg in ["client", "upstream"] {
         let client = leg == "client";
         let flag_leg = if client { "client" } else { "server" };
+        let id_limit = if local { usize::MAX } else { 128 };
         let saved_id = metadata
-            .flag(&format!("x-transmog-{flag_leg}-connection-id"), 128)
+            .flag(&format!("x-transmog-{flag_leg}-connection-id"), id_limit)
             .filter(|id| !id.is_empty());
         let outcome = metadata
             .flag(&format!("x-transmog-{flag_leg}-connection-outcome"), 64)
@@ -113,11 +116,11 @@ pub(super) fn observations(
             .then(|| metadata.fiddler_connect_session())
             .flatten();
         let socket = (!client)
-            .then(|| metadata.flag("x-serversocket", 128))
+            .then(|| metadata.flag("x-serversocket", id_limit))
             .flatten()
             .filter(|socket| !socket.is_empty());
         let reuse = metadata.pipe_reuse(leg);
-        let tls = recorded_tls(metadata, leg, parent, client && decrypting_connect);
+        let tls = recorded_tls(metadata, leg, parent, client && decrypting_connect, local);
         let peer = if client {
             None
         } else {
@@ -126,18 +129,8 @@ pub(super) fn observations(
                 .and_then(|ip| ip.parse::<IpAddr>().ok())
                 .map(|ip| ip.to_string())
         };
-        let count = |name| {
-            (!client)
-                .then(|| {
-                    metadata
-                        .tunnel_info
-                        .get(name)
-                        .and_then(|value| value.replace(',', "").parse::<u64>().ok())
-                })
-                .flatten()
-        };
-        let bytes_read = count("BytesIngress");
-        let bytes_written = count("BytesEgress");
+        let bytes_read = tunnel_bytes(metadata, client, "BytesIngress");
+        let bytes_written = tunnel_bytes(metadata, client, "BytesEgress");
         if tls.is_none()
             && outcome.is_none()
             && socket.is_none()
@@ -174,6 +167,7 @@ pub(super) fn observations(
                 request,
                 client,
                 known_connect_leg,
+                local,
             )?,
             peer,
             shared: reuse.unwrap_or_default(),
@@ -189,23 +183,39 @@ pub(super) fn observations(
     Ok(transports)
 }
 
+fn tunnel_bytes(metadata: &ArchiveMetadata, client: bool, name: &str) -> Option<u64> {
+    if client {
+        return None;
+    }
+    metadata
+        .tunnel_info
+        .get(name)?
+        .replace(',', "")
+        .parse()
+        .ok()
+}
+
 fn recorded_tunnel_destination(
     metadata: &ArchiveMetadata,
     request: Option<&RequestHead>,
     client: bool,
     known_connect_leg: bool,
+    local: bool,
 ) -> Result<Option<String>, AppError> {
-    saz_tunnel_destination(if client {
-        metadata.flag("x-transmog-connect-destination", usize::MAX)
-    } else {
-        metadata
-            .flag("x-transmog-server-connect-destination", usize::MAX)
-            .or_else(|| {
-                request
-                    .filter(|request| known_connect_leg && request.method == "CONNECT")
-                    .map(|request| request.target.authority.as_str())
-            })
-    })
+    saz_tunnel_destination(
+        local,
+        if client {
+            metadata.flag("x-transmog-connect-destination", usize::MAX)
+        } else {
+            metadata
+                .flag("x-transmog-server-connect-destination", usize::MAX)
+                .or_else(|| {
+                    request
+                        .filter(|request| known_connect_leg && request.method == "CONNECT")
+                        .map(|request| request.target.authority.as_str())
+                })
+        },
+    )
 }
 
 fn connection_id(import_id: u64, session_id: &str, leg: &str, socket: Option<&str>) -> String {
@@ -224,30 +234,21 @@ struct RecordedTls {
     evidence: TlsEvidence,
 }
 
-fn recorded_tls(
+fn negotiated_version_and_cipher(
     metadata: &ArchiveMetadata,
-    leg: &str,
-    parent: Option<u64>,
-    decrypting_connect: bool,
-) -> Option<RecordedTls> {
-    let client = leg == "client";
-    let prefix = if client {
-        "https-client-"
-    } else {
-        "https-server-"
-    };
-    let mut details = tls_negotiation_details(&metadata.flags, leg);
-    if decrypting_connect {
-        details.insert("Fiddler CONNECT tunnel".into(), "Decrypting".into());
-    }
-    let value = |suffix: &str, limit| metadata.flag(&format!("{prefix}{suffix}"), limit);
+    prefix: &str,
+    details: &BTreeMap<String, String>,
+    local: bool,
+) -> (Option<String>, Option<String>) {
+    let limit = if local { usize::MAX } else { 512 };
+    let value = |suffix: &str| metadata.flag(&format!("{prefix}{suffix}"), limit);
     let negotiated = |label: &str, suffix: &str, alias: &str| {
         details
             .get(label)
-            .filter(|value| value.len() <= 512)
+            .filter(|value| value.len() <= limit)
             .map(String::as_str)
-            .or_else(|| value(suffix, 512))
-            .or_else(|| value(alias, 512))
+            .or_else(|| value(suffix))
+            .or_else(|| value(alias))
             .filter(|value| {
                 !value.eq_ignore_ascii_case("none") && !value.eq_ignore_ascii_case("<none>")
             })
@@ -263,6 +264,27 @@ fn recorded_tls(
         },
     );
     let cipher = negotiated("Negotiated cipher", "cipher", "ciphersuite");
+    (tls_version, cipher)
+}
+
+fn recorded_tls(
+    metadata: &ArchiveMetadata,
+    leg: &str,
+    parent: Option<u64>,
+    decrypting_connect: bool,
+    local: bool,
+) -> Option<RecordedTls> {
+    let client = leg == "client";
+    let prefix = if client {
+        "https-client-"
+    } else {
+        "https-server-"
+    };
+    let mut details = tls_negotiation_details_for_capture(&metadata.flags, leg, local);
+    if decrypting_connect {
+        details.insert("Fiddler CONNECT tunnel".into(), "Decrypting".into());
+    }
+    let (tls_version, cipher) = negotiated_version_and_cipher(metadata, prefix, &details, local);
     let http2_alps = tls_alps(&metadata.flags, leg);
     let http3_alps = tls_http3_alps(&metadata.flags, leg);
     let network_profile = tls_network_profile(&metadata.flags, leg);
@@ -279,8 +301,11 @@ fn recorded_tls(
     } else {
         metadata.certificate_policy_errors.as_deref()
     };
-    let optional_flag_limit =
-        64 - usize::from(certificate_policy.is_some()) - usize::from(parent.is_some());
+    let optional_flag_limit = if local {
+        usize::MAX
+    } else {
+        64 - usize::from(certificate_policy.is_some()) - usize::from(parent.is_some())
+    };
     append_fiddler_tls_flags(&mut details, &metadata.flags, prefix, optional_flag_limit);
     let recorded_tls = tls_version.is_some()
         || cipher.is_some()
@@ -294,7 +319,7 @@ fn recorded_tls(
         return None;
     }
     if let Some(policy) = certificate_policy
-        && details.len() < 64
+        && (local || details.len() < 64)
     {
         details.insert(
             transmog_saz::FIDDLER_CERTIFICATE_POLICY.into(),
@@ -302,7 +327,7 @@ fn recorded_tls(
         );
     }
     if let Some(parent) = parent
-        && details.len() < 64
+        && (local || details.len() < 64)
     {
         details.insert(
             transmog_saz::FIDDLER_CONNECT_SESSION.into(),
@@ -322,7 +347,12 @@ fn recorded_tls(
             http2_alps,
             http3_alps,
             network_profile,
-            server_name: value("sni", 1024).map(str::to_owned),
+            server_name: metadata
+                .flag(
+                    &format!("{prefix}sni"),
+                    if local { usize::MAX } else { 1024 },
+                )
+                .map(str::to_owned),
             server_chain,
             chain_source,
             details,
@@ -342,8 +372,7 @@ fn append_fiddler_tls_flags(
             break;
         }
         if key.to_ascii_lowercase().starts_with(prefix)
-            && key.len() <= 256
-            && value.len() <= 4096
+            && (limit == usize::MAX || key.len() <= 256 && value.len() <= 4096)
             && !value.eq_ignore_ascii_case("none")
             && !value.eq_ignore_ascii_case("<none>")
         {

@@ -1,6 +1,6 @@
 //! Conventional XML timers are projections of local observations, never remote receipt.
 use crate::{
-    ArchiveMetadata, SazImportLimits, SazMode, Session,
+    ArchiveMetadata, SazMode, Session,
     evidence::{
         BREAKPOINT_PREVIEW_EFFECTS_FLAG, CLIENT_BODY_LENGTH_FLAG, HEAD_ENDED_RESPONSE_FLAG,
         UPSTREAM_RESPONSE_FLAG,
@@ -106,9 +106,9 @@ fn xml(value: &str, projected: bool) -> String {
         .replace('\t', "&#9;")
 }
 
-fn xml_metadata_name(name: &str) -> bool {
+fn xml_metadata_name(name: &str, local: bool) -> bool {
     let mut characters = name.chars();
-    name.len() <= 255
+    (local || name.len() <= 255)
         && name != "xmlns"
         && characters.next().is_some_and(xml_name_start)
         && characters.all(|character| {
@@ -141,24 +141,32 @@ fn xml_name_start(character: char) -> bool {
 fn render_session_metrics(
     metrics: Option<&serde_json::Map<String, serde_json::Value>>,
     projected: bool,
+    local: bool,
 ) -> String {
-    let mut attributes = String::new();
+    let mut output = String::new();
     if let Some(metrics) = metrics {
-        for (name, value) in metrics
+        for (index, (name, value)) in metrics
             .iter()
-            .filter(|(name, _)| xml_metadata_name(name))
-            .take(crate::import::MAX_XML_METADATA_ATTRIBUTES)
+            .filter(|(name, _)| xml_metadata_name(name, local))
+            .filter_map(|(name, value)| Some((name, value.as_str()?)))
+            .enumerate()
         {
-            if let Some(value) = value.as_str() {
-                let _ = write!(attributes, " {name}=\"{}\"", xml(value, projected));
+            if index.is_multiple_of(crate::import::MAX_XML_METADATA_ATTRIBUTES) {
+                if index != 0 {
+                    if !local {
+                        break;
+                    }
+                    output.push_str("/>");
+                }
+                output.push_str("<SessionMetrics");
             }
+            let _ = write!(output, " {name}=\"{}\"", xml(value, projected));
+        }
+        if !output.is_empty() {
+            output.push_str("/>");
         }
     }
-    if attributes.is_empty() {
-        attributes
-    } else {
-        format!("<SessionMetrics{attributes}/>")
-    }
+    output
 }
 pub(crate) fn timestamp(millis: u64) -> Option<String> {
     let nanos = i128::from(millis) * 1_000_000;
@@ -177,7 +185,10 @@ pub(crate) fn timestamp(millis: u64) -> Option<String> {
 pub(crate) const GENERATED_HOST: &str = "x-transmog-generated-request-host";
 pub(crate) const ASTERISK_AUTHORITY: &str = "x-transmog-asterisk-authority";
 
-fn saz_source_annotations(source: Option<&serde_json::Value>) -> BTreeMap<&'static str, &str> {
+fn saz_source_annotations(
+    source: Option<&serde_json::Value>,
+    local: bool,
+) -> BTreeMap<&'static str, &str> {
     let Some(annotations) = source.and_then(|source| source.pointer("/sazSource/annotations"))
     else {
         return BTreeMap::new();
@@ -186,7 +197,7 @@ fn saz_source_annotations(source: Option<&serde_json::Value>) -> BTreeMap<&'stat
         .into_iter()
         .filter_map(|name| {
             let value = annotations.get(name)?.as_str()?;
-            (value.len() <= 4096).then_some((name, value))
+            (local || value.len() <= 4096).then_some((name, value))
         })
         .collect()
 }
@@ -268,6 +279,7 @@ pub(crate) fn render(
     response_incomplete: bool,
     request_projection: RequestProjection<'_>,
     mode: SazMode,
+    limit: usize,
 ) -> Result<String, crate::SazError> {
     const END: &str = "</SessionFlags></Session>";
     const REQUIRED_TIMERS: [&str; 6] = [
@@ -278,6 +290,7 @@ pub(crate) fn render(
         "ClientBeginResponse",
         "ClientDoneResponse",
     ];
+    let local = limit == usize::MAX;
     let mut timers = BTreeMap::new();
     let source = session
         .evidence
@@ -294,7 +307,7 @@ pub(crate) fn render(
         .and_then(serde_json::Value::as_object)
     {
         for (name, value) in original {
-            if xml_metadata_name(name)
+            if xml_metadata_name(name, local)
                 && let Some(value) = value.as_str()
             {
                 timers.insert(name.clone(), value.into());
@@ -420,7 +433,7 @@ pub(crate) fn render(
     }
     if !request_projection.generated_host
         && let Some(authority) = request_projection.asterisk_authority
-        && authority.len() <= crate::import::MAX_XML_ATTRIBUTE_BYTES
+        && (local || authority.len() <= crate::import::MAX_XML_ATTRIBUTE_BYTES)
     {
         flags.insert(ASTERISK_AUTHORITY, authority.into());
     }
@@ -692,7 +705,7 @@ pub(crate) fn render(
                     "https-server-"
                 };
                 negotiation_flags.extend(
-                    conventional_tls_flags(&tls.details, prefix)
+                    conventional_tls_flags(&tls.details, prefix, local)
                         .filter(|(name, _)| !flags.contains_key(name.as_str())),
                 );
             }
@@ -729,11 +742,13 @@ pub(crate) fn render(
         && let Some(diagnostic) = diagnostics
             .iter()
             .filter_map(serde_json::Value::as_str)
-            .find(|text| text.starts_with(crate::FIDDLER_CONNECT_DIAGNOSTIC) && text.len() <= 8192)
+            .find(|text| {
+                text.starts_with(crate::FIDDLER_CONNECT_DIAGNOSTIC) && (local || text.len() <= 8192)
+            })
     {
         flags.insert(crate::FIDDLER_CONNECT_DIAGNOSTIC_FLAG, diagnostic.into());
     }
-    let source_annotations = saz_source_annotations(source);
+    let source_annotations = saz_source_annotations(source, local);
     for (&name, &value) in &source_annotations {
         if name != "ui-comments" {
             flags.insert(name, value.into());
@@ -884,7 +899,6 @@ pub(crate) fn render(
         }
         tunnel_info = format!("<TunnelInfo{tunnel_info}/>");
     }
-    let limit = SazImportLimits::default().max_metadata_bytes;
     let policy_attribute = certificate_policy.map_or_else(String::new, |value| {
         format!(
             " ServerCertificatePolicyErrors=\"{}\"",
@@ -918,7 +932,7 @@ pub(crate) fn render(
         + "<SessionFlags>".len()
         + rendered_flags.len()
         + END.len();
-    let chain = render_certificate_summaries(certificate_chain, projected);
+    let chain = render_certificate_summaries(certificate_chain, projected, local);
     let required_timers = render_session_timers(&timers, &REQUIRED_TIMERS, projected, 0);
     let chain = if reserved + required_timers.len() + chain.len() <= limit {
         chain.as_str()
@@ -933,7 +947,7 @@ pub(crate) fn render(
     );
     let _ = write!(metadata, "{rendered_timers}{pipe_info}{tunnel_info}");
     metadata.push_str(chain);
-    let metrics = render_session_metrics(metrics, projected);
+    let metrics = render_session_metrics(metrics, projected, local);
     if metadata.len() + metrics.len() + rendered_flags.len() + "<SessionFlags>".len() + END.len()
         <= limit
     {
@@ -975,13 +989,13 @@ pub(crate) fn render(
 fn conventional_tls_flags(
     details: &BTreeMap<String, String>,
     prefix: &str,
+    local: bool,
 ) -> impl Iterator<Item = (String, String)> {
     let mut known = BTreeMap::<String, Option<&String>>::new();
     for (name, value) in details {
         let name = name.to_ascii_lowercase();
         if name.starts_with(prefix)
-            && name.len() <= 256
-            && value.len() <= 4096
+            && (local || name.len() <= 256 && value.len() <= 4096)
             && name
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
@@ -1004,11 +1018,12 @@ fn conventional_tls_flags(
 fn render_certificate_summaries(
     certificates: &[transmog_core::PublicCertificate],
     projected: bool,
+    local: bool,
 ) -> String {
     let mut chain = String::new();
     for certificate in certificates.iter().filter(|certificate| {
         (certificate.der.is_empty() || !certificate.recorded_fields.is_empty())
-            && certificate.valid()
+            && certificate.valid_for_capture(local)
     }) {
         let _ = write!(
             chain,
@@ -1103,6 +1118,7 @@ mod tests {
             false,
             RequestProjection::default(),
             SazMode::Strict,
+            crate::SazImportLimits::default().max_metadata_bytes,
         )
         .unwrap();
         assert_eq!(xml.matches("<SessionTimers").count(), 2);
@@ -1128,6 +1144,7 @@ mod tests {
                 false,
                 RequestProjection::default(),
                 SazMode::Strict,
+                crate::SazImportLimits::default().max_metadata_bytes,
             )
             .unwrap();
             assert_eq!(

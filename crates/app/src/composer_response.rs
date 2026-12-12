@@ -297,11 +297,19 @@ impl ComposerResponse {
         // does not need to wait on an observer worker after the send completed.
         let mut detail = inspector::detail_from_snapshot(&self.snapshot, None)?;
         detail.stored_bodies = self.store.metadata(self.snapshot.exchange_id);
-        detail.composer_origin.clone_from(&self.origin);
-        if self.direct {
-            detail.diagnostics.push(self.sent_request().note.into());
-        }
+        self.append_origin(&mut detail.composer_origin, &mut detail.diagnostics);
         Ok(detail)
+    }
+
+    pub(crate) fn append_origin(
+        &self,
+        origin: &mut Option<crate::ComposerOrigin>,
+        diagnostics: &mut Vec<String>,
+    ) {
+        origin.clone_from(&self.origin);
+        if self.direct {
+            diagnostics.push(self.sent_request().note.into());
+        }
     }
     pub(crate) fn retained_bytes(&self) -> u64 {
         self.store

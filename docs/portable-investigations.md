@@ -346,8 +346,10 @@ for review and import as disabled rules. Opening or saving a case does not
 copy automation into the workbench or activate anything.
 
 `PreparedCase::prepare` snapshots declared objects from an explicit inert local
-provider, verifying exact lengths/hashes with 128 KiB chunks. Captures have no new
-small byte ceiling; response bodies retain 1 GiB and context objects 8 MiB limits.
+provider, verifying exact lengths/hashes with 128 KiB chunks. Desktop case
+evidence uses the same TMCap record lengths and import rules as standalone
+captures. The package still limits
+response bodies to 1 GiB and context objects to 8 MiB.
 JSON context is parsed within the same depth/size limits; text stays UTF-8 data.
 The owned snapshot and its read handles survive source movement/deletion.
 Passwords, compiled script state and active hook registrations are not case data.

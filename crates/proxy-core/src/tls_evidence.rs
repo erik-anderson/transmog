@@ -30,14 +30,19 @@ impl PublicCertificate {
     /// Checks the bounded reference shape; importers validate DER and its digest.
     #[must_use]
     pub fn valid(&self) -> bool {
+        self.valid_for_capture(false)
+    }
+
+    /// Check the fingerprint shape and, for restricted readers, certificate budgets.
+    /// The archive reader verifies the exact DER bytes against the fingerprint.
+    #[must_use]
+    pub fn valid_for_capture(&self, local: bool) -> bool {
         self.sha256.len() == 64
             && self.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && self.der.len() <= 1024 * 1024
-            && self.recorded_fields.len() <= 16
-            && self
-                .recorded_fields
-                .iter()
-                .all(|(name, value)| !name.is_empty() && name.len() <= 64 && value.len() <= 4096)
+            && (local || self.der.len() <= 1024 * 1024 && self.recorded_fields.len() <= 16)
+            && self.recorded_fields.iter().all(|(name, value)| {
+                !name.is_empty() && (local || name.len() <= 64 && value.len() <= 4096)
+            })
     }
 }
 
@@ -116,6 +121,13 @@ impl TlsEvidence {
     /// Checks finite shape before accepting saved evidence.
     #[must_use]
     pub fn valid(&self) -> bool {
+        self.valid_for_capture(false)
+    }
+
+    /// Check recorded TLS facts with the archive reader's metadata policy.
+    /// Protocol checks and certificate references are required at every size.
+    #[must_use]
+    pub fn valid_for_capture(&self, local: bool) -> bool {
         self.http2_alps
             .as_ref()
             .is_none_or(Http2AlpsEvidence::valid)
@@ -127,32 +139,36 @@ impl TlsEvidence {
                 .network_profile
                 .as_ref()
                 .is_none_or(crate::network_profile::NetworkProfileSnapshot::valid)
-            && self.server_chain.len() <= 32
-            && self.client_chain.len() <= 32
+            && (local || self.server_chain.len() <= 32 && self.client_chain.len() <= 32)
             && self
                 .server_chain
                 .iter()
                 .chain(&self.client_chain)
-                .all(PublicCertificate::valid)
-            && self.offered_versions.len() <= 8
-            && self.offered_ciphers.len() <= 256
-            && self.offered_alpn.len() <= 16
-            && self
-                .offered_versions
-                .iter()
-                .chain(&self.offered_ciphers)
-                .chain(&self.offered_alpn)
-                .all(|value| value.len() <= 256)
-            && [&self.server_name, &self.chain_source, &self.trust_source]
-                .into_iter()
-                .all(|value| value.as_ref().is_none_or(|value| value.len() <= 1024))
-            && self.errors.len() <= 16
-            && self.errors.iter().all(|value| value.len() <= 2048)
-            && self.details.len() <= 64
-            && self
-                .details
-                .iter()
-                .all(|(key, value)| key.len() <= 256 && value.len() <= 4096)
+                .all(|certificate| certificate.valid_for_capture(local))
+            && (local
+                || self.offered_versions.len() <= 8
+                    && self.offered_ciphers.len() <= 256
+                    && self.offered_alpn.len() <= 16
+                    && self
+                        .offered_versions
+                        .iter()
+                        .chain(&self.offered_ciphers)
+                        .chain(&self.offered_alpn)
+                        .all(|value| value.len() <= 256)
+                    && self
+                        .server_name
+                        .as_ref()
+                        .is_none_or(|name| name.len() <= 1024)
+                    && [&self.chain_source, &self.trust_source]
+                        .into_iter()
+                        .all(|value| value.as_ref().is_none_or(|value| value.len() <= 1024))
+                    && self.errors.len() <= 16
+                    && self.errors.iter().all(|value| value.len() <= 2048)
+                    && self.details.len() <= 64
+                    && self
+                        .details
+                        .iter()
+                        .all(|(key, value)| key.len() <= 256 && value.len() <= 4096))
     }
 }
 

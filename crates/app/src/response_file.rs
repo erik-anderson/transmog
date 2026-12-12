@@ -17,8 +17,6 @@ use crate::{
     inspector::parse_session_id, response_filename::suggested_filename,
 };
 
-const MAX_FILE_BYTES: u64 = crate::body_store::DEFAULT_BODY_STORE_BYTES;
-
 /// A complete response body protected from cache eviction while Save as is open.
 pub struct ResponseFile {
     name: String,
@@ -49,14 +47,12 @@ impl ResponseFile {
     /// any overwrite confirmation, such as the native Save as dialog.
     ///
     /// # Errors
-    /// Returns bounded read, coding, byte-limit, or filesystem failures.
+    /// Returns read, coding or filesystem failures.
     pub async fn save_to(self, destination: PathBuf) -> Result<ResponseFileResult, AppError> {
         let runtime = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || {
-            runtime.block_on(self.write_to(&destination, MAX_FILE_BYTES))
-        })
-        .await
-        .map_err(|_| unavailable("Response save worker failed"))?
+        tokio::task::spawn_blocking(move || runtime.block_on(self.write_to(&destination, u64::MAX)))
+            .await
+            .map_err(|_| unavailable("Response save worker failed"))?
     }
 
     pub(crate) async fn write_to(
@@ -228,13 +224,8 @@ pub(crate) fn prepare_with_path(
                 .unwrap_or("body is still being captured or is unavailable")
         )));
     }
-    if metadata.retained_bytes > MAX_FILE_BYTES {
-        return Err(AppError::new(
-            ErrorCategory::Limit,
-            "Response file exceeds the one-GiB limit",
-            false,
-        ));
-    }
+    // A retained body can be backed by an imported archive of any size.
+    // Consumers with a quota check their input and decoded output at write time.
     let reader: Box<dyn Read + Send> = if metadata.retained_bytes == 0 {
         Box::new(std::io::Cursor::new(Vec::<u8>::new()))
     } else {
@@ -270,7 +261,7 @@ fn response_decoders(
     if metadata.content_codings.is_empty() || metadata.retained_bytes == 0 {
         return Ok(Vec::new());
     }
-    let bound = NonZeroUsize::new(usize::try_from(limit).expect("file limit fits usize"))
+    let bound = NonZeroUsize::new(usize::try_from(limit).unwrap_or(usize::MAX))
         .expect("nonzero file limit");
     let defaults = ContentLimits::default();
     let limits = ContentLimits::new(

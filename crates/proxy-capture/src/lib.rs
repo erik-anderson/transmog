@@ -291,6 +291,28 @@ impl Default for CaptureLimits {
 }
 
 impl CaptureLimits {
+    /// Local capture files can use the entire length range of a `TMCap` record.
+    #[must_use]
+    pub const fn format_maximum() -> Self {
+        Self {
+            max_file_bytes: u64::MAX,
+            max_record_bytes: u32::MAX as usize,
+            max_records: usize::MAX,
+        }
+    }
+
+    pub(crate) const fn uses_format_maximum(self) -> bool {
+        self.max_record_bytes == Self::format_maximum().max_record_bytes
+    }
+
+    pub(crate) const fn dictionary_bytes(self) -> usize {
+        if self.uses_format_maximum() {
+            usize::MAX
+        } else {
+            256 * 1024 * 1024
+        }
+    }
+
     /// Validates all limits before I/O begins.
     ///
     /// # Errors
@@ -594,13 +616,37 @@ fn validate_appended_record(record: &CaptureRecord) -> Result<(), CaptureError> 
     Ok(())
 }
 
+/// Parses a retained source independently of its archive envelope. `NetLog`
+/// context fields can each use the JSON parser's entire nesting allowance.
+///
+/// # Errors
+/// Rejects malformed sources or fields exceeding the JSON nesting limit.
+pub fn decode_trace_source(raw: &str) -> Result<Value, serde_json::Error> {
+    use serde_json::value::RawValue;
+    type Fields<'a> = std::collections::BTreeMap<String, &'a RawValue>;
+    let mut source = serde_json::Map::new();
+    for (key, field) in serde_json::from_str::<Fields<'_>>(raw)? {
+        let value = if key == "context" && field.get().starts_with('{') {
+            let mut context = serde_json::Map::new();
+            for (name, item) in serde_json::from_str::<Fields<'_>>(field.get())? {
+                context.insert(name, serde_json::from_str(item.get())?);
+            }
+            Value::Object(context)
+        } else {
+            serde_json::from_str(field.get())?
+        };
+        source.insert(key, value);
+    }
+    Ok(Value::Object(source))
+}
+
 #[derive(Clone, Deserialize, Serialize)]
-struct StoredRecord {
+struct StoredRecord<P = Value> {
     revision: u32,
     sequence: u64,
     exchange_id: u128,
     kind: String,
-    payload: Value,
+    payload: P,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     body_index: Option<StoredBodyIndex>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -611,11 +657,12 @@ impl StoredRecord {
     fn load_container_metadata(
         mut self,
         codec: &FrameCodec,
+        limits: CaptureLimits,
     ) -> Result<(CaptureRecord, Option<StoredBodyIndex>), CaptureError> {
         if self.revision != CAPTURE_FORMAT_REVISION {
             return Err(CaptureError::UnsupportedRevision(self.revision));
         }
-        if let Some(evidence) = connections::expand(&self, &codec.connections)? {
+        if let Some(evidence) = connections::expand(&self, &codec.connections, limits)? {
             if self.body_index.is_some() {
                 return Err(CaptureError::InvalidMagic);
             }
@@ -812,6 +859,15 @@ impl CertificateDefinition {
     /// # Errors
     /// Returns a malformed-record error for invalid or mismatched bytes.
     pub fn validate(&self) -> Result<(), CaptureError> {
+        self.validate_for_capture(false)
+    }
+
+    /// Validate a canonical X.509 certificate and its digest. Only restricted
+    /// readers impose a separate byte budget on the public certificate.
+    ///
+    /// # Errors
+    /// Returns a malformed-record error for invalid or mismatched bytes.
+    pub fn validate_for_capture(&self, local: bool) -> Result<(), CaptureError> {
         let digest = Sha256::digest(&self.der)
             .iter()
             .fold(String::new(), |mut output, byte| {
@@ -819,7 +875,8 @@ impl CertificateDefinition {
                 let _ = write!(output, "{byte:02x}");
                 output
             });
-        if self.der.is_empty() || self.der.len() > 1024 * 1024 || self.sha256 != digest {
+        if self.der.is_empty() || (!local && self.der.len() > 1024 * 1024) || self.sha256 != digest
+        {
             return Err(CaptureError::MalformedRecord(
                 "invalid public certificate definition",
             ));
@@ -920,7 +977,7 @@ impl<W: Write> ScratchWriter<W> {
                         sha256: certificate.sha256.clone(),
                         der: certificate.der.to_vec(),
                     };
-                    definition.validate()?;
+                    definition.validate_for_capture(self.limits.uses_format_maximum())?;
                     self.append_record(&CaptureRecord {
                         sequence: 0,
                         exchange_id: 0,
@@ -942,7 +999,7 @@ impl<W: Write> ScratchWriter<W> {
                 ));
             }
             let definition: CertificateDefinition = serde_json::from_value(payload.clone())?;
-            definition.validate()?;
+            definition.validate_for_capture(self.limits.uses_format_maximum())?;
             if self.certificates.contains(&definition.sha256) {
                 return Ok(());
             }
@@ -1473,11 +1530,11 @@ impl<R: Read> ScratchReader<R> {
                 ));
             }
             let definition: CertificateDefinition = serde_json::from_value(payload.clone())?;
-            definition.validate()?;
+            definition.validate_for_capture(self.limits.uses_format_maximum())?;
             if !self.certificates.contains_key(&definition.sha256) {
                 self.certificate_bytes =
                     self.certificate_bytes.saturating_add(definition.der.len());
-                if self.certificate_bytes > 256 * 1024 * 1024 {
+                if self.certificate_bytes > self.limits.dictionary_bytes() {
                     return Err(CaptureError::QuotaExceeded);
                 }
                 self.certificates
@@ -1553,7 +1610,7 @@ impl<R: Read> ScratchReader<R> {
         let (mut record, body_index) = if self.codec.container_start() == 0 {
             stored.load_metadata()?
         } else {
-            stored.load_container_metadata(&self.codec)?
+            stored.load_container_metadata(&self.codec, self.limits)?
         };
         self.resolve_certificates(&mut record)?;
         if let Some(body) = body_index {

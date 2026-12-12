@@ -1,4 +1,5 @@
 import { WebUIElement, attr, observable } from "@microsoft/webui-framework";
+import type { CaptureTextSource } from "../capture-text/capture-text.js";
 import { invoke } from "@tauri-apps/api/core";
 import { captureFocus, captureFocusReturn } from "../rendering.js";
 import { describeError } from "../utilities.js";
@@ -66,6 +67,7 @@ export class NetlogDiagnostics extends WebUIElement {
   @observable hasNext = false;
   @observable rawIndex: number | null = null;
   @observable rawJson = "";
+  @observable rawSource: CaptureTextSource | null = null;
   @observable rawStatus = "";
   @observable lookupCount = "";
   @observable dnsFailureCount = "";
@@ -322,6 +324,7 @@ export class NetlogDiagnostics extends WebUIElement {
     this.cancelRawRead();
     this.rawIndex = null;
     this.rawJson = "";
+    this.rawSource = null;
     this.rawStatus = "";
     if (!this.summary?.originalEventsAvailable || !this.traceId) {
       this.pendingRawRestore = undefined;
@@ -416,6 +419,7 @@ export class NetlogDiagnostics extends WebUIElement {
       return expanded === event.expanded ? event : { ...event, expanded };
     });
     this.rawJson = "";
+    this.rawSource = null;
     this.rawStatus = this.rawIndex == null ? "" : "Loading original event…";
     if (index == null) {
       return;
@@ -427,6 +431,9 @@ export class NetlogDiagnostics extends WebUIElement {
       const original = await invoke<NetlogRawEvent>("netlog_raw_event", { ...read, index });
       if (current()) {
         this.rawJson = original.json;
+        this.rawSource = original.truncated
+          ? { kind: "event", traceId: read.traceId, index }
+          : null;
         this.rawStatus = original.truncated ? "This original event preview is truncated." : "";
       }
     } catch (error: unknown) {

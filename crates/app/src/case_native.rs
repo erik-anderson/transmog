@@ -100,11 +100,7 @@ pub(super) fn snapshot(
             file: file.as_file_mut(),
             canceled,
         },
-        CaptureLimits {
-            max_file_bytes: u64::MAX,
-            max_record_bytes: 8 * 1024 * 1024,
-            max_records: usize::MAX,
-        },
+        CaptureLimits::format_maximum(),
     )
     .map_err(AppError::from)?;
     let mut emitted_loss = BTreeSet::new();

@@ -24,8 +24,13 @@ impl UpstreamResponseEvidence {
         status: u16,
         version: HttpLegVersion,
         headers: &[CapturedHeader],
+        limits: crate::SazLimits,
     ) -> Option<String> {
-        let limit = crate::import::MAX_XML_ATTRIBUTE_BYTES;
+        let limit = if limits == crate::SazLimits::format_maximum() {
+            usize::MAX
+        } else {
+            crate::import::MAX_XML_ATTRIBUTE_BYTES
+        };
         let header_bytes = headers
             .iter()
             .map(|field| field.name.len() + field.value.as_ref().map_or(0, Vec::len))
@@ -68,9 +73,7 @@ impl crate::ArchiveMetadata {
                     .get(UPSTREAM_RESPONSE_FLAG)
                     .map(|value| (value, false))
             })?;
-        if encoded.len() > crate::import::MAX_XML_ATTRIBUTE_BYTES {
-            return None;
-        }
+        // XML attributes have already passed the archive reader's limits.
         let UpstreamResponseEvidence {
             status,
             version,
@@ -82,7 +85,7 @@ impl crate::ArchiveMetadata {
         let fields = headers
             .into_iter()
             .map(|field| match field.value {
-                Some(value) => HeaderField::try_new(field.name, value),
+                Some(value) => HeaderField::from_recorded(field.name, value),
                 None => HeaderField::from_redacted(field.name, field.original_value_bytes),
             })
             .collect::<Result<_, _>>()
@@ -139,9 +142,9 @@ pub struct SessionEvidence {
 fn read_header_list<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Vec<CapturedHeader>>, D::Error> {
-    let limit = crate::SazImportLimits::default().max_metadata_bytes;
+    // The archive reader checks the containing member against its own limits.
     Option::<SavedHeaderFields>::deserialize(deserializer)?
-        .map(|fields| fields.into_decoded(limit).map_err(D::Error::custom))
+        .map(|fields| fields.into_decoded(usize::MAX).map_err(D::Error::custom))
         .transpose()
 }
 
@@ -237,14 +240,16 @@ impl SessionEvidence {
         bytes
     }
 
-    pub(crate) fn valid(&self) -> bool {
+    pub(crate) fn valid(&self, max_metadata_bytes: usize) -> bool {
         self.schema == 1
             && self.request_order.as_ref().is_none_or(|value| {
                 value.len() <= 20
                     && value.bytes().all(|byte| byte.is_ascii_digit())
                     && value.parse::<u64>().is_ok_and(|value| value > 0)
             })
-            && self.performance.valid()
+            && self
+                .performance
+                .valid_for_capture(max_metadata_bytes == usize::MAX)
             && self
                 .native_exchange_id
                 .as_ref()
@@ -255,7 +260,8 @@ impl SessionEvidence {
                 .is_none_or(|addr| addr.parse::<std::net::SocketAddr>().is_ok())
             && match &self.client_identity {
                 Some(transmog_core::ClientIdentity::LocalProcess { name, .. }) => {
-                    name.as_ref().is_none_or(|name| name.len() <= 4096)
+                    max_metadata_bytes == usize::MAX
+                        || name.as_ref().is_none_or(|name| name.len() <= 4096)
                 }
                 _ => true,
             }
@@ -264,9 +270,9 @@ impl SessionEvidence {
                 .chain(self.request_headers.iter())
                 .chain(self.response_headers.iter())
                 .all(|fields| {
-                    fields.len() <= MAX_EXTENDED_HEADER_FIELDS
+                    (max_metadata_bytes == usize::MAX || fields.len() <= MAX_EXTENDED_HEADER_FIELDS)
                         && fields.iter().all(|field| match &field.value {
-                            Some(value) => transmog_core::HeaderField::try_new(
+                            Some(value) => transmog_core::HeaderField::from_recorded(
                                 field.name.clone(),
                                 value.clone(),
                             )
@@ -286,6 +292,7 @@ pub(crate) fn write_sources<W: std::io::Write + std::io::Seek>(
     capture: &transmog_capture::RecoveredCapture,
     options: zip::write::FileOptions<'_, '_, ()>,
     remaining: usize,
+    metadata_bytes: usize,
 ) -> Result<usize, crate::SazError> {
     let mut written = 0;
     let mut certificate_ids = std::collections::BTreeSet::new();
@@ -297,7 +304,7 @@ pub(crate) fn write_sources<W: std::io::Write + std::io::Seek>(
             let definition: transmog_capture::CertificateDefinition =
                 serde_json::from_value(payload.clone())?;
             definition
-                .validate()
+                .validate_for_capture(metadata_bytes == usize::MAX)
                 .map_err(|_| crate::SazError::InvalidArchive)?;
             if !certificate_ids.insert(definition.sha256.clone()) {
                 continue;
@@ -333,12 +340,13 @@ pub(crate) fn write_sources<W: std::io::Write + std::io::Seek>(
         return Err(crate::SazError::EntryLimitExceeded);
     }
     let bytes = serde_json::to_vec(&sources)?;
-    if bytes.len() > 4 * 1024 * 1024 {
+    if bytes.len() > metadata_bytes {
         return Err(crate::SazError::MetadataLimitExceeded);
     }
     crate::write_member(writer, "transmog/trace-sources.json", &bytes, options)?;
     Ok(written + 1)
 }
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_session<W: std::io::Write + std::io::Seek>(
     writer: &mut zip::ZipWriter<W>,
     session: &mut crate::Session,
@@ -347,6 +355,7 @@ pub(crate) fn write_session<W: std::io::Write + std::io::Seek>(
     options: zip::write::FileOptions<'_, '_, ()>,
     remaining: usize,
     certificate_summaries_written: bool,
+    limit: usize,
 ) -> Result<usize, crate::SazError> {
     if remaining == 0 {
         return Err(crate::SazError::EntryLimitExceeded);
@@ -361,10 +370,9 @@ pub(crate) fn write_session<W: std::io::Write + std::io::Seek>(
         .response
         .as_ref()
         .map(|response| response.headers.clone());
-    if !session.evidence.valid() {
+    if !session.evidence.valid(limit) {
         return Err(crate::SazError::InvalidArchive);
     }
-    let limit = crate::SazImportLimits::default().max_metadata_bytes;
     let mut compact = false;
     let mut bytes = serialize_evidence(&mut session.evidence, compact)?;
     if bytes.len() > limit {
@@ -508,7 +516,7 @@ mod tests {
         for compact in [false, true] {
             let json = serialize_evidence(&mut evidence, compact).unwrap();
             let reopened: SessionEvidence = serde_json::from_slice(&json).unwrap();
-            assert!(reopened.valid());
+            assert!(reopened.valid(crate::SazImportLimits::default().max_metadata_bytes));
             assert_eq!(reopened.request_headers, evidence.request_headers);
         }
     }

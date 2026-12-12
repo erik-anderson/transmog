@@ -17,6 +17,7 @@ mod body_store;
 pub mod breakpoint_rules;
 mod breakpoints;
 mod build_info;
+mod capture_text;
 mod captured_page;
 mod captured_page_choices;
 mod captured_page_overlay;
@@ -143,6 +144,7 @@ pub use breakpoints::{
     BreakpointSettings, BreakpointSkip, BreakpointStatus, PausedExchange, PausedSummary,
 };
 pub use build_info::{BuildDependency, BuildIdentity, BuildInfo, BundledSource, HostBuildInfo};
+pub use capture_text::CaptureTextPage;
 pub use captured_page::{CapturedPage, CapturedResource};
 pub use captured_page_choices::{CapturedPageChoice, CapturedPageChoices};
 pub use captured_page_report::PreviewRuleSnapshot;
@@ -583,6 +585,7 @@ pub struct Application {
     traffic_favorites: traffic_favorites::Library,
     previews: preview::PreviewService,
     traces: traces::TraceRegistry,
+    inspection: Arc<std::sync::Mutex<capture_text::InspectionCache>>,
     searches: search::SearchRegistry,
     traffic_views: Arc<std::sync::Mutex<sessions::TrafficViews>>,
     traffic_clear_expirations: Arc<std::sync::Mutex<traffic_clear::UndoExpirations>>,
@@ -805,6 +808,7 @@ impl Application {
             traffic_favorites,
             previews,
             traces: traces::TraceRegistry::default(),
+            inspection: Arc::default(),
             searches: search::SearchRegistry::default(),
             traffic_views: Arc::new(std::sync::Mutex::new(sessions::TrafficViews::default())),
             traffic_clear_expirations: Arc::default(),
@@ -2760,7 +2764,7 @@ impl Application {
                     detail.saved_evidence.entry(name).or_insert(value);
                 }
             }
-            detail.diagnostics.extend(entry.diagnostics);
+            detail.append_recorded_diagnostics(entry.diagnostics);
             if !entry.protocol_known || native {
                 for head in detail
                     .requests

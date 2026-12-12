@@ -218,6 +218,92 @@ async fn save_archive(source: &Application, output: &Path, format: TraceSaveForm
 }
 
 #[tokio::test]
+async fn long_certificate_properties_and_tls_facts_survive_desktop_archives() {
+    use std::fmt::Write as _;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("certificates.saz");
+    let long = "server.example.test,".repeat(1000);
+    let key = "extension".repeat(12);
+    let mut xml =
+        format!(r#"<Session ServerCertificatePolicyErrors="{long}"><CertificateChainInfo>"#);
+    for index in 0..33 {
+        write!(
+            xml,
+            r#"<Certificate><CertificateInfo Key="SHA256Thumbprint" Value="{index:064x}"/>"#
+        )
+        .unwrap();
+        if index == 0 {
+            for n in 0..18 {
+                write!(
+                    xml,
+                    r#"<CertificateInfo Key="Property{n}" Value="sample"/>"#
+                )
+                .unwrap();
+            }
+            write!(xml, r#"<CertificateInfo Key="{key}" Value="{long}"/>"#).unwrap();
+        }
+        xml.push_str("</Certificate>");
+    }
+    write!(xml, r#"</CertificateChainInfo><SessionFlags><SessionFlag N="x-transmog-server-tls-group" V="{long}"/>"#).unwrap();
+    for n in 0..70 {
+        write!(
+            xml,
+            r#"<SessionFlag N="https-server-fact-{n}" V="sample"/>"#
+        )
+        .unwrap();
+    }
+    xml.push_str("</SessionFlags></Session>");
+    write_triplets(
+        &path,
+        &[
+            (
+                "raw/1_c.txt",
+                b"GET https://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n",
+            ),
+            ("raw/1_s.txt", b"HTTP/1.1 204 No Content\r\n\r\n"),
+            ("raw/1_m.xml", xml.as_bytes()),
+        ],
+    );
+    let verify = |application: &Application| {
+        let row = all_sessions(application).pop().unwrap();
+        let detail = application.session_detail(&row.id).unwrap();
+        let tls = detail
+            .performance
+            .transports
+            .iter()
+            .find(|transport| transport.leg == "upstream")
+            .unwrap()
+            .tls
+            .as_ref()
+            .unwrap();
+        assert_eq!(tls.server_chain.len(), 33);
+        assert_eq!(tls.server_chain[0].recorded_fields.len(), 19);
+        assert_eq!(tls.server_chain[0].recorded_fields[&key], long);
+        assert_eq!(tls.details[transmog_saz::FIDDLER_CERTIFICATE_POLICY], long);
+        assert_eq!(tls.details["Negotiated group"], long);
+        assert_eq!(tls.details["https-server-fact-9"], "sample");
+        assert!(!tls.valid());
+        assert!(detail.performance.valid_for_capture(true));
+        let inspection = application.inspect_certificates(&row.id).unwrap();
+        assert_eq!(inspection.certificates.len(), 33);
+    };
+    let source = app(&root.path().join("cache"));
+    assert_eq!(import(&source, &path).await.issues, [] as [String; 0]);
+    verify(&source);
+    for (name, format) in [
+        ("certs.tmcap", TraceSaveFormat::Native),
+        ("strict.saz", TraceSaveFormat::SazStrict),
+        ("extended.saz", TraceSaveFormat::SazExtended),
+    ] {
+        let output = root.path().join(name);
+        save_archive(&source, &output, format).await;
+        let reopened = app(&root.path().join(format!("{name}-cache")));
+        assert_eq!(import(&reopened, &output).await.issues, [] as [String; 0]);
+        verify(&reopened);
+    }
+}
+
+#[tokio::test]
 async fn conventional_abort_reuse_and_annotations_survive_both_profiles_and_native() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("legacy-metadata.saz");
@@ -358,7 +444,6 @@ async fn stacked_transfer_codings_are_inspectable_and_unsupported_framing_keeps_
         report.issues,
         [
             "Session 2: Response body uses unsupported transfer framing",
-            "Session 3: Response body uses unsupported transfer framing",
             "Session 5: Request body uses unsupported transfer framing",
             "Session 5: Response body uses unsupported transfer framing",
             "Session 7: chunked body or checksum unavailable"
@@ -368,6 +453,18 @@ async fn stacked_transfer_codings_are_inspectable_and_unsupported_framing_keeps_
     assert!(
         rows.iter()
             .any(|row| row.path == "/unsupported" && row.status == Some(202))
+    );
+    let layered = rows
+        .iter()
+        .find(|row| row.path == "/excess-codings")
+        .unwrap();
+    assert!(
+        source
+            .session_detail(&layered.id)
+            .unwrap()
+            .stored_bodies
+            .iter()
+            .any(|body| body.boundary == "client-response" && body.retained_bytes == 9)
     );
     assert_stacked_body(&source).await;
     assert_stacked_replay_headers(&source, &rows);
@@ -1267,18 +1364,90 @@ async fn bodyless_head_responses_keep_advertised_framing_in_both_saz_profiles() 
 
 #[tokio::test]
 async fn unreadable_connect_diagnostics_do_not_block_saving_the_empty_entity() {
-    assert_saves_without_connect_diagnostic(6000, "could not be read", true).await;
-    assert_saves_without_connect_diagnostic(100_000, "available in the original archive", false)
-        .await;
+    for tail_bytes in [6000, 100_000] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("connect-diagnostic.saz");
+        write_connect_diagnostic(&path, tail_bytes, true);
+        let source = app(&root.path().join("source-cache"));
+        let report = import(&source, &path).await;
+        assert_eq!(report.issues.len(), 1);
+        assert!(report.issues[0].contains("could not be read"));
+        let row = all_sessions(&source).pop().unwrap();
+        assert_eq!(row.response_bytes, 0);
+        let detail = source.session_detail(&row.id).unwrap();
+        assert!(
+            detail
+                .diagnostics
+                .iter()
+                .any(|text| text.contains("could not be read"))
+        );
+        source
+            .save_traffic_trace(root.path().join("saved.tmcap"), TraceSaveOptions::default())
+            .await
+            .unwrap();
+    }
 }
 
-async fn assert_saves_without_connect_diagnostic(
-    tail_bytes: usize,
-    note: &str,
-    report_issue: bool,
-) {
+#[tokio::test]
+async fn long_connect_diagnostic_is_expandable_and_survives_all_save_formats() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("connect-diagnostic.saz");
+    let size = 300_000;
+    write_connect_diagnostic(&path, size, false);
+    let source = app(&root.path().join("source-cache"));
+    assert_eq!(import(&source, &path).await.issues, [] as [String; 0]);
+    let expected = format!(
+        "{}\n{}",
+        transmog_saz::FIDDLER_CONNECT_DIAGNOSTIC,
+        "q".repeat(size)
+    );
+    let verify = |application: &Application| {
+        let row = all_sessions(application).pop().unwrap();
+        assert_eq!(row.response_bytes, 0);
+        let preview = application.session_detail(&row.id).unwrap();
+        assert!(preview.raw_data_truncated);
+        let mut raw = String::new();
+        loop {
+            let page = application.capture_raw_page(&row.id, raw.len()).unwrap();
+            assert_ne!(page.text, "");
+            raw.push_str(&page.text);
+            if !page.truncated {
+                break;
+            }
+        }
+        let data: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(
+            data["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|note| note.as_str() == Some(expected.as_str()))
+        );
+    };
+    verify(&source);
+    for (name, format) in [
+        ("copy.tmcap", TraceSaveFormat::Native),
+        ("strict.saz", TraceSaveFormat::SazStrict),
+        ("extended.saz", TraceSaveFormat::SazExtended),
+    ] {
+        let output = root.path().join(name);
+        source
+            .save_traffic_trace(
+                output.clone(),
+                TraceSaveOptions {
+                    format,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let reopened = app(&root.path().join(format!("{name}-cache")));
+        assert_eq!(import(&reopened, &output).await.issues, [] as [String; 0]);
+        verify(&reopened);
+    }
+}
+
+fn write_connect_diagnostic(path: &Path, tail_bytes: usize, corrupt: bool) {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     for (suffix, text) in [
@@ -1303,29 +1472,15 @@ async fn assert_saves_without_connect_diagnostic(
         }
     }
     let mut bytes = zip.finish().unwrap().into_inner();
-    // Damage only the non-entity tail, past the response head prefetch. Any
-    // attempt to scan it while saving the imported empty response fails CRC.
-    let start = bytes
-        .windows(16)
-        .position(|bytes| bytes == [b'q'; 16])
-        .unwrap();
-    bytes[start + tail_bytes - 1] ^= 1;
-    std::fs::write(&path, bytes).unwrap();
-
-    let source = app(&root.path().join("source-cache"));
-    let report = import(&source, &path).await;
-    assert_eq!(report.issues.len(), usize::from(report_issue));
-    if report_issue {
-        assert!(report.issues[0].contains(note));
+    if corrupt {
+        // Damage only the non-entity tail, past the response head prefetch.
+        let start = bytes
+            .windows(16)
+            .position(|bytes| bytes == [b'q'; 16])
+            .unwrap();
+        bytes[start + tail_bytes - 1] ^= 1;
     }
-    let row = all_sessions(&source).pop().unwrap();
-    assert_eq!(row.response_bytes, 0);
-    let detail = source.session_detail(&row.id).unwrap();
-    assert!(detail.diagnostics.iter().any(|text| text.contains(note)));
-    source
-        .save_traffic_trace(root.path().join("saved.tmcap"), TraceSaveOptions::default())
-        .await
-        .unwrap();
+    std::fs::write(path, bytes).unwrap();
 }
 
 #[test]
@@ -1433,7 +1588,7 @@ async fn synthesised_fiddler_sessions_keep_http2_and_connection_evidence() {
     );
     assert_saz_metrics(&detail);
     assert!(
-        detail
+        !detail
             .diagnostics
             .iter()
             .any(|text| text.contains("saved evidence limits"))
@@ -1715,7 +1870,7 @@ async fn synthesised_fiddler_sessions_keep_http2_and_connection_evidence() {
         );
         assert_eq!(child.metadata.pipe_reuse("upstream"), Some(false));
         assert_eq!(child.metadata.metrics["ClientDoneResponse"], "metric value");
-        assert_eq!(child.metadata.metrics.len(), 256);
+        assert_eq!(child.metadata.metrics.len(), 262);
     }
 
     let native = root.path().join("reopened.tmcap");
@@ -1818,8 +1973,8 @@ fn assert_saz_metrics(detail: &transmog_app::SessionDetail) {
         "2025-01-02T03:04:05Z"
     );
     assert_eq!(detail.saved_evidence["Metric000"], "17");
-    assert!(!detail.saved_evidence.contains_key("Oversized"));
-    assert!(!detail.saved_evidence.contains_key("Metric259"));
+    assert_eq!(detail.saved_evidence["Oversized"], "a".repeat(8193));
+    assert_eq!(detail.saved_evidence["Metric259"], "17");
 }
 
 fn assert_unspecified_tunnel(app: &Application, rows: &[transmog_app::SessionSummary]) {
@@ -2350,7 +2505,7 @@ async fn large_binary_saz_heads_and_timers_can_save_as_native_and_strict() {
         );
         if native {
             assert!(
-                detail
+                !detail
                     .diagnostics
                     .iter()
                     .any(|text| text.contains("capture record limit"))
@@ -2361,7 +2516,7 @@ async fn large_binary_saz_heads_and_timers_can_save_as_native_and_strict() {
 }
 
 #[tokio::test]
-async fn extended_saz_keeps_large_binary_fields_within_the_session_evidence_limit() {
+async fn extended_saz_keeps_large_binary_fields_and_original_header_text() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("large-binary.saz");
     let value = vec![0xe9; 850_000];
@@ -2399,12 +2554,15 @@ async fn extended_saz_keeps_large_binary_fields_within_the_session_evidence_limi
         .unwrap();
     let mut archive = transmog_saz::SazArchive::open(
         Cursor::new(std::fs::read(&output).unwrap()),
-        transmog_saz::SazImportLimits::default(),
+        transmog_saz::SazImportLimits::format_maximum(),
     )
     .unwrap();
     let index = archive.index(|_, _| {}, || false).unwrap();
     let evidence = index.sessions[0].evidence.as_ref().unwrap();
-    assert!(index.sessions[0].evidence_bytes < serde_json::to_vec(evidence).unwrap().len());
+    assert!(
+        index.sessions[0].evidence_bytes
+            > transmog_saz::SazImportLimits::default().max_metadata_bytes
+    );
     for (headers, name, expected) in [
         (
             &evidence.request_headers,
@@ -2429,7 +2587,7 @@ async fn extended_saz_keeps_large_binary_fields_within_the_session_evidence_limi
     let rows = all_sessions(&reopened);
     assert_eq!(rows[0].host, "binary.example.test");
     assert!(
-        reopened
+        !reopened
             .session_detail(&rows[0].id)
             .unwrap()
             .diagnostics

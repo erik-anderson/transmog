@@ -1,0 +1,12 @@
+<template>
+  <div class="inline-actions">
+    <button type="button" class="secondary compact-button" aria-expanded="{{pageNumber > 0}}" @click="{toggle()}"><if condition="loading">Cancel</if><if condition="!loading && pageNumber">Show preview</if><if condition="!loading && !pageNumber">{{fullLabel}}</if></button>
+    <if condition="pageNumber > 1 || hasNext">
+      <button type="button" class="secondary compact-button" aria-disabled="{{loading || pageNumber == 1}}" @click="{previous()}">Previous page</button>
+      <button type="button" class="secondary compact-button" aria-disabled="{{loading || !hasNext}}" @click="{next()}">Next page</button>
+      <span role="status">Page {{pageNumber}}<if condition="!hasNext"> · End</if></span>
+    </if>
+  </div>
+  <if condition="pageError"><p role="alert">{{pageError}}</p></if>
+  <pre w-ref="{content}" tabindex="0" data-copy-surface ?hidden="{{!pageNumber && !preview}}"><if condition="!pageNumber">{{preview}}</if><if condition="pageNumber">{{pageText}}</if></pre>
+</template>

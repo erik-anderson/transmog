@@ -79,7 +79,8 @@
         <if condition="rawIndex == event.index">
           <p class="field-help">Original event data can contain private information.</p>
           <if condition="rawStatus"><p role="status">{{rawStatus}}</p></if>
-          <if condition="rawJson"><pre tabindex="0" data-copy-surface>{{rawJson}}</pre></if>
+          <if condition="rawSource"><capture-text :source="{{rawSource}}" :preview="{{rawJson}}"></capture-text></if>
+          <if condition="rawJson && !rawSource"><pre tabindex="0" data-copy-surface>{{rawJson}}</pre></if>
         </if>
       </li></for>
     </ul>

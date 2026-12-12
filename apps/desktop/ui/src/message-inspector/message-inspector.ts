@@ -1,3 +1,5 @@
+import { requestTextSources } from "../capture-text/capture-text.js";
+import type { CaptureText, CaptureTextSource } from "../capture-text/capture-text.js";
 import { WebUIElement, attr, observable } from "@microsoft/webui-framework";
 import { captureFocus, captureRenderScope, renderPresentation } from "../rendering.js";
 import type { ConverterText } from "../converter-selection.js";
@@ -396,6 +398,7 @@ export class MessageInspector extends WebUIElement {
   @observable boundaries: Array<{ id: string; label: string }> = [];
   @observable boundary = "";
   @observable headerRows: Array<{
+    expansion: CaptureTextSource | null;
     id: string;
     name: string;
     value: string;
@@ -425,8 +428,10 @@ export class MessageInspector extends WebUIElement {
   private headerContextGeneration = 0;
   @observable sourceIp = "";
   @observable headSummary = "Select an exchange";
+  @observable requestFields: CaptureTextSource[] = [];
   @observable bodyText = "";
   @observable bodySource: BodySourcePreview | null = null;
+  @observable bodyExpansion: CaptureTextSource | null = null;
   @observable bodySourceLanguage = "auto";
   @observable bodySourceWrap = true;
   @observable bodySourceReady = false;
@@ -496,7 +501,9 @@ export class MessageInspector extends WebUIElement {
     event.stopPropagation();
     this.bodySourceMode = event.detail;
   }
+  bodyTextPages?: CaptureText;
   async findSource(): Promise<void> {
+    this.bodyTextPages?.collapse();
     const focus = captureFocus(this);
     this.bodyOptions.open = false;
     this.bodySourceMode = "source";
@@ -512,9 +519,11 @@ export class MessageInspector extends WebUIElement {
   @observable bodySummary = "";
   @observable viewerLabel = "Auto";
   @observable imageUrl = "";
-  @observable hexPreview: HexPreview | null = null;
+  @observable hexPreview: (HexPreview & { decodedView?: "full" | "preview" | undefined }) | null =
+    null;
   @observable pagedHex = false;
   @observable detailsText = "";
+  @observable rawSource: CaptureTextSource | null = null;
   @observable loading = false;
   @observable viewer = "auto";
   @observable decodeContent = true;
@@ -1060,6 +1069,7 @@ export class MessageInspector extends WebUIElement {
     this.headerGeneration++;
     this.headersBusy = false;
     if (this.liveSource) {
+      this.requestFields = [];
       this.updateLiveMessage(this.liveSource);
       return;
     }
@@ -1078,6 +1088,7 @@ export class MessageInspector extends WebUIElement {
     const head = heads.find((head) => head.boundary === this.boundary);
     this.bodyMetadata =
       this.detail?.storedBodies.find((body) => body.boundary === this.boundary) ?? null;
+    this.requestFields = this.detail ? requestTextSources(this.detail.id, head) : [];
     this.headSummary = head
       ? this.side === "request"
         ? (head.method ?? "") + " " + (head.requestTarget ?? head.target ?? "")
@@ -1095,6 +1106,7 @@ export class MessageInspector extends WebUIElement {
     }
     this.sourceIp = this.side === "request" ? (this.detail?.sourceIp ?? "") : "";
     this.sortHeaders();
+    this.rawSource = this.detail?.rawDataTruncated ? { kind: "raw", id: this.detail.id } : null;
     this.detailsText = this.detail
       ? JSON.stringify(
           {
@@ -1142,6 +1154,7 @@ export class MessageInspector extends WebUIElement {
       this.imageUrl = "";
       this.bodyText = "";
       this.bodySource = null;
+      this.bodyExpansion = null;
       this.bodyNotice = "Select an exchange to preview its body.";
       this.bodyFacts = "";
       this.bodySummary = "";
@@ -1159,6 +1172,7 @@ export class MessageInspector extends WebUIElement {
           : "";
     this.sourceIp = "";
     this.detailsText = "";
+    this.rawSource = null;
     this.authSelection = null;
     this.bodyMetadata = this.retainedBody();
     this.renderLiveHeaders(this.headerOffset);
@@ -1231,6 +1245,15 @@ export class MessageInspector extends WebUIElement {
   private renderHeaders(fields: HeadView["headers"], summary?: HeaderSummary, offset = 0): void {
     this.headerRows = fields.map((header, index) => ({
       id: String(header.index ?? offset + index),
+      expansion:
+        header.truncated && this.detail && !this.liveSource
+          ? {
+              kind: "header" as const,
+              id: this.detail.id,
+              boundary: this.boundary,
+              index: header.index ?? offset + index,
+            }
+          : null,
       sensitive: header.sensitive,
       name: header.name,
       value: header.sensitive ? "[redacted]" : header.value,
@@ -1436,8 +1459,21 @@ export class MessageInspector extends WebUIElement {
     this.loading = false;
     this.bodyText = "";
     this.bodySource = null;
+    this.bodyExpansion = null;
     this.bodyNotice = "";
     this.bodyCopyLabel = "Body preview";
+  }
+  async toggleDecodedHex(): Promise<void> {
+    if (this.loading || !this.hexPreview?.decodedView) {
+      return;
+    }
+    await this.inspectBody(
+      true,
+      undefined,
+      sentCaptureRetryLimit,
+      true,
+      this.hexPreview.decodedView === "preview",
+    );
   }
   async inspectBody(
     force = true,
@@ -1446,6 +1482,7 @@ export class MessageInspector extends WebUIElement {
       : undefined,
     retries = sentCaptureRetryLimit,
     catchUp = true,
+    expandDecodedHex = false,
   ): Promise<void> {
     if (refresh === "background" && this.sentExplicitPreviewPending()) {
       return;
@@ -1458,6 +1495,7 @@ export class MessageInspector extends WebUIElement {
       this.imageUrl = "";
       this.bodyText = "";
       this.bodySource = null;
+      this.bodyExpansion = null;
       this.inspectedBodyKey = null;
       return;
     }
@@ -1604,10 +1642,12 @@ export class MessageInspector extends WebUIElement {
         request: {
           sessionId: detail.id,
           boundary: this.boundary,
-          representation: this.viewer,
+          representation: expandDecodedHex ? "bytes" : this.viewer,
           decodeContent: this.viewer !== "bytes" && this.decodeContent,
           offset: 0,
-          maxBytes,
+          // A decoded body already fits the decoder's range. Use that range
+          // for this view only, leaving the user's preview size intact.
+          maxBytes: expandDecodedHex ? Number(this.bodyLimit.max) : maxBytes,
         },
       });
       if (
@@ -1729,6 +1769,7 @@ export class MessageInspector extends WebUIElement {
           bytes: decodeBytes(inspection.bytesBase64),
           offset: inspection.byteOffset,
           truncated: inspection.truncated,
+          decodedView: inspection.truncated ? "preview" : expandDecodedHex ? "full" : undefined,
         };
       } else {
         this.hexPreview = null;
@@ -1756,6 +1797,10 @@ export class MessageInspector extends WebUIElement {
       ) {
         this.bodySource = source;
       }
+      this.bodyExpansion =
+        inspection.truncated && source
+          ? { kind: "body", id: detail.id, boundary: this.boundary, decoded: inspection.decoded }
+          : null;
       this.setRetainedPreviewDetails(inspection.metadata, { facts, notice });
       this.imageUrl = inspection.previewHandle
         ? convertFileSrc("preview/" + inspection.previewHandle, "transmog-preview")
@@ -1805,6 +1850,7 @@ export class MessageInspector extends WebUIElement {
       this.imageUrl = "";
       this.bodyText = "";
       this.bodySource = null;
+      this.bodyExpansion = null;
       this.bodyFacts = this.retentionFacts(body);
       this.bodySummary = formatBytes(body.retainedBytes) + " · " + this.retentionStatus(body);
       this.bodyNotice =
@@ -2026,6 +2072,7 @@ export class MessageInspector extends WebUIElement {
     this.bodyMetadata = page.metadata;
     this.pagedHex = true;
     this.bodySource = null;
+    this.bodyExpansion = null;
     this.imageUrl = "";
     this.bodyCopyLabel = "Body preview";
     this.viewerLabel = (this.viewer === "auto" ? "Auto · " : "") + "Hex";

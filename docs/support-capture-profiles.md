@@ -150,7 +150,7 @@ import the resulting file to inspect its incidents.
 (including incident windows), or an original source. The inventory includes sources,
 hosts, recorded time range, body/stream availability and incident-marker counts.
 Review freezes membership without pinning every body; new traffic is excluded.
-Four reviews of up to 100,000 entries are retained per window. Missing reviewed
+Each window retains four reviews regardless of entry count. Missing reviewed
 entries require a new review before saving. Host/source name inventories display
 up to 100 names; counts cover the complete reviewed membership.
 

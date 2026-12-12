@@ -2,8 +2,8 @@
 use super::{
     AppError, AtomicBool, BTreeMap, BodySnapshot, ClientIdentity, Duration, ExchangeBoundary,
     ExchangeId, HashMap, HeaderBlock, HeaderField, ImportData, ResponseHead, SessionTerminal,
-    SystemTime, TraceEntry, TransportObservation, Value, charge, empty, empty_snapshot, invalid,
-    metadata, native_request, protocol, string, version,
+    SystemTime, TraceEntry, TransportObservation, Value, archive_request, charge, empty,
+    empty_snapshot, invalid, metadata, protocol, string, version,
 };
 use super::{
     BodySpool, STANDARD,
@@ -641,7 +641,7 @@ pub(super) fn import(
                 let params = &first["params"];
                 let method = params["method"].as_str();
                 let Ok(mut request) =
-                    native_request(method.unwrap_or("GET"), string(params, "url"), vec![])
+                    archive_request(method.unwrap_or("GET"), string(params, "url"), vec![])
                 else {
                     if result.issues.len() < 512 {
                         result

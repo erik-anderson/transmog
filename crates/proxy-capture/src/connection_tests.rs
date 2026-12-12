@@ -53,7 +53,7 @@ fn wire_records(record: &CaptureRecord) -> (Vec<CaptureRecord>, CaptureRecord) {
     let CaptureRecordKind::Performance(evidence) = &record.kind else {
         panic!()
     };
-    connections::split(record, evidence).unwrap()
+    connections::split(record, evidence, CaptureLimits::default()).unwrap()
 }
 fn definition(record: &CaptureRecord) -> bool {
     matches!(&record.kind, CaptureRecordKind::Unknown {kind,..} if kind == connections::DEFINITION_KIND)
@@ -296,6 +296,28 @@ fn shared_connection_storage_comparison() {
                     / f64::from(u32::try_from(inline).unwrap()))
     );
     assert!(shared < inline);
+}
+
+#[test]
+fn only_local_captures_accept_oversized_recorded_transport_text() {
+    let mut sample = evidence();
+    sample.transports[0].tunnel_destination = Some("a".repeat(1025));
+    let record = record(1, sample);
+    let mut restricted = CaptureWriter::new(Vec::new(), CaptureLimits::default()).unwrap();
+    assert!(restricted.append(&record).is_err());
+
+    let limits = CaptureLimits::format_maximum();
+    let mut local = CaptureWriter::new(Vec::new(), limits).unwrap();
+    local.append(&record).unwrap();
+    local.seal().unwrap();
+    let bytes = local.into_inner().unwrap();
+    let mut reader = CaptureReader::new(Cursor::new(&bytes), CaptureLimits::default()).unwrap();
+    assert!(reader.read_next_indexed().is_err());
+    let mut reader = CaptureReader::new(Cursor::new(&bytes), limits).unwrap();
+    assert!(definition(
+        &reader.read_next_indexed().unwrap().unwrap().record
+    ));
+    assert_eq!(reader.read_next_indexed().unwrap().unwrap().record, record);
 }
 
 #[test]

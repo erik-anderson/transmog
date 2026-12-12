@@ -83,6 +83,9 @@ pub(crate) fn hook_action_summary(action: &HookEffectAction) -> String {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HeaderView {
+    /// The name or retained value is shortened for display.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
     /// Original ordinal, independent of display sorting and pagination.
     pub index: usize,
     /// Original field-value size, including a redacted value.
@@ -127,8 +130,14 @@ pub struct HeadView {
     pub boundary: String,
     /// Request method, when this is a request.
     pub method: Option<String>,
+    /// Whether the displayed method is only a prefix.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub method_truncated: bool,
     /// Request URL, when this is a request.
     pub target: Option<String>,
+    /// Whether the displayed URL is only a prefix.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub target_truncated: bool,
     /// Asterisk form of the request target, when recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_target: Option<String>,
@@ -288,11 +297,11 @@ pub struct HeaderCopy {
     /// The value is hexadecimal rather than Unicode text.
     pub binary: bool,
 }
-pub(crate) fn copy_header_from_snapshot(
-    snapshot: &SessionSnapshot,
+fn retained_field<'a>(
+    snapshot: &'a SessionSnapshot,
     stage: &str,
     index: usize,
-) -> Result<HeaderCopy, AppError> {
+) -> Result<&'a HeaderField, AppError> {
     let unavailable = || {
         AppError::new(
             ErrorCategory::Unavailable,
@@ -313,7 +322,40 @@ pub(crate) fn copy_header_from_snapshot(
                 .map(|head| &head.head.headers)
         })
         .ok_or_else(unavailable)?;
-    let field = block.iter().nth(index).ok_or_else(unavailable)?;
+    block.iter().nth(index).ok_or_else(unavailable)
+}
+
+pub(crate) fn full_header(
+    snapshot: &SessionSnapshot,
+    stage: &str,
+    index: usize,
+) -> Result<String, AppError> {
+    let field = retained_field(snapshot, stage, index)?;
+    let mut text = String::from_utf8_lossy(field.name()).into_owned();
+    text.push_str(": ");
+    if field.is_redacted() {
+        text.push_str("[redacted]");
+    } else if let Some(value) = printable(field.value()) {
+        text.push_str(value);
+    } else {
+        text.push_str(&hex_text(field.value()));
+    }
+    Ok(text)
+}
+
+pub(crate) fn copy_header_from_snapshot(
+    snapshot: &SessionSnapshot,
+    stage: &str,
+    index: usize,
+) -> Result<HeaderCopy, AppError> {
+    let unavailable = || {
+        AppError::new(
+            ErrorCategory::Unavailable,
+            "The header name is unavailable.",
+            false,
+        )
+    };
+    let field = retained_field(snapshot, stage, index)?;
     if field.value().len() > crate::format_converter::MAX_INPUT || field.name().len() > 65536 {
         return Err(AppError::new(
             ErrorCategory::InvalidInput,
@@ -374,6 +416,11 @@ pub(crate) fn copy_message_url_from_snapshot(
     snapshot: &SessionSnapshot,
     stage: &str,
 ) -> Result<String, AppError> {
+    if stage == "original" {
+        return Ok(crate::request_actions::target_url(
+            snapshot.metadata.original_target.as_target(),
+        ));
+    }
     let request_stage = match parse_boundary(stage)? {
         ExchangeBoundary::ClientRequest | ExchangeBoundary::ClientResponse => {
             ExchangeBoundary::ClientRequest
@@ -534,6 +581,9 @@ pub struct SessionDetail {
     pub route_selection: Option<String>,
     /// Bounded route attempts.
     pub route_attempts: Vec<String>,
+    /// The Raw data tab has additional retained text or rows.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub raw_data_truncated: bool,
     /// Terminal outcome detail.
     pub terminal: String,
     /// Stable exchange state, independent of the terminal explanation.
@@ -762,27 +812,32 @@ pub(crate) fn detail_from_snapshot(
     let requests = snapshot
         .request_heads
         .iter()
-        .map(|observed| HeadView {
-            boundary: boundary(observed.boundary),
-            method: Some(display_text(observed.head.method.as_bytes())),
-            target: Some(display_text(
-                crate::request_actions::url(&observed.head).as_bytes(),
-            )),
-            request_target: (observed.head.target.path == "*").then(|| "*".into()),
-            status: None,
-            protocol: if observed.boundary == ExchangeBoundary::ClientRequest
-                && crate::composer_response::is_prepared_request(snapshot)
-            {
-                "Unavailable".into()
-            } else {
-                message_protocol(
-                    &snapshot.performance,
-                    &boundary(observed.boundary),
-                    observed.head.source_version,
-                )
-            },
-            summary: header_summary(&observed.head.headers),
-            headers: headers(&observed.head.headers),
+        .map(|observed| {
+            let url = crate::request_actions::url(&observed.head);
+            let target = display_text(url.as_bytes());
+            let method = display_text(observed.head.method.as_bytes());
+            HeadView {
+                boundary: boundary(observed.boundary),
+                method_truncated: method.len() < observed.head.method.len(),
+                method: Some(method),
+                target_truncated: target.len() < url.len(),
+                target: Some(target),
+                request_target: (observed.head.target.path == "*").then(|| "*".into()),
+                status: None,
+                protocol: if observed.boundary == ExchangeBoundary::ClientRequest
+                    && crate::composer_response::is_prepared_request(snapshot)
+                {
+                    "Unavailable".into()
+                } else {
+                    message_protocol(
+                        &snapshot.performance,
+                        &boundary(observed.boundary),
+                        observed.head.source_version,
+                    )
+                },
+                summary: header_summary(&observed.head.headers),
+                headers: headers(&observed.head.headers),
+            }
         })
         .collect();
     let responses = snapshot
@@ -791,7 +846,9 @@ pub(crate) fn detail_from_snapshot(
         .map(|observed| HeadView {
             boundary: boundary(observed.boundary),
             method: None,
+            method_truncated: false,
             target: None,
+            target_truncated: false,
             request_target: None,
             status: Some(observed.head.status),
             protocol: message_protocol(
@@ -807,74 +864,7 @@ pub(crate) fn detail_from_snapshot(
     let stored_bodies = body_store.map_or_else(Vec::new, |store| {
         store.metadata(transmog_core::intercept::ExchangeId(numeric))
     });
-    let diagnostics = snapshot
-        .initialization_diagnostics
-        .iter()
-        .take(MAX_DIAGNOSTICS)
-        .map(bounded_debug)
-        .collect();
-    let hook_effects = snapshot
-        .hook_effects
-        .iter()
-        .filter(|effect| !matches!(&effect.action, HookEffectAction::ScriptReport(report) if !report.has_content()))
-        .take(MAX_DIAGNOSTICS)
-        .map(|effect| {
-            display_text(
-                format!(
-                    "{} · {} · {:?} · {} · changed={}",
-                    effect.sequence,
-                    effect.interceptor.id.as_str(),
-                    effect.phase,
-                    hook_action_summary(&effect.action),
-                    effect.changed
-                )
-                .as_bytes(),
-            )
-        })
-        .collect();
-    let route_selection = snapshot
-        .route_selection
-        .as_ref()
-        .map(|(policy, reason)| display_text(format!("{policy}: {reason}").as_bytes()));
-    let route_attempts = snapshot
-        .route_attempts
-        .iter()
-        .map(|attempt| {
-            display_text(format!("{:?}: {}", attempt.protocol, attempt.outcome).as_bytes())
-        })
-        .collect();
-    let terminal = match &snapshot.terminal {
-        Some(SessionTerminal::Completed(_)) => "completed".to_owned(),
-        Some(SessionTerminal::BrowserLocalRedirect) => {
-            "The browser followed a local redirect.".to_owned()
-        }
-        Some(SessionTerminal::Failed(failure))
-            if failure.kind == transmog_core::intercept::ExchangeFailureKind::Cancelled =>
-        {
-            display_text(
-                format!(
-                    "Cancelled. {} (stage: {:?}; request_committed={}; response_committed={})",
-                    failure.message,
-                    failure.stage,
-                    failure.request_committed,
-                    failure.response_committed
-                )
-                .as_bytes(),
-            )
-        }
-        Some(SessionTerminal::Failed(failure)) => display_text(
-            format!(
-                "failed at {:?}: {:?}; request_committed={}; response_committed={}; {}",
-                failure.stage,
-                failure.kind,
-                failure.request_committed,
-                failure.response_committed,
-                failure.message
-            )
-            .as_bytes(),
-        ),
-        None => "active".to_owned(),
-    };
+    let raw = raw_data(snapshot, true);
     Ok(SessionDetail {
         auth_revisions: [
             "client-request",
@@ -924,8 +914,8 @@ pub(crate) fn detail_from_snapshot(
         responses,
         bodies,
         stored_bodies,
-        diagnostics,
-        hook_effects,
+        diagnostics: raw.diagnostics,
+        hook_effects: raw.hook_effects,
         script_reports: snapshot
             .hook_effects
             .iter()
@@ -964,14 +954,129 @@ pub(crate) fn detail_from_snapshot(
         header_effects: header_effects(snapshot, MAX_DIAGNOSTICS),
         body_edits: body_edits(snapshot, MAX_DIAGNOSTICS),
         auto_response: auto_response_match(snapshot),
-        route_selection,
-        route_attempts,
-        terminal,
+        route_selection: raw.route,
+        route_attempts: raw.attempts,
+        raw_data_truncated: raw.truncated,
+        terminal: raw.terminal,
         terminal_state: snapshot.state(),
         stream: crate::StreamSummary::from_snapshot(snapshot),
         websocket: snapshot.websocket.as_ref().map(bounded_debug),
         sequence_loss: snapshot.sequence_loss,
     })
+}
+
+/// Shared projection for the Raw data preview and paged desktop disclosure.
+/// Hook actions use the same disclosure policy at both sizes.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RawData {
+    terminal: String,
+    route: Option<String>,
+    attempts: Vec<String>,
+    hook_effects: Vec<String>,
+    pub(crate) diagnostics: Vec<String>,
+    sequence_loss: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) composer_source: Option<crate::ComposerOrigin>,
+    #[serde(skip)]
+    truncated: bool,
+}
+
+impl SessionDetail {
+    pub(crate) fn append_recorded_diagnostics(&mut self, notes: Vec<String>) {
+        self.raw_data_truncated |= notes.len() > MAX_DIAGNOSTICS;
+        for note in notes.into_iter().take(MAX_DIAGNOSTICS) {
+            let preview = display_text(note.as_bytes());
+            self.raw_data_truncated |= preview.len() < note.len();
+            self.diagnostics.push(preview);
+        }
+    }
+}
+
+pub(crate) fn raw_data(snapshot: &SessionSnapshot, preview: bool) -> RawData {
+    let limit = if preview { MAX_DIAGNOSTICS } else { usize::MAX };
+    let mut truncated = false;
+    let mut text = |value: String| {
+        if !preview || value.len() <= MAX_FIELD_CHARS {
+            return value;
+        }
+        let prefix = display_text(value.as_bytes());
+        truncated |= prefix.len() < value.len();
+        prefix
+    };
+    let mut diagnostics: Vec<_> = snapshot
+        .initialization_diagnostics
+        .iter()
+        .take(limit.saturating_add(1))
+        .map(|item| text(format!("{item:?}")))
+        .collect();
+    let mut hook_effects: Vec<_> = snapshot
+        .hook_effects
+        .iter()
+        .filter(|effect| !matches!(&effect.action, HookEffectAction::ScriptReport(report) if !report.has_content()))
+        .take(limit.saturating_add(1))
+        .map(|effect| {
+            text(format!(
+                "{} · {} · {:?} · {} · changed={}",
+                effect.sequence,
+                effect.interceptor.id.as_str(),
+                effect.phase,
+                hook_action_summary(&effect.action),
+                effect.changed
+            ))
+        })
+        .collect();
+    let route_selection = snapshot
+        .route_selection
+        .as_ref()
+        .map(|(policy, reason)| text(format!("{policy}: {reason}")));
+    let route_attempts = snapshot
+        .route_attempts
+        .iter()
+        .take(limit)
+        .map(|attempt| text(format!("{:?}: {}", attempt.protocol, attempt.outcome)))
+        .collect();
+    let terminal = text(match &snapshot.terminal {
+        Some(SessionTerminal::Completed(_)) => "completed".to_owned(),
+        Some(SessionTerminal::BrowserLocalRedirect) => {
+            "The browser followed a local redirect.".to_owned()
+        }
+        Some(SessionTerminal::Failed(failure))
+            if failure.kind == transmog_core::intercept::ExchangeFailureKind::Cancelled =>
+        {
+            format!(
+                "Cancelled. {} (stage: {:?}; request_committed={}; response_committed={})",
+                failure.message,
+                failure.stage,
+                failure.request_committed,
+                failure.response_committed
+            )
+        }
+        Some(SessionTerminal::Failed(failure)) => format!(
+            "failed at {:?}: {:?}; request_committed={}; response_committed={}; {}",
+            failure.stage,
+            failure.kind,
+            failure.request_committed,
+            failure.response_committed,
+            failure.message
+        ),
+        None => "active".to_owned(),
+    });
+    truncated |= diagnostics.len() > limit
+        || hook_effects.len() > limit
+        || snapshot.route_attempts.len() > limit;
+    diagnostics.truncate(limit);
+    hook_effects.truncate(limit);
+    RawData {
+        terminal,
+        route: route_selection,
+        attempts: route_attempts,
+        hook_effects,
+        diagnostics,
+        sequence_loss: snapshot.sequence_loss,
+        composer_source: None,
+        truncated,
+    }
 }
 
 pub(crate) fn auto_response_match(snapshot: &SessionSnapshot) -> Option<AutoResponseMatchView> {
@@ -1143,19 +1248,46 @@ pub(crate) async fn inspect_body(
     if decoded_truncated {
         bytes.truncate(max_bytes);
     }
-    let (representation, display, warning, text_encoding) = render_body(
-        request.representation,
+    let partial = decoded_truncated
+        || (!decoded
+            && request.offset.saturating_add(bytes.len() as u64) < metadata.retained_bytes);
+    // A prefix isn't a JSON document. Keep the retained text available for paging.
+    let partial_json = partial && request.representation == BodyRepresentation::Formatted;
+    let requested = if partial_json {
+        BodyRepresentation::OriginalText
+    } else {
+        request.representation
+    };
+    if partial
+        && (requested == BodyRepresentation::OriginalText
+            || requested == BodyRepresentation::Auto
+                && metadata
+                    .media_type
+                    .as_deref()
+                    .is_none_or(is_text_media_type))
+    {
+        trim_incomplete_scalar(&mut bytes, metadata.charset.as_deref());
+    }
+    let (representation, display, mut warning, text_encoding) = render_body(
+        requested,
         &bytes,
         metadata.charset.as_deref(),
         metadata.media_type.as_deref(),
         request.offset,
     );
+    if partial && bytes.is_empty() && representation == "original-text" {
+        warning = Some("The preview is too short to show the first character.".into());
+    } else if partial_json && representation == "original-text" {
+        warning =
+            Some("Formatting needs the complete JSON document. Showing the original text.".into());
+    }
     let consumed = bytes.len();
     let original_text = (representation == "formatted-json")
         .then(|| decode_unicode(&bytes, metadata.charset.as_deref()))
         .flatten();
-    let next_offset = (!decoded
-        && request.offset.saturating_add(consumed as u64) < metadata.retained_bytes)
+    // A tiny preview can end inside its first character. Expansion reads from
+    // the beginning with a full page, so never return a non-advancing cursor.
+    let next_offset = (!decoded && partial && consumed != 0)
         .then_some(request.offset.saturating_add(consumed as u64));
     Ok(BodyInspection {
         metadata,
@@ -1169,7 +1301,7 @@ pub(crate) async fn inspect_body(
             .then(|| STANDARD.encode(&bytes)),
         byte_offset: request.offset,
         display_bytes: consumed,
-        truncated: next_offset.is_some() || decoded_truncated,
+        truncated: partial,
         next_offset,
         warning,
         preview_handle: None,
@@ -1488,7 +1620,50 @@ pub(crate) fn render_body(
     }
 }
 
-fn detect_unicode_encoding(bytes: &[u8], declared: Option<&str>) -> Option<&'static str> {
+// Keep a split character for the next range without masking malformed
+// sequences in the middle of the body or modifying byte/edits views.
+fn trim_incomplete_scalar(bytes: &mut Vec<u8>, charset: Option<&str>) {
+    let Some(encoding) = detect_unicode_encoding(bytes, charset) else {
+        return;
+    };
+    let mut end = bytes.len();
+    match encoding.trim_end_matches("-bom") {
+        "utf-8" => {
+            if let Err(error) = std::str::from_utf8(bytes)
+                && error.error_len().is_none()
+            {
+                end = error.valid_up_to();
+            }
+        }
+        "utf-16le" | "utf-16be" => {
+            end -= end % 2;
+            if end >= 2 {
+                let pair = [bytes[end - 2], bytes[end - 1]];
+                let last = if encoding.starts_with("utf-16le") {
+                    u16::from_le_bytes(pair)
+                } else {
+                    u16::from_be_bytes(pair)
+                };
+                if (0xd800..=0xdbff).contains(&last) {
+                    end -= 2;
+                }
+            }
+        }
+        "utf-32le" | "utf-32be" => end -= end % 4,
+        _ => {}
+    }
+    // A preview shorter than a UTF-16/32 byte order mark can have no
+    // declared encoding. The full text page will have enough bytes to tell.
+    if matches!(bytes.as_slice(), [0xff | 0xfe | 0] | [0, 0] | [0, 0, 0xfe]) {
+        end = 0;
+    }
+    bytes.truncate(end);
+}
+
+pub(crate) fn detect_unicode_encoding(
+    bytes: &[u8],
+    declared: Option<&str>,
+) -> Option<&'static str> {
     if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
         Some("utf-8-bom")
     } else if bytes.starts_with(&[0xff, 0xfe, 0x00, 0x00]) {
@@ -1621,13 +1796,22 @@ fn header_summary(block: &HeaderBlock) -> HeaderSummary {
 }
 fn header_view(index: usize, field: &HeaderField) -> HeaderView {
     let (value, binary) = display_bytes(field.value());
+    let name = display_text(field.name());
     HeaderView {
+        truncated: name.len() < field.name().len()
+            || (!field.is_redacted()
+                && field.value().len()
+                    > if binary {
+                        MAX_DISPLAY_BYTES
+                    } else {
+                        value.len()
+                    }),
         index,
         value_bytes: field.original_value_bytes(),
         field_bytes: field
             .original_value_bytes()
             .map(|bytes| field.name().len().saturating_add(bytes).saturating_add(4)),
-        name: display_text(field.name()),
+        name,
         value,
         binary,
         sensitive: field.is_redacted(),
@@ -1666,22 +1850,29 @@ fn body(body: &BodySnapshot) -> BodyView {
     }
 }
 
-fn display_bytes(bytes: &[u8]) -> (String, bool) {
-    if std::str::from_utf8(bytes).is_ok_and(|text| {
+fn printable(bytes: &[u8]) -> Option<&str> {
+    std::str::from_utf8(bytes).ok().filter(|text| {
         text.chars()
             .all(|character| !character.is_control() || matches!(character, '\r' | '\n' | '\t'))
-    }) {
+    })
+}
+
+fn hex_text(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len().saturating_mul(3));
+    for (index, byte) in bytes.iter().enumerate() {
+        if index > 0 {
+            output.push(' ');
+        }
+        let _ = write!(output, "{byte:02x}");
+    }
+    output
+}
+
+fn display_bytes(bytes: &[u8]) -> (String, bool) {
+    if printable(bytes).is_some() {
         (display_text(bytes), false)
     } else {
-        let bytes = &bytes[..bytes.len().min(MAX_DISPLAY_BYTES)];
-        let mut output = String::with_capacity(bytes.len().saturating_mul(3));
-        for (index, byte) in bytes.iter().enumerate() {
-            if index > 0 {
-                output.push(' ');
-            }
-            let _ = write!(output, "{byte:02x}");
-        }
-        (output, true)
+        (hex_text(&bytes[..bytes.len().min(MAX_DISPLAY_BYTES)]), true)
     }
 }
 

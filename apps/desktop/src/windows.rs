@@ -2602,6 +2602,7 @@ async fn netlog_events(
 
 #[tauri::command]
 async fn netlog_raw_event(
+    offset: Option<usize>,
     trace_id: String,
     index: usize,
     search_id: Option<String>,
@@ -2610,8 +2611,82 @@ async fn netlog_raw_event(
 ) -> Result<transmog_app::netlog_evidence::NetlogRawEvent, AppError> {
     let application = state.window_application(&window)?;
     application
-        .preview_netlog_event(trace_id, index, search_id)
+        .netlog_event_page(trace_id, index, offset, search_id)
         .await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum CaptureTextSource {
+    Raw {
+        id: String,
+    },
+    Metadata {
+        id: String,
+    },
+    Inspection {
+        id: String,
+    },
+    Url {
+        id: String,
+        boundary: String,
+    },
+    Method {
+        id: String,
+        boundary: String,
+    },
+    Header {
+        id: String,
+        boundary: String,
+        index: usize,
+    },
+}
+
+#[tauri::command]
+async fn capture_body_page(
+    id: String,
+    boundary: String,
+    decoded: bool,
+    offset: usize,
+    window: tauri::WebviewWindow,
+    state: WorkspaceState,
+) -> Result<transmog_app::CaptureTextPage, AppError> {
+    state
+        .window_application(&window)?
+        .capture_body_page(id, boundary, decoded, offset)
+        .await
+}
+
+#[tauri::command]
+async fn capture_text_page(
+    source: CaptureTextSource,
+    offset: usize,
+    window: tauri::WebviewWindow,
+    state: WorkspaceState,
+) -> Result<transmog_app::CaptureTextPage, AppError> {
+    let app = state.window_application(&window)?;
+    tauri::async_runtime::spawn_blocking(move || match source {
+        CaptureTextSource::Inspection { id } => app.inspection_metadata_page(&id, offset),
+        CaptureTextSource::Metadata { id } => app.capture_metadata_page(&id, offset),
+        CaptureTextSource::Raw { id } => app.capture_raw_page(&id, offset),
+        CaptureTextSource::Header {
+            id,
+            boundary,
+            index,
+        } => app.capture_header_page(&id, &boundary, index, offset),
+        CaptureTextSource::Url { id, boundary } => app.capture_url_page(&id, &boundary, offset),
+        CaptureTextSource::Method { id, boundary } => {
+            app.capture_method_page(&id, &boundary, offset)
+        }
+    })
+    .await
+    .map_err(|_| AppError {
+        exception: None,
+        logs: Vec::new(),
+        category: transmog_app::ErrorCategory::Internal,
+        message: "Capture information could not be loaded".into(),
+        retryable: true,
+    })?
 }
 
 #[tauri::command]
@@ -2625,6 +2700,18 @@ fn netlog_cancel_search(
         .window_application(&window)?
         .cancel_netlog_search(&trace_id, &search_id);
     Ok(())
+}
+
+#[tauri::command]
+fn netlog_saved_observation(
+    trace_id: String,
+    original_id: String,
+    window: tauri::WebviewWindow,
+    state: WorkspaceState,
+) -> Result<Option<serde_json::Value>, AppError> {
+    Ok(state
+        .window_application(&window)?
+        .saved_netlog_observation(&trace_id, &original_id))
 }
 
 #[tauri::command]
@@ -3203,8 +3290,8 @@ async fn inspect_trace_metadata(
         let result = application
             .inspect_trace_with_archive_picker(request, operation_id.clone(), archive_member)
             .await;
-        desktop_trace_result(&application, &operation_id, result)
-            .map(transmog_app::TraceInspection::into_desktop_preview)
+        let inspection = desktop_trace_result(&application, &operation_id, result)?;
+        Ok(application.desktop_inspection_preview(inspection)?)
     } else if archive_member.is_some() {
         Err(AppError {
             exception: None,
@@ -3215,10 +3302,8 @@ async fn inspect_trace_metadata(
         }
         .into())
     } else {
-        Ok(application
-            .inspect_trace_metadata(request)
-            .await?
-            .into_desktop_preview())
+        let inspection = application.inspect_trace_metadata(request).await?;
+        Ok(application.desktop_inspection_preview(inspection)?)
     }
 }
 
@@ -3575,9 +3660,12 @@ pub fn run() {
                 netlog_archive_members,
                 netlog_events,
                 netlog_raw_event,
+                capture_text_page,
+                capture_body_page,
                 netlog_request_link,
                 netlog_cancel_search,
                 netlog_request_context,
+                netlog_saved_observation,
                 cancel_trace_import,
                 trace_metadata_list,
                 trace_metadata,

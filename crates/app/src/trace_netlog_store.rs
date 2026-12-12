@@ -1516,15 +1516,30 @@ impl Lease {
         &self,
         reader: &mut Reader<'_>,
         index: usize,
+        offset: Option<usize>,
     ) -> Result<NetlogRawEvent, AppError> {
         if index >= reader.len() {
             return Err(unavailable("Original data is unavailable for this event"));
         }
         let range = reader.meta(index)?.range();
-        let truncated = range.length > MAX_PREVIEW_BYTES;
-        let mut bytes = vec![0; range.length.min(MAX_PREVIEW_BYTES)];
-        self.records.read_preview(range.offset, &mut bytes)?;
-        if truncated && let Err(error) = std::str::from_utf8(&bytes) {
+        let page_bytes = if offset.is_some() {
+            crate::traces::TEXT_PAGE_BYTES
+        } else {
+            MAX_PREVIEW_BYTES
+        };
+        let start = offset.unwrap_or(0);
+        let remaining = range
+            .length
+            .checked_sub(start)
+            .ok_or_else(|| invalid("The requested page is outside this event"))?;
+        let truncated = remaining > page_bytes;
+        let mut bytes = vec![0; remaining.min(page_bytes)];
+        self.records
+            .read_preview(range.offset + start as u64, &mut bytes)?;
+        if truncated
+            && let Err(error) = std::str::from_utf8(&bytes)
+            && error.error_len().is_none()
+        {
             bytes.truncate(error.valid_up_to());
         }
         let json = String::from_utf8(bytes)

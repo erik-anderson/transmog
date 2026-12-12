@@ -445,8 +445,8 @@ impl Read for NativeBodyReader {
             self.reader.seek(SeekFrom::Start(piece.offset))?;
             let limits = CaptureLimits {
                 max_file_bytes: u64::MAX,
-                max_record_bytes: 8 * 1024 * 1024,
                 max_records: 1,
+                ..CaptureLimits::format_maximum()
             };
             let record = read_indexed_frame_with_codec(
                 &mut self.reader,
@@ -677,11 +677,7 @@ impl transmog_core::stream::StreamContentSource for NativeStreamSource {
         let record = read_indexed_frame_with_codec(
             &mut reader,
             self.frame_bytes,
-            CaptureLimits {
-                max_file_bytes: u64::MAX,
-                max_record_bytes: 8 * 1024 * 1024,
-                max_records: usize::MAX,
-            },
+            CaptureLimits::format_maximum(),
             &self.codec,
             self.index,
         )

@@ -112,7 +112,7 @@ fn zero_source_number_is_preserved_independently_of_positive_workspace_order() {
             source,
             terminal_unix_millis: None
         }
-        .valid()
+        .valid(true)
     );
 }
 
@@ -270,6 +270,75 @@ fn head(target: String) -> CaptureRecord {
         target,
         headers: vec![],
     })
+}
+
+#[tokio::test]
+async fn native_route_attempts_survive_preview_and_repeated_saves() {
+    let root = tempfile::tempdir().unwrap();
+    let mut path = root.path().join("attempts.tmcap");
+    let mut records = vec![head("https://example.test/".into())];
+    let outcome = "x".repeat(3000);
+    records.extend((0..65).map(|index| {
+        record(CaptureRecordKind::RouteAttempt {
+            protocol: "Http2".into(),
+            outcome: format!("{index}-{outcome}"),
+        })
+    }));
+    records.push(record(CaptureRecordKind::Completed));
+    write_records(&path, records);
+    for generation in 0..5 {
+        let workspace = app(&root.path().join(format!("viewer-{generation}")));
+        workspace
+            .import_trace(request(&path), Arc::new(|_| {}))
+            .await
+            .unwrap();
+        let id = workspace
+            .session_service()
+            .catalog()
+            .project_retained(|s| format!("{:032x}", s.exchange_id.0))
+            .pop()
+            .unwrap();
+        let preview = workspace.session_detail(&id).unwrap();
+        assert!(preview.raw_data_truncated);
+        let raw = workspace.capture_raw_page(&id, 0).unwrap();
+        let data: Value = serde_json::from_str(&raw.text).unwrap();
+        if generation < 2 {
+            assert_eq!(data["attempts"].as_array().unwrap().len(), 65);
+            assert_eq!(data["attempts"][64], format!("Http2: 64-{outcome}"));
+            assert_eq!(data["diagnostics"].as_array().unwrap().len(), 0);
+        } else {
+            let attempts = data["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|note| note.starts_with("Saved upstream attempt "))
+                .collect::<Vec<_>>();
+            assert_eq!(attempts.len(), 65);
+            assert_eq!(
+                attempts[64],
+                format!("Saved upstream attempt Http2: 64-{outcome}")
+            );
+        }
+        let (format, extension) = match generation {
+            0 | 3 => (crate::TraceSaveFormat::Native, "tmcap"),
+            1 | 2 => (crate::TraceSaveFormat::SazExtended, "saz"),
+            _ => break,
+        };
+        path = root
+            .path()
+            .join(format!("attempts-{generation}.{extension}"));
+        workspace
+            .save_traffic_trace(
+                path.clone(),
+                crate::TraceSaveOptions {
+                    format,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -516,7 +585,10 @@ fn native_metadata_growth_enforces_budget_before_retention() {
         CaptureReader::new(File::open(&path).unwrap(), CaptureLimits::default()).unwrap();
     let frame = capture.read_next_indexed().unwrap().unwrap();
     let mut row = NativeSession::default();
-    let mut budget = MAX_HEAD_BYTES - 1024;
+    let mut budget = NativeIndex {
+        used: MAX_HEAD_BYTES - 1024,
+        limit: MAX_HEAD_BYTES,
+    };
     assert!(
         apply_native_frame(
             &mut row,
@@ -698,6 +770,21 @@ async fn netlog_long_target_and_header_name_survive_native_save_and_reopen() {
         workspace.copy_message_url(&id, "client-request").unwrap(),
         full
     );
+    let mut original = String::new();
+    loop {
+        let page = workspace
+            .capture_url_page(&id, "original", original.len())
+            .unwrap();
+        original.push_str(&page.text);
+        if !page.truncated {
+            break;
+        }
+    }
+    assert_eq!(original, full);
+    let header = workspace
+        .capture_header_page(&id, "client-response", 0, 0)
+        .unwrap();
+    assert_eq!(header.text, format!("{name}: ok"));
     let copy = root.path().join("long-url.tmcap");
     workspace
         .save_traffic_trace(copy.clone(), crate::TraceSaveOptions::default())
@@ -722,11 +809,129 @@ fn long_recorded_urls_still_validate_authority_path_and_query() {
         format!("https://example.invalid/?{long}\n"),
         format!("https://example.invalid/?{long}<"),
     ] {
-        assert!(native_request("GET", &target, vec![]).is_err());
+        assert!(archive_request("GET", &target, vec![]).is_err());
     }
     let target = format!("https://example.invalid/{long}?");
-    let head = native_request("GET", &target, vec![]).unwrap();
+    let head = archive_request("GET", &target, vec![]).unwrap();
     assert_eq!(head.target.query.as_deref(), Some(""));
+}
+
+#[tokio::test]
+#[ignore = "large desktop import, checkpoint and restore exercise"]
+async fn large_har_review_checkpoint_and_restore() {
+    use std::io::Write as _;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("large.har");
+    let entries = MAX_SESSIONS + 1;
+    {
+        let mut file = std::io::BufWriter::new(File::create(&path).unwrap());
+        file.write_all(br#"{"log":{"version":"1.2","entries":["#)
+            .unwrap();
+        for index in 0..entries {
+            if index != 0 {
+                file.write_all(b",").unwrap();
+            }
+            file.write_all(br#"{"startedDateTime":"2026-01-01T00:00:00Z","time":1,"request":{"method":"GET","url":"https://example.invalid/","headers":[]},"response":{"status":204,"headers":[]}}"#).unwrap();
+        }
+        file.write_all(b"]}}").unwrap();
+        file.flush().unwrap();
+    }
+    let workspace = app(root.path());
+    let imported = workspace
+        .import_trace(request(&path), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    assert_eq!(imported.trace.sessions, entries);
+    assert_eq!(
+        workspace.review_traffic_export(None).unwrap().entries,
+        entries
+    );
+    workspace
+        .checkpoint_workspace_traffic(root.path())
+        .await
+        .unwrap();
+    drop(workspace);
+    let restored = app(&root.path().join("restored"));
+    let checkpoint = root
+        .path()
+        .join(crate::Application::WORKSPACE_TRAFFIC_CHECKPOINT);
+    let prepared = restored
+        .prepare_trace_import(request(&checkpoint))
+        .unwrap()
+        .require_sealed_native();
+    let result = restored
+        .import_prepared_trace(prepared, None, Arc::new(|_| {}))
+        .await
+        .unwrap();
+    assert_eq!(result.trace.sessions, entries);
+    assert_eq!(
+        restored.review_traffic_export(None).unwrap().entries,
+        entries
+    );
+}
+
+#[tokio::test]
+async fn netlog_checkpoint_preserves_deep_polled_data() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = app(root.path());
+    let path = root.path().join("deep.netlog");
+    let mut nested = serde_json::json!(0);
+    for _ in 0..126 {
+        nested = Value::Array(vec![nested]);
+    }
+    let mut document = serde_json::json!({
+        "constants": {},
+        "events": [{"source":{"type":"URL_REQUEST","id":7},"type":"URL_REQUEST_START_JOB",
+            "phase":"PHASE_BEGIN","time":1,"params":{"url":"https://example.invalid/"}}],
+    });
+    document["polledData"] = nested.clone();
+    std::fs::write(&path, document.to_string()).unwrap();
+    workspace
+        .import_trace(request(&path), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    workspace
+        .checkpoint_workspace_traffic(root.path())
+        .await
+        .unwrap();
+    let restored = read(
+        &root
+            .path()
+            .join(crate::Application::WORKSPACE_TRAFFIC_CHECKPOINT),
+    )
+    .unwrap();
+    assert_eq!(
+        restored.sources.values().next().unwrap().context["polledData"],
+        nested
+    );
+
+    let archive = root.path().join("deep.saz");
+    workspace
+        .save_traffic_trace(
+            archive.clone(),
+            crate::TraceSaveOptions {
+                format: crate::TraceSaveFormat::SazExtended,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let viewer = app(&root.path().join("viewer"));
+    viewer
+        .import_trace(request(&archive), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let id = viewer
+        .session_service()
+        .catalog()
+        .project_retained(|s| format!("{:032x}", s.exchange_id.0))
+        .pop()
+        .unwrap();
+    let trace_id = viewer.traces.entry(&id).unwrap().trace_id;
+    assert_eq!(
+        viewer.trace_metadata(&trace_id).unwrap().context["polledData"],
+        nested
+    );
 }
 
 #[tokio::test]
@@ -734,7 +939,7 @@ async fn netlog_oversized_metadata_follows_the_current_export_selection() {
     let root = tempfile::tempdir().unwrap();
     let workspace = app(root.path());
     let path = root.path().join("large.netlog");
-    let bytes = CaptureLimits::default().max_record_bytes + 1;
+    let bytes = 16 * 1024 * 1024 + 1;
     let document = serde_json::json!({
         "constants": {},
         "events": [{"source":{"type":"URL_REQUEST","id":7},"type":"URL_REQUEST_START_JOB",
@@ -747,24 +952,47 @@ async fn netlog_oversized_metadata_follows_the_current_export_selection() {
         .await
         .unwrap()
         .trace;
+    let inspection = workspace
+        .inspect_trace_metadata(crate::ImportRequest {
+            path: path.clone(),
+            password: None,
+            max_file_bytes: u64::MAX,
+        })
+        .await
+        .unwrap();
+    let preview = workspace
+        .desktop_inspection_preview(inspection.clone())
+        .unwrap();
+    let snapshot = preview.inspection_id.unwrap();
+    assert!(preview.preview.unwrap().ends_with('…'));
+    let page = workspace.inspection_metadata_page(&snapshot, 0).unwrap();
+    assert!(page.truncated && page.text.contains("polledData"));
+    workspace.desktop_inspection_preview(inspection).unwrap();
+    assert!(workspace.inspection_metadata_page(&snapshot, 0).is_err());
     let copy = root.path().join("large.tmcap");
     let review = workspace.review_traffic_export(None).unwrap();
     assert_eq!(review.entries, 1);
-    let error = workspace
+    workspace
         .save_workspace_capture(copy.clone(), review.id)
         .await
-        .unwrap_err();
-    assert_eq!(error.category, ErrorCategory::Limit);
-    assert!(error.message.contains("Traffic → Files → Save copy"));
-    assert!(error.message.contains("Include capture details"));
-    assert!(!copy.exists());
-    let checkpoint = workspace
+        .unwrap();
+    workspace
         .checkpoint_workspace_traffic(root.path())
         .await
-        .unwrap_err();
-    assert_eq!(checkpoint.category, ErrorCategory::Limit);
-    assert!(checkpoint.message.contains("Keep traffic between launches"));
-    assert!(checkpoint.message.contains("Traffic → Files → Save copy"));
+        .unwrap();
+    for file in [
+        &copy,
+        &root
+            .path()
+            .join(crate::Application::WORKSPACE_TRAFFIC_CHECKPOINT),
+    ] {
+        let restored = read(file).unwrap();
+        assert_eq!(restored.sessions.len(), 1);
+        assert_eq!(
+            restored.sources.values().next().unwrap().context["polledData"],
+            document["polledData"]
+        );
+    }
 
     let id = workspace.netlog_request_link(&source.id, "7:1").unwrap();
     workspace
@@ -774,6 +1002,7 @@ async fn netlog_oversized_metadata_follows_the_current_export_selection() {
     let review = workspace.review_traffic_export(None).unwrap();
     assert_eq!(review.entries, 0);
     assert_eq!(review.source_count, 1);
+    let copy = root.path().join("diagnostics-only.tmcap");
     workspace
         .save_workspace_capture(copy.clone(), review.id)
         .await
@@ -783,8 +1012,7 @@ async fn netlog_oversized_metadata_follows_the_current_export_selection() {
     let summary = reopened.sources.values().next().unwrap();
     assert_eq!(summary.sessions, 1);
     assert_eq!(summary.context["netlog"]["eventCount"], 1);
-    assert!(summary.context.get("polledData").is_none());
-    assert!(summary.notes[0].contains("exceeded the TMCap metadata size"));
+    assert_eq!(summary.context["polledData"], document["polledData"]);
     let original = workspace.trace_metadata(&source.id).unwrap();
     assert_eq!(original.context["polledData"], document["polledData"]);
 }
@@ -2079,8 +2307,10 @@ fn native_charges_dense_context_allocations() {
     );
     assert!(read(&path).unwrap().index_bytes >= minimum);
     let workspace = app(root.path());
-    let (data, trace, _) =
+    let (mut data, trace, _) =
         TraceRegistry::read(&request(&path), &AtomicBool::new(false), &|_| {}).unwrap();
+    // Exercise restricted publication. Desktop files accept the full index.
+    data.unbounded = false;
     // A serialized-only charge fits; the retained tree does not.
     workspace.traces.lock().metadata_bytes = MAX_HEAD_BYTES - minimum / 2;
     let result = workspace.traces.publish_import(
@@ -2141,7 +2371,10 @@ fn native_representation_allocations_are_charged_before_retention() {
         CaptureReader::new(File::open(&path).unwrap(), CaptureLimits::default()).unwrap();
     let frame = capture.read_next_indexed().unwrap().unwrap();
     let mut row = NativeSession::default();
-    let mut budget = MAX_HEAD_BYTES - 10_000;
+    let mut budget = NativeIndex {
+        used: MAX_HEAD_BYTES - 10_000,
+        limit: MAX_HEAD_BYTES,
+    };
     assert!(
         apply_native_frame(
             &mut row,

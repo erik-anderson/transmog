@@ -310,6 +310,65 @@ async fn encrypted_package_inspects_without_extraction_and_keeps_pinned_bodies_a
 }
 
 #[tokio::test]
+async fn case_evidence_reopens_with_the_full_recorded_saz_comment() {
+    use std::io::Write as _;
+    let root = tempfile::tempdir().unwrap();
+    let stage = tempfile::tempdir().unwrap();
+    let app = application(root.path());
+    let path = root.path().join("comment.saz");
+    let comment = "a".repeat(4097);
+    let metadata = format!(
+        r#"<Session SID="1"><SessionFlags><SessionFlag N="ui-comments" V="{comment}"/></SessionFlags></Session>"#
+    );
+    let mut archive = zip::ZipWriter::new(File::create(&path).unwrap());
+    for (name, content) in [
+        (
+            "raw/1_c.txt",
+            "GET https://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n",
+        ),
+        ("raw/1_s.txt", "HTTP/1.1 204 No Content\r\n\r\n"),
+        ("raw/1_m.xml", metadata.as_str()),
+    ] {
+        archive
+            .start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(content.as_bytes()).unwrap();
+    }
+    archive.finish().unwrap();
+    app.import_trace(
+        crate::TraceImportRequest {
+            path,
+            password: None,
+            operation_id: "long-comment".into(),
+            max_file_bytes: u64::MAX,
+        },
+        Arc::new(|_| {}),
+    )
+    .await
+    .unwrap();
+    let mut options = request();
+    options.evidence_review_id = Some(app.review_traffic_export(None).unwrap().id);
+    options.derived_plaintext = true;
+    let prepared = app
+        .prepare_investigation(&options, stage.path(), &AtomicBool::new(false))
+        .unwrap();
+    let viewer_root = tempfile::tempdir().unwrap();
+    let viewer = application(viewer_root.path());
+    let reopened = viewer
+        .open_investigation_evidence(
+            &prepared,
+            &prepared.manifest().sources[0].id,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    let entry = viewer.traces.entry(&reopened.links[0].exchange_id).unwrap();
+    let saz = serde_json::to_value(entry.saz_source.unwrap()).unwrap();
+    assert_eq!(saz["annotations"]["ui-comments"], comment);
+}
+
+#[tokio::test]
 async fn mismatched_native_source_identity_fails_before_traffic_publication() {
     let root = tempfile::tempdir().unwrap();
     let stage = tempfile::tempdir().unwrap();

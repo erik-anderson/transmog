@@ -6,6 +6,8 @@ message-inspector { display:block; min-width:0; min-height:0; height:100%; overf
 .message-tabs button { min-height:1.7rem; padding:.2rem .5rem; border-color:transparent; color:var(--muted); background:transparent; font-size:.7rem; }
 .message-tabs button[data-selected] { color:var(--accent-strong); background:var(--accent-soft); }
 .message-stage { display:flex; align-items:baseline; gap:.5rem; min-width:0; padding:.2rem .5rem; border-bottom:1px solid var(--line); }
+.request-fields { display:flex; flex-wrap:wrap; flex:none; max-height:45%; overflow:auto; column-gap:.5rem; padding-inline:.5rem; }
+.request-fields capture-text[data-expanded] { flex-basis:100%; }
 .message-stage select { flex:0 0 auto; max-width:100%; min-height:1.7rem; padding:.2rem; font-size:.75rem; }
 .message-stage span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:.7rem; color:var(--muted); }
 .message-content { display:grid; flex:1; min-height:0; overflow:auto; }
@@ -41,13 +43,17 @@ auth-inspector { container-type:inline-size; }
 .body-scroll { min-height:0; overflow:auto; background:var(--code); }
 .body-scroll:has(body-source-viewer) { display:flex; flex-direction:column; }
 .body-scroll > body-source-viewer { flex:1; }
+.body-scroll > capture-text { flex:none; padding-inline:.5rem; }
+.body-scroll:has(> capture-text[data-expanded]) > :is(body-source-viewer,.body-notice) { display:none; }
 .body-scroll:has(body-source-viewer) > .body-notice { max-height:35%; overflow:auto; }
 .body-scroll[data-hex] { display:flex; flex-direction:column; overflow:auto; }
+.body-scroll .decoded-hex-toggle { align-self:flex-start; flex:none; margin:.3rem .5rem; }
 .body-scroll[data-hex] hex-viewer { flex:1; min-height:6rem; }
 .body-warning { flex:0 0 auto; margin:0; padding:.5rem .65rem; white-space:pre-wrap; color:var(--muted); font-size:.75rem; }
 .body-scroll pre, .exchange-details { height:100%; margin:0; padding:.65rem; font:.75rem/1.55 "Cascadia Mono",Consolas,monospace; white-space:pre-wrap; overflow-wrap:anywhere; background:var(--code); }
 .body-scroll img { width:auto; max-width:100%; max-height:100%; }
 .exchange-details { overflow:auto; }
+.raw-pages { padding-inline:.5rem; overflow:auto; }
 
 .headers-table .header-size { width:6rem; text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }
 .headers-view .inspector-actions { display:flex; flex-wrap:wrap; align-items:baseline; gap:.4rem; text-align:left; }

@@ -23,10 +23,11 @@
 
 The save report discloses missing or incomplete bodies and format-specific
 omissions. TMCap bodies stream from retained storage without collecting the
-whole capture in memory. Saved traces have no fixed file-size or record-count
-ceiling; metadata indexing and body-processing budgets still apply. Review
-private headers, URLs, bodies and notes before sharing; header redaction alone
-does not anonymize a trace.
+whole capture in memory. Desktop saves, workspace checkpoints and reopening
+have no application-imposed file size, entry count or aggregate metadata ceiling.
+Very large captures can exhaust memory or disk space. Individual fields must
+still fit their file format. Review private headers, URLs, bodies and notes
+before sharing. Header redaction alone does not anonymize a trace.
 
 For evidence, frozen rules/assets, notes and context in one transfer, use
 **Files → Save case…**. [Portable cases](portable-investigations.md#desktop-transfer-and-package-apis)
@@ -99,10 +100,19 @@ filename containing `converted`. Conversion leaves the source unchanged.
 through **Traffic → Files → Save copy…**. **Open Traffic Files** goes to Traffic
 and opens that menu, preserving the current selection and filters.
 
-TMCap, SAZ and HAR imports check index and metadata budgets. [Chromium NetLog
-imports](json-archives.md#accepted-files-and-recovery) can use memory in proportion
-to the capture. An import publishes traffic and source metadata together after
-validation succeeds. Removing an entry keeps evidence available
+Desktop TMCap, SAZ, HAR and [Chromium NetLog imports](json-archives.md#accepted-files-and-recovery)
+retain indexes and metadata in proportion to the capture. Choose **Show full
+metadata** in Capture details or **Inspect / recover** to page through a
+shortened preview. For a shortened request method or URL, choose **Show full
+method** or **Show full URL** in Request details or at the relevant request
+stage. In **Raw data**, choose **Show full raw data** for longer failure
+messages, diagnostics and route attempts. In the request or response inspector, use **Show full
+header** or **Show full text** to read beyond a shortened preview. If only part of a JSON
+document fits, the formatted view shows the original text so you can read the
+rest with **Show full text**. For decoded binary
+previews, **Show full hex** displays all decoded bytes without changing the preview
+setting. Paging covers the retained content. Missing or redacted bytes cannot be recovered.
+Traffic and source metadata appear together after validation succeeds. Removing an entry keeps evidence available
 for Undo, so its imported index remains retained until Clear releases it or its window
 closes. Large Clear operations expire Undo and release source context too.
 

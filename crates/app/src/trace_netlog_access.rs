@@ -144,6 +144,25 @@ impl TraceRegistry {
 }
 
 impl Application {
+    /// Fetch one saved observation that was too large to send with the list
+    /// of capture summaries. Only the selected request crosses the IPC boundary.
+    #[must_use]
+    pub fn saved_netlog_observation(
+        &self,
+        trace_id: &str,
+        original_id: &str,
+    ) -> Option<serde_json::Value> {
+        self.traces
+            .lock()
+            .metadata
+            .get(trace_id)?
+            .context
+            .get("netlog")?
+            .get("requests")?
+            .get(original_id)
+            .cloned()
+    }
+
     /// Searches a page of recorded events in one original browser log.
     ///
     /// # Errors
@@ -242,7 +261,7 @@ impl Application {
     ) -> Result<NetlogRawEvent, AppError> {
         let access = self.traces.original_netlog(trace_id)?;
         let canceled = access.evidence.begin_read(None);
-        self.read_netlog_preview(trace_id, &access, index, &canceled)
+        self.read_netlog_preview(trace_id, &access, index, None, &canceled)
     }
 
     /// Reads one original event on the shared `NetLog` read worker.
@@ -255,6 +274,21 @@ impl Application {
         index: usize,
         search_id: Option<String>,
     ) -> Result<NetlogRawEvent, AppError> {
+        self.netlog_event_page(trace_id, index, None, search_id)
+            .await
+    }
+
+    /// Returns the initial preview or a UTF-8 page at an original event byte offset.
+    ///
+    /// # Errors
+    /// The requested capture, event and byte boundary must still be available.
+    pub async fn netlog_event_page(
+        &self,
+        trace_id: String,
+        index: usize,
+        offset: Option<usize>,
+        search_id: Option<String>,
+    ) -> Result<NetlogRawEvent, AppError> {
         let access = self.traces.original_netlog(&trace_id)?;
         let canceled = access.evidence.begin_read(search_id.as_deref());
         self.run_netlog_read(
@@ -262,7 +296,7 @@ impl Application {
             access,
             canceled,
             move |app, trace_id, access, canceled| {
-                app.read_netlog_preview(trace_id, access, index, canceled)
+                app.read_netlog_preview(trace_id, access, index, offset, canceled)
             },
         )
         .await
@@ -273,9 +307,10 @@ impl Application {
         trace_id: &str,
         access: &Access,
         index: usize,
+        offset: Option<usize>,
         canceled: &Arc<AtomicBool>,
     ) -> Result<NetlogRawEvent, AppError> {
-        let preview = access.evidence.preview(index, canceled)?;
+        let preview = access.evidence.preview(index, offset, canceled)?;
         self.check_netlog_lease(trace_id, access)?;
         Ok(preview)
     }

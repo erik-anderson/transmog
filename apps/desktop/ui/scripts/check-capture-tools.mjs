@@ -220,6 +220,19 @@ export async function checkCaptureTools(page, root, view) {
     inspections,
   );
   assert.equal(await inspectSource.evaluate((input) => input.validity.valueMissing), true);
+  await inspectSource.fill("large.tmcap");
+  await inspectSource.press("Enter");
+  await captures.getByText("Short inspection…").waitFor();
+  await captures.getByRole("button", { name: "Show full metadata" }).press("Enter");
+  await captures.getByText("Full inspection ✓").scrollIntoViewIfNeeded();
+  await page.screenshot({
+    path: resolve(root, "../../../target/ui-check/inspection-expanded.png"),
+  });
+  await inspectSource.fill("small.tmcap");
+  await inspectSource.press("Enter");
+  await idle();
+  assert.equal(await captures.getByText("Full inspection ✓").count(), 0);
+  await inspectSource.fill("");
   await task("Record to file").click();
   await failCaptureStatus();
   await captures.getByRole("button", { name: "Dismiss capture error", exact: true }).click();

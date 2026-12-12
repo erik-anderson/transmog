@@ -82,7 +82,7 @@ export class TraceDropTarget extends WebUIElement {
       bounds.height > 0;
     this.traceDragActive = accepted;
     if (event.type === "drop") {
-      const paths = accepted ? this.paths.slice(0, 16) : [];
+      const paths = accepted ? this.paths : [];
       this.clearDrag();
       if (paths.length) {
         this.$emit("trace-import-request", { paths } satisfies TraceImportIntent);

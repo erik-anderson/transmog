@@ -41,11 +41,15 @@ pub(super) fn read(
                 .ok()
                 .flatten()
         });
-    let limit = budget.clamp(1, MAX_PAYLOAD);
+    let limit = if budget == usize::MAX {
+        budget
+    } else {
+        budget.clamp(1, MAX_PAYLOAD)
+    };
     let limits = FrameLimits {
         max_frame_payload_bytes: limit,
         max_message_payload_bytes: limit,
-        max_buffered_bytes: limit + 14,
+        max_buffered_bytes: limit.saturating_add(14),
     };
     let mut client = MessageDecoder::new(Direction::ClientToServer, limits, compression)
         .map_err(|_| SazError::InvalidArchive)?;
@@ -54,7 +58,8 @@ pub(super) fn read(
     let mut history = StreamHistory::default();
     let mut line = Vec::new();
     let mut frame = Vec::new();
-    while read_line(&mut input, &mut line)? {
+    let local = budget == usize::MAX;
+    while read_line(&mut input, &mut line, local)? {
         if canceled() {
             return Err(SazError::Canceled);
         }
@@ -76,17 +81,11 @@ pub(super) fn read(
         if length > limits.max_buffered_bytes {
             return Err(SazError::ImportLimitExceeded);
         }
-        let millis = envelope_time(&mut input, &mut line)?;
+        let millis = envelope_time(&mut input, &mut line, local)?;
         if length as u64 >= input.limit() {
             return Err(SazError::InvalidArchive);
         }
-        frame.resize(length, 0);
-        for part in frame.chunks_mut(16 * 1024) {
-            if canceled() {
-                return Err(SazError::Canceled);
-            }
-            input.read_exact(part)?;
-        }
+        read_frame(&mut input, &mut frame, length, &canceled)?;
         if !is_single_frame(&frame) {
             return Err(SazError::InvalidArchive);
         }
@@ -121,6 +120,27 @@ pub(super) fn read(
     })
 }
 
+fn read_frame(
+    input: &mut impl Read,
+    frame: &mut Vec<u8>,
+    length: usize,
+    canceled: &impl Fn() -> bool,
+) -> Result<(), SazError> {
+    // Neither the ZIP size nor the frame envelope proves the bytes exist.
+    // Grow by one read at a time so a truncated member cannot reserve the
+    // entire declared length before the first read.
+    frame.clear();
+    while frame.len() < length {
+        if canceled() {
+            return Err(SazError::Canceled);
+        }
+        let start = frame.len();
+        frame.resize(start + (length - start).min(16 * 1024), 0);
+        input.read_exact(&mut frame[start..])?;
+    }
+    Ok(())
+}
+
 fn is_single_frame(frame: &[u8]) -> bool {
     let mask_bytes = if frame[1] & 0x80 == 0 { 0 } else { 4 };
     let (header_bytes, payload_bytes) = match frame[1] & 0x7f {
@@ -146,12 +166,18 @@ fn is_single_frame(frame: &[u8]) -> bool {
         })
 }
 
-fn read_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> Result<bool, SazError> {
+fn read_line(input: &mut impl BufRead, line: &mut Vec<u8>, local: bool) -> Result<bool, SazError> {
     line.clear();
-    if input.take(MAX_LINE + 1).read_until(b'\n', line)? == 0 {
+    // The outer reader already confines desktop input to this ZIP member.
+    let limit = if local { u64::MAX } else { MAX_LINE };
+    if input
+        .take(limit.saturating_add(1))
+        .read_until(b'\n', line)?
+        == 0
+    {
         return Ok(false);
     }
-    if line.len() as u64 > MAX_LINE || line.pop() != Some(b'\n') {
+    if line.len() as u64 > limit || line.pop() != Some(b'\n') {
         return Err(SazError::InvalidArchive);
     }
     if line.last() == Some(&b'\r') {
@@ -165,10 +191,14 @@ fn field(line: &[u8]) -> Option<(&str, &str)> {
     Some((name, value.trim_ascii()))
 }
 
-fn envelope_time(input: &mut impl BufRead, line: &mut Vec<u8>) -> Result<u64, SazError> {
+fn envelope_time(
+    input: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    local: bool,
+) -> Result<u64, SazError> {
     let mut millis = 0;
-    for _ in 0..32 {
-        if !read_line(input, line)? {
+    for _ in 0..if local { usize::MAX } else { 32 } {
+        if !read_line(input, line, local)? {
             return Err(SazError::InvalidArchive);
         }
         if line.is_empty() {
@@ -234,6 +264,27 @@ mod tests {
         member.extend_from_slice(frames);
         member.extend_from_slice(b"\r\n");
         member
+    }
+
+    #[test]
+    fn missing_payload_fails_before_allocating_the_declared_frame() {
+        let length = (isize::MAX as u64) + 1;
+        let input = format!("Response-Length: {length}\r\n\r\n");
+        assert!(matches!(
+            read(input.as_bytes(), length + 128, None, usize::MAX, || false),
+            Err(SazError::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+    }
+
+    #[test]
+    fn long_optional_envelope_fields_fit_the_desktop_member() {
+        let mut member = b"\r\nResponse-Length: 3\r\n".to_vec();
+        for _ in 0..40 {
+            write!(member, "Optional: {}\r\n", "x".repeat(1025)).unwrap();
+        }
+        member.extend_from_slice(b"\r\n\x81\x01a\r\n");
+        assert!(read_fixture(&member, None, 4096).is_err());
+        assert!(read_fixture(&member, None, usize::MAX).is_ok());
     }
 
     #[test]

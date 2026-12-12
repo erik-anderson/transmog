@@ -38,6 +38,7 @@ export interface NetlogSummary {
   connections: NetlogSummarySource[];
   requests: Record<string, unknown>;
   requestEvidenceLimited: boolean;
+  requestEvidencePaged: boolean;
   originalEventsAvailable?: boolean;
 }
 

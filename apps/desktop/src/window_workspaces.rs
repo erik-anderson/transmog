@@ -76,15 +76,10 @@ impl WindowWorkspaces {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let queue = pending.entry(label.into()).or_default();
-        queue.extend(
-            paths
-                .into_iter()
-                .take(16_usize.saturating_sub(queue.len()))
-                .map(|path| OpenedTrace {
-                    path,
-                    share_as_case,
-                }),
-        );
+        queue.extend(paths.into_iter().map(|path| OpenedTrace {
+            path,
+            share_as_case,
+        }));
     }
     pub fn take(&self, label: &str) -> Vec<OpenedTrace> {
         self.pending
@@ -210,9 +205,12 @@ pub(super) fn viewer_command_allowed(command: &str) -> bool {
             | "netlog_archive_members"
             | "netlog_events"
             | "netlog_raw_event"
+            | "capture_text_page"
+            | "capture_body_page"
             | "netlog_request_link"
             | "netlog_cancel_search"
             | "netlog_request_context"
+            | "netlog_saved_observation"
             | "cancel_trace_import"
             | "trace_metadata_list"
             | "trace_metadata"
@@ -239,7 +237,6 @@ pub(super) fn opened_files(arguments: &[String], cwd: &Path) -> Vec<PathBuf> {
                 .is_some()
                 .then_some(path)
         })
-        .take(16)
         .collect()
 }
 
@@ -568,8 +565,7 @@ pub(super) async fn open_trace_viewer(
     window: tauri::WebviewWindow,
 ) -> Result<String, AppError> {
     let share_as_case = share_as_case.unwrap_or_default();
-    if paths.len() > 16
-        || (share_as_case && paths.len() != 1)
+    if (share_as_case && paths.len() != 1)
         || paths
             .iter()
             .any(|path| !path.is_absolute() || !path.is_file())
@@ -621,6 +617,25 @@ fn error(message: &str) -> AppError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn launch_and_pending_queue_keep_every_file_in_order() {
+        let root = tempfile::tempdir().unwrap();
+        let mut arguments = vec!["transmog".to_owned()];
+        for index in 0..20 {
+            let name = format!("input-{index}.saz");
+            std::fs::write(root.path().join(&name), b"PK\x03\x04fixture").unwrap();
+            arguments.push(name);
+        }
+        let paths = super::opened_files(&arguments, root.path());
+        assert_eq!(paths.len(), 20);
+        let windows = super::WindowWorkspaces::default();
+        windows.queue("main", paths[..10].to_vec(), false);
+        windows.queue("main", paths[10..].to_vec(), false);
+        let pending = windows.take("main");
+        assert!(pending.iter().map(|file| &file.path).eq(&paths));
+        assert!(windows.take("main").is_empty());
+    }
+
     #[test]
     fn file_launch_keeps_saz_and_native_inputs_and_ignores_bare_case_zips() {
         let root = tempfile::tempdir().unwrap();
@@ -844,6 +859,7 @@ mod tests {
             "netlog_archive_members",
             "netlog_events",
             "netlog_raw_event",
+            "capture_text_page",
             "netlog_request_link",
             "netlog_cancel_search",
             "netlog_request_context",

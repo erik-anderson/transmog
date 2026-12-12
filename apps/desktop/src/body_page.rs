@@ -1,8 +1,6 @@
-//! Tauri body response: a bounded UTF-8 metadata header followed by raw bytes.
+//! Tauri body response with length-prefixed UTF-8 metadata and a page of raw bytes.
 use serde::Serialize;
 use transmog_app::{AppError, BodyBytePage, ErrorCategory, StoredBodyMetadata};
-
-const MAX_METADATA_BYTES: usize = 256 * 1024;
 
 pub(crate) fn encode(page: &BodyBytePage) -> Result<Vec<u8>, AppError> {
     #[derive(Serialize)]
@@ -26,16 +24,13 @@ pub(crate) fn encode(page: &BodyBytePage) -> Result<Vec<u8>, AppError> {
         message: "Body metadata could not be encoded".into(),
         retryable: false,
     })?;
-    if header.len() > MAX_METADATA_BYTES {
-        return Err(AppError {
-            exception: None,
-            logs: Vec::new(),
-            category: ErrorCategory::Limit,
-            message: "Body metadata exceeds the per-call budget".into(),
-            retryable: false,
-        });
-    }
-    let length = u32::try_from(header.len()).expect("Metadata budget fits u32");
+    let length = u32::try_from(header.len()).map_err(|_| AppError {
+        exception: None,
+        logs: Vec::new(),
+        category: ErrorCategory::Limit,
+        message: "Body metadata does not fit the 32-bit frame length".into(),
+        retryable: false,
+    })?;
     let mut response = Vec::with_capacity(4 + header.len() + page.bytes.len());
     response.extend_from_slice(&length.to_le_bytes());
     response.extend_from_slice(&header);
@@ -87,7 +82,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_pages_and_metadata_budget() {
+    fn empty_pages_and_large_media_types() {
         let mut empty = page();
         empty.bytes.clear();
         empty.offset = 0;
@@ -98,11 +93,13 @@ mod tests {
             response.len(),
             4 + u32::from_le_bytes(response[..4].try_into().unwrap()) as usize
         );
-        let mut oversized = page();
-        oversized.metadata.reason = Some("x".repeat(MAX_METADATA_BYTES));
-        assert_eq!(
-            encode(&oversized).unwrap_err().category,
-            ErrorCategory::Limit
-        );
+        let mut large = page();
+        let media_type = format!("application/{}", "x".repeat(1024 * 1024));
+        large.metadata.media_type = Some(media_type.clone());
+        let response = encode(&large).unwrap();
+        let length = u32::from_le_bytes(response[..4].try_into().unwrap()) as usize;
+        let header: serde_json::Value = serde_json::from_slice(&response[4..4 + length]).unwrap();
+        assert_eq!(header["metadata"]["mediaType"], media_type);
+        assert_eq!(&response[4 + length..], large.bytes);
     }
 }

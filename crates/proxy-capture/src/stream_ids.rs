@@ -123,7 +123,10 @@ mod tests {
         let mut wrong = codec.clone();
         wrong.stream_id = Some((9, "other".into()));
         assert!(resolve(&mut stored.clone(), &wrong).is_err());
-        let (record, _) = stored.clone().load_container_metadata(&codec).unwrap();
+        let (record, _) = stored
+            .clone()
+            .load_container_metadata(&codec, crate::CaptureLimits::default())
+            .unwrap();
         let CaptureRecordKind::StreamMessage(message) = record.kind else {
             panic!("message")
         };

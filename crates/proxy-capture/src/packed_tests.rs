@@ -298,9 +298,14 @@ fn repack_local_records_and_measure_metadata_open() {
         if stored.kind == "seal" {
             continue;
         }
-        let codec = contexts.prepare(&stored, &writer.codec).unwrap();
+        let codec = contexts
+            .prepare(&stored, &writer.codec, writer.limits)
+            .unwrap();
         let record = if stored.kind == "performance" {
-            stored.load_container_metadata(&codec).unwrap().0
+            stored
+                .load_container_metadata(&codec, writer.limits)
+                .unwrap()
+                .0
         } else {
             super::super::load(stored).unwrap()
         };

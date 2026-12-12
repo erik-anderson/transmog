@@ -1,6 +1,6 @@
 //! Validate and decode compressed browser logs without extracting files.
 use super::{
-    AppError, ArchiveSelection, AtomicBool, CancelReader, NetlogDocument, SourceReader,
+    AppError, AtomicBool, CancelReader, NetlogDocument, SourceOptions, SourceReader,
     ValidatedArchiveMember, Value, decode_netlog, invalid, json_error,
 };
 use crate::trace_format::{is_gzip, is_zip};
@@ -48,7 +48,7 @@ fn container_magic(reader: &SourceReader, canceled: &AtomicBool) -> Result<Vec<u
 
 pub(super) fn read(
     reader: SourceReader,
-    mut selection: ArchiveSelection<'_>,
+    mut selection: SourceOptions<'_>,
     canceled: &AtomicBool,
 ) -> Result<(NetlogDocument, Container), AppError> {
     let magic = container_magic(&reader, canceled)?;
@@ -152,7 +152,7 @@ impl<'a> BrowserZip<'a> {
 
     fn select(
         &mut self,
-        selection: ArchiveSelection<'_>,
+        selection: SourceOptions<'_>,
     ) -> Result<(NetlogDocument, Container), AppError> {
         let (selected, expected_digest) = if let Some(requested) = selection.member {
             (requested.to_owned(), selection.expected_digest.copied())
@@ -302,10 +302,10 @@ mod tests {
         )
     }
 
-    fn selected(member: &str) -> ArchiveSelection<'_> {
-        ArchiveSelection {
+    fn selected(member: &str) -> SourceOptions<'_> {
+        SourceOptions {
             member: Some(member),
-            ..ArchiveSelection::default()
+            ..SourceOptions::default()
         }
     }
 
@@ -320,9 +320,9 @@ mod tests {
         for archive in archives {
             let (document, _) = read(
                 source(&archive),
-                ArchiveSelection {
+                SourceOptions {
                     netlog_disk_allowed: true,
-                    ..ArchiveSelection::default()
+                    ..SourceOptions::default()
                 },
                 &canceled,
             )
@@ -344,7 +344,7 @@ mod tests {
         ] {
             let (decoded, _) = read(
                 source(&archive),
-                ArchiveSelection::default(),
+                SourceOptions::default(),
                 &AtomicBool::new(false),
             )
             .unwrap();
@@ -360,23 +360,23 @@ mod tests {
         let canceled = AtomicBool::new(false);
         let mut bytes = gzip(format!("\u{feff}{JSONL}").as_bytes());
         let (decoded, container) =
-            read(source(&bytes), ArchiveSelection::default(), &canceled).unwrap();
+            read(source(&bytes), SourceOptions::default(), &canceled).unwrap();
         assert!(matches!(container, Container::Gzip));
         assert_eq!(decoded.document.notes, [] as [String; 0]);
         assert_eq!(decoded.records.unwrap().test_first()["source"]["id"], 9);
         let checksum = bytes.len() - 8;
         bytes[checksum] ^= 1;
-        assert!(read(source(&bytes), ArchiveSelection::default(), &canceled).is_err());
+        assert!(read(source(&bytes), SourceOptions::default(), &canceled).is_err());
 
         let mut bytes = gzip(legacy_prefix().as_bytes());
-        let (decoded, _) = read(source(&bytes), ArchiveSelection::default(), &canceled).unwrap();
+        let (decoded, _) = read(source(&bytes), SourceOptions::default(), &canceled).unwrap();
         assert_eq!(decoded.records.unwrap().test_count(), 1);
         assert_eq!(decoded.document.notes.len(), 1);
         let checksum = bytes.len() - 8;
         bytes[checksum] ^= 1;
-        assert!(read(source(&bytes), ArchiveSelection::default(), &canceled).is_err());
+        assert!(read(source(&bytes), SourceOptions::default(), &canceled).is_err());
         let trailing = gzip(format!("{LOG} {{\"type\":").as_bytes());
-        assert!(read(source(&trailing), ArchiveSelection::default(), &canceled).is_err());
+        assert!(read(source(&trailing), SourceOptions::default(), &canceled).is_err());
         assert!(read(source(LOG.as_bytes()), selected("inside.json"), &canceled).is_err());
     }
 
@@ -386,7 +386,7 @@ mod tests {
         let archive = zip(&[(&name, CompressionMethod::Deflated, JSONL)]);
         let (_, container) = read(
             source(&archive),
-            ArchiveSelection::default(),
+            SourceOptions::default(),
             &AtomicBool::default(),
         )
         .unwrap();
@@ -418,10 +418,10 @@ mod tests {
         let (error, choices) = {
             let error = read(
                 archive.clone(),
-                ArchiveSelection {
+                SourceOptions {
                     choices: Some(&mut choices),
                     required: Some(&required),
-                    ..ArchiveSelection::default()
+                    ..SourceOptions::default()
                 },
                 &canceled,
             )
@@ -440,7 +440,7 @@ mod tests {
         );
         let (decoded, container) = read(
             archive.clone(),
-            ArchiveSelection {
+            SourceOptions {
                 expected_digest: Some(&choices[1].digest),
                 ..selected("z/log.txt")
             },
@@ -453,7 +453,7 @@ mod tests {
         assert!(
             read(
                 changed,
-                ArchiveSelection {
+                SourceOptions {
                     expected_digest: Some(&choices[1].digest),
                     ..selected("z/log.txt")
                 },
@@ -464,7 +464,7 @@ mod tests {
         assert!(read(archive.clone(), selected("not-a-log.json"), &canceled).is_err());
         assert!(read(archive.clone(), selected("missing"), &canceled).is_err());
         let canceled = AtomicBool::new(true);
-        assert!(read(archive, ArchiveSelection::default(), &canceled).is_err());
+        assert!(read(archive, SourceOptions::default(), &canceled).is_err());
     }
 
     #[test]
@@ -477,7 +477,7 @@ mod tests {
             ("readme", Stored, "documentation"),
         ]);
         let (decoded, container) =
-            read(source(&bytes), ArchiveSelection::default(), &canceled).unwrap();
+            read(source(&bytes), SourceOptions::default(), &canceled).unwrap();
         assert!(matches!(container, Container::Zip(ref name) if name == "logs/capture.json"));
         assert_eq!(decoded.document.notes.len(), 1);
         let offset = bytes
@@ -486,7 +486,7 @@ mod tests {
             .unwrap();
         let changed = prefix.find("\"10\"").unwrap() + 1;
         bytes[offset + changed] = b'2';
-        assert!(read(source(&bytes), ArchiveSelection::default(), &canceled).is_err());
+        assert!(read(source(&bytes), SourceOptions::default(), &canceled).is_err());
         assert!(read(source(&bytes), selected("logs/capture.json"), &canceled).is_err());
     }
 

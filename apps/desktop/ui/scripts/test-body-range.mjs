@@ -55,6 +55,17 @@ test("body IPC preserves binary bytes and borrows the ArrayBuffer, including emp
   assert.equal(empty.bytes.length, 0);
 });
 
+test("a long recorded media type does not prevent reading a binary body", () => {
+  const mediaType = "application/" + "x".repeat(1024 * 1024);
+  const page = decodeBodyPage(
+    frame({ ...header, metadata: { ...metadata, mediaType } }, [255]),
+    "2",
+    1,
+  );
+  assert.equal(page.metadata.mediaType, mediaType);
+  assert.deepEqual(Array.from(page.bytes), [255]);
+});
+
 test("page offsets beyond JavaScript integer precision remain exact", () => {
   const total = "9007199254741009",
     offset = "9007199254740994";
@@ -108,11 +119,7 @@ test("malformed frames, mismatched ranges and excessive budgets are rejected", (
     assert.throws(() => decodeBodyPage(frame(header), "2", budget));
   assert.throws(() => decodeBodyPage(frame(header, []), "2", 5));
   assert.throws(() =>
-    decodeBodyPage(
-      frame({ ...header, metadata: { ...metadata, reason: "x".repeat(262144) } }),
-      "2",
-      5,
-    ),
+    decodeBodyPage(frame({ ...header, metadata: { ...metadata, reason: [] } }), "2", 5),
   );
 });
 

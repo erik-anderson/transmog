@@ -1,3 +1,4 @@
+import type { CaptureTextSource } from "../capture-text/capture-text.js";
 import type { TraceMetadata } from "../models.js";
 import type { NetlogRequestEvidence, NetlogSummary } from "../netlog-diagnostics/models.js";
 
@@ -5,6 +6,7 @@ export interface CaptureDetails {
   name: string;
   summary: string;
   context: string;
+  expansion: CaptureTextSource | null;
   networkTitle: string;
   networkSummary: string;
   networkContext: string;
@@ -55,6 +57,7 @@ export function captureDetails(trace?: TraceMetadata): CaptureDetails {
     }
   }
   return {
+    expansion: trace?.contextTruncated ? { kind: "metadata", id: trace.id } : null,
     name: trace ? captureDisplayName(trace) : "No imported captures",
     summary: netlog
       ? `${netlog.requestCount.toLocaleString()} HTTP ${netlog.requestCount === 1 ? "request" : "requests"} · ${netlog.eventCount.toLocaleString()} recorded ${netlog.eventCount === 1 ? "event" : "events"}${netlog.originalEventsAvailable ? "" : " in the original log"}`
@@ -96,7 +99,7 @@ export function withoutNetlogDiagnostics(trace: TraceMetadata): TraceMetadata {
   for (const key of ["netlog", "constants", "polledData", "userComments"]) {
     delete remaining[key];
   }
-  return { ...trace, context: remaining };
+  return { ...trace, context: remaining, contextTruncated: false };
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -168,6 +171,7 @@ function normalizeNetlog(raw: Record<string, unknown> | null): NetlogSummary | n
     connections: sources(raw.connections),
     requests: record(raw.requests) ?? {},
     requestEvidenceLimited: raw.requestEvidenceLimited === true,
+    requestEvidencePaged: raw.requestEvidencePaged === true,
     originalEventsAvailable: raw.originalEventsAvailable === true,
   };
 }

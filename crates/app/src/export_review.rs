@@ -82,7 +82,7 @@ pub(crate) fn scope_ids(
 impl Application {
     /// Inventories and freezes all, selected, filtered or original-source entry membership.
     /// # Errors
-    /// Returns missing entries/source, invalid filters or a finite review limit.
+    /// Returns missing entries or sources, or invalid filters.
     #[allow(clippy::too_many_lines)] // Keep each bounded review/save transaction auditable together.
     pub fn review_traffic_export(
         &self,
@@ -96,11 +96,6 @@ impl Application {
         } else {
             None
         };
-        if ids.len() > 100_000 {
-            return Err(error(
-                "Review up to 100,000 entries at once; narrow the export scope",
-            ));
-        }
         let ids = ids.into_iter().collect::<HashSet<_>>();
         let mut sources = HashSet::new();
         let mut hosts = BTreeSet::new();
