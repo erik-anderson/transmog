@@ -2,8 +2,8 @@
 use super::{AppError, Application, CaseEvidenceLink, check_cancel, invalid};
 use crate::{CapturedPage, CapturedPageOptions, CapturedPageScope};
 use std::{
-    collections::HashSet,
-    io::{Read, Seek, SeekFrom, Write},
+    collections::{HashMap, HashSet},
+    io::Read,
     sync::{Arc, atomic::AtomicBool},
 };
 use transmog_portable as wire;
@@ -155,13 +155,11 @@ async fn attach_package(
             .map_err(crate::rule_interchange::portable_error)?,
         );
     }
-    let root = tempfile::tempdir().map_err(|_| invalid("Case preview storage unavailable"))?;
-    let store = crate::response_assets::ResponseAssetStore::load(Some(root.path().join("assets")))?;
     let references = rules
         .iter()
         .filter_map(|r| r.request.response_asset.as_ref())
         .collect::<HashSet<_>>();
-    let mut assets = vec![];
+    let mut assets = HashMap::new();
     let mut total = 0_u64;
     for asset in &collection.assets {
         if !references.contains(&format!("{}@{}", asset.id, asset.revision)) {
@@ -181,31 +179,16 @@ async fn attach_package(
             .iter()
             .find(|o| o.sha256 == metadata.sha256)
             .ok_or_else(|| invalid("Frozen response object unavailable"))?;
-        let mut input = package
-            .open_object(&object.sha256)
-            .map_err(crate::rule_interchange::portable_error)?;
-        let mut file =
-            tempfile::tempfile().map_err(|_| invalid("Case preview storage unavailable"))?;
-        let mut buffer = vec![0; 128 * 1024];
-        loop {
-            check_cancel(canceled)?;
-            let count = input
-                .read(&mut buffer)
-                .map_err(|_| invalid("Frozen response could not be read"))?;
-            if count == 0 {
-                break;
-            }
-            file.write_all(&buffer[..count])
-                .map_err(|_| invalid("Frozen response could not be written"))?;
-        }
-        file.seek(SeekFrom::Start(0))
-            .map_err(|_| invalid("Frozen response could not be read"))?;
-        store.stage_portable_body(file, object, canceled)?;
-        assets.push(metadata);
+        assets.insert(metadata.asset_ref(), (metadata, object));
     }
-    // The overlay takes its own immutable decoded copies before this temporary store closes.
     crate::captured_page_overlay::attach_selected(
-        &store.with_imports(&assets),
+        |reference, limit| {
+            let (asset, object) = assets
+                .get(reference)
+                .ok_or_else(|| invalid("Frozen response object unavailable"))?;
+            let data = read_case_body(package, asset, object, limit, canceled)?;
+            Ok((asset.clone(), data))
+        },
         page,
         rules,
         None,
@@ -213,6 +196,44 @@ async fn attach_package(
     )
     .await
 }
+
+fn read_case_body(
+    package: &wire::Package,
+    asset: &crate::ResponseAsset,
+    object: &wire::Object,
+    limit: u64,
+    canceled: &AtomicBool,
+) -> Result<Vec<u8>, AppError> {
+    use sha2::{Digest, Sha256};
+    if asset.body_bytes > limit || asset.body_bytes.to_string() != object.bytes {
+        return Err(invalid("Invalid or oversized case preview response"));
+    }
+    let mut input = package
+        .open_object(&object.sha256)
+        .map_err(crate::rule_interchange::portable_error)?;
+    let mut data = Vec::new();
+    let mut buffer = vec![0; 128 * 1024];
+    let mut digest = Sha256::new();
+    loop {
+        check_cancel(canceled)?;
+        let count = input
+            .read(&mut buffer)
+            .map_err(|_| invalid("Frozen response could not be read"))?;
+        if count == 0 {
+            break;
+        }
+        if data.len() as u64 + count as u64 > asset.body_bytes {
+            return Err(invalid("Frozen response length changed"));
+        }
+        data.extend_from_slice(&buffer[..count]);
+        digest.update(&buffer[..count]);
+    }
+    if data.len() as u64 != asset.body_bytes || hex::encode(digest.finalize()) != object.sha256 {
+        return Err(invalid("Frozen response integrity changed"));
+    }
+    Ok(data)
+}
+
 fn selected_collection(
     manifest: &wire::CaseManifest,
     selection: Option<&wire::FrozenExperiment>,

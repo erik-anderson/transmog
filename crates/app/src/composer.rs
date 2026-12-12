@@ -358,7 +358,7 @@ impl ComposerManager {
         &self,
         service: &ApplicationSessionService,
         input: ComposerRequest,
-        file: Option<(std::fs::File, u64)>,
+        body: Option<ReplayInput>,
         source: Option<ComposerOrigin>,
         redact: bool,
     ) -> Result<ComposerResult, AppError> {
@@ -366,7 +366,7 @@ impl ComposerManager {
         self.execute_admitted(
             service,
             input,
-            file,
+            body,
             source,
             redact,
             &admission.cancellation,
@@ -379,14 +379,14 @@ impl ComposerManager {
         &self,
         service: &ApplicationSessionService,
         input: ComposerRequest,
-        file: Option<(std::fs::File, u64)>,
+        body: Option<ReplayInput>,
         source: Option<ComposerOrigin>,
         redact: bool,
         cancellation: &ExchangeCancellation,
     ) -> Result<ComposerResult, AppError> {
         check_canceled(cancellation)?;
         let began = std::time::Instant::now();
-        if input.body_source.is_some() != file.is_some() {
+        if input.body_source.is_some() != body.is_some() {
             return Err(AppError::new(
                 ErrorCategory::Unavailable,
                 "A complete streamed request body is required",
@@ -411,24 +411,27 @@ impl ComposerManager {
         let mut request_source: Arc<dyn crate::body_store::SavedBodySource> = Arc::new(
             crate::composer_response::ResponseBytes(request.body.clone()),
         );
-        let executor: Arc<dyn ReplayExecutor> = if let Some((file, length)) = file {
-            let snapshot =
-                crate::replay_context::snapshot_file(file, length, cancellation.clone()).await?;
-            let file = snapshot.reopen().map_err(|_| {
-                AppError::new(
-                    ErrorCategory::Unavailable,
-                    "The request snapshot could not be opened",
-                    false,
-                )
-            })?;
+        let executor: Arc<dyn ReplayExecutor> = if let Some(body) = body {
+            let snapshot = match body {
+                ReplayInput::Captured(input) => {
+                    input
+                        .into_replay_snapshot(cancellation.clone(), u64::MAX)
+                        .await?
+                }
+                ReplayInput::File(file, length) => {
+                    crate::replay_context::snapshot_file(file, length, cancellation.clone()).await?
+                }
+            };
+            let length = snapshot.0.len() as u64;
+            let reader = snapshot.0.reader(0);
             request_source = Arc::new(snapshot);
             request.headers.remove_all("content-length");
             request.headers.push(
                 HeaderField::try_new("Content-Length", length.to_string()).expect("decimal length"),
             );
-            Arc::new(FileReplayExecutor {
+            Arc::new(StreamReplayExecutor {
                 inner: executor,
-                file: Mutex::new(Some((file, length))),
+                body: Mutex::new(Some((Box::new(reader), length))),
             })
         } else {
             executor
@@ -800,11 +803,18 @@ impl Drop for ReplayProducer {
     }
 }
 
-struct FileReplayExecutor {
-    inner: Arc<dyn ReplayExecutor>,
-    file: Mutex<Option<(std::fs::File, u64)>>,
+pub(crate) enum ReplayInput {
+    Captured(Box<crate::request_actions::RequestFile>),
+    File(std::fs::File, u64),
 }
-impl ReplayExecutor for FileReplayExecutor {
+
+type ReplayReader = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
+
+struct StreamReplayExecutor {
+    inner: Arc<dyn ReplayExecutor>,
+    body: Mutex<Option<(ReplayReader, u64)>>,
+}
+impl ReplayExecutor for StreamReplayExecutor {
     fn execute_file(
         &self,
         request: ValidatedReplayRequest,
@@ -819,16 +829,19 @@ impl ReplayExecutor for FileReplayExecutor {
         request: ValidatedReplayRequest,
         cancellation: ExchangeCancellation,
     ) -> BoxReplayFuture<'_> {
-        let file = self
-            .file
+        let body = self
+            .body
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        match file {
-            Some((file, length)) => self.inner.execute_file(request, file, length, cancellation),
+        match body {
+            Some((reader, length)) => {
+                self.inner
+                    .execute_stream(request, reader, length, cancellation)
+            }
             None => Box::pin(async {
                 Err(ReplayExecutionError::new(
-                    "replay file was already consumed",
+                    "replay body was already consumed",
                 ))
             }),
         }
@@ -1077,13 +1090,7 @@ impl ReplayExecutor for SystemReplayExecutor {
         length: u64,
         cancellation: ExchangeCancellation,
     ) -> BoxReplayFuture<'_> {
-        let transports = self.request_transports();
-        let mode = self.mode;
-        bounded_replay(cancellation.clone(), async move {
-            let (client, h3) = transports?;
-            if cancellation.is_cancelled() {
-                return Err(ReplayExecutionError::new("replay cancelled"));
-            }
+        Box::pin(async move {
             if file
                 .metadata()
                 .map_err(|_| ReplayExecutionError::new("replay body metadata unavailable"))?
@@ -1093,6 +1100,30 @@ impl ReplayExecutor for SystemReplayExecutor {
                 return Err(ReplayExecutionError::new(
                     "replay body changed before sending",
                 ));
+            }
+            self.execute_stream(
+                request,
+                Box::new(tokio::fs::File::from_std(file)),
+                length,
+                cancellation,
+            )
+            .await
+        })
+    }
+
+    fn execute_stream(
+        &self,
+        request: ValidatedReplayRequest,
+        mut reader: ReplayReader,
+        length: u64,
+        cancellation: ExchangeCancellation,
+    ) -> BoxReplayFuture<'_> {
+        let transports = self.request_transports();
+        let mode = self.mode;
+        bounded_replay(cancellation.clone(), async move {
+            let (client, h3) = transports?;
+            if cancellation.is_cancelled() {
+                return Err(ReplayExecutionError::new("replay cancelled"));
             }
             let head = RequestHead {
                 method: request.method().into(),
@@ -1104,11 +1135,10 @@ impl ReplayExecutor for SystemReplayExecutor {
             let producer_cancel = cancellation.clone();
             let producer = tokio::spawn(async move {
                 use tokio::io::AsyncReadExt;
-                let mut file = tokio::fs::File::from_std(file);
                 let mut sent = 0_u64;
                 loop {
                     let mut bytes = vec![0; 64 * 1024];
-                    let read = tokio::select! {()=producer_cancel.cancelled()=>return,read=file.read(&mut bytes)=>read};
+                    let read = tokio::select! {()=producer_cancel.cancelled()=>return,read=reader.read(&mut bytes)=>read};
                     let frame = match read {
                         Ok(0) if sent == length => return,
                         Ok(count) if count > 0 && sent.saturating_add(count as u64) <= length => {
@@ -1140,7 +1170,9 @@ impl ReplayExecutor for SystemReplayExecutor {
                     NonZeroUsize::new(2).expect("nonzero"),
                 )
                 .await
-                .map_err(|_| ReplayExecutionError::new("canonical upstream file replay failed"))?
+                .map_err(|_| {
+                    ReplayExecutionError::new("canonical upstream streamed replay failed")
+                })?
                 .response
             } else {
                 client
@@ -1153,7 +1185,7 @@ impl ReplayExecutor for SystemReplayExecutor {
                     )
                     .await
                     .map_err(|_| {
-                        ReplayExecutionError::new("canonical upstream file replay failed")
+                        ReplayExecutionError::new("canonical upstream streamed replay failed")
                     })?
             };
             let mut bytes = Vec::new();
@@ -1833,15 +1865,24 @@ mod tests {
             fn execute_file(
                 &self,
                 _: ValidatedReplayRequest,
-                mut file: std::fs::File,
+                _: std::fs::File,
+                _: u64,
+                _: ExchangeCancellation,
+            ) -> BoxReplayFuture<'_> {
+                panic!("Composer must send the frozen stream")
+            }
+            fn execute_stream(
+                &self,
+                _: ValidatedReplayRequest,
+                mut reader: ReplayReader,
                 length: u64,
                 _: ExchangeCancellation,
             ) -> BoxReplayFuture<'_> {
-                use std::io::Read as _;
-                let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes).unwrap();
-                assert_eq!(bytes.len() as u64, length);
                 Box::pin(async move {
+                    use tokio::io::AsyncReadExt as _;
+                    let mut bytes = Vec::new();
+                    reader.read_to_end(&mut bytes).await.unwrap();
+                    assert_eq!(bytes.len() as u64, length);
                     Ok(ReplayResponse {
                         source_version: HttpLegVersion::Http1,
                         status: 200,
@@ -2277,7 +2318,7 @@ mod tests {
             .execute(
                 &service,
                 input,
-                Some((file, u64::try_from(length).unwrap())),
+                Some(ReplayInput::File(file, u64::try_from(length).unwrap())),
                 Some(origin.clone()),
                 true,
             )
@@ -2406,10 +2447,20 @@ mod tests {
             acknowledge_credentials: false,
         };
         let error = manager
-            .execute(&service, input, Some((file, 4)), None, true)
+            .execute(
+                &service,
+                input,
+                Some(ReplayInput::File(file, 4)),
+                None,
+                true,
+            )
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("does not support file bodies"));
+        assert!(
+            error
+                .to_string()
+                .contains("does not support streamed request bodies")
+        );
         assert_eq!(manager.history(), [] as [crate::ComposerSnapshot; 0]);
     }
 

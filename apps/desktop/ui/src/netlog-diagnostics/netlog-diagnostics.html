@@ -11,13 +11,14 @@
       <p>{{lookupCount}} <if condition="summary.dnsFailures">· <if condition="summary.originalEventsAvailable"><button type="button" class="text-button" @click="{showFailures('dns:failures',e)}">{{dnsFailureCount}}</button></if><if condition="!summary.originalEventsAvailable">{{dnsFailureCount}}</if></if></p>
       <if condition="summary.dns.length">
         <details><summary>Lookup details</summary><ul class="evidence-list">
-          <for each="source in summary.dns"><li key="{{source.eventIndex}}">
+          <for each="source in dns"><li key="{{source.eventIndex}}">
             <p class="field-help">{{source.sourceType}} {{source.sourceId}}</p>
             <if condition="summary.originalEventsAvailable"><div class="inline-actions"><button type="button" class="secondary compact-button" @click="{showSourceRecords(source.supportingRecords,source.eventIndex,e)}">View recorded events</button><button type="button" class="secondary compact-button" @click="{showSourceEvents(source.sourceId,e)}">View source events</button></div></if>
             <dl data-copy-surface><for each="field in source.fields"><div><dt>{{field.label}}</dt><dd>{{field.value}}</dd></div></for></dl>
             <div class="inline-actions"><for each="id in source.originalRequestIds"><button key="{{id}}" type="button" class="secondary compact-button" @click="{openRequest(id,null,e)}">Request {{id}}</button></for></div>
           </li></for>
-        </ul></details>
+        </ul><if condition="summary.dns.length > dns.length"><button type="button" class="secondary compact-button" @click="{moreSources('dns')}">Show more lookups</button></if>
+        </details>
       </if>
     </section>
     <section aria-labelledby="netlog-connections-heading">
@@ -25,13 +26,14 @@
       <p>{{socketCount}} · {{secureConnectionCount}} (TLS) <if condition="summary.tlsFailures">· <if condition="summary.originalEventsAvailable"><button type="button" class="text-button" @click="{showFailures('tls:failures',e)}">{{tlsFailureCount}}</button></if><if condition="!summary.originalEventsAvailable">{{tlsFailureCount}}</if></if></p>
       <if condition="summary.connections.length">
         <details><summary>Connection details</summary><ul class="evidence-list">
-          <for each="source in summary.connections"><li key="{{source.eventIndex}}">
+          <for each="source in connections"><li key="{{source.eventIndex}}">
             <p class="field-help">{{source.sourceType}} {{source.sourceId}}</p>
             <if condition="summary.originalEventsAvailable"><div class="inline-actions"><button type="button" class="secondary compact-button" @click="{showSourceRecords(source.supportingRecords,source.eventIndex,e)}">View recorded events</button><button type="button" class="secondary compact-button" @click="{showSourceEvents(source.sourceId,e)}">View source events</button></div></if>
             <dl data-copy-surface><for each="field in source.fields"><div><dt>{{field.label}}</dt><dd>{{field.value}}</dd></div></for></dl>
             <div class="inline-actions"><for each="id in source.originalRequestIds"><button key="{{id}}" type="button" class="secondary compact-button" @click="{openRequest(id,null,e)}">Request {{id}}</button></for></div>
           </li></for>
-        </ul></details>
+        </ul><if condition="summary.connections.length > connections.length"><button type="button" class="secondary compact-button" @click="{moreSources('connections')}">Show more connections</button></if>
+        </details>
       </if>
     </section>
   </section>
@@ -49,7 +51,7 @@
     <if condition="summary.originalEventsAvailable">
     <if condition="navigationLabel"><div class="inline-actions"><p>{{navigationLabel}}</p><button type="button" class="secondary compact-button" @click="{clearNavigation()}">Search all events</button></div></if>
     <form class="event-search" @submit="{submitSearch(e)}">
-      <label>Search events<input w-ref="{searchInput}" type="search" maxlength="256" autocomplete="off"></label>
+      <label>Search events<input w-ref="{searchInput}" type="search" autocomplete="off"></label>
       <label>Event type<select aria-label="Event type" @change="{filterChanged(e)}">
         <option value="" ?selected="{{category == ''}}">All events</option>
         <option value=":failures" ?selected="{{category == ':failures'}}">Failure events</option>
@@ -61,9 +63,10 @@
         <option value="request" ?selected="{{category == 'request'}}">Request events</option>
         <option value="other" ?selected="{{category == 'other'}}">Other events</option>
       </select></label>
+      <label class="raw-search"><input w-ref="{originalInput}" type="checkbox">Include original JSON</label>
       <button type="submit" class="secondary">Search</button>
     </form>
-    <p role="status">{{eventStatus}}</p>
+    <p role="status">{{eventStatus}}</p><if condition="linksError"><p role="alert">{{linksError}}</p></if>
     <if condition="eventError"><p role="status">Recorded events unavailable. {{eventError}}</p><button type="button" class="secondary compact-button" @click="{retryEvents()}">Retry</button></if>
     <ul class="evidence-list" aria-busy="{{eventBusy}}">
       <for each="event in events"><li key="{{event.index}}">
@@ -75,7 +78,7 @@
           <if condition="!eventsOnly"><for each="request in event.requests"><button key="{{request.originalId}}" type="button" class="secondary compact-button" @click="{openRequest(request.originalId,request.id,e)}">Request {{request.originalId}}</button></for></if>
           <if condition="event.rawAvailable"><button type="button" class="secondary compact-button" aria-expanded="{{event.expanded}}" @click="{toggleRaw(event.index)}"><if condition="rawIndex != event.index">Show original event</if><if condition="rawIndex == event.index">Hide original event</if></button></if>
         </div>
-        <if condition="event.requestsLimited"><p class="field-help">Additional request links were omitted.</p></if>
+        <if condition="!eventsOnly && event.requestsLimited"><button type="button" class="secondary compact-button" ?disabled="{{loadingLinks}}" @click="{moreRequests(event.index)}">Show more requests</button></if>
         <if condition="rawIndex == event.index">
           <p class="field-help">Original event data can contain private information.</p>
           <if condition="rawStatus"><p role="status">{{rawStatus}}</p></if>

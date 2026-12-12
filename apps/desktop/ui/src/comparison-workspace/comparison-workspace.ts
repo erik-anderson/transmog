@@ -1,3 +1,4 @@
+import type { CaptureTextSource } from "../capture-text/capture-text.js";
 import { observable } from "@microsoft/webui-framework";
 import { captureFocus, captureRenderScope } from "../rendering.js";
 import { invoke } from "@tauri-apps/api/core";
@@ -44,7 +45,10 @@ export class ComparisonWorkspace extends WorkspaceElement {
   pairingHeaders!: HTMLInputElement;
   counterpartSearch!: HTMLInputElement;
   @observable comparisonResult: ComparisonResult | null = null;
-  @observable comparisonRows: ComparisonRow[] = [];
+  @observable comparisonRows: (ComparisonRow & {
+    leftSource: CaptureTextSource | null;
+    rightSource: CaptureTextSource | null;
+  })[] = [];
   @observable comparisonBusy = false;
   @observable comparisonStatus = "";
   @observable comparisonSummary = "";
@@ -181,7 +185,7 @@ export class ComparisonWorkspace extends WorkspaceElement {
       this.queryNames.value = result.options.excludedQueryNames.join(", ");
       this.pairingHeaders.value = result.options.requestHeaders.join(", ");
       this.pairingBodyDigest = result.options.requestBodyDigest;
-      this.updateCapture(result, 0);
+      this.updateCapture(result);
       if (previous) {
         void invoke("close_capture_comparison", { id: previous }).catch(() => {});
       }
@@ -221,7 +225,7 @@ export class ComparisonWorkspace extends WorkspaceElement {
         offset = 0,
         active: ComparisonRow | undefined;
       if (anchor) {
-        for (let page = 0; page < 8; page++) {
+        while (offset < result.totalRows) {
           active = rows.find((row) => row.section === anchor.section && row.field === anchor.field);
           if (active || offset + 64 >= result.totalRows) {
             break;
@@ -496,13 +500,25 @@ export class ComparisonWorkspace extends WorkspaceElement {
     this.comparisonRange = this.comparisonResult
       ? `Evidence rows ${this.comparisonOffset + 1}–${Math.min(this.comparisonOffset + 64, this.comparisonResult.totalRows)} of ${this.comparisonResult.totalRows}`
       : "";
-    this.comparisonRows = this.pageRows.filter(
-      (r) =>
-        (this.comparisonSection === "All" ||
-          r.section === this.comparisonSection ||
-          r.section === this.comparisonSection + " trailers") &&
-        (!this.comparisonChangesOnly || r.state !== "equal"),
-    );
+    this.comparisonRows = this.pageRows
+      .filter(
+        (r) =>
+          (this.comparisonSection === "All" ||
+            r.section === this.comparisonSection ||
+            r.section === this.comparisonSection + " trailers") &&
+          (!this.comparisonChangesOnly || r.state !== "equal"),
+      )
+      .map((row) => ({
+        ...row,
+        leftSource:
+          row.leftTruncated && this.comparisonResult
+            ? { kind: "comparison", id: this.comparisonResult.id, index: row.index, right: false }
+            : null,
+        rightSource:
+          row.rightTruncated && this.comparisonResult
+            ? { kind: "comparison", id: this.comparisonResult.id, index: row.index, right: true }
+            : null,
+      }));
   }
   async page(direction: number): Promise<void> {
     const result = this.comparisonResult;
@@ -543,7 +559,7 @@ export class ComparisonWorkspace extends WorkspaceElement {
     if (position < 0) {
       position = direction > 0 ? -1 : result.totalRows;
     }
-    for (let scanned = 0; scanned < 9; scanned++) {
+    while (this.isConnected) {
       const candidate = this.pageRows.filter(
         (r) => r.state === "different" && (direction > 0 ? r.index > position : r.index < position),
       );
@@ -573,7 +589,11 @@ export class ComparisonWorkspace extends WorkspaceElement {
       if (direction > 0 ? !this.comparisonNext : this.comparisonOffset === 0) {
         break;
       }
+      const previous = this.comparisonOffset;
       await this.page(direction);
+      if (previous === this.comparisonOffset) {
+        return;
+      }
       if (changeRevision !== this.changeRevision || this.comparisonResult?.id !== result.id) {
         return;
       }
@@ -696,7 +716,7 @@ export class ComparisonWorkspace extends WorkspaceElement {
         return;
       }
       const previous = this.captureResult?.id;
-      this.updateCapture(result, 0);
+      this.updateCapture(result);
       if (previous) {
         void invoke("close_capture_comparison", { id: previous }).catch(() => {});
       }
@@ -717,7 +737,8 @@ export class ComparisonWorkspace extends WorkspaceElement {
       void invoke("cancel_comparison", { operationId: this.captureOperation }).catch(() => {});
     }
   }
-  private updateCapture(result: CaptureComparison, offset: number): void {
+  private updateCapture(result: CaptureComparison): void {
+    const offset = result.rows[0]?.index ?? 0;
     if (this.captureResult?.id !== result.id) {
       this.choiceRevision++;
       this.counterpartRow = null;
@@ -726,7 +747,9 @@ export class ComparisonWorkspace extends WorkspaceElement {
     }
     this.captureResult = result;
     this.captureOffset = offset;
-    this.captureRange = `Pair rows ${offset + 1}–${Math.min(offset + 100, result.total)} of ${result.total}`;
+    this.captureRange = result.total
+      ? `Pair rows ${offset + 1}–${offset + result.rows.length} of ${result.total}`
+      : "No pair rows";
     this.captureNext = offset + 100 < result.total;
     this.captureSummary = `${result.leftCount} left / ${result.rightCount} right · ${result.changed} changed metadata · ${result.equalMetadata} equal metadata · ${result.unresolved} unresolved · ${result.leftOnly} left only · ${result.rightOnly} right only · ${result.unavailable} unavailable`;
     this.captureStatus = result.note;
@@ -757,7 +780,7 @@ export class ComparisonWorkspace extends WorkspaceElement {
       if (revision !== this.captureRevision) {
         return;
       }
-      this.updateCapture(result, offset);
+      this.updateCapture(result);
     } catch (error: unknown) {
       if (revision === this.captureRevision) {
         this.captureStatus = describeError(error);

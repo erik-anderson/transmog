@@ -1171,7 +1171,7 @@ pub(crate) async fn inspect_body(
     if matches!(
         metadata.availability,
         BodyAvailability::Disabled | BodyAvailability::Evicted | BodyAvailability::QuotaOmitted
-    ) || metadata.retained_bytes == 0
+    ) || metadata.length_known && metadata.retained_bytes == 0
     {
         return Ok(BodyInspection {
             metadata,
@@ -1205,35 +1205,8 @@ pub(crate) async fn inspect_body(
             false,
         ));
     }
-    let read_length = if request.decode_content && !metadata.content_codings.is_empty() {
-        usize::try_from(metadata.retained_bytes)
-            .ok()
-            .filter(|length| *length <= crate::body_store::MAX_BODY_READ_BYTES)
-            .ok_or_else(|| {
-                AppError::new(
-                    ErrorCategory::Limit,
-                    "encoded body is too large for bounded preview decoding",
-                    false,
-                )
-            })?
-    } else {
-        max_bytes
-    };
-    let range = store
-        .read_range(exchange_id, boundary, request.offset, read_length)
-        .map_err(|error| AppError::new(ErrorCategory::Unavailable, error.to_string(), false))?;
-    let mut bytes = range.bytes;
-    metadata.retained_bytes = range.retained_bytes;
-    if let Some(latest) = store
-        .metadata(exchange_id)
-        .into_iter()
-        .find(|body| body.boundary == request.boundary)
-    {
-        metadata.length_known = latest.length_known;
-        metadata.observed_bytes = latest.observed_bytes;
-    }
-    let mut decoded = false;
-    if request.decode_content && !metadata.content_codings.is_empty() {
+    let decoded = request.decode_content && !metadata.content_codings.is_empty();
+    let range = if decoded {
         if metadata.availability != BodyAvailability::Complete {
             return Err(AppError::new(
                 ErrorCategory::InvalidInput,
@@ -1241,16 +1214,29 @@ pub(crate) async fn inspect_body(
                 false,
             ));
         }
-        bytes = decode_content(&metadata.content_codings, bytes).await?;
-        decoded = true;
+        let source = store.clone();
+        tokio::task::spawn_blocking(move || {
+            source.decoded(exchange_id, boundary)?.read(0, max_bytes)
+        })
+        .await
+        .map_err(|_| AppError::new(ErrorCategory::Internal, "Body decoder worker failed", true))??
+    } else {
+        store
+            .read_range(exchange_id, boundary, request.offset, max_bytes)
+            .map_err(|error| AppError::new(ErrorCategory::Unavailable, error.to_string(), false))?
+    };
+    let mut bytes = range.bytes;
+    if let Some(latest) = store
+        .metadata(exchange_id)
+        .into_iter()
+        .find(|body| body.boundary == request.boundary)
+    {
+        metadata = latest;
     }
-    let decoded_truncated = decoded && bytes.len() > max_bytes;
-    if decoded_truncated {
-        bytes.truncate(max_bytes);
+    if !decoded {
+        metadata.retained_bytes = range.retained_bytes;
     }
-    let partial = decoded_truncated
-        || (!decoded
-            && request.offset.saturating_add(bytes.len() as u64) < metadata.retained_bytes);
+    let partial = request.offset.saturating_add(bytes.len() as u64) < range.retained_bytes;
     // A prefix isn't a JSON document. Keep the retained text available for paging.
     let partial_json = partial && request.representation == BodyRepresentation::Formatted;
     let requested = if partial_json {

@@ -556,7 +556,7 @@ mod tests {
         panic!("The fixture did not reach the serialized library capacity");
     }
     #[test]
-    fn normalized_favorites_must_still_fit_the_reload_limits() {
+    fn long_normalized_favorites_reload() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("scripts.json");
         let library = Library::load(Some(&path));
@@ -579,14 +579,11 @@ mod tests {
                         value: value.clone(),
                     }),
                 };
-                assert_eq!(
-                    library
-                        .change(TrafficFavoritesChange::Add {
-                            entries: vec![entry]
-                        })
-                        .is_ok(),
-                    count == 127
-                );
+                library
+                    .change(TrafficFavoritesChange::Add {
+                        entries: vec![entry],
+                    })
+                    .unwrap();
             }
         }
         assert_eq!(
@@ -595,7 +592,7 @@ mod tests {
                 .unwrap()
                 .entries
                 .len(),
-            3
+            6
         );
     }
     #[test]

@@ -2646,7 +2646,14 @@ await page.addInitScript(
               state.netlogShortPageAfter != null && query.after === state.netlogShortPageAfter
                 ? 23
                 : query.limit;
-            const page = events.slice(start, start + limit);
+            const page = events.slice(start, start + limit).map((event) => {
+              const offset = query.requestOffset ?? 0;
+              return {
+                ...event,
+                requests: event.requests.slice(offset, offset + 32),
+                requestsLimited: event.requests.length > offset + 32,
+              };
+            });
             return {
               nextCursor: start + page.length < events.length ? page.at(-1).index : null,
               previousCursor: start > 0 ? page[0].index : null,
@@ -3123,9 +3130,26 @@ await page.addInitScript(
             };
           }
           case "traffic_search_entry":
+            if (args.offset === 2)
+              return {
+                entryId: args.id,
+                moreMatches: false,
+                matches: [
+                  {
+                    boundary: "client-response",
+                    field: "Decoded text body",
+                    startUtf16: 20,
+                    endUtf16: 24,
+                    before: "",
+                    matched: "CAFÉ",
+                    after: "",
+                    shortened: false,
+                  },
+                ],
+              };
             return {
               entryId: args.id,
-              moreMatches: false,
+              moreMatches: true,
               matches: [
                 {
                   boundary: "client-response",
@@ -3272,7 +3296,7 @@ await page.addInitScript(
                 add("other", { kind: "other" }, "Other");
               if (candidate == null || candidate === "Unavailable")
                 add("unavailable", { kind: "unavailable" }, "Unavailable");
-              else if (String(candidate).length > 255) {
+              else if (/\p{Cc}/u.test(String(candidate))) {
                 omittedEntries++;
               } else if (numericColumns.has(request.dimension))
                 add(
@@ -3453,7 +3477,7 @@ await page.addInitScript(
               state.failedHeaderSearch &&
               args.query.headerSearch?.value === state.failedHeaderSearch
             )
-              throw new Error("Fixture header search reached its limit");
+              throw new Error("Fixture header search failed");
             if (
               state.deferredHeaderSearch &&
               args.query.headerSearch?.value === state.deferredHeaderSearch
@@ -3488,15 +3512,10 @@ await page.addInitScript(
               offset = Math.max(0, rows.length - limit);
             }
             const headerCells = new Map();
-            const headerHighlightLimited =
-              !!args.query.headerHighlights?.length &&
-              rows.length > (state.headerHighlightLimit ?? Infinity);
             if (command === "query_traffic_view" && args.query.headerColumns?.length) {
               const columns = args.query.headerColumns;
               const repeats = new Map();
-              for (const column of headerHighlightLimited
-                ? []
-                : (args.query.headerHighlights ?? [])) {
+              for (const column of args.query.headerHighlights ?? []) {
                 const counts = new Map();
                 for (const row of rows) {
                   for (const value of new Set(headerValues(row, column).filter(Boolean))) {
@@ -3533,7 +3552,7 @@ await page.addInitScript(
             };
             if (command === "query_sessions") return page;
             const id = "view-" + (state.viewSequence = (state.viewSequence ?? 0) + 1),
-              view = { id, ids: rows.map((row) => row.id), page, headerHighlightLimited };
+              view = { id, ids: rows.map((row) => row.id), page };
             (state.trafficViews ??= new Map()).set(id, { ...view, headerCells });
             state.rowMap = new Map(state.sessions.map((row) => [row.id, row]));
             if (state.deferTrafficViewReply) {
@@ -3748,7 +3767,11 @@ await page.addInitScript(
             state.rangeRequests ??= [];
             state.rangeRequests.push(structuredClone(request));
             const total = BigInt(
-              !composer && state.hexLargeTotal ? state.hexLargeTotal : retained.length,
+              args.decoded
+                ? state.decodedHexSize
+                : !composer && state.hexLargeTotal
+                  ? state.hexLargeTotal
+                  : retained.length,
             );
             const offset = BigInt(request.offset),
               count = Number(
@@ -3756,8 +3779,9 @@ await page.addInitScript(
                   ? total - offset
                   : BigInt(request.maxBytes),
               );
-            const bytes =
-              !composer && state.hexLargeTotal
+            const bytes = args.decoded
+              ? new Uint8Array(count).fill(0xff)
+              : !composer && state.hexLargeTotal
                 ? Array.from({ length: count }, (_, index) =>
                     Number((offset + BigInt(index)) % 256n),
                   )
@@ -3774,7 +3798,7 @@ await page.addInitScript(
               ),
             };
             if (state.bodyOverride && !composer) Object.assign(metadata, state.bodyOverride);
-            metadata.retainedBytes = Number(total);
+            if (!args.decoded) metadata.retainedBytes = Number(total);
             const header = new TextEncoder().encode(
               JSON.stringify({
                 metadata,
@@ -11359,6 +11383,11 @@ try {
   assert.equal(await page.evaluate(() => globalThis.matchUnsafe), undefined);
   await matchDialog.getByRole("button", { name: "Next match", exact: false }).click();
   assert.equal(await matchDialog.locator("mark").textContent(), "Café");
+  await matchDialog.press("F3");
+  await matchDialog.getByText(/Match 3 of 3/).waitFor();
+  assert.equal(await matchDialog.locator("mark").textContent(), "CAFÉ");
+  await matchDialog.press("Shift+F3");
+  await matchDialog.getByText(/Match 2 of 2/).waitFor();
   await matchDialog.press("Shift+F3");
   assert.equal(await matchDialog.locator("mark").textContent(), "Café");
   const nextEntry = matchDialog.getByRole("button", { name: "Next entry", exact: true });

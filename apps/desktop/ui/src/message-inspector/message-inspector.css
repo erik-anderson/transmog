@@ -43,6 +43,7 @@ auth-inspector { container-type:inline-size; }
 .body-scroll { min-height:0; overflow:auto; background:var(--code); }
 .body-scroll:has(body-source-viewer) { display:flex; flex-direction:column; }
 .body-scroll > body-source-viewer { flex:1; }
+.body-scroll > capture-text + body-source-viewer { min-height:6rem; }
 .body-scroll > capture-text { flex:none; padding-inline:.5rem; }
 .body-scroll:has(> capture-text[data-expanded]) > :is(body-source-viewer,.body-notice) { display:none; }
 .body-scroll:has(body-source-viewer) > .body-notice { max-height:35%; overflow:auto; }

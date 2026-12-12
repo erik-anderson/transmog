@@ -83,22 +83,19 @@ fn scene(owner: &str, incarnation: &str, body: &[u8], skipped: usize) -> Capture
             "resource":{"sha256":style_hash,"bytes":body.len(),"status":200,"reason":"OK","headers":"Content-Type: text/css\r\n"}}],
         "report": report
     })).unwrap();
-    let root = Arc::new(tempfile::tempdir().unwrap());
     durable
-        .hydrate(root.clone(), &mut |resource| {
+        .hydrate(&mut |resource| {
             let bytes = if resource.sha256 == html_hash {
                 html.as_slice()
             } else {
                 body
             };
-            let path = root.path().join(&resource.sha256);
-            fs::write(&path, bytes).unwrap();
             Ok(CapturedResource {
                 sha256: resource.sha256.clone(),
                 status: resource.status,
                 reason: resource.reason.clone(),
                 headers: resource.headers.clone(),
-                body_path: path,
+                body: bytes.into(),
             })
         })
         .unwrap()
@@ -130,18 +127,16 @@ fn revision(saved: &SavedDemo) -> SavedDemoRevision {
     }
 }
 fn body(page: &CapturedPage) -> Vec<u8> {
-    fs::read(
-        page.resolve(
-            "GET",
-            "https://demo.invalid/theme.css",
-            Some(&[]),
-            None,
-            false,
-        )
-        .unwrap()
-        .body_path,
+    page.resolve(
+        "GET",
+        "https://demo.invalid/theme.css",
+        Some(&[]),
+        None,
+        false,
     )
     .unwrap()
+    .body
+    .to_vec()
 }
 fn bodies(root: &Path) -> usize {
     fs::read_dir(root)

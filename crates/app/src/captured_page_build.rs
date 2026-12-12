@@ -10,14 +10,12 @@ use crate::{
 };
 use std::{
     collections::HashMap,
-    path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
 use transmog_core::intercept::ExchangeId;
 
 pub(super) struct SceneBuilder {
     numeric: ExchangeId,
-    root: tempfile::TempDir,
     files: HashMap<(String, String), Vec<ResourceVariant>>,
     bytes: u64,
     signature_bytes: u64,
@@ -30,10 +28,9 @@ pub(super) struct SceneBuilder {
     navigation_time: u64,
 }
 impl SceneBuilder {
-    pub(super) fn new(numeric: ExchangeId, root: tempfile::TempDir, navigation_time: u64) -> Self {
+    pub(super) fn new(numeric: ExchangeId, navigation_time: u64) -> Self {
         Self {
             numeric,
-            root,
             files: HashMap::new(),
             bytes: 0,
             signature_bytes: 0,
@@ -121,15 +118,10 @@ impl SceneBuilder {
         if canceled.load(Ordering::Acquire) {
             return Err(error("Captured page preview canceled"));
         }
-        let path = self
-            .root
-            .path()
-            .join(format!("resource-{}.bin", self.resources));
         let result = materialize(
             application,
             store,
             &candidate,
-            &path,
             MAX_RESOURCE_BYTES.min(MAX_SCENE_BYTES - self.bytes),
             canceled,
         )
@@ -264,7 +256,6 @@ impl SceneBuilder {
             positions: std::sync::Mutex::new(HashMap::new()),
             files: std::sync::Arc::new(self.files),
             overlay: crate::captured_page_overlay::Overlay::default(),
-            root: std::sync::Arc::new(self.root),
         })
     }
 }
@@ -285,7 +276,6 @@ async fn materialize(
     application: &Application,
     store: &BodyStore,
     candidate: &Candidate,
-    path: &Path,
     limit: u64,
     canceled: &AtomicBool,
 ) -> Result<(CapturedResource, u64), AppError> {
@@ -295,7 +285,8 @@ async fn materialize(
         &format!("{:032x}", candidate.id.0),
         "client-response",
     )?;
-    let result = Box::pin(body.write_to_cancellable(path, limit, canceled)).await?;
+    let body = Box::pin(body.preview_bytes(limit, canceled)).await?;
+    let size = body.len() as u64;
     let reason = candidate.reason.clone().unwrap_or_else(|| {
         http::StatusCode::from_u16(candidate.head.status)
             .ok()
@@ -307,16 +298,13 @@ async fn materialize(
         CapturedResource {
             sha256: {
                 use sha2::{Digest, Sha256};
-                hex::encode(Sha256::digest(
-                    std::fs::read(path)
-                        .map_err(|_| error("Frozen response could not be hashed"))?,
-                ))
+                hex::encode(Sha256::digest(&body))
             },
             status: candidate.head.status,
             reason,
-            headers: browser_headers(&candidate.head, result.bytes),
-            body_path: path.into(),
+            headers: browser_headers(&candidate.head, size),
+            body,
         },
-        result.bytes,
+        size,
     ))
 }

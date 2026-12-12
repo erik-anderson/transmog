@@ -110,8 +110,8 @@ export function parseFilterValues(
     .filter(Boolean)
     .map((item): TrafficFilterValue => {
       try {
-        if ([...item].length > 255 || /[\p{Cc}]/u.test(item)) {
-          throw new Error("Use at most 255 characters without control characters");
+        if (/[\p{Cc}]/u.test(item)) {
+          throw new Error("Enter a value without control characters");
         }
         if (dimension === "host") {
           const wildcard = item.startsWith("*.");

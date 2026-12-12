@@ -67,7 +67,7 @@ pub struct SessionColumnFilter {
     pub column: TrafficColumn,
     /// Comparison operation.
     pub operator: FilterOperator,
-    /// Text or base-ten integer, bounded to 255 characters.
+    /// Text or base-ten integer.
     pub value: String,
 }
 
@@ -338,9 +338,6 @@ pub struct TrafficView {
     pub ids: Vec<String>,
     /// Initial bounded metadata window and catalog counters.
     pub page: SessionPage,
-    /// Repeated-value highlighting exceeded its budget. Row values remain available.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub header_highlight_limited: bool,
 }
 
 // Keep each desktop IPC response independent of the capture size. The
@@ -986,7 +983,7 @@ fn ordered_rows(
             false,
         ));
     }
-    validate_filter(input.search.as_deref())?;
+    validate_search(input.search.as_deref())?;
     if let Some(search) = &input.header_search {
         search.validate()?;
     }
@@ -1178,17 +1175,11 @@ pub(crate) fn traffic_view(
                 .with_heads(exchange, |heads| headers.project(row, &heads));
         }
     }
-    let header_highlight_limited = headers.highlight_limited;
     let id = views
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(ids.clone(), headers)?;
-    Ok(TrafficView {
-        id,
-        ids,
-        page,
-        header_highlight_limited,
-    })
+    Ok(TrafficView { id, ids, page })
 }
 
 pub(crate) fn traffic_ids(
@@ -1416,7 +1407,7 @@ pub(crate) struct PreparedFilter {
 
 impl PreparedFilter {
     pub(crate) fn new(filter: &SessionColumnFilter) -> Result<Self, AppError> {
-        validate_filter(Some(&filter.value))?;
+        validate_search(Some(&filter.value))?;
         let numeric = filter.value.parse::<u64>().ok();
         if filter.column == TrafficColumn::RequestNumber
             && (filter.operator == FilterOperator::Contains
@@ -1555,6 +1546,17 @@ fn sort_rows(rows: &mut [SessionSummary], sort: &SessionSort) {
             (text_value(row, sort.column).to_lowercase(), row.id.clone())
         });
     }
+}
+
+fn validate_search(value: Option<&str>) -> Result<(), AppError> {
+    if value.is_some_and(|text| text.chars().any(char::is_control)) {
+        return Err(AppError::new(
+            ErrorCategory::InvalidInput,
+            "Search text contains control characters",
+            false,
+        ));
+    }
+    Ok(())
 }
 
 fn validate_filter(value: Option<&str>) -> Result<(), AppError> {
@@ -2939,7 +2941,14 @@ mod tests {
         );
         let page = facet_counts(&service, &searched, &traces, None).unwrap();
         assert_eq!(page.included_options[0].count, 2);
-        assert_eq!(page.omitted_entries, 1);
+        assert_eq!(page.omitted_entries, 0);
+        let mut exact = searched;
+        exact.search = Some("x".repeat(300));
+        let options = facet_counts(&service, &exact, &traces, None)
+            .unwrap()
+            .options;
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].count, 1);
     }
 
     #[test]
@@ -3472,13 +3481,13 @@ mod tests {
             assert_eq!(page.matching_entries, 3);
             let is_destination =
                 dimension == TrafficDimension::Facet(TrafficFacet::FetchDestination);
-            assert_eq!(page.omitted_entries, usize::from(!is_destination));
+            assert_eq!(page.omitted_entries, 0);
             assert_eq!(
                 page.options
                     .iter()
                     .map(|option| option.count)
                     .sum::<usize>(),
-                if is_destination { 4 } else { 2 }
+                if is_destination { 4 } else { 3 }
             );
             for option in page.options {
                 let query = SessionQueryInput {
@@ -3541,8 +3550,17 @@ mod tests {
         let mut invalid = request;
         invalid.include_values = vec![TrafficFilterValue::Text("200".into())];
         assert!(facet_counts(&service, &invalid, &traces, None).is_err());
-        invalid.include_values = vec![TrafficFilterValue::Unavailable; 257];
-        assert!(facet_counts(&service, &invalid, &traces, None).is_err());
+        let mut many = invalid;
+        many.include_values = (100..400)
+            .map(|n| TrafficFilterValue::Number(n.to_string()))
+            .collect();
+        assert_eq!(
+            facet_counts(&service, &many, &traces, None)
+                .unwrap()
+                .included_options
+                .len(),
+            300
+        );
     }
 
     #[test]

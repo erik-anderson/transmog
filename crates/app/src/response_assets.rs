@@ -122,6 +122,22 @@ impl ResponseAsset {
     pub fn asset_ref(&self) -> String {
         format!("{}@{}", self.id, self.revision)
     }
+
+    pub(crate) async fn decode_preview(
+        &self,
+        bytes: Vec<u8>,
+        limit: u64,
+        canceled: &std::sync::atomic::AtomicBool,
+    ) -> Result<std::sync::Arc<[u8]>, AppError> {
+        let codings = if self.linked_body.is_some() {
+            Vec::new()
+        } else {
+            asset_codings(&self.headers)
+        };
+        crate::response_file::ResponseFile::preview(bytes, codings)
+            .preview_bytes(limit, canceled)
+            .await
+    }
 }
 
 /// Authored small response input.
@@ -1149,13 +1165,12 @@ impl ResponseAssetStore {
         Ok((asset, file))
     }
     /// Materializes bounded, stable bytes without exposing an external path to a browser.
-    pub(crate) async fn freeze_preview(
+    pub(crate) fn read_preview(
         &self,
         reference: &str,
-        destination: &Path,
         limit: u64,
         canceled: &std::sync::atomic::AtomicBool,
-    ) -> Result<(ResponseAsset, u64, String), AppError> {
+    ) -> Result<(ResponseAsset, Vec<u8>), AppError> {
         let asset = self.get(reference)?;
         let path = match &asset.linked_body {
             Some(link) => link.path.clone(),
@@ -1166,37 +1181,20 @@ impl ResponseAssetStore {
                 &asset.sha256,
             ),
         };
-        let file = snapshot::open(&path)?;
-        let frozen = snapshot::acquire(
-            file,
-            destination
-                .parent()
-                .ok_or_else(|| unavailable("Preview storage unavailable"))?,
+        let mut data = Vec::new();
+        let (bytes, sha256) = snapshot::copy_checked(
+            &mut snapshot::open(&path)?,
+            &mut data,
             limit,
             || canceled.load(std::sync::atomic::Ordering::Acquire),
+            || {},
         )?;
-        if asset.linked_body.is_none()
-            && (frozen.sha256 != asset.sha256 || frozen.bytes != asset.body_bytes)
-        {
+        if asset.linked_body.is_none() && (sha256 != asset.sha256 || bytes != asset.body_bytes) {
             return Err(unavailable(
                 "Stored response bytes do not match their immutable identity",
             ));
         }
-        let bytes = std::fs::read(frozen.file.path())
-            .map_err(|_| unavailable("Frozen response is unavailable"))?;
-        let codings = if asset.linked_body.is_some() {
-            Vec::new()
-        } else {
-            asset_codings(&asset.headers)
-        };
-        let result = crate::response_file::ResponseFile::preview(bytes, codings)
-            .write_to_cancellable(destination, limit, canceled)
-            .await?;
-        let sha256 = hex::encode(Sha256::digest(
-            std::fs::read(destination)
-                .map_err(|_| unavailable("Frozen response is unavailable"))?,
-        ));
-        Ok((asset, result.bytes, sha256))
+        Ok((asset, data))
     }
 
     fn resolve_linked(
@@ -1884,40 +1882,25 @@ mod preview_snapshot_tests {
             })
             .unwrap();
         assert!(asset.linked_body.is_some());
-        let output = root.path().join("frozen");
-        let (_, bytes, hash) = store
-            .freeze_preview(
-                &asset.asset_ref(),
-                &output,
-                32 * 1024 * 1024,
-                &AtomicBool::new(false),
-            )
+        let limit = 32 * 1024 * 1024;
+        let canceled = AtomicBool::new(false);
+        let (snapshot, input) = store
+            .read_preview(&asset.asset_ref(), limit, &canceled)
+            .unwrap();
+        let output = snapshot
+            .decode_preview(input, limit, &canceled)
             .await
             .unwrap();
-        assert_eq!(bytes, payload.len() as u64);
-        assert_eq!(hash, hex::encode(Sha256::digest(&payload)));
         std::fs::write(&file, b"edited").unwrap();
-        assert_eq!(std::fs::read(&output).unwrap(), payload);
+        assert_eq!(output.as_ref(), payload);
         assert!(
             store
-                .freeze_preview(
-                    &asset.asset_ref(),
-                    &root.path().join("limited"),
-                    2,
-                    &AtomicBool::new(false)
-                )
-                .await
+                .read_preview(&asset.asset_ref(), 2, &AtomicBool::new(false))
                 .is_err()
         );
         assert!(
             store
-                .freeze_preview(
-                    &asset.asset_ref(),
-                    &root.path().join("canceled"),
-                    32 * 1024 * 1024,
-                    &AtomicBool::new(true)
-                )
-                .await
+                .read_preview(&asset.asset_ref(), 32 * 1024 * 1024, &AtomicBool::new(true))
                 .err()
                 .unwrap()
                 .message
@@ -1926,19 +1909,17 @@ mod preview_snapshot_tests {
         std::fs::remove_file(&file).unwrap();
         assert!(
             store
-                .freeze_preview(
+                .read_preview(
                     &asset.asset_ref(),
-                    &root.path().join("missing"),
                     32 * 1024 * 1024,
                     &AtomicBool::new(false)
                 )
-                .await
                 .err()
                 .unwrap()
                 .message
                 .contains("unavailable")
         );
-        assert_eq!(std::fs::read(&output).unwrap(), payload);
+        assert_eq!(output.as_ref(), payload);
     }
 }
 

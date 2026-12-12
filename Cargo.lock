@@ -6473,6 +6473,7 @@ dependencies = [
  "percent-encoding",
  "quiche",
  "regex",
+ "regex-automata",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -6513,6 +6514,7 @@ dependencies = [
  "web_atoms",
  "zeroize",
  "zip",
+ "zstd",
 ]
 
 [[package]]

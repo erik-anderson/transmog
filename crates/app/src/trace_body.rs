@@ -12,7 +12,7 @@ use std::{
 use transmog_capture::{CaptureLimits, CaptureRecordKind, read_indexed_frame_with_codec};
 use transmog_saz::{ArchiveBody, SazArchive};
 
-use crate::body_store::SavedBodySource;
+use crate::{body_buffer::BodyBuffer, body_store::SavedBodySource};
 
 /// Clones independent cursors over one pinned, read-only source file. The lock
 /// covers only seek/read pairs; separate body streams never share positions.
@@ -58,6 +58,15 @@ impl SourceFile {
 impl SourceReader {
     pub(crate) const fn length(&self) -> u64 {
         self.length
+    }
+
+    pub(crate) fn unchanged(&self) -> bool {
+        self.file.lock().is_ok_and(|file| match &*file {
+            SourceFile::Package(member) => member.check_unchanged().is_ok(),
+            SourceFile::File(file) => file.metadata().is_ok_and(|metadata| {
+                metadata.len() == self.length && metadata.modified().ok() == self.modified
+            }),
+        })
     }
 
     pub(crate) fn check_file_unchanged(&self) -> io::Result<()> {
@@ -198,7 +207,7 @@ pub(crate) struct SazBodySource {
     archive: SazArchive<SourceReader>,
     body: ArchiveBody,
     length: Arc<AtomicU64>,
-    range_cache: Mutex<Option<Arc<tempfile::NamedTempFile>>>,
+    range_cache: Mutex<Option<Arc<BodyBuffer>>>,
 }
 impl SazBodySource {
     pub(crate) fn new(
@@ -268,11 +277,10 @@ impl SavedBodySource for SazBodySource {
         if cache.is_some() {
             return Ok(());
         }
-        let mut file = tempfile::NamedTempFile::new()?;
-        let bytes = Self::copy_retained(&mut self.archive.clone(), &self.body, &mut file)?;
-        file.flush()?;
+        let mut data = BodyBuffer::default();
+        let bytes = Self::copy_retained(&mut self.archive.clone(), &self.body, &mut data)?;
         self.length.store(bytes, Ordering::Release);
-        *cache = Some(Arc::new(file));
+        *cache = Some(Arc::new(data));
         Ok(())
     }
     fn open_at(&self, offset: u64) -> io::Result<Box<dyn Read + Send>> {
@@ -285,17 +293,11 @@ impl SavedBodySource for SazBodySource {
             .map_err(|_| io::Error::other("Saved archive byte cache failed"))?
             .clone();
         if let Some(cache) = cache {
-            let mut source = SourceReader::new(cache.reopen()?)?;
-            let length = self.length().ok_or(io::ErrorKind::UnexpectedEof)?;
-            if offset > length {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            source.seek(SeekFrom::Start(offset))?;
-            // Retain ownership of the temporary cache while this cursor is open.
-            return Ok(Box::new(CachedArchiveReader {
-                reader: source.take(length - offset),
-                _cache: cache,
-            }));
+            let offset = usize::try_from(offset)
+                .ok()
+                .filter(|&n| n <= cache.len())
+                .ok_or(io::ErrorKind::UnexpectedEof)?;
+            return Ok(Box::new(cache.reader(offset)));
         }
         self.open()
     }
@@ -311,16 +313,6 @@ impl SavedBodySource for EmptySavedBody {
 
     fn length(&self) -> Option<u64> {
         Some(0)
-    }
-}
-
-struct CachedArchiveReader {
-    reader: io::Take<SourceReader>,
-    _cache: Arc<tempfile::NamedTempFile>,
-}
-impl Read for CachedArchiveReader {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.reader.read(buffer)
     }
 }
 
@@ -519,6 +511,19 @@ mod tests {
     }
 
     #[test]
+    fn sequential_saz_reads_stream_without_populating_the_range_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let source = chunked_saz(
+            &root.path().join("trace.saz"),
+            zip::CompressionMethod::Deflated,
+        );
+        let mut first = Vec::new();
+        source.open().unwrap().read_to_end(&mut first).unwrap();
+        assert_eq!(first, b"hello");
+        assert!(source.range_cache.lock().unwrap().is_none());
+    }
+
+    #[test]
     fn compressed_saz_ranges_measure_once_and_release_the_cache_after_the_last_cursor() {
         let root = tempfile::tempdir().unwrap();
         let source = chunked_saz(
@@ -529,7 +534,7 @@ mod tests {
         source.prepare_ranges().unwrap();
         assert_eq!(source.length(), Some(5));
         let cache = source.range_cache.lock().unwrap().as_ref().unwrap().clone();
-        let cache_path = cache.path().to_owned();
+        let weak = Arc::downgrade(&cache);
         source.prepare_ranges().unwrap();
         assert!(Arc::ptr_eq(
             &cache,
@@ -541,9 +546,9 @@ mod tests {
         assert_eq!(bytes, b"ello");
         drop(cache);
         drop(source);
-        assert!(cache_path.exists());
+        assert!(weak.upgrade().is_some());
         drop(cursor);
-        assert!(!cache_path.exists());
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

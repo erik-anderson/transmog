@@ -94,24 +94,17 @@ export async function checkTrafficHeaderColumns(page, root, reload = false) {
     await page.screenshot({
       path: resolve(root, "../../../target/ui-check/header-column-repeated-values.png"),
     });
-    await page.evaluate(async () => {
-      globalThis.__workspaceFixture.headerHighlightLimit = 2;
-      await document.querySelector("app-shell").traffic.refreshSessions(undefined, true);
-    });
-    const limit = traffic.getByText(/Narrow the list to highlight repeated header values/);
-    await limit.waitFor();
-    assert.equal(await repeats.count(), 0);
-    assert.equal(await requestCells.getByText("another", { exact: true }).count(), 1);
     await request.press("Enter");
     await search.fill("CASE\tid");
     await search.press("Enter");
     assert.match(await search.evaluate((input) => input.validationMessage), /without tabs/);
+    await search.fill("x".repeat(4096));
+    assert.equal((await search.inputValue()).length, 4096);
     await search.fill("CASE-id");
     await search.press("Enter");
     const edit = traffic.getByRole("button", { name: "Edit header search" });
     await edit.waitFor();
     await requestCells.getByText("another", { exact: true }).waitFor({ state: "hidden" });
-    await limit.waitFor({ state: "hidden" });
     await repeats.nth(1).waitFor();
     const firstUrl = await page.evaluate(() => {
       const fixture = globalThis.__workspaceFixture;
@@ -135,7 +128,7 @@ export async function checkTrafficHeaderColumns(page, root, reload = false) {
       fixture.releaseHeaderSearch();
       delete fixture.releaseHeaderSearch;
     });
-    await traffic.getByText(/Fixture header search reached its limit/).waitFor();
+    await traffic.getByText(/Fixture header search failed/).waitFor();
     assert.match(await edit.textContent(), /CASE-id/);
     assert.equal(await requestCells.getByText("another", { exact: true }).count(), 0);
     assert.equal(
@@ -164,7 +157,6 @@ export async function checkTrafficHeaderColumns(page, root, reload = false) {
     await page.evaluate(() => globalThis.__workspaceFixture.releaseHeaderSearch());
     await traffic.getByText(/contains “Case-ID”/).waitFor();
     assert.equal(await requestCells.getByText("another", { exact: true }).count(), 0);
-    await page.evaluate(() => delete globalThis.__workspaceFixture.headerHighlightLimit);
     assert.equal(
       await page.evaluate(() => {
         const fixture = globalThis.__workspaceFixture;
@@ -236,7 +228,6 @@ export async function checkTrafficHeaderColumns(page, root, reload = false) {
     await page.evaluate(async (saved) => {
       const fixture = globalThis.__workspaceFixture;
       const traffic = document.querySelector("app-shell").traffic;
-      delete fixture.headerHighlightLimit;
       delete fixture.failedHeaderSearch;
       fixture.releaseHeaderSearch?.();
       delete fixture.releaseHeaderSearch;

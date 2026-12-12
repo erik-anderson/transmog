@@ -575,13 +575,33 @@ export async function checkNetlogImport(page, root, view) {
   assert.equal(await search.evaluate((node) => node === node.getRootNode().activeElement), true);
   assert.equal(await rawToggle.getAttribute("aria-expanded"), "false");
   await captures.getByLabel("Event type").selectOption("request");
+  const originalSearch = captures.getByRole("checkbox", { name: "Include original JSON" });
+  await originalSearch.check();
+  await search.fill("q".repeat(300));
+  await search.press("Enter");
+  await page.waitForFunction(() => {
+    const query = globalThis.__workspaceFixture.lastNetlogQuery.query;
+    return query.includeOriginal && query.search.length === 300;
+  });
+  await originalSearch.uncheck();
+  await page.evaluate(() => {
+    const event = globalThis.__workspaceFixture.netlogEvents.find(
+      (row) => row.eventType === "URL_REQUEST_START_JOB",
+    );
+    event.requests = Array.from({ length: 33 }, (_, i) => ({
+      id: String(i + 1),
+      originalId: String(i + 1) + ":1",
+    }));
+  });
   await search.fill("URL_REQUEST_START_JOB");
   await search.press("Enter");
   await captures.getByText("Request startup finished", { exact: true }).waitFor();
-
+  await captures.getByRole("button", { name: "Show more requests", exact: true }).click();
+  await captures.getByRole("button", { name: "Request 33:1", exact: true }).waitFor();
   await page.evaluate(() => {
     const state = globalThis.__workspaceFixture;
     const event = state.netlogEvents.find((row) => row.eventType === "URL_REQUEST_START_JOB");
+    event.requests = [];
     state.netlogEventsBeforePaging = state.netlogEvents;
     state.netlogEvents = Array.from({ length: 74 }, (_, index) => ({ ...event, index }));
     state.netlogShortPageAfter = 49;
@@ -785,7 +805,7 @@ export async function checkNetlogImport(page, root, view) {
       contentCodings: ["gzip"],
       availability: "complete",
     };
-    state.decodedHexSize = 512 * 1024;
+    state.decodedHexSize = 33 * 1024 * 1024;
     await inspector.inspectBody();
   });
   const expandHex = body.getByRole("button", { name: "Show full hex", exact: true });
@@ -795,10 +815,11 @@ export async function checkNetlogImport(page, root, view) {
   assert.deepEqual(
     await body.evaluate((inspector) => [
       inspector.hexPreview.bytes.length,
-      globalThis.__workspaceFixture.lastBodyRequest.decodeContent,
+      inspector.hexPreview.source.decoded,
+      inspector.hexPreview.source.totalBytes,
       inspector.bodyLimit.value,
     ]),
-    [524288, true, "262144"],
+    [65536, true, String(33 * 1024 * 1024), "262144"],
   );
   await page.screenshot({
     path: resolve(root, "../../../target/ui-check/decoded-hex-expanded.png"),

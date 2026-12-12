@@ -48,7 +48,7 @@ async fn compares_beyond_inspector_display_caps_and_keeps_partial_coverage() {
     b.push(HeaderField::try_new("x-long", format!("{}b", "x".repeat(3000))).unwrap());
     let registry = ComparisonRegistry::default();
     let op = registry.begin("test").unwrap();
-    let (rows, _, _) = algorithm::compare(
+    let (rows, _) = algorithm::compare(
         &evidence(HeaderBlock::from_fields(a)),
         &evidence(HeaderBlock::from_fields(b)),
         &ComparisonOptions::default(),
@@ -79,7 +79,7 @@ async fn duplicate_headers_keep_spelling_changes_and_explicit_exclusions() {
     ]));
     let registry = ComparisonRegistry::default();
     let op = registry.begin("test").unwrap();
-    let (rows, _, _) = algorithm::compare(
+    let (rows, _) = algorithm::compare(
         &a,
         &b,
         &ComparisonOptions {
@@ -130,7 +130,7 @@ async fn reordered_identical_headers_and_duplicates_are_equal() {
     for (left, right) in [(&a, &b), (&b, &a)] {
         let registry = ComparisonRegistry::default();
         let op = registry.begin("reordered").unwrap();
-        let (rows, _, tally) = algorithm::compare(left, right, &ComparisonOptions::default(), &op)
+        let (rows, tally) = algorithm::compare(left, right, &ComparisonOptions::default(), &op)
             .await
             .unwrap();
         assert_eq!(tally.changed, 0);
@@ -156,7 +156,7 @@ async fn added_or_removed_duplicates_do_not_flag_shifted_headers() {
     for (left, right) in [(&a, &b), (&b, &a)] {
         let registry = ComparisonRegistry::default();
         let op = registry.begin("duplicate-count").unwrap();
-        let (rows, _, _) = algorithm::compare(left, right, &ComparisonOptions::default(), &op)
+        let (rows, _) = algorithm::compare(left, right, &ComparisonOptions::default(), &op)
             .await
             .unwrap();
         let changes = rows
@@ -187,7 +187,7 @@ async fn reordered_headers_still_show_changed_values() {
     ]));
     let registry = ComparisonRegistry::default();
     let op = registry.begin("changed-value").unwrap();
-    let (rows, _, _) = algorithm::compare(&a, &b, &ComparisonOptions::default(), &op)
+    let (rows, _) = algorithm::compare(&a, &b, &ComparisonOptions::default(), &op)
         .await
         .unwrap();
     let changes = rows
@@ -240,7 +240,7 @@ async fn redacted_values_never_prove_equal_and_zero_timings_are_measured() {
     right.timings.push(("Measured interval".into(), 5));
     let registry = ComparisonRegistry::default();
     let op = registry.begin("redacted").unwrap();
-    let (rows, _, _) = algorithm::compare(&left, &right, &ComparisonOptions::default(), &op)
+    let (rows, _) = algorithm::compare(&left, &right, &ComparisonOptions::default(), &op)
         .await
         .unwrap();
     assert!(
@@ -470,10 +470,34 @@ async fn imported_pairs_freeze_bytes_and_keep_repeated_occurrences_uncertain() {
             .iter()
             .any(|r| r.left.as_deref() == Some(&a) && r.reason == "Explicit user choice")
     );
-    let undone = app
+    let separate = app
+        .capture_comparison_page(
+            &capture.id,
+            0,
+            None,
+            Some(a.clone()),
+            Some(b.clone()),
+            "unmatched",
+        )
+        .unwrap();
+    app.capture_comparison_page(&capture.id, 0, None, None, None, "reset")
+        .unwrap();
+    let unreset = app
         .capture_comparison_page(&capture.id, 0, None, None, None, "undo")
         .unwrap();
+    assert_eq!(unreset.left_only, separate.left_only);
+    assert_eq!(unreset.right_only, separate.right_only);
+    let paired = app
+        .capture_comparison_page(&capture.id, 0, None, None, None, "undo")
+        .unwrap();
+    assert!(paired.rows.iter().any(|row| row.left.as_ref() == Some(&a)
+        && row.right.as_ref() == Some(&b)
+        && row.reason == "Explicit user choice"));
+    let undone = app
+        .capture_comparison_page(&capture.id, 100, None, None, None, "undo")
+        .unwrap();
     assert_eq!(undone.unresolved, 3);
+    assert_eq!(undone.rows[0].index, 0);
     let result = app
         .compare_evidence(request(exchange(&a), exchange(&b)), [None, None])
         .await
@@ -637,34 +661,31 @@ async fn linked_asset_comparison_keeps_old_bytes_after_external_edit() {
 #[tokio::test]
 async fn representation_and_prefix_verdicts_do_not_claim_full_equality() {
     use sha2::{Digest, Sha256};
-    let root = tempfile::tempdir().unwrap();
-    let left_path = root.path().join("left");
-    let right_path = root.path().join("right");
-    let set_body =
-        |evidence: &mut Evidence, path: &std::path::Path, bytes: &[u8], complete: bool| {
-            std::fs::write(path, bytes).unwrap();
-            evidence.response.as_mut().unwrap().body = Body {
-                path: Some(path.into()),
-                length: Some(bytes.len() as u64),
-                digest: Some(hex::encode(Sha256::digest(bytes))),
-                complete,
-                representation: "encoded entity bytes".into(),
-                codings: vec![],
-                charset: None,
-                reason: if complete {
-                    String::new()
-                } else {
-                    "Truncated".into()
-                },
-            };
+    let set_body = |evidence: &mut Evidence, bytes: &[u8], complete: bool| {
+        let mut data = BodyBuffer::default();
+        std::io::Write::write_all(&mut data, bytes).unwrap();
+        evidence.response.as_mut().unwrap().body = Body {
+            data: Some(Arc::new(data)),
+            length: Some(bytes.len() as u64),
+            digest: Some(hex::encode(Sha256::digest(bytes))),
+            complete,
+            representation: "encoded entity bytes".into(),
+            codings: vec![],
+            charset: None,
+            reason: if complete {
+                String::new()
+            } else {
+                "Truncated".into()
+            },
         };
+    };
     let registry = ComparisonRegistry::default();
     let op = registry.begin("representations").unwrap();
     let mut left = evidence(headers(&[]));
     let mut right = evidence(headers(&[]));
-    set_body(&mut left, &left_path, b"same\r\n", true);
-    set_body(&mut right, &right_path, b"same\n", true);
-    let (rows, _, _) = algorithm::compare(
+    set_body(&mut left, b"same\r\n", true);
+    set_body(&mut right, b"same\n", true);
+    let (rows, _) = algorithm::compare(
         &left,
         &right,
         &ComparisonOptions {
@@ -683,10 +704,20 @@ async fn representation_and_prefix_verdicts_do_not_claim_full_equality() {
         rows.iter()
             .any(|r| r.field == "Decoded text" && r.state == ComparisonState::Equal)
     );
-    assert_eq!(std::fs::read(&left_path).unwrap(), b"same\r\n");
-    set_body(&mut left, &left_path, b"prefix", false);
-    set_body(&mut right, &right_path, b"prefix-extra", false);
-    let (rows, _, tally) = algorithm::compare(&left, &right, &ComparisonOptions::default(), &op)
+    let mut original = [0; 6];
+    left.response
+        .as_ref()
+        .unwrap()
+        .body
+        .data
+        .as_ref()
+        .unwrap()
+        .read_at(0, &mut original)
+        .unwrap();
+    assert_eq!(&original, b"same\r\n");
+    set_body(&mut left, b"prefix", false);
+    set_body(&mut right, b"prefix-extra", false);
+    let (rows, tally) = algorithm::compare(&left, &right, &ComparisonOptions::default(), &op)
         .await
         .unwrap();
     assert!(
@@ -699,9 +730,9 @@ async fn representation_and_prefix_verdicts_do_not_claim_full_equality() {
                 && r.state == ComparisonState::Equal)
     );
     assert!(tally.unknown > 0);
-    set_body(&mut left, &left_path, &[0xff, 0x00], true);
-    set_body(&mut right, &right_path, &[0xfe, 0x00], true);
-    let (rows, _, _) = algorithm::compare(&left, &right, &ComparisonOptions::default(), &op)
+    set_body(&mut left, &[0xff, 0x00], true);
+    set_body(&mut right, &[0xfe, 0x00], true);
+    let (rows, _) = algorithm::compare(&left, &right, &ComparisonOptions::default(), &op)
         .await
         .unwrap();
     assert!(
@@ -716,7 +747,7 @@ async fn representation_and_prefix_verdicts_do_not_claim_full_equality() {
 }
 
 #[tokio::test]
-async fn oversized_and_missing_linked_assets_keep_status_and_prefix_evidence() {
+async fn large_linked_assets_retain_the_full_snapshot_after_source_removal() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("large.bin");
     std::fs::File::create(&source)
@@ -742,7 +773,12 @@ async fn oversized_and_missing_linked_assets_keep_status_and_prefix_evidence() {
         .compare_evidence(request(subject.clone(), subject.clone()), [None, None])
         .await
         .unwrap();
-    assert!(!result.complete);
+    assert!(result.complete);
+    let end = app
+        .comparison_bytes(&result.id, "Response", 40 * 1024 * 1024 - 256)
+        .unwrap();
+    assert_ne!(end.left, "");
+    assert_eq!(end.next_offset, None);
     assert!(
         result
             .rows
@@ -753,8 +789,7 @@ async fn oversized_and_missing_linked_assets_keep_status_and_prefix_evidence() {
         result
             .rows
             .iter()
-            .any(|r| r.field == "Retained prefix bytes (partial)"
-                && r.state == ComparisonState::Equal)
+            .any(|r| r.field == "Decoded bytes" && r.state == ComparisonState::Equal)
     );
     let before = app.comparison_bytes(&result.id, "Response", 0).unwrap();
     std::fs::remove_file(source).unwrap();
@@ -1054,7 +1089,7 @@ async fn stream_metadata_differences_keep_message_content_explicitly_uncompared(
     right.stream = Some(other);
     let registry = ComparisonRegistry::default();
     let op = registry.begin("streams").unwrap();
-    let (rows, _, _) = algorithm::compare(&left, &right, &ComparisonOptions::default(), &op)
+    let (rows, _) = algorithm::compare(&left, &right, &ComparisonOptions::default(), &op)
         .await
         .unwrap();
     assert!(
@@ -1101,4 +1136,42 @@ async fn expired_asset_revision_keeps_other_evidence_inspectable() {
             .right
             .contains("proposal")
     );
+}
+
+#[tokio::test]
+async fn every_hunk_and_long_value_is_readable_from_the_frozen_result() {
+    let root = tempfile::tempdir().unwrap();
+    let app = app(root.path());
+    let subject = |value: &str| ComparisonSubject::Draft {
+        label: "Test".into(),
+        status: "200".into(),
+        headers: headers(&[("Content-Type", "text/plain")]),
+        decoded_body: Some(
+            ("same\n".repeat(200_001)
+                + &format!("{value}\nsame\n").repeat(600)
+                + &"é".repeat(5000)
+                + value)
+                .into_bytes(),
+        ),
+        base: None,
+        body_path: None,
+    };
+    let result = app
+        .compare_evidence(request(subject("left"), subject("right")), [None, None])
+        .await
+        .unwrap();
+    assert!(result.total_rows > 600);
+    let mut rows = result.rows;
+    while rows.len() < result.total_rows {
+        rows.extend(app.comparison_page(&result.id, rows.len()).unwrap().rows);
+    }
+    let end = rows
+        .iter()
+        .find(|r| r.field.starts_with("Body change 601 "))
+        .unwrap();
+    assert!(end.left_truncated && end.right_truncated);
+    let page = app
+        .comparison_value_page(&result.id, end.index, true, 0)
+        .unwrap();
+    assert_eq!(page.text, "é".repeat(5000) + "right");
 }

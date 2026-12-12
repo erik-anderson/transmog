@@ -11,6 +11,7 @@ mod artifacts;
 pub mod auth;
 mod automation;
 mod autoresponse_batch;
+mod body_buffer;
 mod body_ranges;
 mod body_store;
 /// Saved interactive breakpoint rules and matching previews.
@@ -696,6 +697,10 @@ impl Application {
         let build_id = Arc::clone(&config.service.control_build_id);
         let entry_preferences = config.service.sessions.max_sessions.is_none();
         let service = ApplicationSessionService::new(config.service).map_err(AppError::from)?;
+        let searches = search::SearchRegistry::default();
+        service
+            .catalog()
+            .set_release_handler(searches.deferred_forget());
         let diagnostics = shared.unwrap_or_else(|| {
             diagnostics::DiagnosticLog::new(config.diagnostics_log_path)
                 .with_host_build_info(config.host_build_info)
@@ -809,7 +814,7 @@ impl Application {
             previews,
             traces: traces::TraceRegistry::default(),
             inspection: Arc::default(),
-            searches: search::SearchRegistry::default(),
+            searches,
             traffic_views: Arc::new(std::sync::Mutex::new(sessions::TrafficViews::default())),
             traffic_clear_expirations: Arc::default(),
             comparisons: comparison::ComparisonRegistry::default(),
@@ -2450,6 +2455,7 @@ impl Application {
                 request,
                 self.service.clone(),
                 self.body_store.clone(),
+                self.traces.clone(),
                 progress,
             )
             .await
@@ -2464,8 +2470,28 @@ impl Application {
         search_id: &str,
         id: &str,
     ) -> Result<TrafficSearchEntry, AppError> {
+        self.traffic_search_entry_page(search_id, id, 0).await
+    }
+
+    /// Read the next page of highlighted occurrences in a saved search.
+    ///
+    /// # Errors
+    /// Returns an error if the search or source is no longer available.
+    pub async fn traffic_search_entry_page(
+        &self,
+        search_id: &str,
+        id: &str,
+        offset: usize,
+    ) -> Result<TrafficSearchEntry, AppError> {
         self.searches
-            .entry(search_id, id, self.service.clone(), self.body_store.clone())
+            .entry(
+                search_id,
+                id,
+                offset,
+                self.service.clone(),
+                self.body_store.clone(),
+                self.traces.clone(),
+            )
             .await
     }
 
@@ -2477,7 +2503,7 @@ impl Application {
     /// Removes selected rows from Traffic, retaining bounded Undo evidence.
     ///
     /// # Errors
-    /// Rejects oversized removal selections or malformed identifiers before changing the view.
+    /// Rejects malformed identifiers before changing the view.
     pub async fn remove_traffic_entries(
         &self,
         ids: &[String],
@@ -2527,15 +2553,6 @@ impl Application {
         restore: bool,
         redo_clear: Option<bool>,
     ) -> Result<TrafficRemovalResult, AppError> {
-        // Clear can return every retained entry. Undo and Clear Redo must
-        // accept that batch even when some entries have since been evicted.
-        if !restore && redo_clear.is_none() && ids.len() > 200_000 {
-            return Err(AppError::new(
-                ErrorCategory::Limit,
-                "Select at most 200000 traffic entries.",
-                false,
-            ));
-        }
         let ids = ids
             .iter()
             .map(|id| response_assets::parse_exchange_id(id))
@@ -2619,6 +2636,7 @@ impl Application {
         let _publication = self.traces.lock_publication();
         self.traces.cancel_pending_imports();
         let ids = self.service.catalog().discard_all();
+        self.searches.discard();
         let _ = traffic_clear::update_undo_expirations(self, None);
         self.traces.suspend_netlog_access();
         self.traces.clear_requestless_netlogs();
@@ -2638,18 +2656,11 @@ impl Application {
     /// Removes all unselected entries across the whole workspace, with Undo.
     ///
     /// # Errors
-    /// Rejects oversized or malformed selections before changing the catalog.
+    /// Rejects malformed selections before changing the catalog.
     pub async fn remove_unselected_traffic_entries(
         &self,
         ids: &[String],
     ) -> Result<Vec<String>, AppError> {
-        if ids.len() > 200_000 {
-            return Err(AppError::new(
-                ErrorCategory::Limit,
-                "Selection exceeds the entry limit",
-                false,
-            ));
-        }
         let selected = ids
             .iter()
             .map(|id| response_assets::parse_exchange_id(id))
@@ -2686,12 +2697,12 @@ impl Application {
 
     /// Cancels live requests or streams without removing their inspection evidence.
     /// # Errors
-    /// Rejects invalid identities or selections larger than the Traffic limit.
+    /// Rejects invalid identities or an empty selection.
     pub async fn cancel_requests(&self, ids: &[String]) -> Result<Vec<String>, AppError> {
-        if ids.is_empty() || ids.len() > 200_000 {
+        if ids.is_empty() {
             return Err(AppError::new(
                 ErrorCategory::InvalidInput,
-                "Select 1–200,000 active requests to cancel.",
+                "Select at least one active request to cancel.",
                 false,
             ));
         }
@@ -3347,6 +3358,18 @@ impl Application {
         &self,
         request: BodyRangeRequest,
     ) -> Result<BodyBytePage, AppError> {
+        self.read_body_page(request, false).await
+    }
+
+    /// Reads a page of the original or content-decoded representation.
+    ///
+    /// # Errors
+    /// Returns invalid offsets, unavailable bytes, or a decoding error.
+    pub async fn read_body_page(
+        &self,
+        request: BodyRangeRequest,
+        decoded: bool,
+    ) -> Result<BodyBytePage, AppError> {
         let store = self
             .inspection_body_store(&request.session_id)
             .ok_or_else(|| {
@@ -3356,7 +3379,7 @@ impl Application {
                     false,
                 )
             })?;
-        tokio::task::spawn_blocking(move || body_ranges::read(&store, &request))
+        tokio::task::spawn_blocking(move || body_ranges::read(&store, &request, decoded))
             .await
             .map_err(|_| AppError::new(ErrorCategory::Internal, "Byte range worker failed", true))?
     }
@@ -3640,11 +3663,9 @@ impl Application {
             .source_entry_id
             .as_ref()
             .map(|id| self.replay_origin(id));
-        let file = match &request.body_source {
+        let body = match &request.body_source {
             Some(ComposerBodySource::Captured { entry_id }) => Some(
-                self.prepare_request_file(entry_id)?
-                    .into_replay_file_cancellable(admission.cancellation.clone())
-                    .await?,
+                composer::ReplayInput::Captured(Box::new(self.prepare_request_file(entry_id)?)),
             ),
             Some(ComposerBodySource::File { path }) => {
                 let path = std::path::PathBuf::from(path);
@@ -3678,7 +3699,7 @@ impl Application {
                                 false,
                             ));
                         }
-                        Ok((file, metadata.len()))
+                        Ok(composer::ReplayInput::File(file, metadata.len()))
                     })
                     .await
                     .map_err(|_| {
@@ -3698,7 +3719,7 @@ impl Application {
             .execute_admitted(
                 &self.service,
                 request,
-                file,
+                body,
                 source,
                 self.product_state().privacy.redact_sensitive_headers,
                 &admission.cancellation,

@@ -60,12 +60,31 @@ fn native_transfers_preserve_bytes_working_copy_and_pinned_lifetime() {
         let first = manifest.objects.first().unwrap().clone();
         let mut retained = package.open_object(&first.sha256).unwrap();
         drop(package);
+        retained.check_unchanged().unwrap();
         std::fs::remove_file(&path).unwrap();
+        retained.check_unchanged().unwrap();
         let mut actual = vec![];
         retained.read_to_end(&mut actual).unwrap();
         assert_eq!(transmog_portable::sha256(&actual), first.sha256);
     }
 }
+#[cfg(unix)]
+#[test]
+fn pinned_package_detects_in_place_changes_without_reading_members() {
+    let root = tempfile::tempdir().unwrap();
+    let value = prepared(root.path());
+    let path = root.path().join("case");
+    let flag = AtomicBool::new(false);
+    write_case_package(&value, &path, None, false, &flag).unwrap();
+    let package = Package::open(&path, None, &flag).unwrap();
+    let member = package
+        .open_object(&value.manifest().objects[0].sha256)
+        .unwrap();
+    member.check_unchanged().unwrap();
+    File::create(&path).unwrap();
+    assert!(member.check_unchanged().is_err());
+}
+
 #[test]
 fn whole_case_password_failure_cancel_and_existing_destination_are_transactional() {
     let root = tempfile::tempdir().unwrap();

@@ -38,6 +38,15 @@ up to that limit. Use **Copy explanation** for a warning or missing-body
 reason and **Copy body metadata** for the metadata view. **Save as…** writes
 the full retained, decoded response even when only part of it is on screen.
 
+The inspector reads native body ranges directly from the open trace. For
+compressed archive entries that need random access, it caches the extracted
+bytes in memory. For HTTP content encoding, the inspector decodes the body
+into memory once. **Show full text** and **Show full hex** page through those
+bytes. Hex selected directly shows original bytes. The inspector keeps up to
+four recent decoded bodies per store and can regenerate an older one from
+the retained source. Decoding still checks the expansion ratio, decoder window,
+coding layers and processing time.
+
 Auto formats JSON media types, including `+json`, when the preview contains a
 complete valid JSON value. Auto and **Formatted JSON** also recognize the exact
 anti-XSSI first lines `)]}'\n` and `)]}',\n` at the start of the decoded body
@@ -133,7 +142,6 @@ chip or the column menu. Highlighting marks identical, nonempty values shared
 by at least two requests in the filtered list, including requests outside the
 visible window. Both actions use complete recorded values and skip redacted
 fields. The column menu also lets you remove the column.
-If the list is too large to highlight repeats, narrow it with another filter.
 
 **View → List columns → Extension columns** optionally adds fixed protocol labels
 from installed extensions. Their request/response header rules run natively on
@@ -497,9 +505,9 @@ Unused unstarred values disappear on reopening.
 
 Host, Process / PID and Content type offer searched observed choices. Method,
 Protocol, State and Fetch destination also include common choices. **Load more**
-continues the list; after 200 observed values, search narrows the remainder.
-Selected values remain available outside the searched page. For values exceeding
-exact-match limits, use Contains under **Additional requirements**.
+continues the list. Search narrows the results across all observed values.
+Selected values remain available outside the searched page. To match part of a
+value, use Contains under **Additional requirements**.
 
 - Content type ignores parameters and case. Protocol groups recorded `HTTP/2.0`
   under **HTTP/2**, and `HTTP/3.0` under **HTTP/3**, preserving captured spellings
@@ -520,7 +528,7 @@ remain a snapshot until searched again.
 | Scope | Limit |
 | --- | --- |
 | Active selections | 32 fields; 128 saved/observed alternatives per field; 1,024 total. |
-| Additional requirements | 14 total, including range endpoints; comparison values up to 255 characters, subject to field limits. |
+| Additional requirements | 14 total, including range endpoints; comparison values must be valid for their field. |
 | Favorite library | 1,024 entries per field; 4,096 total; 4 MiB encoded storage. |
 | One Favorite save | 1,024 values across fields. |
 
@@ -542,10 +550,21 @@ literal text or regex, case sensitivity and accent handling. Content codings and
 supported text encodings are decoded.
 The bounded regex engine does not support backreferences or look-around.
 
-Binary bodies are skipped quietly. Unavailable text and text over the search
-budget contribute one summary count. Search limits are separate from capture
-limits, so retaining a large body does not guarantee that all of it is searchable.
-Results are a completed snapshot; search again to include later traffic.
+Search scans every entry in the snapshot. It streams bodies from the open
+trace or retained capture through the decoder and into the matcher. It releases
+text as soon as the matcher and snippets no longer need it. A pattern such as
+a greedy regex can keep a large part of a body in memory until the match is
+decided. Search keeps match positions and nearby text in memory, compressing
+larger pages. Moving between results needs no further body reads or decoding.
+
+The index is released when the result expires or the workspace closes. Removing
+a matching entry or evicting a matched body from the circular buffer also
+releases that search’s shared snippet index. The result filter stays usable.
+Run the search again for fresh match details.
+
+Search skips binary bodies and counts unavailable or undecodable text bodies.
+Long searches report progress and can be canceled. Search again to include
+traffic that arrived during the scan.
 
 **Select all matches after searching** replaces selection with the new matches on
 each successful search. **Select all matches** and Ctrl+A in the result list also
@@ -557,8 +576,8 @@ canceled searches preserve the previous results and selections.
 accents and showing zero-width regex positions. F3 / Shift+F3 moves between
 matches; entry navigation preserves traffic multiselection, reveals the current
 request in Traffic and updates its inspector. Closing review focuses that
-request. Only a bounded number of occurrences per entry is displayed; refine the
-query to inspect later matches.
+request. Navigation loads more occurrences in pages of 200 as you move
+forward or backward.
 Changed or removed evidence requires searching again. HTML and script fragments
 remain inert text in this view.
 
@@ -631,8 +650,10 @@ Small bodies open as readable text when the encoding permits an exact round trip
 otherwise they use Hex. **View** converts between Text and Hex without changing
 the bytes. **Expand editor** opens the shared body editor; formatting is explicit,
 and **Apply to draft** returns the edit to Composer. Compressed bodies remain
-encoded. Larger bodies use **Complete captured body**; **Replacement file** streams
-the chosen file. Switching body sources preserves the inline draft.
+encoded. Larger bodies use **Complete captured body**. Choose **Replacement file**
+to supply your own bytes. Composer reads and verifies the entire body before
+sending, then streams from the same in-memory snapshot that it keeps for replay
+history. Switching body sources preserves the inline draft.
 
 Missing bodies require a replacement or an explicit **Use an empty body** choice.
 Removing a source never silently turns replay into an empty request. Framing is
@@ -793,30 +814,26 @@ measured intervals, including preserved native-capture measurements; other impor
 definitions remain in source timing details. Capture pairs show a request-header
 to local-completion delta only when both sides have that measured interval.
 
-### Comparison limits
+### Comparing large captures
 
-Two workers run per window, with cooperative cancellation and a 30-second work
-limit checked between bounded reads/processing stages. At most four completed
-exchange comparisons and four capture comparisons are retained. Each body snapshot
-is bounded to 32 MiB, four bodies per exchange pair (128 MiB, up to 512 MiB across
-retained exchange results). Larger/incomplete sources offer a frozen prefix up to
-64 KiB and retain the source Hex/Save as flows for complete retained evidence.
-Text decoding has a 16 MiB input/output bound with the existing codec expansion
-and work limits. Line alignment uses at most 200,000 lines, a 32-line lookahead and
-128 text hunks per body. Exact byte verdicts remain separate from diff output.
+Capture comparison freezes metadata for all requests in both scopes. Browse
+100 pairings per page. Open a pair to freeze its bodies in memory and compare
+complete headers, bytes and decoded text. For incomplete recordings, the
+comparison covers the common retained prefix and reports the missing evidence.
 
-Original headers are bounded to 4 MiB / 16,384 fields; an exchange's selected
-request/response headers share that budget. Request methods/targets have a 64 KiB
-input bound and remain unavailable for pairing above it. Results retain
-at most 512 evidence rows and 1 MiB of serialized row data; pages contain 64 rows,
-and byte pages contain 256 bytes per side. Omitted output is disclosed and does
-not change an already established difference verdict. Capture scopes are bounded
-to 50,000 entries and 32 MiB of charged metadata per side; pairing pages contain
-100 rows. Undo retains at most 20 corrections within a 4 MiB history budget.
-Narrow scopes when acquisition exceeds a limit. Limits do not constrain
-existing source Hex/Save as. Cancellation cooperates with file/codec work; an
-in-progress operating-system file read must return before its worker can stop.
+Evidence pages contain 64 rows. Use **Show full value** to read a long line
+or header in pages. Text alignment looks ahead 32 lines and continues to the
+end of both inputs. Original byte ranges show 256 bytes per side.
 
+Comparison streams decoded bytes from the frozen originals. If the decoded
+bytes or declared character sets differ, it makes a second pass to align text
+and keep the changed passages. Identical bodies with the same character set
+need one pass. Long lines, large changes and the original snapshots can still
+use substantial memory. Structured readers also keep decoded bytes in memory
+for random access while processing a document.
+Two workers can run per window. Cancellation is checked between reads and
+processing stages. A file read in progress must return before the worker
+can stop. The same decoder protections apply as in the inspector.
 
 For a targeted edit of server text, choose **Actions → Create rule → Find and replace response text…**
 from the selected request's actions. The draft starts disabled in Rules

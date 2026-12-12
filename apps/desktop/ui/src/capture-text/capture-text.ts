@@ -5,6 +5,7 @@ import type { HeadView } from "../models.js";
 import type { NetlogRawEvent } from "../netlog-diagnostics/models.js";
 
 export type CaptureTextSource =
+  | { kind: "comparison"; id: string; index: number; right: boolean }
   | { kind: "event"; traceId: string; index: number }
   | { kind: "metadata" | "inspection" | "raw"; id: string }
   | { kind: "body"; id: string; boundary: string; decoded: boolean }
@@ -51,6 +52,7 @@ export class CaptureText extends WebUIElement {
     this.collapse();
     this.fullLabel = this.source
       ? {
+          comparison: "Show full value",
           raw: "Show full raw data",
           url: "Show full URL",
           method: "Show full method",

@@ -19,6 +19,110 @@ pub struct CaptureTextPage {
     pub next_offset: Option<usize>,
 }
 
+// Only the beginning of a body determines its encoding. A mark inside
+// the data is an ordinary character. Leave any partial scalar for the next read.
+fn decode_chunk(
+    bytes: &mut Vec<u8>,
+    declared: Option<&str>,
+    continuation: Option<&str>,
+    more: bool,
+) -> Option<(String, usize)> {
+    let tail = if more {
+        3.min(bytes.len().saturating_sub(1))
+    } else {
+        0
+    };
+    if let Some(encoding) = continuation {
+        let mark: &[u8] = match encoding.trim_end_matches("-bom") {
+            // A zero code unit is non-text, not a change to UTF-32LE.
+            "utf-16le" if bytes.starts_with(&[0, 0]) => return None,
+            "utf-16le" => &[255, 254],
+            "utf-16be" => &[254, 255],
+            "utf-32le" => &[255, 254, 0, 0],
+            "utf-32be" => &[0, 0, 254, 255],
+            "utf-8" => &[239, 187, 191],
+            "us-ascii" if !bytes.is_ascii() => return None,
+            _ => &[],
+        };
+        bytes.splice(..0, mark.iter().copied());
+    }
+    (0..=tail).find_map(|trim| {
+        crate::inspector::decode_unicode(&bytes[..bytes.len() - trim], declared)
+            .map(|text| (text, trim))
+    })
+}
+
+// Searches and comparisons take each decoded chunk as it becomes available,
+// leaving incomplete Unicode scalars here.
+pub(crate) struct TextCollector<'a> {
+    declared: Option<&'a str>,
+    encoding: Option<&'static str>,
+    pending: Vec<u8>,
+    text: Option<String>,
+}
+
+impl<'a> TextCollector<'a> {
+    pub(crate) fn new(declared: Option<&'a str>) -> Self {
+        Self {
+            declared,
+            encoding: None,
+            pending: Vec::new(),
+            text: Some(String::new()),
+        }
+    }
+
+    fn consume(&mut self, more: bool) {
+        let continuation = self.encoding;
+        if continuation.is_none() {
+            self.encoding = crate::inspector::detect_unicode_encoding(&self.pending, self.declared);
+        }
+        if let Some((part, trim)) =
+            decode_chunk(&mut self.pending, self.declared, continuation, more)
+        {
+            if let Some(text) = &mut self.text {
+                text.push_str(&part);
+            }
+            self.pending.drain(..self.pending.len() - trim);
+        } else {
+            self.text = None;
+            self.pending.clear();
+        }
+    }
+
+    pub(crate) fn append(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(65536) {
+            if self.text.is_none() {
+                break;
+            }
+            self.pending.extend_from_slice(chunk);
+            if self.pending.len() >= 65536 {
+                self.consume(true);
+            }
+        }
+    }
+
+    pub(crate) fn take_chunk(&mut self) -> Option<String> {
+        self.text.as_mut().map(std::mem::take)
+    }
+
+    pub(crate) fn finish(&mut self) -> Option<String> {
+        if self.text.is_some() && (!self.pending.is_empty() || self.encoding.is_none()) {
+            self.consume(false);
+        }
+        self.text.take()
+    }
+}
+
+impl Write for TextCollector<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.append(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn invalid_page() -> AppError {
     AppError::new(
         ErrorCategory::InvalidInput,
@@ -133,8 +237,7 @@ impl Application {
         text_page(&url, offset)
     }
 
-    /// Read beyond the text preview without widening the body decoder's
-    /// safety limits. Unencoded bodies are read one source range at a time.
+    /// Read a page in original or content-decoded byte coordinates.
     ///
     /// # Errors
     /// The boundary must still be available and its contents valid Unicode.
@@ -146,22 +249,6 @@ impl Application {
         offset: usize,
     ) -> Result<CaptureTextPage, AppError> {
         use crate::inspector;
-        if decoded {
-            let body = self
-                .inspect_body(inspector::BodyInspectionRequest {
-                    session_id: id,
-                    boundary,
-                    representation: inspector::BodyRepresentation::OriginalText,
-                    decode_content: true,
-                    offset: 0,
-                    max_bytes: Some(crate::body_store::MAX_BODY_READ_BYTES),
-                })
-                .await?;
-            if !body.decoded || body.representation != "original-text" || body.truncated {
-                return Err(invalid_page());
-            }
-            return text_page(&body.display, offset);
-        }
         let store = self.inspection_body_store(&id).ok_or_else(invalid_page)?;
         let exchange = transmog_core::intercept::ExchangeId(inspector::parse_session_id(&id)?);
         let stage = inspector::parse_boundary(&boundary)?;
@@ -172,50 +259,40 @@ impl Application {
                 .find(|item| item.boundary == boundary)
                 .ok_or_else(invalid_page)?;
             let size = store.range_read_limit().min(TEXT_PAGE_BYTES);
-            let page = store
-                .read_paged_range(exchange, stage, offset as u64, size)
-                .map_err(|_| invalid_page())?;
+            let decoded_body = decoded
+                .then(|| store.decoded(exchange, stage))
+                .transpose()?;
+            let read = |start, count| match &decoded_body {
+                Some(body) => body.read(start, count),
+                None => store
+                    .read_paged_range(exchange, stage, start, count)
+                    .map_err(|_| invalid_page()),
+            };
+            let page = read(offset as u64, size)?;
             let mut bytes = page.bytes;
             let length = bytes.len();
-            if offset != 0 {
-                // Only the beginning of the body determines the encoding. A
-                // byte order mark inside the data is an ordinary character.
-                let prefix = store
-                    .read_paged_range(exchange, stage, 0, 4)
-                    .map_err(|_| invalid_page())?;
-                let encoding =
+            let continuation = if offset == 0 {
+                None
+            } else {
+                let prefix = read(0, 4)?;
+                Some(
                     inspector::detect_unicode_encoding(&prefix.bytes, metadata.charset.as_deref())
-                        .ok_or_else(invalid_page)?;
-                let mark: &[u8] = match encoding.trim_end_matches("-bom") {
-                    "utf-16le" => &[255, 254],
-                    "utf-16be" => &[254, 255],
-                    "utf-32le" => &[255, 254, 0, 0],
-                    "utf-32be" => &[0, 0, 254, 255],
-                    "utf-8" => &[239, 187, 191],
-                    _ => &[],
-                };
-                bytes.splice(..0, mark.iter().copied());
-            }
+                        .ok_or_else(invalid_page)?,
+                )
+            };
             let end = offset.checked_add(length).ok_or_else(invalid_page)?;
             let truncated = (end as u64) < page.retained_bytes;
-            let tail = if truncated {
-                3.min(length.saturating_sub(1))
-            } else {
-                0
-            };
-            // A page can end part way through a Unicode scalar. Leave those
-            // source bytes for the next read and advance in source units.
-            for trim in 0..=tail {
-                if let Some(text) = inspector::decode_unicode(
-                    &bytes[..bytes.len() - trim],
-                    metadata.charset.as_deref(),
-                ) {
-                    return Ok(CaptureTextPage {
-                        text,
-                        truncated,
-                        next_offset: truncated.then_some(end - trim),
-                    });
-                }
+            if let Some((text, trim)) = decode_chunk(
+                &mut bytes,
+                metadata.charset.as_deref(),
+                continuation,
+                truncated,
+            ) {
+                return Ok(CaptureTextPage {
+                    text,
+                    truncated,
+                    next_offset: truncated.then_some(end - trim),
+                });
             }
             Err(AppError::new(
                 ErrorCategory::Unavailable,
@@ -314,7 +391,7 @@ impl Application {
     }
 }
 
-fn text_page(text: &str, offset: usize) -> Result<CaptureTextPage, AppError> {
+pub(crate) fn text_page(text: &str, offset: usize) -> Result<CaptureTextPage, AppError> {
     let tail = text.get(offset..).ok_or_else(invalid_page)?;
     let end = tail.floor_char_boundary(TEXT_PAGE_BYTES);
     Ok(CaptureTextPage {
@@ -389,4 +466,41 @@ fn metadata_pages_preserve_utf8_and_json_escaping() {
     }
     assert_eq!(text, serde_json::to_string_pretty(&context).unwrap());
     assert!(metadata_page(&context, text.len() + 1).is_err());
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::TextCollector;
+
+    #[test]
+    fn streamed_text_matches_whole_body_decoding_across_scalar_boundaries() {
+        let text = "a".repeat(65535) + "💻\u{feff}tail";
+        let wide = "w".repeat(32766) + "💻\u{feff}tail";
+        let mut utf16 = vec![255, 254];
+        utf16.extend(wide.encode_utf16().flat_map(u16::to_le_bytes));
+        let mut utf32 = vec![0, 0, 254, 255];
+        utf32.extend(
+            wide.chars()
+                .flat_map(|value| u32::from(value).to_be_bytes()),
+        );
+        for bytes in [
+            text.into_bytes(),
+            utf16,
+            utf32,
+            ("a".repeat(65536) + "\u{feff}after").into_bytes(),
+            [vec![b'x'; 65536], vec![0xf0, 0x90]].concat(),
+            [vec![b'x'; 65536], vec![0]].concat(),
+        ] {
+            for size in [65536, 65537, 1023] {
+                let mut result = TextCollector::new(None);
+                for chunk in bytes.chunks(size) {
+                    result.append(chunk);
+                }
+                assert_eq!(
+                    result.finish(),
+                    crate::inspector::decode_unicode(&bytes, None)
+                );
+            }
+        }
+    }
 }

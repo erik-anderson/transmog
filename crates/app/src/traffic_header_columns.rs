@@ -11,7 +11,6 @@ const MAX_COLUMNS: usize = 8;
 const MAX_HEADER_NAME: usize = 128;
 const MAX_PREVIEW_VALUES: usize = 4;
 const MAX_PREVIEW_BYTES: usize = 256;
-const MAX_TRACKED_VALUES: usize = 200_000;
 type ValueKey = [u8; 32];
 
 /// Direction of a header displayed in Traffic.
@@ -54,20 +53,17 @@ pub(crate) fn valid_columns(columns: &[HeaderColumn]) -> bool {
 pub struct HeaderColumnSearch {
     /// The field to search.
     pub column: HeaderColumn,
-    /// Literal substring, up to 255 characters.
+    /// Literal substring of the original value.
     pub value: String,
 }
 
 impl HeaderColumnSearch {
     pub(crate) fn validate(&self) -> Result<(), AppError> {
-        if !self.column.valid()
-            || self.value.is_empty()
-            || self.value.chars().count() > 255
-            || self.value.chars().any(char::is_control)
+        if !self.column.valid() || self.value.is_empty() || self.value.chars().any(char::is_control)
         {
             return Err(AppError::new(
                 ErrorCategory::InvalidInput,
-                "Choose a valid header and enter up to 255 characters to search.",
+                "Choose a valid header and enter text without control characters.",
                 false,
             ));
         }
@@ -115,19 +111,6 @@ fn fields<'a>(heads: &SessionHeads<'a>, side: HeaderColumnSide) -> &'a [HeaderFi
     .unwrap_or_default()
 }
 
-fn limit() -> AppError {
-    AppError::new(
-        ErrorCategory::Limit,
-        "Header columns exceeded the search limit. Narrow Traffic with another filter and try again.",
-        false,
-    )
-}
-
-struct ScanBudget {
-    fields: usize,
-    bytes: usize,
-}
-
 fn value_preview(bytes: &[u8]) -> String {
     let preview = bytes.get(..MAX_PREVIEW_BYTES).unwrap_or(bytes);
     let truncated = bytes.len() > preview.len();
@@ -142,57 +125,25 @@ fn value_preview(bytes: &[u8]) -> String {
     text
 }
 
-impl Default for ScanBudget {
-    fn default() -> Self {
-        Self {
-            fields: 8 * 1024 * 1024,
-            bytes: 64 * 1024 * 1024,
-        }
-    }
-}
-
-impl ScanBudget {
-    fn read(&mut self, fields: &[HeaderField]) -> Result<(), AppError> {
-        self.fields = self.fields.checked_sub(fields.len()).ok_or_else(limit)?;
-        Ok(())
-    }
-
-    fn value(&mut self, value: &[u8]) -> Result<(), AppError> {
-        self.bytes = self.bytes.checked_sub(value.len()).ok_or_else(limit)?;
-        Ok(())
-    }
-}
-
 pub(crate) fn search_rows(
     service: &ApplicationSessionService,
     search: &HeaderColumnSearch,
     rows: Vec<SessionSummary>,
 ) -> Result<Vec<SessionSummary>, AppError> {
     let needle = search.value.to_lowercase();
-    let mut budget = ScanBudget::default();
     let mut selected = Vec::new();
     for row in rows {
         let exchange = crate::response_assets::parse_exchange_id(&row.id)?;
-        let found = service
-            .catalog()
-            .with_heads(exchange, |heads| -> Result<bool, AppError> {
-                let fields = fields(&heads, search.column.side);
-                budget.read(fields)?;
-                for field in fields
-                    .iter()
-                    .filter(|field| field.name_eq(&search.column.name) && !field.is_redacted())
-                {
-                    budget.value(field.value())?;
-                    if String::from_utf8_lossy(field.value())
+        let found = service.catalog().with_heads(exchange, |heads| {
+            fields(&heads, search.column.side).iter().any(|field| {
+                field.name_eq(&search.column.name)
+                    && !field.is_redacted()
+                    && String::from_utf8_lossy(field.value())
                         .to_lowercase()
                         .contains(&needle)
-                    {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            });
-        if found.transpose()?.unwrap_or(false) {
+            })
+        });
+        if found.unwrap_or(false) {
             selected.push(row);
         }
     }
@@ -203,7 +154,6 @@ pub(crate) fn search_rows(
 pub(crate) struct HeaderColumnView {
     columns: Vec<HeaderColumn>,
     repeated: HashMap<HeaderColumn, HashSet<ValueKey>>,
-    pub(crate) highlight_limited: bool,
 }
 
 impl HeaderColumnView {
@@ -211,15 +161,6 @@ impl HeaderColumnView {
         service: &ApplicationSessionService,
         query: &SessionQueryInput,
         ids: &[String],
-    ) -> Result<Self, AppError> {
-        Self::with_budget(service, query, ids, ScanBudget::default())
-    }
-
-    fn with_budget(
-        service: &ApplicationSessionService,
-        query: &SessionQueryInput,
-        ids: &[String],
-        budget: ScanBudget,
     ) -> Result<Self, AppError> {
         if !valid_columns(&query.header_columns)
             || !valid_columns(&query.header_highlights)
@@ -234,15 +175,10 @@ impl HeaderColumnView {
                 false,
             ));
         }
-        let (repeated, highlight_limited) = match Self::find_repeated(service, query, ids, budget) {
-            Ok(repeated) => (repeated, false),
-            Err(error) if error.category == ErrorCategory::Limit => (HashMap::new(), true),
-            Err(error) => return Err(error),
-        };
+        let repeated = Self::find_repeated(service, query, ids)?;
         Ok(Self {
             columns: query.header_columns.clone(),
             repeated,
-            highlight_limited,
         })
     }
 
@@ -250,40 +186,28 @@ impl HeaderColumnView {
         service: &ApplicationSessionService,
         query: &SessionQueryInput,
         ids: &[String],
-        mut budget: ScanBudget,
     ) -> Result<HashMap<HeaderColumn, HashSet<ValueKey>>, AppError> {
         let mut repeated = HashMap::new();
-        let mut retained = 0;
         for column in &query.header_highlights {
             let mut first_rows = HashMap::<ValueKey, usize>::new();
             let mut duplicates = HashSet::new();
             for (row, id) in ids.iter().enumerate() {
                 let exchange = crate::response_assets::parse_exchange_id(id)?;
-                service
-                    .catalog()
-                    .with_heads(exchange, |heads| {
-                        let fields = fields(&heads, column.side);
-                        budget.read(fields)?;
-                        for field in fields.iter().filter(|field| {
-                            field.name_eq(&column.name)
-                                && !field.is_redacted()
-                                && !field.value().is_empty()
-                        }) {
-                            budget.value(field.value())?;
-                            let key: ValueKey = Sha256::digest(field.value()).into();
-                            let first = *first_rows.entry(key).or_insert(row);
-                            if first != row {
-                                duplicates.insert(key);
-                            }
-                            if retained + first_rows.len() > MAX_TRACKED_VALUES {
-                                return Err(limit());
-                            }
+                service.catalog().with_heads(exchange, |heads| {
+                    let fields = fields(&heads, column.side);
+                    for field in fields.iter().filter(|field| {
+                        field.name_eq(&column.name)
+                            && !field.is_redacted()
+                            && !field.value().is_empty()
+                    }) {
+                        let key: ValueKey = Sha256::digest(field.value()).into();
+                        let first = *first_rows.entry(key).or_insert(row);
+                        if first != row {
+                            duplicates.insert(key);
                         }
-                        Ok(())
-                    })
-                    .transpose()?;
+                    }
+                });
             }
-            retained += duplicates.len();
             repeated.insert(column.clone(), duplicates);
         }
         Ok(repeated)
@@ -464,7 +388,7 @@ mod tests {
         assert!(!narrowed.page.sessions[0].header_cells[0].values[0].repeated);
         query.search = None;
         let search = query.header_search.as_mut().unwrap();
-        search.value = "full-search-tail".into();
+        search.value = format!("{}éfull-search-tail", "a".repeat(255));
         assert_eq!(
             app.matching_traffic_ids(&query).unwrap(),
             [rows["003"].id.clone()]
@@ -515,41 +439,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_highlight_limit_keeps_the_header_values_available() {
+    async fn metadata_search_accepts_long_values_and_rejects_controls() {
         let directory = tempfile::tempdir().unwrap();
         let app = import_header_fixture(directory.path()).await;
-        let column = HeaderColumn {
-            side: HeaderColumnSide::Response,
-            name: "x-correlation-id".into(),
-        };
-        let query = SessionQueryInput {
-            header_columns: vec![column.clone()],
-            header_highlights: vec![column],
+        let mut query = SessionQueryInput {
+            search: Some("s".repeat(5000)),
             ..Default::default()
         };
-        let view = app.query_traffic_view(&query).unwrap();
-        assert!(!view.header_highlight_limited);
-        let mut row = view.page.sessions.into_iter().next().unwrap();
-        assert!(row.header_cells[0].values[0].repeated);
-
-        let service = app.session_service();
-        let limited = HeaderColumnView::with_budget(
-            service,
-            &query,
-            &view.ids,
-            ScanBudget {
-                fields: 1,
-                bytes: 0,
-            },
-        )
-        .unwrap();
-        assert!(limited.highlight_limited);
-        let exchange = crate::response_assets::parse_exchange_id(&row.id).unwrap();
-        service
-            .catalog()
-            .with_heads(exchange, |heads| limited.project(&mut row, &heads))
-            .unwrap();
-        assert_eq!(row.header_cells[0].values[0].text, "response-only");
-        assert!(!row.header_cells[0].values[0].repeated);
+        assert_eq!(
+            app.query_traffic_view(&query).unwrap().ids,
+            Vec::<String>::new()
+        );
+        query.search = Some("x\ny".into());
+        assert!(app.query_traffic_view(&query).is_err());
     }
 }

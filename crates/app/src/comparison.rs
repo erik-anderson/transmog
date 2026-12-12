@@ -10,16 +10,15 @@ pub use structured::StructuredComparison;
 #[cfg(test)]
 mod tests;
 
-use crate::{AppError, Application, CapturedResource, ErrorCategory};
+use crate::{AppError, Application, CapturedResource, ErrorCategory, body_buffer::BodyBuffer};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
-    io::{Read, Seek, SeekFrom},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use transmog_core::HeaderBlock;
 
@@ -28,11 +27,7 @@ pub use pairing::{
 };
 pub use portable::CaseComparisonOpen;
 
-pub(super) const MAX_BODY: u64 = 32 * 1024 * 1024;
-const MAX_RESULTS: usize = 4;
-const MAX_ROWS: usize = 512;
 const PAGE_ROWS: usize = 64;
-const MAX_TEXT: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(
@@ -112,6 +107,8 @@ pub struct ComparisonRow {
     pub state: ComparisonState,
     pub left: String,
     pub right: String,
+    pub left_truncated: bool,
+    pub right_truncated: bool,
     pub note: String,
 }
 
@@ -184,7 +181,6 @@ struct Operation {
     registry: ComparisonRegistry,
     id: String,
     canceled: Arc<AtomicBool>,
-    began: Instant,
 }
 struct CancelOnDrop(Arc<AtomicBool>);
 impl Drop for CancelOnDrop {
@@ -196,11 +192,6 @@ impl Operation {
     fn check(&self) -> Result<(), AppError> {
         if self.canceled.load(Ordering::Acquire) {
             return Err(error("Comparison canceled"));
-        }
-        if self.began.elapsed().as_secs() >= 30 {
-            return Err(error(
-                "Comparison reached its 30 second work limit; narrow the scope",
-            ));
         }
         Ok(())
     }
@@ -221,8 +212,7 @@ struct Snapshot {
     rows: Vec<ComparisonRow>,
     left: Evidence,
     right: Evidence,
-    _root: tempfile::TempDir,
-    subjects: [ComparisonSubject; 2],
+    recorded_subjects: Option<[ComparisonSubject; 2]>,
 }
 struct Evidence {
     side: ComparisonSide,
@@ -246,7 +236,7 @@ struct Message {
     available: bool,
 }
 struct Body {
-    path: Option<std::path::PathBuf>,
+    data: Option<Arc<BodyBuffer>>,
     length: Option<u64>,
     digest: Option<String>,
     complete: bool,
@@ -255,10 +245,60 @@ struct Body {
     charset: Option<String>,
     reason: String,
 }
+// Keep original bytes immutable for the lifetime of the comparison. Encoded
+// bodies need a separate working buffer only while inspecting decoded ranges.
+struct FrozenBytes {
+    data: Arc<BodyBuffer>,
+    len: usize,
+    canceled: Arc<AtomicBool>,
+}
+
+impl FrozenBytes {
+    async fn open(
+        original: &Arc<BodyBuffer>,
+        codings: &[String],
+        length: Option<u64>,
+        canceled: Arc<AtomicBool>,
+    ) -> Result<Self, AppError> {
+        let data = if codings.is_empty() {
+            if length.is_some_and(|expected| expected != original.len() as u64) {
+                return Err(error("Frozen body length changed"));
+            }
+            original.clone()
+        } else {
+            let mut output = BodyBuffer::default();
+            crate::response_file::decode_into(
+                &mut original.reader(0),
+                &mut output,
+                codings,
+                length,
+                u64::MAX,
+                &canceled,
+            )
+            .await?;
+            Arc::new(output)
+        };
+        Ok(Self {
+            len: data.len(),
+            data,
+            canceled,
+        })
+    }
+
+    fn read_at(&mut self, start: usize, buffer: &mut [u8]) -> Result<(), AppError> {
+        if self.canceled.load(Ordering::Acquire) {
+            return Err(error("Comparison canceled"));
+        }
+        self.data
+            .read_at(start, buffer)
+            .map_err(|_| error("Frozen body unreadable"))
+    }
+}
+
 impl Body {
     fn missing(reason: impl Into<String>) -> Self {
         Self {
-            path: None,
+            data: None,
             length: None,
             digest: None,
             complete: false,
@@ -304,7 +344,6 @@ impl ComparisonRegistry {
             registry: self.clone(),
             id: id.into(),
             canceled,
-            began: Instant::now(),
         })
     }
     fn get(&self, id: &str) -> Result<Arc<Snapshot>, AppError> {
@@ -333,8 +372,6 @@ impl Application {
         let _cancel_on_drop = CancelOnDrop(operation.canceled.clone());
         tokio::task::spawn_blocking(move || {
             let runtime = tokio::runtime::Handle::current();
-            let root = tempfile::tempdir()
-                .map_err(|_| error("Comparison snapshot storage unavailable"))?;
             input.options.validate()?;
             let response_only = !matches!(&input.left, ComparisonSubject::Exchange { .. })
                 || !matches!(&input.right, ComparisonSubject::Exchange { .. });
@@ -342,7 +379,6 @@ impl Application {
                 &app,
                 &input.left,
                 previews[0].clone(),
-                &root.path().join("left"),
                 &operation,
                 response_only,
             ))?;
@@ -351,11 +387,13 @@ impl Application {
                 &app,
                 &input.right,
                 previews[1].clone(),
-                &root.path().join("right"),
                 &operation,
                 response_only,
             ))?;
-            let (rows, more_changes, tally) = runtime.block_on(algorithm::compare(
+            // Only exchange pairs can be rebound in a case. Release draft
+            // payloads now that their immutable snapshots are available.
+            let recorded_subjects = (!response_only).then_some([input.left, input.right]);
+            let (rows, tally) = runtime.block_on(algorithm::compare(
                 &left,
                 &right,
                 &input.options,
@@ -370,42 +408,42 @@ impl Application {
                 left: left.side.clone(),
                 right: right.side.clone(),
                 different: changed > 0,
-                complete: unknown == 0 && excluded == 0 && !more_changes,
+                complete: unknown == 0 && excluded == 0,
                 changed,
                 unknown,
                 excluded,
                 total_rows: rows.len(),
-                more_changes,
-                rows: rows.iter().take(PAGE_ROWS).cloned().collect(),
+                more_changes: false,
+                rows: rows
+                    .iter()
+                    .take(PAGE_ROWS)
+                    .map(ComparisonRow::preview)
+                    .collect(),
                 body_sections: [
                     ("Request", left.request.as_ref(), right.request.as_ref()),
                     ("Response", left.response.as_ref(), right.response.as_ref()),
                 ]
                 .into_iter()
                 .filter(|(_, a, b)| {
-                    a.is_some_and(|m| m.body.path.is_some())
-                        || b.is_some_and(|m| m.body.path.is_some())
+                    a.is_some_and(|m| m.body.data.is_some())
+                        || b.is_some_and(|m| m.body.data.is_some())
                 })
                 .map(|(n, _, _)| n.into())
                 .collect(),
                 options: input.options,
             };
             let snapshot = Arc::new(Snapshot {
-                subjects: [input.left, input.right],
+                recorded_subjects,
                 result: result.clone(),
                 rows,
                 left,
                 right,
-                _root: root,
             });
             let mut state = app
                 .comparisons
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.results.len() == MAX_RESULTS {
-                state.results.pop_front();
-            }
             state.results.push_back(snapshot);
             Ok(result)
         })
@@ -459,11 +497,30 @@ impl Application {
                 .iter()
                 .skip(offset)
                 .take(PAGE_ROWS)
-                .cloned()
+                .map(ComparisonRow::preview)
                 .collect(),
             next_offset: (offset + PAGE_ROWS < s.rows.len()).then_some(offset + PAGE_ROWS),
         })
     }
+    /// Reads a complete comparison value in UTF-8 pages from the frozen result.
+    ///
+    /// # Errors
+    /// Returns expired snapshots and invalid row indices or offsets.
+    pub fn comparison_value_page(
+        &self,
+        id: &str,
+        index: usize,
+        right: bool,
+        offset: usize,
+    ) -> Result<crate::CaptureTextPage, AppError> {
+        let snapshot = self.comparisons.get(id)?;
+        let row = snapshot
+            .rows
+            .get(index)
+            .ok_or_else(|| error("Comparison row unavailable"))?;
+        crate::capture_text::text_page(if right { &row.right } else { &row.left }, offset)
+    }
+
     /// Reports changed/removed source metadata without refreshing the frozen result.
     /// # Errors
     /// Returns an expired comparison.
@@ -510,14 +567,12 @@ impl Application {
                 continue;
             };
             length = length.max(body.length.unwrap_or(0));
-            values.push(if let Some(path) = &body.path {
-                let mut file =
-                    std::fs::File::open(path).map_err(|_| error("Frozen bytes unavailable"))?;
-                file.seek(SeekFrom::Start(offset))
-                    .map_err(|_| error("Invalid byte offset"))?;
-                let mut bytes = Vec::new();
-                file.take(256)
-                    .read_to_end(&mut bytes)
+            values.push(if let Some(data) = &body.data {
+                let start = usize::try_from(offset)
+                    .unwrap_or(usize::MAX)
+                    .min(data.len());
+                let mut bytes = vec![0; (data.len() - start).min(256)];
+                data.read_at(start, &mut bytes)
                     .map_err(|_| error("Frozen bytes unreadable"))?;
                 crate::inspector::render_body(
                     crate::BodyRepresentation::Bytes,
@@ -531,19 +586,18 @@ impl Application {
                 body.reason.clone()
             });
         }
-        Ok(ComparisonBytes{left:values.remove(0),right:values.remove(0),offset,next_offset:offset.checked_add(256).filter(|next|*next<length),note:"Original frozen representation; content coding is shown in the body summary. Text-diff limits do not change these bytes.".into()})
+        Ok(ComparisonBytes{left:values.remove(0),right:values.remove(0),offset,next_offset:offset.checked_add(256).filter(|next|*next<length),note:"Original frozen representation; content coding is shown in the body summary. Text processing does not change these bytes.".into()})
     }
 }
 
 impl ComparisonOptions {
     fn validate(&self) -> Result<(), AppError> {
-        if self.excluded_headers.len() > 64
-            || self
-                .excluded_headers
-                .iter()
-                .any(|s| s.is_empty() || s.len() > 256 || !s.is_ascii())
+        if self
+            .excluded_headers
+            .iter()
+            .any(|s| s.is_empty() || !s.is_ascii())
         {
-            return Err(error("Choose at most 64 explicit ASCII header names"));
+            return Err(error("Choose nonempty ASCII header names"));
         }
         Ok(())
     }
@@ -565,12 +619,22 @@ fn now() -> u64 {
     )
     .unwrap_or(u64::MAX)
 }
-fn short(s: &str) -> String {
-    let mut value = s.chars().take(1024).collect::<String>();
-    if s.chars().count() > 1024 {
-        value.push_str("… [display shortened; comparison used full evidence]");
+impl ComparisonRow {
+    fn preview(&self) -> Self {
+        let left = &self.left[..self.left.floor_char_boundary(4096)];
+        let right = &self.right[..self.right.floor_char_boundary(4096)];
+        Self {
+            index: self.index,
+            section: self.section.clone(),
+            field: self.field.clone(),
+            state: self.state,
+            note: self.note.clone(),
+            left: left.into(),
+            right: right.into(),
+            left_truncated: left.len() < self.left.len(),
+            right_truncated: right.len() < self.right.len(),
+        }
     }
-    value
 }
 
 fn hex_text(bytes: &[u8]) -> String {

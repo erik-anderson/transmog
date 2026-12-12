@@ -13,7 +13,6 @@ use transmog_automation::{CompiledRequestMatcher, Rule, request_for_test, same_m
 #[derive(Default)]
 pub(super) struct Overlay {
     rules: Vec<FrozenRule>,
-    root: Option<Arc<tempfile::TempDir>>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -52,7 +51,6 @@ impl Overlay {
 
     pub(crate) fn hydrate(
         frozen: Vec<DurableRule>,
-        root: Arc<tempfile::TempDir>,
         load: &mut impl FnMut(
             &crate::captured_page::durable::DurableResource,
         ) -> Result<CapturedResource, AppError>,
@@ -60,8 +58,6 @@ impl Overlay {
         if frozen.len() > crate::automation::MAX_RESPONSES {
             return Err(error("Saved demo exceeds the 1,000-response limit"));
         }
-        std::fs::write(root.path().join("empty"), [])
-            .map_err(|_| error("Saved demo playback storage is unavailable"))?;
         let rules = frozen
             .into_iter()
             .map(|frozen| {
@@ -74,10 +70,7 @@ impl Overlay {
                 })
             })
             .collect::<Result<Vec<_>, AppError>>()?;
-        Ok(Self {
-            rules,
-            root: Some(root),
-        })
+        Ok(Self { rules })
     }
 
     pub(super) fn resolve(
@@ -106,12 +99,7 @@ impl Overlay {
             if result.matched {
                 let mut resource = frozen.resource.clone();
                 if method.eq_ignore_ascii_case("HEAD") {
-                    resource.body_path = self
-                        .root
-                        .as_ref()
-                        .expect("overlay storage")
-                        .path()
-                        .join("empty");
+                    resource.body = Arc::from([]);
                     resource.sha256 = empty_hash();
                 }
                 // WebView2 cannot show these as a top-level document. Preserve the status;
@@ -222,7 +210,11 @@ pub(super) async fn attach(
 ) -> Result<CapturedPage, AppError> {
     let selected = selected_rules(application, options)?;
     attach_selected(
-        &application.response_assets,
+        |reference, limit| {
+            application
+                .response_assets
+                .read_preview(reference, limit, canceled)
+        },
         page,
         selected,
         options.variant.clone(),
@@ -232,7 +224,7 @@ pub(super) async fn attach(
 }
 
 pub(crate) async fn attach_selected(
-    assets: &crate::response_assets::ResponseAssetStore,
+    mut load: impl FnMut(&str, u64) -> Result<(crate::ResponseAsset, Vec<u8>), AppError>,
     mut page: CapturedPage,
     selected: Vec<Rule>,
     variant: Option<crate::ExperimentSelection>,
@@ -244,12 +236,6 @@ pub(crate) async fn attach_selected(
         page.diagnostics = CapturedPageDiagnostics::new(report);
         return Ok(page);
     }
-    let root = tempfile::Builder::new()
-        .prefix("transmog-preview-rules-")
-        .tempdir()
-        .map_err(|_| error("Preview response storage is unavailable"))?;
-    std::fs::write(root.path().join("empty"), [])
-        .map_err(|_| error("Preview response storage is unavailable"))?;
     let mut rules: Vec<FrozenRule> = Vec::new();
     for rule in selected {
         if canceled.load(Ordering::Acquire) {
@@ -263,25 +249,24 @@ pub(crate) async fn attach_selected(
             .expect("selected response");
         let matcher = CompiledRequestMatcher::new(&rule.matcher)
             .map_err(|why| error(&format!("{name}: {why}")))?;
-        let path = root.path().join(format!("rule-{}", rules.len()));
-        let (asset, mut bytes, mut sha256) = assets
-            .freeze_preview(
-                reference,
-                &path,
-                (32 * 1024 * 1024).min((256 * 1024 * 1024_u64).saturating_sub(report.bytes)),
-                canceled,
-            )
+        let limit = (32 * 1024 * 1024).min((256 * 1024 * 1024_u64).saturating_sub(report.bytes));
+        let (asset, input) =
+            load(reference, limit).map_err(|why| error(&format!("{name}: {}", why.message)))?;
+        let mut body = asset
+            .decode_preview(input, limit, canceled)
             .await
             .map_err(|why| error(&format!("{name}: {}", why.message)))?;
         if !(200..=599).contains(&asset.status) {
             return Err(error(&format!("{name}: HTTP status cannot be rendered")));
         }
         if matches!(asset.status, 204 | 205 | 304) {
-            std::fs::write(&path, [])
-                .map_err(|_| error("Frozen response could not be normalized"))?;
-            bytes = 0;
-            sha256 = empty_hash();
+            body = Arc::from([]);
         }
+        let bytes = body.len() as u64;
+        let sha256 = {
+            use sha2::{Digest, Sha256};
+            hex::encode(Sha256::digest(&body))
+        };
         let shadowed_by = rules
             .iter()
             .find(|earlier| {
@@ -315,15 +300,12 @@ pub(crate) async fn attach_selected(
                     .unwrap_or("")
                     .into(),
                 headers,
-                body_path: path,
+                body,
                 sha256,
             },
         });
     }
-    page.overlay = Overlay {
-        rules,
-        root: Some(Arc::new(root)),
-    };
+    page.overlay = Overlay { rules };
     page.diagnostics = CapturedPageDiagnostics::new(report);
     Ok(page)
 }

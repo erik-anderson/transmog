@@ -192,6 +192,22 @@ pub trait ReplayExecutor: Send + Sync {
         cancellation: ExchangeCancellation,
     ) -> BoxReplayFuture<'_>;
 
+    /// Sends a frozen request from memory with framing set to its exact length.
+    /// An executor without stream support must never send the empty inline body.
+    fn execute_stream(
+        &self,
+        _request: ValidatedReplayRequest,
+        _body: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+        _length: u64,
+        _cancellation: ExchangeCancellation,
+    ) -> BoxReplayFuture<'_> {
+        Box::pin(async {
+            Err(ReplayExecutionError::new(
+                "This executor does not support streamed request bodies",
+            ))
+        })
+    }
+
     /// Executes one fully owned and validated request.
     fn execute(
         &self,

@@ -503,8 +503,19 @@ impl MutableSession {
     }
 }
 
+type ReleaseHandler = dyn Fn(&[ExchangeId]) + Send + Sync;
+
+struct OnRelease(Box<ReleaseHandler>);
+
+impl std::fmt::Debug for OnRelease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnRelease")
+    }
+}
+
 #[derive(Debug, Default)]
 struct CatalogState {
+    on_release: Option<OnRelease>,
     borrowed: HashMap<ExchangeId, views::Reference>,
     pins: HashMap<ExchangeId, usize>,
     retain_stream_content: [bool; 2],
@@ -535,6 +546,14 @@ pub struct SessionCatalog {
 }
 
 impl SessionCatalog {
+    /// Registers the owner's invalidation handler for permanently removed
+    /// evidence, including live retention eviction and expiry of dismissed
+    /// entries. The handler runs under the catalog lock and must never call
+    /// back into the catalog. Reversible dismissal does not invoke it.
+    pub fn set_release_handler(&self, handler: impl Fn(&[ExchangeId]) + Send + Sync + 'static) {
+        self.lock_state().on_release = Some(OnRelease(Box::new(handler)));
+    }
+
     /// Applies body privacy choices to subsequently retained client/server messages.
     /// Connection state and item counts remain available without content.
     pub fn set_stream_content_retention(&self, client: bool, server: bool) {
@@ -1192,6 +1211,9 @@ impl SessionCatalog {
         state.dismissal_versions.remove(&id);
         if removed {
             state.by_id.remove(&id);
+            if let Some(handler) = &state.on_release {
+                (handler.0)(&[id]);
+            }
             state.order.remove(&number);
             state.dismissed.remove(&id);
             state.imported_count = state.imported_count.saturating_sub(1);
@@ -1289,6 +1311,9 @@ impl SessionCatalog {
             .collect::<Vec<_>>();
         let pinned = state.pins.keys().copied().collect::<HashSet<_>>();
         state.by_id.retain(|id, _| pinned.contains(id));
+        if let Some(handler) = &state.on_release {
+            (handler.0)(&ids);
+        }
         state.order.retain(|_, id| pinned.contains(id));
         state.dismissed = pinned;
         state.dismissal_versions.clear();
@@ -1605,6 +1630,9 @@ fn evict_oldest_terminal(state: &mut CatalogState) -> bool {
     };
     state.order.remove(&admission);
     state.by_id.remove(&exchange_id);
+    if let Some(handler) = &state.on_release {
+        (handler.0)(&[exchange_id]);
+    }
     state.dismissed.remove(&exchange_id);
     state.dismissal_versions.remove(&exchange_id);
     state.counters.evicted = state.counters.evicted.saturating_add(1);
@@ -2038,7 +2066,11 @@ fn forget_dismissed(state: &mut CatalogState, ids: &[ExchangeId]) -> Vec<Exchang
         state.dismissal_versions.remove(id);
     }
     state.order.retain(|_, id| !removed.contains(id));
-    removed.into_iter().collect()
+    let removed: Vec<_> = removed.into_iter().collect();
+    if let Some(handler) = &state.on_release {
+        (handler.0)(&removed);
+    }
+    removed
 }
 
 #[cfg(test)]

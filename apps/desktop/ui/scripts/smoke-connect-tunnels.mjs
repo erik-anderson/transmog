@@ -11,8 +11,8 @@ export async function smokeConnectTunnels(viewer) {
   try {
     const decrypted = await viewer.evaluate(`(async()=>{
       const workspace=document.querySelector('app-shell').traffic,detail=structuredClone(workspace.selectedDetail);
-      detail.performance={points:[],protocols:[],transports:[{leg:'client',connectionId:'native-connect',tunnelDestination:'media.stores.com:443',tlsVersion:'TLSv1.3'}]};
-      workspace.applyDetail(detail);
+      detail.performance={points:[],protocols:[],transports:[{leg:'client',connectionId:'native-connect',outcome:'connected',tunnelDestination:'media.stores.com:443',tlsVersion:'TLSv1.3'}]};
+      workspace.applyDetail(detail);await workspace.$whenRendered();
       const inspector=workspace.querySelector('message-inspector[side="response"]');
       inspector.viewer='auto';inspector.showMode('body');await inspector.inspectBody();await inspector.$whenRendered();
       return {text:inspector.bodyText,notice:inspector.bodyNotice,rendered:inspector.textContent};
@@ -24,8 +24,8 @@ export async function smokeConnectTunnels(viewer) {
     const opaque = await viewer.evaluate(`(async()=>{
       const workspace=document.querySelector('app-shell').traffic,detail=structuredClone(workspace.selectedDetail);
       detail.requests[0].method='CONNECT';
-      detail.performance.transports=[{leg:'upstream',connectionId:'native-opaque',tunnelDestination:'media.stores.com:443'}];
-      workspace.applyDetail(detail);
+      detail.performance.transports=[{leg:'upstream',connectionId:'native-opaque',outcome:'connected',tunnelDestination:'media.stores.com:443'}];
+      workspace.applyDetail(detail);await workspace.$whenRendered();
       const inspector=workspace.querySelector('message-inspector[side="response"]');
       await inspector.inspectBody();await inspector.$whenRendered();
       return {text:inspector.bodyText,notice:inspector.bodyNotice,rendered:inspector.textContent};
@@ -37,7 +37,7 @@ export async function smokeConnectTunnels(viewer) {
     const excluded = await viewer.evaluate(`(async()=>{
       const workspace=document.querySelector('app-shell').traffic,detail=structuredClone(workspace.selectedDetail);
       detail.routeSelection='process-bypass-tunnel: Process excluded from inspection';
-      workspace.applyDetail(detail);
+      workspace.applyDetail(detail);await workspace.$whenRendered();
       const inspector=workspace.querySelector('message-inspector[side="response"]');
       await inspector.inspectBody();await inspector.$whenRendered();
       return {text:inspector.bodyText,notice:inspector.bodyNotice};
@@ -49,7 +49,7 @@ export async function smokeConnectTunnels(viewer) {
   } finally {
     await viewer.evaluate(`(async()=>{
       const original=${JSON.stringify(original)},workspace=document.querySelector('app-shell').traffic;
-      workspace.applyDetail(original.detail);
+      workspace.applyDetail(original.detail);await workspace.$whenRendered();
       const inspector=workspace.querySelector('message-inspector[side="response"]');
       inspector.viewer=original.viewer;inspector.showMode(original.mode);
       if(original.mode==='body'||original.mode==='split')await inspector.inspectBody();

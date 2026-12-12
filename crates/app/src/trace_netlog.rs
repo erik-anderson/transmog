@@ -326,8 +326,6 @@ fn redirect_status(status: u16) -> bool {
     matches!(status, 300..=303 | 305 | 307 | 308)
 }
 
-const MAX_RELATED_SOURCES: usize = 128;
-const MAX_SAVED_TRANSPORTS: usize = 16;
 const CONNECTION_FLAGS: u16 = disk::IS_CONNECTION | disk::IS_SOCKET;
 
 fn certificate_connections(
@@ -389,7 +387,7 @@ fn record_tls_failure(
         || format!("Chromium {event_name}"),
         |error| format!("Chromium {event_name}: network error {error}"),
     );
-    if tls.errors.len() < 16 && !tls.errors.contains(&message) {
+    if !tls.errors.contains(&message) {
         tls.errors.push(message);
     }
     transport.outcome = TransportOutcome::TlsFailed;
@@ -643,11 +641,9 @@ pub(super) fn import(
                 let Ok(mut request) =
                     archive_request(method.unwrap_or("GET"), string(params, "url"), vec![])
                 else {
-                    if result.issues.len() < 512 {
-                        result
-                            .issues
-                            .push(format!("Source {source}: unsupported request URL"));
-                    }
+                    result
+                        .issues
+                        .push(format!("Source {source}: unsupported request URL"));
                     continue;
                 };
                 position += 1;
@@ -686,6 +682,7 @@ pub(super) fn import(
                 }
                 let mut phase_starts: HashMap<String, f64> = HashMap::new();
                 let mut dependencies = Vec::new();
+                let mut direct_sources = HashSet::new();
                 let mut failed = None;
                 let mut network_error_record = None;
                 let mut request_cancelled = false;
@@ -736,16 +733,11 @@ pub(super) fn import(
                         return Ok(ControlFlow::Continue(()));
                     }
                     let ticks = number(&event["time"]);
-                    if let Some(ticks) = ticks
-                        && event_name.len() <= 96
-                    {
-                        if phase == "PHASE_BEGIN"
-                            && (phase_starts.len() < 128 || phase_starts.contains_key(event_name))
-                        {
+                    if let Some(ticks) = ticks {
+                        if phase == "PHASE_BEGIN" {
                             phase_starts.insert(event_name.into(), ticks);
                         } else if phase == "PHASE_END"
                             && let Some(begin) = phase_starts.remove(event_name)
-                            && timings.len() < 128
                         {
                             timings.insert(
                                 format!("NetLog {event_name} (ms)"),
@@ -828,8 +820,7 @@ pub(super) fn import(
                     }
                     if dependency_direction(event_name) == DependencyDirection::Forward
                         && let Some(dependency) = source_id(&params["source_dependency"])
-                        && dependencies.len() < MAX_RELATED_SOURCES
-                        && !dependencies.iter().any(|(id, _, _)| *id == dependency)
+                        && direct_sources.insert(dependency)
                     {
                         dependencies.push((dependency, last_ticks, stored.record));
                     }
@@ -939,8 +930,7 @@ pub(super) fn import(
                     }
                     Ok(ControlFlow::Continue(()))
                 })?;
-                let (mut observations, limited) =
-                    observations.finish(params["url"].as_str(), next_url);
+                let mut observations = observations.finish(params["url"].as_str(), next_url);
                 let local_redirect = response.is_none()
                     && observations.redirects.iter().any(|row| {
                         matches!(row.kind, "browser-https-upgrade" | "browser-redirect")
@@ -960,12 +950,7 @@ pub(super) fn import(
                     invalid("The recorded request observations could not be encoded")
                 })?;
                 let diagnostic_observations = observations.has_diagnostics();
-                evidence.request(
-                    &original_id,
-                    observations,
-                    limited,
-                    saved_observations.len(),
-                );
+                evidence.request(&original_id, observations, saved_observations.len());
                 // REQUEST_ALIVE ends the whole redirect chain. The redirect and a
                 // subsequent job establish that the browser moved past this hop.
                 let redirect = redirected.filter(|_| {
@@ -1081,7 +1066,9 @@ pub(super) fn import(
                 // Dependencies expose physical setup. Follow directed links only,
                 // with a fixed traversal bound; shared sockets never supply heads.
                 let mut linked = Vec::new();
+                dependencies.retain(|id| *id != source);
                 let mut visited = HashSet::from([source]);
+                visited.extend(dependencies.iter().copied());
                 let mut related_sources = HashMap::new();
                 // Chromium's parsed response headers can carry HTTP/1.x status
                 // syntax for multiplexed streams. Check the outgoing head too.
@@ -1109,12 +1096,6 @@ pub(super) fn import(
                     None
                 };
                 while let Some(dependency) = dependencies.pop() {
-                    if visited.len() >= MAX_RELATED_SOURCES {
-                        break;
-                    }
-                    if !visited.insert(dependency) {
-                        continue;
-                    }
                     let Some(related_source) = index.source(dependency, canceled)? else {
                         continue;
                     };
@@ -1122,13 +1103,9 @@ pub(super) fn import(
                         continue;
                     }
                     linked.push(dependency);
-                    let related =
-                        index.related(dependency, setup, MAX_RELATED_SOURCES, canceled)?;
+                    let related = index.related(dependency, setup, canceled)?;
                     for &id in &related {
-                        if dependencies.len() == MAX_RELATED_SOURCES {
-                            break;
-                        }
-                        if !visited.contains(&id) && !dependencies.contains(&id) {
+                        if visited.insert(id) {
                             dependencies.push(id);
                         }
                     }
@@ -1479,12 +1456,6 @@ pub(super) fn import(
                         snapshot.performance.transports.push(transport);
                     }
                 }
-                let excess = snapshot
-                    .performance
-                    .transports
-                    .len()
-                    .saturating_sub(MAX_SAVED_TRANSPORTS);
-                snapshot.performance.transports.drain(..excess);
                 if let Some(error) = failed {
                     timings.insert("NetLog network error".into(), error.to_string());
                 }
@@ -1612,7 +1583,6 @@ pub(super) fn import(
                     }),
                     response_read_error,
                     observations: saved_observations,
-                    observations_limited: limited,
                     diagnostic_observations,
                     linked,
                 };
@@ -1649,6 +1619,10 @@ pub(super) fn import(
     )?;
     result.context["netlog"] = serde_json::to_value(summary)
         .map_err(|_| invalid("The NetLog diagnostic summary is invalid"))?;
+    if !result.issues.is_empty() {
+        result.notes.push(format!("{} unsupported request URLs. See netlogRequestIssues in Capture details for every source.", result.issues.len()));
+        result.context["netlogRequestIssues"] = serde_json::json!(&result.issues);
+    }
     result.netlog_evidence = Some(evidence);
     result.sessions.sort_by(|left, right| {
         let (a, source_a, hop_a) = request_order[&left.exchange_id];

@@ -93,35 +93,81 @@ struct Entry {
     body_digest: Option<String>,
     duration: Option<u64>,
 }
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Choices {
     pairs: HashMap<String, Option<String>>,
     right_only: HashSet<String>,
 }
-fn choices_charge(choices: &Choices) -> usize {
-    choices
-        .pairs
-        .iter()
-        .map(|(left, right)| left.len() + right.as_ref().map_or(0, String::len) + 96)
-        .sum::<usize>()
-        + choices
-            .right_only
-            .iter()
-            .map(|id| id.len() + 64)
-            .sum::<usize>()
+// A correction touches at most two existing rows. Keep just their
+// previous overrides, so a long series of corrections uses linear space.
+enum PairingUndo {
+    Reset(Choices),
+    Edit(Vec<Previous>),
 }
-fn save_undo(snapshot: &mut CaptureSnapshot) {
-    let charge = choices_charge(&snapshot.choices);
-    while !snapshot.undo.is_empty()
-        && (snapshot.undo.len() >= 20
-            || snapshot.undo.iter().map(choices_charge).sum::<usize>() + charge > 4 * 1024 * 1024)
-    {
-        snapshot.undo.remove(0);
+
+enum Previous {
+    Automatic(String),
+    Explicit(String, Option<String>),
+    RightOnly(String, bool),
+}
+
+impl Choices {
+    fn edit(
+        &mut self,
+        rows: &[PairingRow],
+        left: Option<String>,
+        right: Option<String>,
+        pair: bool,
+    ) -> PairingUndo {
+        let mut previous = Vec::new();
+        for row in rows {
+            if (left.is_some() && row.left == left) || (right.is_some() && row.right == right) {
+                if let Some(id) = &row.left {
+                    previous.push(match self.pairs.insert(id.clone(), None) {
+                        Some(value) => Previous::Explicit(id.clone(), value),
+                        None => Previous::Automatic(id.clone()),
+                    });
+                }
+                if let Some(id) = &row.right {
+                    previous.push(Previous::RightOnly(
+                        id.clone(),
+                        !self.right_only.insert(id.clone()),
+                    ));
+                }
+            }
+        }
+        if pair && let (Some(left), Some(right)) = (left, right) {
+            self.right_only.remove(&right);
+            self.pairs.insert(left, Some(right));
+        }
+        PairingUndo::Edit(previous)
     }
-    if charge <= 4 * 1024 * 1024 {
-        snapshot.undo.push(snapshot.choices.clone());
+
+    fn restore(&mut self, undo: PairingUndo) {
+        match undo {
+            PairingUndo::Reset(choices) => *self = choices,
+            PairingUndo::Edit(previous) => {
+                for change in previous {
+                    match change {
+                        Previous::Automatic(id) => {
+                            self.pairs.remove(&id);
+                        }
+                        Previous::Explicit(id, value) => {
+                            self.pairs.insert(id, value);
+                        }
+                        Previous::RightOnly(id, true) => {
+                            self.right_only.insert(id);
+                        }
+                        Previous::RightOnly(id, false) => {
+                            self.right_only.remove(&id);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
+
 pub(super) struct CaptureSnapshot {
     id: String,
     left: Vec<Entry>,
@@ -132,14 +178,14 @@ pub(super) struct CaptureSnapshot {
     right: Vec<Entry>,
     options: PairingOptions,
     choices: Choices,
-    undo: Vec<Choices>,
+    undo: Vec<PairingUndo>,
     rows: Vec<PairingRow>,
 }
 
 impl Application {
     /// Snapshots explicit scope membership before any virtual-window paging.
     /// # Errors
-    /// Returns invalid scope, cancellation, or finite metadata/work limits.
+    /// Returns invalid scopes or cancellation.
     pub async fn compare_captures(
         &self,
         operation_id: String,
@@ -203,9 +249,6 @@ impl Application {
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if registry.captures.len() == 4 {
-                registry.captures.pop_front();
-            }
             registry.captures.push_back(snapshot);
             Ok(result)
         })
@@ -263,41 +306,30 @@ impl Application {
         }
         match action {
             "pair" | "unmatched" => {
-                save_undo(snapshot);
-                let previous = &snapshot.rows;
-                for row in previous {
-                    if (left.is_some() && row.left == left)
-                        || (right.is_some() && row.right == right)
-                    {
-                        if let Some(old_left) = &row.left {
-                            snapshot.choices.pairs.insert(old_left.clone(), None);
-                        }
-                        if let Some(old_right) = &row.right {
-                            snapshot.choices.right_only.insert(old_right.clone());
-                        }
-                    }
-                }
-                if action == "pair"
-                    && let (Some(left), Some(right)) = (left, right)
-                {
-                    snapshot.choices.right_only.remove(&right);
-                    snapshot.choices.pairs.insert(left, Some(right));
-                }
+                let undo = snapshot
+                    .choices
+                    .edit(&snapshot.rows, left, right, action == "pair");
+                snapshot.undo.push(undo);
             }
             "undo" => {
-                if let Some(choices) = snapshot.undo.pop() {
-                    snapshot.choices = choices;
+                if let Some(undo) = snapshot.undo.pop() {
+                    snapshot.choices.restore(undo);
                 }
             }
             "reset" => {
-                save_undo(snapshot);
-                snapshot.choices = Choices::default();
+                snapshot
+                    .undo
+                    .push(PairingUndo::Reset(std::mem::take(&mut snapshot.choices)));
             }
             "" => {}
             _ => return Err(error("Invalid pairing action")),
         }
         if changed {
             snapshot.rows = pair_rows(snapshot, None)?;
+            // Pairing, Reset or Undo may have removed the entire current page.
+            if offset >= snapshot.rows.len() {
+                return view(snapshot, snapshot.rows.len().saturating_sub(1) / 100 * 100);
+            }
         }
         view(snapshot, offset)
     }
@@ -311,9 +343,6 @@ impl Application {
         search: &str,
         offset: usize,
     ) -> Result<Vec<CaptureEntryChoice>, AppError> {
-        if search.len() > 1024 {
-            return Err(error("Counterpart search is too long"));
-        }
         let registry = self
             .comparisons
             .0
@@ -352,7 +381,7 @@ impl Application {
     }
 }
 
-#[allow(clippy::too_many_lines)] // One metadata-only acquisition pass enforces scope count and byte budgets.
+#[allow(clippy::too_many_lines)] // One metadata-only acquisition pass records source fidelity and timing.
 fn scope(
     app: &Application,
     scope: ComparisonScope,
@@ -376,14 +405,9 @@ fn scope(
             .flatten()
             .collect(),
     };
-    if ids.len() > 50_000 {
-        return Err(error(
-            "Capture comparison accepts up to 50,000 entries per side; narrow the scope",
-        ));
-    }
     let mut seen = HashSet::new();
     let mut entries = vec![];
-    let mut charge = 0;
+    let mut sources = HashMap::new();
     let mut formats = BTreeMap::<&str, usize>::new();
     let mut first = None;
     let mut last = None;
@@ -413,16 +437,8 @@ fn scope(
             .response_heads
             .iter()
             .find(|h| h.boundary == transmog_core::observe::ExchangeBoundary::ClientResponse);
-        let method = head.map_or_else(String::new, |h| {
-            if h.head.method.len() <= 64 * 1024 {
-                h.head.method.clone()
-            } else {
-                "Method exceeds comparison budget".into()
-            }
-        });
-        let url = head
-            .filter(|h| super::subjects::request_line_available(&h.head))
-            .map_or_else(String::new, |h| crate::request_actions::url(&h.head));
+        let method = head.map_or_else(String::new, |h| h.head.method.clone());
+        let url = head.map_or_else(String::new, |h| crate::request_actions::url(&h.head));
         let asterisk_target = head.is_some_and(|h| h.head.target.path == "*");
         let target_marker = if asterisk_target { "* · " } else { "" };
         let headers = head.map_or_else(HeaderBlock::default, |h| h.head.headers.clone());
@@ -432,25 +448,6 @@ fn scope(
         let original = trace
             .as_ref()
             .map_or_else(String::new, |t| t.original_id.clone());
-        charge += 512
-            + method.len()
-            + url.len()
-            + headers
-                .iter()
-                .map(|f| f.name().len() + f.value().len() + 64)
-                .sum::<usize>()
-            + response.map_or(0, |h| {
-                h.head
-                    .headers
-                    .iter()
-                    .map(|f| f.name().len() + f.value().len() + 64)
-                    .sum::<usize>()
-            });
-        if charge > 32 * 1024 * 1024 {
-            return Err(error(
-                "Scope metadata exceeds 32 MiB per side; narrow the scope",
-            ));
-        }
         let redacted = headers
             .iter()
             .chain(response.into_iter().flat_map(|r| r.head.headers.iter()))
@@ -465,10 +462,13 @@ fn scope(
                 })
                 .and_then(|m| m.sha256)
         });
-        let source_format = trace
-            .as_ref()
-            .and_then(|t| app.traces.metadata(&t.trace_id))
-            .map_or("live", |m| m.format);
+        let source_info = trace.as_ref().and_then(|t| {
+            sources
+                .entry(t.trace_id.clone())
+                .or_insert_with(|| app.traces.metadata(&t.trace_id).map(|m| (m.name, m.format)))
+                .as_ref()
+        });
+        let source_format = source_info.map_or("live", |(_, format)| *format);
         *formats.entry(source_format).or_default() += 1;
         if let Ok(duration) = snapshot
             .metadata
@@ -494,10 +494,7 @@ fn scope(
             !t.timings
                 .keys()
                 .any(|k| k.starts_with("HAR ") || k.starts_with("NetLog "))
-                && app
-                    .traces
-                    .metadata(&t.trace_id)
-                    .is_some_and(|m| m.format == "native")
+                && source_format == "native"
         });
         let duration = native_timing
             .then(|| snapshot.performance.elapsed_micros())
@@ -506,16 +503,13 @@ fn scope(
             sequence: snapshot.last_sequence,
             order: snapshot.request_number,
             id,
-            label: label(&format!(
+            label: format!(
                 "#{} · {} {target_marker}{} · {}",
                 snapshot.request_number,
                 method,
                 url,
-                trace
-                    .as_ref()
-                    .and_then(|entry| app.traces.metadata(&entry.trace_id))
-                    .map_or_else(|| "Live traffic".into(), |m| m.name)
-            )),
+                source_info.map_or("Live traffic", |(name, _)| name.as_str())
+            ),
             method,
             asterisk_target,
             url: if trace.is_some_and(|e| !e.target_known) {
@@ -557,17 +551,13 @@ fn scope(
     Ok((entries, details))
 }
 fn validate_options(options: &PairingOptions) -> Result<(), AppError> {
-    if options.excluded_query_names.len() > 64
-        || options.request_headers.len() > 32
-        || options
-            .excluded_query_names
-            .iter()
-            .chain(&options.request_headers)
-            .any(|s| s.is_empty() || s.len() > 256)
+    if options
+        .excluded_query_names
+        .iter()
+        .chain(&options.request_headers)
+        .any(String::is_empty)
     {
-        return Err(error(
-            "Pairing criteria exceed 64 query names / 32 request headers",
-        ));
+        return Err(error("Choose nonempty query and header names"));
     }
     Ok(())
 }
@@ -782,7 +772,7 @@ fn pair_rows(s: &CaptureSnapshot, op: Option<&Operation>) -> Result<Vec<PairingR
                 },
                 a.len() > 1 || b.len() > 1,
             );
-            entry.group = label(&group);
+            entry.group.clone_from(&group);
             rows.push(entry);
         }
     }
@@ -842,20 +832,13 @@ fn view(s: &CaptureSnapshot, offset: usize) -> Result<CaptureComparison, AppErro
     Ok(CaptureComparison{id:s.id.clone(),left_label:s.left_label.clone(),left_details:s.left_details.clone(),right_details:s.right_details.clone(),right_label:s.right_label.clone(),left_count:s.left.len(),right_count:s.right.len(),changed:count("changed"),equal_metadata:count("equal metadata"),unresolved:count("unresolved"),left_only:count("left only"),right_only:count("right only"),unavailable:count("unavailable"),total:rows.len(),rows:rows.iter().skip(offset).take(100).cloned().collect(),options:s.options.clone(),can_undo:!s.undo.is_empty(),note:"Bodies not compared; open a pair for content comparison. Timing deltas appear only for matching native request-header-to-terminal measurements; imported timing definitions are otherwise not compared. Presence means observed within these frozen scopes. Repeated-key order is a proposal, not confirmed correspondence. Pairing query/header criteria do not exclude differences from pair detail.".into()})
 }
 
-fn label(text: &str) -> String {
-    let mut label = text.chars().take(256).collect::<String>();
-    if text.chars().count() > 256 {
-        label.push('…');
-    }
-    label
-}
 fn scope_label(app: &Application, scope: &ComparisonScope) -> String {
     match scope {
         ComparisonScope::All => "All retained traffic".into(),
         ComparisonScope::Source { trace_id: Some(id) } => app
             .traces
             .metadata(id)
-            .map_or_else(|| "Unavailable source".into(), |m| super::short(&m.name)),
+            .map_or_else(|| "Unavailable source".into(), |m| m.name),
         ComparisonScope::Source { trace_id: None } => "Live traffic snapshot".into(),
         ComparisonScope::Selected { .. } => "Selected request snapshot (source order)".into(),
         ComparisonScope::Filtered { query } => {
@@ -867,10 +850,10 @@ fn scope_label(app: &Application, scope: &ComparisonScope) -> String {
                 };
                 format!("Filter snapshot · {side} header {}", search.column.name)
             } else {
-                super::short(&format!(
+                format!(
                     "Filter snapshot · {}",
                     serde_json::to_string(query).unwrap_or_else(|_| "Filter unavailable".into())
-                ))
+                )
             }
         }
     }
@@ -975,7 +958,7 @@ pub(super) fn export_case(
 impl Application {
     /// Recomputes saved scope membership and manual choices against explicitly resolved case evidence.
     /// # Errors
-    /// Rejects unavailable members, invalid corrections, cancellation and pairing budgets.
+    /// Rejects unavailable members, invalid corrections, and cancellation.
     pub async fn reopen_case_capture_comparison(
         &self,
         operation_id: String,

@@ -1080,12 +1080,13 @@ async fn search_traffic(
 async fn traffic_search_entry(
     search_id: String,
     id: String,
+    offset: Option<usize>,
     window: tauri::WebviewWindow,
     state: WorkspaceState,
 ) -> Result<transmog_app::TrafficSearchEntry, AppError> {
     state
         .window_application(&window)?
-        .traffic_search_entry(&search_id, &id)
+        .traffic_search_entry_page(&search_id, &id, offset.unwrap_or_default())
         .await
 }
 
@@ -2618,6 +2619,11 @@ async fn netlog_raw_event(
 #[derive(serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum CaptureTextSource {
+    Comparison {
+        id: String,
+        index: usize,
+        right: bool,
+    },
     Raw {
         id: String,
     },
@@ -2666,6 +2672,9 @@ async fn capture_text_page(
 ) -> Result<transmog_app::CaptureTextPage, AppError> {
     let app = state.window_application(&window)?;
     tauri::async_runtime::spawn_blocking(move || match source {
+        CaptureTextSource::Comparison { id, index, right } => {
+            app.comparison_value_page(&id, index, right, offset)
+        }
         CaptureTextSource::Inspection { id } => app.inspection_metadata_page(&id, offset),
         CaptureTextSource::Metadata { id } => app.capture_metadata_page(&id, offset),
         CaptureTextSource::Raw { id } => app.capture_raw_page(&id, offset),
@@ -2775,12 +2784,13 @@ fn trace_metadata(
 #[tauri::command]
 async fn read_body_range(
     request: transmog_app::BodyRangeRequest,
+    decoded: Option<bool>,
     window: tauri::WebviewWindow,
     state: WorkspaceState,
 ) -> Result<tauri::ipc::Response, AppError> {
     let page = state
         .window_application(&window)?
-        .read_body_range(request)
+        .read_body_page(request, decoded.unwrap_or_default())
         .await?;
     Ok(tauri::ipc::Response::new(crate::body_page::encode(&page)?))
 }

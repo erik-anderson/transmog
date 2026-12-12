@@ -100,7 +100,6 @@ export interface TrafficView {
   id: string;
   ids: string[];
   page: SessionPage;
-  headerHighlightLimited?: boolean;
 }
 export interface TrafficTimelineRow {
   id: string;

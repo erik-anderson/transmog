@@ -335,11 +335,11 @@ impl PerformanceEvidence {
         self.valid_for_capture(false)
     }
     /// Verify the shape of recorded observations. Local archives can contain
-    /// longer text than live observers or clients with explicit quotas.
+    /// longer text and more connections than live observers or clients with explicit quotas.
     #[must_use]
     pub fn valid_for_capture(&self, local: bool) -> bool {
         self.points.len() <= 24
-            && self.transports.len() <= 16
+            && (local || self.transports.len() <= 16)
             && self.protocols.len() <= 4
             && self.work.len() <= 128
             && self.work.iter().all(|work| {
@@ -407,18 +407,18 @@ impl PerformanceEvidence {
     /// erase later milestones or replace newer physical counter samples.
     pub fn merge(&mut self, incoming: &Self) {
         if incoming.valid() {
-            self.merge_validated(incoming);
+            self.merge_validated(incoming, false);
         }
     }
 
-    /// Merge a recorded snapshot without applying the live text quotas.
+    /// Merge a recorded snapshot without applying live text and connection quotas.
     pub fn merge_recorded(&mut self, incoming: &Self) {
         if incoming.valid_for_capture(true) {
-            self.merge_validated(incoming);
+            self.merge_validated(incoming, true);
         }
     }
 
-    fn merge_validated(&mut self, incoming: &Self) {
+    fn merge_validated(&mut self, incoming: &Self, recorded: bool) {
         for point in &incoming.points {
             if self.points.len() < 24
                 && !self
@@ -429,15 +429,40 @@ impl PerformanceEvidence {
                 self.points.push(point.clone());
             }
         }
-        for transport in &incoming.transports {
-            if let Some(existing) = self.transports.iter_mut().find(|existing| {
-                existing.leg == transport.leg && existing.connection_id == transport.connection_id
-            }) {
-                if transport.sampled_offset_micros >= existing.sampled_offset_micros {
-                    *existing = transport.clone();
+        if recorded {
+            // Imported NetLogs can reference many distinct sockets. Preserve
+            // source order and merge later samples by the physical connection.
+            let key = |t: &TransportObservation| (t.leg.clone(), t.connection_id.clone());
+            let mut positions = self
+                .transports
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (key(t), i))
+                .collect::<std::collections::HashMap<_, _>>();
+            for transport in &incoming.transports {
+                let index = *positions
+                    .entry(key(transport))
+                    .or_insert(self.transports.len());
+                if let Some(existing) = self.transports.get_mut(index) {
+                    if transport.sampled_offset_micros >= existing.sampled_offset_micros {
+                        *existing = transport.clone();
+                    }
+                } else {
+                    self.transports.push(transport.clone());
                 }
-            } else {
-                retain_transport(&mut self.transports, transport.clone());
+            }
+        } else {
+            for transport in &incoming.transports {
+                if let Some(existing) = self.transports.iter_mut().find(|existing| {
+                    existing.leg == transport.leg
+                        && existing.connection_id == transport.connection_id
+                }) {
+                    if transport.sampled_offset_micros >= existing.sampled_offset_micros {
+                        *existing = transport.clone();
+                    }
+                } else {
+                    retain_transport(&mut self.transports, transport.clone());
+                }
             }
         }
         for work in &incoming.work {

@@ -38,6 +38,7 @@ export function decodeBodyPage(
   buffer: ArrayBuffer,
   offset: string,
   maxBytes: number,
+  decoded = false,
 ): BodyBytePage {
   const invalid = (): never => {
     throw new Error("The returned body byte page is invalid");
@@ -80,7 +81,7 @@ export function decodeBodyPage(
     bytes.length > header.readLimit ||
     start > total ||
     BigInt(bytes.length) > total - start ||
-    Number(total) !== header.metadata.retainedBytes ||
+    (!decoded && Number(total) !== header.metadata.retainedBytes) ||
     (!bytes.length && start < total)
   ) {
     return invalid();
@@ -99,11 +100,13 @@ export async function readBodyRange(
   boundary: string,
   offset: string,
   maxBytes: number,
+  decoded = false,
 ): Promise<BodyBytePage> {
   const buffer = await invoke<ArrayBuffer>("read_body_range", {
     request: { sessionId, boundary, offset, maxBytes },
+    ...(decoded ? { decoded } : {}),
   });
-  const page = decodeBodyPage(buffer, offset, maxBytes);
+  const page = decodeBodyPage(buffer, offset, maxBytes, decoded);
   if (page.metadata.exchangeId !== sessionId || page.metadata.boundary !== boundary) {
     throw new Error("The body byte page did not match its requested source");
   }

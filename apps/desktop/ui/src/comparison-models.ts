@@ -14,6 +14,8 @@ export type ComparisonSubject =
   | { kind: "preview"; run: string; observation: number };
 export type ComparisonOptions = { excludedHeaders: string[]; normalizeNewlines: boolean };
 export type ComparisonRow = {
+  leftTruncated?: boolean;
+  rightTruncated?: boolean;
   index: number;
   section: string;
   field: string;

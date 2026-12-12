@@ -125,6 +125,26 @@ fn acquire_checked(
     canceled: impl Fn() -> bool,
     between_reads: impl FnOnce(),
 ) -> Result<Snapshot, AppError> {
+    let mut output = tempfile::NamedTempFile::new_in(root)
+        .map_err(|_| unavailable("Response snapshot storage is unavailable"))?;
+    let (bytes, sha256) = copy_checked(file, &mut output, limit, canceled, between_reads)?;
+    output
+        .rewind()
+        .map_err(|_| unavailable("Response snapshot could not be read"))?;
+    Ok(Snapshot {
+        file: output,
+        bytes,
+        sha256,
+    })
+}
+
+pub(super) fn copy_checked(
+    file: &mut File,
+    output: &mut impl Write,
+    limit: u64,
+    canceled: impl Fn() -> bool,
+    between_reads: impl FnOnce(),
+) -> Result<(u64, String), AppError> {
     let before = file
         .metadata()
         .map_err(|_| unavailable("Response file metadata is unavailable"))?;
@@ -133,8 +153,6 @@ fn acquire_checked(
             "Response file exceeds the snapshot byte limit; choose a smaller regular file.",
         ));
     }
-    let mut output = tempfile::NamedTempFile::new_in(root)
-        .map_err(|_| unavailable("Response snapshot storage is unavailable"))?;
     let mut buffer = vec![0; STREAM_CHUNK_BYTES];
     let mut hash = Sha256::new();
     let mut bytes = 0u64;
@@ -196,14 +214,7 @@ fn acquire_checked(
             "Response file changed during preparation. Finish saving the file and retry.",
         ));
     }
-    output
-        .rewind()
-        .map_err(|_| unavailable("Response snapshot could not be read"))?;
-    Ok(Snapshot {
-        file: output,
-        bytes,
-        sha256: hex::encode(digest),
-    })
+    Ok((bytes, hex::encode(digest)))
 }
 
 #[cfg(test)]

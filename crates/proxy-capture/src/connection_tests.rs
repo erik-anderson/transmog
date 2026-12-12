@@ -416,3 +416,26 @@ fn certificates_are_shared_across_contexts_and_survive_resaving() {
         bytes = rewritten.into_inner().unwrap();
     }
 }
+
+#[test]
+fn local_archive_round_trips_all_recorded_connections() {
+    let mut sample = evidence();
+    for index in 1..150 {
+        let mut transport = sample.transports[0].clone();
+        transport.connection_id = format!("socket-{index}");
+        sample.transports.push(transport);
+    }
+    assert!(!sample.valid());
+    let limits = CaptureLimits::format_maximum();
+    let mut writer = CaptureWriter::new(Vec::new(), limits).unwrap();
+    writer.append(&record(1, sample.clone())).unwrap();
+    writer.seal().unwrap();
+    let mut reader = CaptureReader::new(Cursor::new(writer.into_inner().unwrap()), limits).unwrap();
+    let mut restored = PerformanceEvidence::default();
+    while let Some(frame) = reader.read_next_indexed().unwrap() {
+        if let CaptureRecordKind::Performance(part) = frame.record.kind {
+            restored.merge_recorded(&part);
+        }
+    }
+    assert_eq!(restored, sample);
+}

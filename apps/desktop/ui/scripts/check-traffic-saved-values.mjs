@@ -648,11 +648,13 @@ async function checkRetainedChoiceCounts(page, { picker, open, wait, preview }) 
         .locator(".filter-option-count")
         .innerText();
     assert.equal(await count("A000"), "1");
-    assert.equal(
-      await count("A127"),
-      "—",
-      "A retained row outside the bounded count request falsely showed zero",
-    );
+    assert.equal(await count("A127"), "1", "Every retained choice should have a count");
+    const more = picker.getByRole("button", { name: "Load more", exact: true });
+    for (let pageIndex = 0; pageIndex < 4; pageIndex++) {
+      await more.click();
+      await wait();
+    }
+    await picker.getByText(/Showing 250 of /).waitFor();
   } finally {
     await page.evaluate(async (sessions) => {
       const t = document.querySelector("app-shell").traffic,

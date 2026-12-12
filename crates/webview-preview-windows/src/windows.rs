@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, BasicAuthenticationRequestedEventHandler,
     DownloadStartingEventHandler,
@@ -19,10 +19,10 @@ use windows::{
     Win32::{
         Foundation::{E_ACCESSDENIED, E_POINTER, HWND},
         System::{
-            Com::{IStream, STGM_READ, STGM_SHARE_DENY_NONE, STREAM_SEEK_SET},
+            Com::{IStream, STREAM_SEEK_SET},
             Threading::GetCurrentThreadId,
         },
-        UI::{Shell::SHCreateStreamOnFileEx, WindowsAndMessaging::GetWindowThreadProcessId},
+        UI::{Shell::SHCreateMemStream, WindowsAndMessaging::GetWindowThreadProcessId},
     },
     core::{BOOL, HSTRING, Interface, PWSTR, Result},
 };
@@ -36,8 +36,8 @@ pub struct CapturedResponse {
     pub reason: String,
     /// Repaired browser headers, including the render-only policy.
     pub headers: String,
-    /// Absolute owned immutable body path, materialized before browser creation.
-    pub body_path: PathBuf,
+    /// Immutable decoded body, prepared before browser creation.
+    pub body: Arc<[u8]>,
 }
 /// Pure lookup. It must not perform I/O, access live app state or execute traffic.
 pub type Lookup = Arc<dyn Fn(&PreviewRequest) -> Option<CapturedResponse> + Send + Sync>;
@@ -238,6 +238,14 @@ pub fn attach(
     }
     Ok(())
 }
+fn response_stream(bytes: &[u8]) -> Result<IStream> {
+    u32::try_from(bytes.len()).map_err(|_| windows::core::Error::from_hresult(E_POINTER))?;
+    // SAFETY: SHCreateMemStream copies the slice during the call. The checked
+    // length fits the API, and the returned COM reference owns its storage.
+    unsafe { SHCreateMemStream(Some(bytes)) }
+        .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))
+}
+
 fn resource_response(
     environment: &ICoreWebView2Environment,
     args: &ICoreWebView2WebResourceRequestedEventArgs,
@@ -245,8 +253,8 @@ fn resource_response(
 ) -> Result<Option<ICoreWebView2WebResourceResponse>> {
     // SAFETY: Called only by WebView2 on the owning UI thread. Request getters
     // allocate CoTaskMem strings into initialized slots; take_pwstr copies and
-    // frees each allocation once. Stream creation opens a trusted owned path in
-    // read-only mode. COM owns the stream reference after creating the response.
+    // frees each allocation once. COM keeps the memory stream alive after
+    // creating the response. Each response has an independent seek position.
     unsafe {
         let request = args.Request()?;
         let mut uri = PWSTR::null();
@@ -273,18 +281,10 @@ fn resource_response(
         if !(200..=599).contains(&resource.status)
             || resource.reason.contains(['\r', '\n', '\0'])
             || resource.headers.contains('\0')
-            || !resource.body_path.is_absolute()
         {
             return Ok(None);
         }
-        let path = HSTRING::from(resource.body_path.to_string_lossy().as_ref());
-        let body = SHCreateStreamOnFileEx(
-            &path,
-            STGM_READ.0 | STGM_SHARE_DENY_NONE.0,
-            0,
-            false,
-            None::<&IStream>,
-        )?;
+        let body = response_stream(&resource.body)?;
         environment
             .CreateWebResourceResponse(
                 &body,
@@ -370,5 +370,36 @@ fn request_body_hash(
             digest.update(&buffer[..count]);
         }
         Ok(Some(hex::encode(digest.finalize())))
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn response_stream_owns_bytes_and_supports_reloads_and_empty_responses() {
+        let mut source = vec![0, 254, 255];
+        let first = response_stream(&source).unwrap();
+        let second = response_stream(&source).unwrap();
+        source.fill(9);
+        drop(source);
+        let read = |stream: &IStream| {
+            let mut output = [0_u8; 3];
+            let mut count = 0;
+            // SAFETY: The output buffer holds three bytes. Both the stream
+            // and the count slot are alive on this thread for the entire call.
+            unsafe {
+                stream
+                    .Read(output.as_mut_ptr().cast(), 3, Some(&raw mut count))
+                    .ok()
+                    .unwrap();
+            }
+            output[..usize::try_from(count).unwrap()].to_vec()
+        };
+        assert_eq!(read(&first), [0, 254, 255]);
+        assert_eq!(read(&first), [] as [u8; 0]);
+        assert_eq!(read(&second), [0, 254, 255]);
+        assert_eq!(read(&response_stream(&[]).unwrap()), [] as [u8; 0]);
     }
 }

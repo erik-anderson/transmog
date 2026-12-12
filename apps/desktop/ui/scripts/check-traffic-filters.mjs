@@ -556,7 +556,16 @@ export async function checkTrafficFilters(page, root) {
       s.sessions[0].path = "/" + "x".repeat(300);
     });
     await open("path");
-    assert.match(await picker.textContent(), /1 entry has a value outside exact filter limits/);
+    assert.doesNotMatch(await picker.textContent(), /outside exact filter limits/);
+    assert.equal(
+      await page.evaluate(() => {
+        const traffic = document.querySelector("app-shell").traffic;
+        return traffic.pickerCountOptions.some(
+          (option) => option.value.value === "/" + "x".repeat(300),
+        );
+      }),
+      true,
+    );
     await page.keyboard.press("Escape");
     // Closed/imported stream identity and dual timing remain available, without clocks.
     await page.evaluate(async () => {

@@ -17,12 +17,12 @@ pub struct BodyRangeRequest {
     pub max_bytes: Option<usize>,
 }
 
-/// A bounded raw byte page and the exact length of its retained source.
+/// A bounded byte page and the exact length of its selected representation.
 #[derive(Clone, Debug)]
 pub struct BodyBytePage {
     /// Original representation and retention context, never preview decoding.
     pub metadata: StoredBodyMetadata,
-    /// Exact retained byte count, without transport encoding.
+    /// Exact length of the selected representation in bytes.
     pub total_bytes: u64,
     /// Exact returned byte offset, without transport encoding.
     pub offset: u64,
@@ -35,6 +35,7 @@ pub struct BodyBytePage {
 pub(crate) fn read(
     store: &BodyStore,
     request: &BodyRangeRequest,
+    decoded: bool,
 ) -> Result<BodyBytePage, AppError> {
     let id =
         transmog_core::intercept::ExchangeId(inspector::parse_session_id(&request.session_id)?);
@@ -62,9 +63,14 @@ pub(crate) fn read(
         )
     })?;
     let read_limit = store.range_read_limit();
-    let range = store
-        .read_paged_range(id, boundary, offset, requested.min(read_limit))
-        .map_err(|error| AppError::new(ErrorCategory::Unavailable, error.to_string(), false))?;
+    let size = requested.min(read_limit);
+    let range = if decoded {
+        store.decoded(id, boundary)?.read(offset, size)?
+    } else {
+        store
+            .read_paged_range(id, boundary, offset, size)
+            .map_err(|error| AppError::new(ErrorCategory::Unavailable, error.to_string(), false))?
+    };
     let mut metadata = store
         .metadata(id)
         .into_iter()
@@ -76,7 +82,9 @@ pub(crate) fn read(
                 false,
             )
         })?;
-    metadata.retained_bytes = range.retained_bytes;
+    if !decoded {
+        metadata.retained_bytes = range.retained_bytes;
+    }
     metadata.availability = range.availability;
     Ok(BodyBytePage {
         metadata,
@@ -163,22 +171,22 @@ mod tests {
             offset: ((1u64 << 53) + 2).to_string(),
             max_bytes: Some(5),
         };
-        let page = read(&store, &request).unwrap();
+        let page = read(&store, &request, false).unwrap();
         assert_eq!(page.offset, 9_007_199_254_740_994);
         assert_eq!(page.total_bytes, 9_007_199_254_741_009);
         assert_eq!(page.bytes, [2, 3, 4, 5, 6]);
         assert_eq!(counter.load(Ordering::Relaxed), 6);
         request.offset = bytes.to_string();
-        assert!(read(&store, &request).is_err());
+        assert!(read(&store, &request, false).is_err());
         request.offset = "-1".into();
         assert_eq!(
-            read(&store, &request).unwrap_err().category,
+            read(&store, &request, false).unwrap_err().category,
             ErrorCategory::InvalidInput
         );
         request.offset = "0".into();
         request.max_bytes = Some(0);
         assert_eq!(
-            read(&store, &request).unwrap_err().category,
+            read(&store, &request, false).unwrap_err().category,
             ErrorCategory::Limit
         );
     }

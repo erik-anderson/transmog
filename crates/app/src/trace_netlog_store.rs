@@ -667,7 +667,6 @@ pub(crate) struct Request {
     pub(crate) outcome: Option<usize>,
     pub(crate) response_read_error: Option<usize>,
     pub(crate) observations: String,
-    pub(crate) observations_limited: bool,
     pub(crate) diagnostic_observations: bool,
     pub(crate) linked: Vec<u64>,
 }
@@ -1339,6 +1338,12 @@ impl<'a> Reader<'a> {
         }))
     }
 
+    /// Match the original record just read for projection. Search stays
+    /// local, without including private JSON in the results.
+    pub(crate) fn original_contains(&self, lower: &str) -> bool {
+        std::str::from_utf8(&self.buffer).is_ok_and(|record| record.to_lowercase().contains(lower))
+    }
+
     pub(crate) fn projection(
         &mut self,
         record: usize,
@@ -1772,7 +1777,6 @@ impl Index {
         &self,
         source: u64,
         setup: Option<Setup>,
-        limit: usize,
         canceled: &AtomicBool,
     ) -> Result<Vec<u64>, AppError> {
         let data = self.data();
@@ -1782,7 +1786,7 @@ impl Index {
             Ok(u64_at(&edges.get(index)?, 0) < source)
         })?;
         let mut result = Vec::new();
-        while index < data.edges.len() && result.len() < limit {
+        while index < data.edges.len() {
             if index.is_multiple_of(1024) {
                 check(canceled)?;
             }

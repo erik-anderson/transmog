@@ -1,15 +1,16 @@
-//! Explicit bounded searches over immutable snapshots of retained evidence.
+//! Explicit searches over immutable snapshots of retained evidence.
 use crate::{AppError, BodyAvailability, BodyStore, ErrorCategory, inspector};
 use regex::{Regex, RegexBuilder};
+use regex_automata::nfa::thompson::{NFA, WhichCaptures};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    io::Read,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
+use stream::Source;
 use transmog_core::{intercept::ExchangeId, observe::ExchangeBoundary};
 use transmog_session::{ApplicationSessionService, SessionSnapshot};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -37,6 +38,18 @@ fn metadata_text(snapshot: &SessionSnapshot) -> String {
             .map_or_else(String::new, |head| head.head.status.to_string())
     )
 }
+// The label is repeated once per occurrence. Keep the ordinal and
+// preview here, and search the complete name and value in header_text.
+fn header_label(field: &transmog_core::HeaderField, index: usize) -> String {
+    let name = field.name();
+    let prefix = &name[..name.len().min(128)];
+    let suffix = if prefix.len() < name.len() { "…" } else { "" };
+    format!(
+        "{}{suffix} · field {}",
+        String::from_utf8_lossy(prefix),
+        index + 1
+    )
+}
 fn header_text(field: &transmog_core::HeaderField) -> String {
     format!(
         "{}: {}",
@@ -51,18 +64,18 @@ fn header_text(field: &transmog_core::HeaderField) -> String {
 fn scoped_headers<'a>(
     snapshot: &'a SessionSnapshot,
     request: &TrafficSearchRequest,
-) -> Vec<(String, &'a transmog_core::HeaderBlock)> {
+) -> Vec<(ExchangeBoundary, &'a transmog_core::HeaderBlock)> {
     snapshot
         .request_heads
         .iter()
         .filter(|_| request.request_headers)
-        .map(|head| (inspector::boundary(head.boundary), &head.head.headers))
+        .map(|head| (head.boundary, &head.head.headers))
         .chain(
             snapshot
                 .response_heads
                 .iter()
                 .filter(|_| request.response_headers)
-                .map(|head| (inspector::boundary(head.boundary), &head.head.headers)),
+                .map(|head| (head.boundary, &head.head.headers)),
         )
         .collect()
 }
@@ -101,89 +114,13 @@ pub struct TrafficSearchEntry {
 }
 const MAX_ENTRY_MATCHES: usize = 200;
 
+#[path = "search_index.rs"]
+mod index;
+#[cfg(test)]
 #[path = "search_locations.rs"]
 mod locations;
-
-async fn entry_matches(
-    id: ExchangeId,
-    request: &TrafficSearchRequest,
-    service: &ApplicationSessionService,
-    store: Option<&BodyStore>,
-) -> Result<TrafficSearchEntry, AppError> {
-    let snapshot = service
-        .catalog()
-        .get(id)
-        .ok_or_else(|| unavailable("This entry is no longer retained"))?;
-    let engine = Matcher::new(request)?;
-    let mut matches = Vec::new();
-    if request.metadata {
-        matches.extend(engine.locations(
-            &metadata_text(&snapshot),
-            "metadata",
-            "URL, method, process, PID and status",
-            MAX_ENTRY_MATCHES + 1,
-        ));
-    }
-    if request.request_headers || request.response_headers {
-        for (boundary, headers) in scoped_headers(&snapshot, request) {
-            for (index, field) in headers.iter().enumerate() {
-                if matches.len() > MAX_ENTRY_MATCHES {
-                    break;
-                }
-                matches.extend(engine.locations(
-                    &header_text(field),
-                    &boundary,
-                    &format!(
-                        "{} · field {}",
-                        String::from_utf8_lossy(field.name()).chars().take(128).collect::<String>(),
-                        index + 1
-                    ),
-                    MAX_ENTRY_MATCHES + 1 - matches.len(),
-                ));
-            }
-        }
-    }
-    for (enabled, direction) in [
-        (request.request_bodies, true),
-        (request.response_bodies, false),
-    ] {
-        if enabled
-            && matches.len() <= MAX_ENTRY_MATCHES
-            && let BodyText::Text(boundary, text) =
-                search_body(id, store, &AtomicBool::new(false), direction).await
-        {
-            matches.extend(engine.locations(
-                &text,
-                &boundary,
-                "Decoded text body",
-                MAX_ENTRY_MATCHES + 1 - matches.len(),
-            ));
-        }
-    }
-    for item in &snapshot.stream_history.items {
-        if matches.len() > MAX_ENTRY_MATCHES {
-            break;
-        }
-        if !stream_searchable(item, request) {
-            continue;
-        }
-        if let Ok(message) = item.read() {
-            matches.extend(engine.locations(
-                &String::from_utf8_lossy(&message.payload),
-                "stream",
-                &format!("{} message {}", message.sender, item.sequence),
-                MAX_ENTRY_MATCHES + 1 - matches.len(),
-            ));
-        }
-    }
-    let more_matches = matches.len() > MAX_ENTRY_MATCHES;
-    matches.truncate(MAX_ENTRY_MATCHES);
-    Ok(TrafficSearchEntry {
-        entry_id: format!("{:032x}", id.0),
-        matches,
-        more_matches,
-    })
-}
+#[path = "search_stream.rs"]
+mod stream;
 
 const MAX_PATTERN: usize = 4096;
 const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024;
@@ -249,15 +186,77 @@ pub struct TrafficSearchResult {
     pub examined: usize,
     /// Inapplicable binary bodies; no user prompt is needed for these.
     pub binary_bodies: usize,
-    /// Text bodies unavailable or beyond the finite decoding/read limit.
+    /// Text bodies unavailable or not safely decodable.
     pub unavailable_bodies: usize,
+}
+
+struct SavedSearch {
+    token: String,
+    ids: Arc<HashSet<String>>,
+    // Keep ID filters usable independently of the cached match details.
+    index: Option<Arc<index::Index>>,
+}
+
+#[derive(Default)]
+struct SearchOperation {
+    canceled: Arc<AtomicBool>,
+    retained: HashSet<ExchangeId>,
+    evicted: HashSet<(ExchangeId, &'static str)>,
 }
 
 #[derive(Default)]
 struct SearchState {
-    operations: HashMap<String, Arc<AtomicBool>>,
-    results: VecDeque<(String, Arc<HashSet<String>>, TrafficSearchRequest)>,
+    operations: HashMap<String, SearchOperation>,
+    results: VecDeque<SavedSearch>,
 }
+// One live store can supply multiple workspaces. Weak subscriptions let
+// each close independently, even while the proxy continues capturing.
+#[derive(Default)]
+pub(crate) struct BodyEvictions(Mutex<Vec<std::sync::Weak<Mutex<SearchState>>>>);
+
+impl BodyEvictions {
+    pub(crate) fn watch(&self, searches: &SearchRegistry) {
+        let observer = Arc::downgrade(&searches.state);
+        let mut observers = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        observers.retain(|old| old.strong_count() != 0);
+        if !observers.iter().any(|old| old.ptr_eq(&observer)) {
+            observers.push(observer);
+        }
+    }
+
+    pub(crate) fn evicted(&self, id: ExchangeId, boundary: &'static str) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|observer| {
+                let Some(state) = observer.upgrade() else {
+                    return false;
+                };
+                let mut state = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for op in state.operations.values_mut() {
+                    if op.retained.contains(&id) {
+                        op.evicted.insert((id, boundary));
+                    }
+                }
+                for result in &mut state.results {
+                    if result
+                        .index
+                        .as_ref()
+                        .is_some_and(|index| index.has_body(id, boundary))
+                    {
+                        result.index = None;
+                    }
+                }
+                true
+            });
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct SearchRegistry {
     state: Arc<Mutex<SearchState>>,
@@ -268,9 +267,47 @@ impl SearchRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+    pub(crate) fn forget(&self, ids: &[ExchangeId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut state = self.lock();
+        for operation in state.operations.values_mut() {
+            for id in ids {
+                operation.retained.remove(id);
+            }
+        }
+        for result in &mut state.results {
+            if result
+                .index
+                .as_ref()
+                .is_some_and(|index| ids.iter().any(|id| index.contains(id)))
+            {
+                result.index = None;
+            }
+        }
+    }
+
+    pub(crate) fn deferred_forget(&self) -> impl Fn(&[ExchangeId]) + Send + Sync + 'static {
+        let state = Arc::downgrade(&self.state);
+        move |ids| {
+            if let Some(state) = state.upgrade() {
+                Self { state }.forget(ids);
+            }
+        }
+    }
+
+    pub(crate) fn discard(&self) {
+        let mut state = self.lock();
+        for operation in state.operations.values() {
+            operation.canceled.store(true, Ordering::Release);
+        }
+        state.results.clear();
+    }
+
     pub(crate) fn cancel(&self, id: &str) {
         if let Some(operation) = self.lock().operations.get(id) {
-            operation.store(true, Ordering::Release);
+            operation.canceled.store(true, Ordering::Release);
         }
     }
     pub(crate) fn resolve(
@@ -281,8 +318,8 @@ impl SearchRegistry {
             self.lock()
                 .results
                 .iter()
-                .find(|(token, _, _)| token == id)
-                .map(|(_, ids, _)| ids.clone())
+                .find(|result| result.token == id)
+                .map(|result| result.ids.clone())
                 .ok_or_else(|| unavailable("Search results expired. Run the search again."))
         })
         .transpose()
@@ -291,22 +328,30 @@ impl SearchRegistry {
         &self,
         search_id: &str,
         id: &str,
+        offset: usize,
         service: ApplicationSessionService,
         store: Option<BodyStore>,
+        traces: crate::traces::TraceRegistry,
     ) -> Result<TrafficSearchEntry, AppError> {
-        let request = self
+        let index = self
             .lock()
             .results
             .iter()
-            .find(|(token, ids, _)| token == search_id && ids.contains(id))
-            .map(|(_, _, request)| request.clone())
+            .find(|result| result.token == search_id && result.ids.contains(id))
+            .and_then(|result| result.index.clone())
             .ok_or_else(|| {
                 unavailable("This entry is not in the saved search result, or the search expired")
             })?;
         let id = ExchangeId(inspector::parse_session_id(id)?);
-        let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
-            runtime.block_on(entry_matches(id, &request, &service, store.as_ref()))
+            let snapshot = service
+                .catalog()
+                .get_metadata(id)
+                .ok_or_else(|| unavailable("This entry is no longer retained"))?;
+            if snapshot.imported && index.has_payload(id) {
+                traces.check_search_sources(std::iter::once(id))?;
+            }
+            index.read(&snapshot, store.as_ref(), offset)
         })
         .await
         .map_err(|_| unavailable("Match details worker failed"))?
@@ -316,6 +361,7 @@ impl SearchRegistry {
         request: TrafficSearchRequest,
         service: ApplicationSessionService,
         store: Option<BodyStore>,
+        traces: crate::traces::TraceRegistry,
         progress: Arc<dyn Fn(TrafficSearchProgress) + Send + Sync>,
     ) -> Result<TrafficSearchResult, AppError> {
         let matcher = Matcher::new(&request)?;
@@ -336,63 +382,93 @@ impl SearchRegistry {
                 || state
                     .operations
                     .values()
-                    .any(|operation| !operation.load(Ordering::Acquire))
+                    .any(|operation| !operation.canceled.load(Ordering::Acquire))
             {
                 return Err(unavailable(
                     "Cancel the current search before starting another",
                 ));
             }
-            state
-                .operations
-                .insert(request.operation_id.clone(), canceled.clone());
+            state.operations.insert(
+                request.operation_id.clone(),
+                SearchOperation {
+                    canceled: canceled.clone(),
+                    ..SearchOperation::default()
+                },
+            );
         }
-        let registry = self.clone();
-        let operation = request.operation_id.clone();
-        let saved_request = request.clone();
+        let registration = Arc::new(Registration {
+            registry: self.clone(),
+            operation: request.operation_id.clone(),
+        });
+        let worker = registration.clone();
+        let cancellation = ScopedCancellation(canceled.clone());
         let runtime = tokio::runtime::Handle::current();
         let result = tokio::task::spawn_blocking(move || {
-            runtime.block_on(scan(
+            let result = runtime.block_on(scan(
                 &request,
                 &matcher,
                 &service,
                 store.as_ref(),
                 &canceled,
                 progress.as_ref(),
-                None,
-            ))
+                ScanTarget::Desktop(&worker),
+            ))?;
+            if let Some(index) = &result.1 {
+                traces.check_search_sources(index.payload_entries())?;
+            }
+            Ok::<_, AppError>(result)
         })
         .await;
-        registry.lock().operations.remove(&operation);
-        let mut result = result.map_err(|_| unavailable("Traffic search worker failed"))??;
+        let (mut result, index) =
+            result.map_err(|_| unavailable("Traffic search worker failed"))??;
+        check_canceled(&cancellation.0)?;
         let mut random = [0_u8; 16];
         getrandom::fill(&mut random)
             .map_err(|_| unavailable("Search result identity could not be created"))?;
         result.id = format!("search-{:032x}", u128::from_le_bytes(random));
-        let mut state = registry.lock();
+        let ids = Arc::new(result.ids.iter().cloned().collect());
+        let mut state = self.lock();
+        check_canceled(&cancellation.0)?;
+        let index = index.expect("desktop searches save an index");
+        let operation = &state.operations[&registration.operation];
+        if !index.still_retained(operation) {
+            return Err(unavailable(
+                "The retained evidence changed. Search again to refresh matches.",
+            ));
+        }
         if state.results.len() == 8 {
             state.results.pop_front();
         }
-        state.results.push_back((
-            result.id.clone(),
-            Arc::new(result.ids.iter().cloned().collect()),
-            saved_request,
-        ));
+        state.results.push_back(SavedSearch {
+            token: result.id.clone(),
+            ids,
+            index: Some(Arc::new(index)),
+        });
         Ok(result)
     }
 }
 
+// A dropped UI future cancels the work. Keep its slot until the blocking
+// worker actually exits, even when no one is waiting for the response.
+struct Registration {
+    registry: SearchRegistry,
+    operation: String,
+}
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.registry.lock().operations.remove(&self.operation);
+    }
+}
+
 enum Matcher {
-    Text {
-        pattern: String,
-        case_sensitive: bool,
-        ignore_diacritics: bool,
-    },
-    Regex(Regex),
+    Text(stream::Literal),
+    Alternatives(Vec<stream::Literal>),
+    Regex { fast: Regex, nfa: NFA },
 }
 impl Matcher {
     fn new(request: &TrafficSearchRequest) -> Result<Self, AppError> {
-        if request.pattern.is_empty() || request.pattern.len() > MAX_PATTERN {
-            return Err(invalid("Enter up to 4096 bytes of search text"));
+        if request.pattern.is_empty() {
+            return Err(invalid("Enter search text"));
         }
         match request.mode {
             TrafficSearchMode::Text => {
@@ -406,35 +482,45 @@ impl Matcher {
                         "Enter at least one character after ignoring accents",
                     ));
                 }
-                Ok(Self::Text {
-                    pattern,
-                    case_sensitive: request.case_sensitive,
-                    ignore_diacritics: request.ignore_diacritics,
-                })
+                Ok(Self::Text(stream::Literal::new(
+                    &pattern,
+                    request.case_sensitive,
+                    request.ignore_diacritics,
+                )))
             }
             TrafficSearchMode::Regex => {
                 if request.ignore_diacritics {
                     return Err(invalid("Ignore accents is available for text matching"));
                 }
-                RegexBuilder::new(&request.pattern)
+                let fast = RegexBuilder::new(&request.pattern)
                     .case_insensitive(!request.case_sensitive)
                     .size_limit(8 * 1024 * 1024)
                     .dfa_size_limit(16 * 1024 * 1024)
                     .build()
-                    .map(Self::Regex)
-                    .map_err(|error| invalid(&format!("Invalid regular expression: {error}")))
+                    .map_err(|error| invalid(&format!("Invalid regular expression: {error}")))?;
+                let nfa = NFA::compiler()
+                    .syntax(
+                        regex_automata::util::syntax::Config::new()
+                            .case_insensitive(!request.case_sensitive),
+                    )
+                    .configure(
+                        NFA::config()
+                            .which_captures(WhichCaptures::None)
+                            .nfa_size_limit(Some(8 * 1024 * 1024)),
+                    )
+                    .build(&request.pattern)
+                    .map_err(|error| invalid(&format!("Invalid regular expression: {error}")))?;
+                if let Some(matcher) = stream::Literal::from_regex(&nfa) {
+                    return Ok(matcher);
+                }
+                Ok(Self::Regex { fast, nfa })
             }
         }
     }
+    #[cfg(test)]
     fn matches(&self, value: &str) -> bool {
-        match self {
-            Self::Regex(regex) => regex.is_match(value),
-            Self::Text {
-                pattern,
-                case_sensitive,
-                ignore_diacritics,
-            } => normalize(value, *case_sensitive, *ignore_diacritics).contains(pattern),
-        }
+        self.contains(&Source::text(value), &AtomicBool::new(false))
+            .unwrap()
     }
 }
 fn normalize(value: &str, case_sensitive: bool, ignore_diacritics: bool) -> String {
@@ -453,6 +539,135 @@ fn normalize(value: &str, case_sensitive: bool, ignore_diacritics: bool) -> Stri
     }
 }
 
+fn check_canceled(canceled: &AtomicBool) -> Result<(), AppError> {
+    if canceled.load(Ordering::Acquire) {
+        return Err(unavailable("Traffic search canceled"));
+    }
+    Ok(())
+}
+
+struct Scan<'a> {
+    matcher: &'a Matcher,
+    canceled: &'a AtomicBool,
+    index: Option<index::Builder>,
+}
+
+impl Scan<'_> {
+    fn field(
+        &mut self,
+        entry: &mut index::Entry,
+        boundary: &str,
+        field: &str,
+        text: &str,
+    ) -> Result<bool, AppError> {
+        check_canceled(self.canceled)?;
+        if let Some(index) = &mut self.index {
+            index.field(
+                entry,
+                &Source::text(text),
+                &mut self.matcher.cursor(),
+                boundary,
+                field,
+                self.canceled,
+            )?;
+            Ok(false)
+        } else {
+            // Scoped API searches only need to know whether the entry matched.
+            self.matcher.contains(&Source::text(text), self.canceled)
+        }
+    }
+
+    async fn entry(
+        &mut self,
+        snapshot: &SessionSnapshot,
+        request: &TrafficSearchRequest,
+        store: Option<&BodyStore>,
+        scope: Option<&ScanScope>,
+        result: &mut TrafficSearchResult,
+    ) -> Result<bool, AppError> {
+        let mut entry = index::Entry::default();
+        if request.metadata {
+            let text = metadata_text(snapshot);
+            if self.field(
+                &mut entry,
+                "metadata",
+                "URL, method, process, PID and status",
+                &text,
+            )? {
+                return Ok(true);
+            }
+            if !snapshot.imported && entry.count != 0 {
+                entry.include_metadata(&text);
+            }
+        }
+        for (head, headers) in scoped_headers(snapshot, request) {
+            let start = entry.count;
+            let boundary = inspector::boundary(head);
+            for (index, field) in headers.iter().enumerate() {
+                let omitted = scope.is_some_and(|scope| {
+                    (scope.omit_header)(&String::from_utf8_lossy(field.name()))
+                });
+                let text = if omitted {
+                    String::from_utf8_lossy(field.name()).into_owned()
+                } else {
+                    header_text(field)
+                };
+                if self.field(&mut entry, &boundary, &header_label(field, index), &text)? {
+                    return Ok(true);
+                }
+            }
+            if !snapshot.imported && entry.count != start {
+                entry.include_headers(head, headers);
+            }
+        }
+        for (enabled, direction) in [
+            (request.request_bodies, true),
+            (request.response_bodies, false),
+        ] {
+            if !enabled {
+                continue;
+            }
+            check_canceled(self.canceled)?;
+            match search_body(self, &mut entry, snapshot.exchange_id, store, direction).await? {
+                BodyText::Searched(true) if scope.is_some() => return Ok(true),
+                BodyText::Searched(_) => {}
+                BodyText::Binary => result.binary_bodies += 1,
+                BodyText::Unavailable => result.unavailable_bodies += 1,
+            }
+        }
+        for item in &snapshot.stream_history.items {
+            check_canceled(self.canceled)?;
+            if !stream_searchable(item, request) {
+                continue;
+            }
+            if let Ok(message) = item.read() {
+                if self.field(
+                    &mut entry,
+                    "stream",
+                    &format!("{} message {}", message.sender, item.sequence),
+                    &String::from_utf8_lossy(&message.payload),
+                )? {
+                    return Ok(true);
+                }
+            } else {
+                result.unavailable_bodies += 1;
+                if scope.is_some() {
+                    break;
+                }
+            }
+        }
+        Ok(self
+            .index
+            .as_mut()
+            .is_some_and(|index| index.commit(snapshot, entry)))
+    }
+}
+
+enum ScanTarget<'a> {
+    Desktop(&'a Registration),
+    Scoped(&'a ScanScope),
+}
+
 async fn scan(
     request: &TrafficSearchRequest,
     matcher: &Matcher,
@@ -460,22 +675,46 @@ async fn scan(
     store: Option<&BodyStore>,
     canceled: &AtomicBool,
     progress: &(dyn Fn(TrafficSearchProgress) + Send + Sync),
-    scope: Option<&ScanScope>,
-) -> Result<TrafficSearchResult, AppError> {
+    target: ScanTarget<'_>,
+) -> Result<(TrafficSearchResult, Option<index::Index>), AppError> {
     if let Some(store) = store {
         store
             .flush()
             .map_err(|_| unavailable("Recent body data could not be synchronized"))?;
     }
-    let entries: Vec<_> = service
-        .catalog()
-        .project_retained(|snapshot| snapshot.exchange_id)
-        .into_iter()
-        .filter(|id| scope.is_none_or(|scope| scope.ids.contains(id)))
-        .collect();
-    if entries.len() > MAX_RESULTS {
-        return Err(invalid("The search snapshot exceeds the entry limit"));
-    }
+    // Snapshot only visible IDs. Release bookkeeping stays bounded by
+    // this set even as later traffic enters and leaves a rolling catalog.
+    let mut entries = service.catalog().ordered_visible_ids();
+    let scope = match target {
+        ScanTarget::Desktop(registration) => {
+            if let Some(store) = store
+                && (request.request_bodies || request.response_bodies)
+            {
+                store.watch_search_evictions(&registration.registry);
+            }
+            let retained = entries.iter().copied().collect();
+            registration
+                .registry
+                .lock()
+                .operations
+                .get_mut(&registration.operation)
+                .expect("registered worker")
+                .retained = retained;
+            None
+        }
+        ScanTarget::Scoped(scope) => {
+            entries.retain(|id| scope.ids.contains(id));
+            if entries.len() > MAX_RESULTS {
+                return Err(invalid("The search snapshot exceeds the entry limit"));
+            }
+            Some(scope)
+        }
+    };
+    let mut worker = Scan {
+        matcher,
+        canceled,
+        index: scope.is_none().then(index::Builder::new),
+    };
     let mut result = TrafficSearchResult {
         id: String::new(),
         operation_id: request.operation_id.clone(),
@@ -491,55 +730,10 @@ async fn scan(
         let Some(snapshot) = service.catalog().get(*id) else {
             continue;
         };
-        let mut found = request.metadata && matcher.matches(&metadata_text(&snapshot));
-        if !found && (request.request_headers || request.response_headers) {
-            found = scoped_headers(&snapshot, request)
-                .iter()
-                .any(|(_, headers)| {
-                    headers.iter().any(|field| {
-                        let omitted = scope.is_some_and(|scope| {
-                            (scope.omit_header)(&String::from_utf8_lossy(field.name()))
-                        });
-                        if omitted {
-                            matcher.matches(&String::from_utf8_lossy(field.name()))
-                        } else {
-                            matcher.matches(&header_text(field))
-                        }
-                    })
-                });
-        }
-        for (enabled, direction) in [
-            (request.request_bodies, true),
-            (request.response_bodies, false),
-        ] {
-            if !found && enabled {
-                match search_body(*id, store, canceled, direction).await {
-                    BodyText::Text(_, text) => found = matcher.matches(&text),
-                    BodyText::Binary => result.binary_bodies += 1,
-                    BodyText::Unavailable => result.unavailable_bodies += 1,
-                }
-            }
-        }
-        if !found {
-            for item in &snapshot.stream_history.items {
-                if canceled.load(Ordering::Acquire) {
-                    return Err(unavailable("Traffic search canceled"));
-                }
-                if !stream_searchable(item, request) {
-                    continue;
-                }
-                if let Ok(message) = item.read() {
-                    if matcher.matches(&String::from_utf8_lossy(&message.payload)) {
-                        found = true;
-                        break;
-                    }
-                } else {
-                    result.unavailable_bodies += 1;
-                    break;
-                }
-            }
-        }
-        if found {
+        if worker
+            .entry(&snapshot, request, store, scope, &mut result)
+            .await?
+        {
             result.ids.push(format!("{:032x}", id.0));
         }
         if position % 64 == 0 || position + 1 == entries.len() {
@@ -553,7 +747,7 @@ async fn scan(
     if canceled.load(Ordering::Acquire) {
         return Err(unavailable("Traffic search canceled"));
     }
-    Ok(result)
+    Ok((result, worker.index.map(index::Builder::finish)))
 }
 
 struct ScanScope {
@@ -576,6 +770,9 @@ pub(crate) async fn search_scoped(
     store: Option<BodyStore>,
     omit_header: fn(&str) -> bool,
 ) -> Result<TrafficSearchResult, AppError> {
+    if request.pattern.len() > MAX_PATTERN {
+        return Err(invalid("Enter up to 4096 bytes of search text"));
+    }
     let matcher = Matcher::new(&request)?;
     if ids.len() > MAX_RESULTS {
         return Err(invalid("The search snapshot exceeds the entry limit"));
@@ -596,25 +793,129 @@ pub(crate) async fn search_scoped(
             store.as_ref(),
             &canceled,
             &|_| {},
-            Some(&scope),
+            ScanTarget::Scoped(&scope),
         ))
     })
     .await
     .map_err(|_| unavailable("Traffic search worker failed"))?
+    .map(|(result, _)| result)
 }
+
 enum BodyText {
-    Text(String, String),
+    Searched(bool),
     Binary,
     Unavailable,
 }
+
+// Feed the matcher directly from the retained reader. Only undecided
+// matches (including regex rewinds) and snippet context need to survive
+// between chunks. Nothing is published until decoding and validation finish.
+struct BodyWriter<'a> {
+    collector: crate::capture_text::TextCollector<'a>,
+    cursor: stream::Cursor<'a>,
+    index: Option<&'a mut index::Builder>,
+    entry: &'a mut index::Entry,
+    boundary: &'static str,
+    canceled: &'a AtomicBool,
+    text: String,
+    base: usize,
+    matched: bool,
+    error: Option<AppError>,
+}
+
+impl<'a> BodyWriter<'a> {
+    fn new(
+        scan: &'a mut Scan<'_>,
+        entry: &'a mut index::Entry,
+        boundary: &'static str,
+        charset: Option<&'a str>,
+    ) -> Self {
+        Self {
+            collector: crate::capture_text::TextCollector::new(charset),
+            cursor: scan.matcher.cursor(),
+            index: scan.index.as_mut(),
+            entry,
+            boundary,
+            canceled: scan.canceled,
+            text: String::new(),
+            base: 0,
+            matched: false,
+            error: None,
+        }
+    }
+
+    fn feed(&mut self, chunk: String, complete: bool) -> Result<(), AppError> {
+        if self.matched && self.index.is_none() {
+            return Ok(());
+        }
+        if self.text.is_empty() {
+            self.text = chunk;
+        } else {
+            self.text.push_str(&chunk);
+        }
+        let input = Source::part(&self.text, self.base, complete);
+        if let Some(index) = &mut self.index {
+            self.matched |= index.field(
+                self.entry,
+                &input,
+                &mut self.cursor,
+                self.boundary,
+                "Decoded text body",
+                self.canceled,
+            )?;
+        } else {
+            self.matched = self.cursor.contains(&input, self.canceled)?;
+        }
+        if !complete {
+            let discard = self
+                .text
+                .floor_char_boundary(self.cursor.retain_from().saturating_sub(self.base));
+            self.text.drain(..discard);
+            self.base += discard;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Option<bool>, AppError> {
+        let Some(tail) = self.collector.finish() else {
+            return Ok(None);
+        };
+        self.feed(tail, true)?;
+        Ok(Some(self.matched))
+    }
+}
+
+impl std::io::Write for BodyWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        for chunk in bytes.chunks(stream::CHUNK) {
+            self.collector.append(chunk);
+            if let Some(text) = self.collector.take_chunk()
+                && !text.is_empty()
+                && let Err(error) = self.feed(text, false)
+            {
+                self.error = Some(error);
+                return Err(std::io::Error::other("Traffic search interrupted"));
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 async fn search_body(
+    scan: &mut Scan<'_>,
+    entry: &mut index::Entry,
     id: ExchangeId,
     store: Option<&BodyStore>,
-    canceled: &AtomicBool,
     request_body: bool,
-) -> BodyText {
+) -> Result<BodyText, AppError> {
+    let canceled = scan.canceled;
+    let restricted = scan.index.is_none();
     let Some(store) = store else {
-        return BodyText::Unavailable;
+        return Ok(BodyText::Unavailable);
     };
     let bodies = store.metadata(id);
     let (primary, fallback) = if request_body {
@@ -627,7 +928,7 @@ async fn search_body(
         .find(|body| body.boundary == primary)
         .or_else(|| bodies.iter().find(|body| body.boundary == fallback))
     else {
-        return BodyText::Unavailable;
+        return Ok(BodyText::Unavailable);
     };
     let boundary = match metadata.boundary {
         "client-request" => ExchangeBoundary::ClientRequest,
@@ -640,43 +941,41 @@ async fn search_body(
         .as_deref()
         .is_some_and(|mime| !inspector::is_text_media_type(mime))
     {
-        return BodyText::Binary;
+        return Ok(BodyText::Binary);
     }
     if metadata.availability != BodyAvailability::Complete
-        || metadata.length_known && metadata.retained_bytes > MAX_TEXT_BYTES
+        || restricted && metadata.length_known && metadata.retained_bytes > MAX_TEXT_BYTES
     {
-        return BodyText::Unavailable;
+        return Ok(BodyText::Unavailable);
     }
     let Ok(mut lease) = store.open_complete(id, boundary) else {
-        return BodyText::Unavailable;
+        return Ok(BodyText::Unavailable);
     };
-    let mut bytes = Vec::new();
-    let mut buffer = vec![0_u8; 16 * 1024];
-    loop {
-        if canceled.load(Ordering::Acquire) {
-            return BodyText::Unavailable;
+    let before = entry.count;
+    let mut text = BodyWriter::new(scan, entry, metadata.boundary, metadata.charset.as_deref());
+    let limit = if restricted { MAX_TEXT_BYTES } else { u64::MAX };
+    if crate::response_file::decode_into(
+        &mut lease,
+        &mut text,
+        &metadata.content_codings,
+        metadata.length_known.then_some(metadata.retained_bytes),
+        limit,
+        canceled,
+    )
+    .await
+    .is_err()
+    {
+        if let Some(error) = text.error {
+            return Err(error);
         }
-        let Ok(count) = lease.read(&mut buffer) else {
-            return BodyText::Unavailable;
-        };
-        if count == 0 {
-            break;
-        }
-        if bytes.len() as u64 + count as u64 > MAX_TEXT_BYTES {
-            return BodyText::Unavailable;
-        }
-        bytes.extend_from_slice(&buffer[..count]);
+        check_canceled(canceled)?;
+        entry.rollback(before);
+        return Ok(BodyText::Unavailable);
     }
-    if !metadata.content_codings.is_empty() {
-        let Ok(decoded) = inspector::decode_content(&metadata.content_codings, bytes).await else {
-            return BodyText::Unavailable;
-        };
-        bytes = decoded;
-    }
-    let text = inspector::decode_unicode(&bytes, metadata.charset.as_deref())
-        .filter(|text| !text.contains('\0'));
-    text.map_or_else(
-        || {
+    check_canceled(canceled)?;
+    let Some(matched) = text.finish()? else {
+        entry.rollback(before);
+        return Ok(
             if metadata
                 .media_type
                 .as_deref()
@@ -685,11 +984,15 @@ async fn search_body(
                 BodyText::Unavailable
             } else {
                 BodyText::Binary
-            }
-        },
-        |text| BodyText::Text(metadata.boundary.into(), text),
-    )
+            },
+        );
+    };
+    if matched && !restricted {
+        entry.include_body(metadata.boundary);
+    }
+    Ok(BodyText::Searched(matched))
 }
+
 fn invalid(message: &str) -> AppError {
     AppError::new(ErrorCategory::InvalidInput, message, false)
 }
@@ -730,11 +1033,15 @@ mod tests {
         }
     }
     async fn fixture(root: &std::path::Path) -> Application {
-        let path = root.join("trace.saz");
         let encoded =
             inspector::encode_content(&["gzip".into()], "Café compressed body".as_bytes().to_vec())
                 .await
                 .unwrap();
+        encoded_fixture(root, encoded).await
+    }
+
+    async fn encoded_fixture(root: &std::path::Path, encoded: Vec<u8>) -> Application {
+        let path = root.join("trace.saz");
         let utf16 = "CAFÉ Unicode body"
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
@@ -784,7 +1091,7 @@ mod tests {
                     password: None,
                     path,
                     operation_id: "import".into(),
-                    max_file_bytes: 4 * 1024 * 1024,
+                    max_file_bytes: 64 * 1024 * 1024,
                 },
                 Arc::new(|_| {}),
             )
@@ -792,6 +1099,300 @@ mod tests {
             .unwrap();
         application
     }
+    #[tokio::test]
+    async fn desktop_search_and_decoded_pages_reach_past_the_old_body_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let offset = 16 * 1024 * 1024 + 100;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+        encoder.write_all(&vec![b'a'; offset]).unwrap();
+        let marker = "z".repeat(5000) + " end";
+        encoder.write_all(marker.as_bytes()).unwrap();
+        let app = encoded_fixture(root.path(), encoder.finish().unwrap()).await;
+        let mut query = request(&marker);
+        query.case_sensitive = true;
+        let result = app.search_traffic(query, Arc::new(|_| {})).await.unwrap();
+        assert_eq!(result.ids.len(), 1);
+        let id = &result.ids[0];
+        let preview = app
+            .inspect_body(crate::BodyInspectionRequest {
+                session_id: id.clone(),
+                boundary: "client-response".into(),
+                representation: crate::BodyRepresentation::OriginalText,
+                decode_content: true,
+                offset: 0,
+                max_bytes: Some(32),
+            })
+            .await
+            .unwrap();
+        assert!(preview.truncated && preview.decoded);
+        assert_eq!(preview.display, "a".repeat(32));
+        let page = app
+            .capture_body_page(id.clone(), "client-response".into(), true, offset)
+            .await
+            .unwrap();
+        assert_eq!(page.text, marker);
+        assert!(!page.truncated);
+        let request = crate::BodyRangeRequest {
+            session_id: id.clone(),
+            boundary: "client-response".into(),
+            offset: offset.to_string(),
+            max_bytes: Some(8192),
+        };
+        let page = app.read_body_page(request, true).await.unwrap();
+        assert_eq!(page.bytes, marker.as_bytes());
+        assert_eq!(page.total_bytes, (offset + marker.len()) as u64);
+        assert_ne!(page.total_bytes, page.metadata.retained_bytes);
+    }
+
+    #[tokio::test]
+    #[ignore = "338 MiB streaming search exercise"]
+    async fn large_search_reads_the_final_page_without_the_original_body() {
+        use std::io::Read as _;
+        let bytes = 338_u64 * 1024 * 1024;
+        let mut input = std::io::repeat(b'a')
+            .take(bytes - 1001)
+            .chain(std::io::repeat(b'x').take(1001));
+        let cancel = AtomicBool::new(false);
+        let matcher = Matcher::new(&request("x")).unwrap();
+        let mut scan = Scan {
+            matcher: &matcher,
+            canceled: &cancel,
+            index: Some(index::Builder::new()),
+        };
+        let mut entry = index::Entry::default();
+        let mut writer = BodyWriter::new(&mut scan, &mut entry, "client-response", None);
+        crate::response_file::decode_into(
+            &mut input,
+            &mut writer,
+            &[],
+            Some(bytes),
+            u64::MAX,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let app = url_fixture("http", "test.invalid", "test.invalid:80", 80);
+        let snapshot = app
+            .session_service()
+            .catalog()
+            .get_metadata(ExchangeId(1))
+            .unwrap();
+        assert!(writer.text.len() < stream::CHUNK);
+        assert!(writer.base > usize::try_from(bytes).unwrap() - stream::CHUNK * 2);
+        assert_eq!(writer.finish().unwrap(), Some(true));
+        let mut index = scan.index.unwrap();
+        assert!(index.commit(&snapshot, entry));
+        let index = index.finish();
+        let last = index.read(&snapshot, None, 1000).unwrap();
+        assert_eq!(last.matches.len(), 1);
+        assert_eq!(last.matches[0].end_utf16 as u64, bytes);
+        assert!(!last.more_matches);
+        assert!(index.read(&snapshot, None, 0).unwrap().more_matches);
+    }
+
+    #[test]
+    fn indexed_pages_survive_dropping_the_source_text_and_reject_stale_evidence() {
+        let app = url_fixture("http", "test.invalid", "test.invalid:80", 80);
+        let mut snapshot = app
+            .session_service()
+            .catalog()
+            .get_metadata(ExchangeId(1))
+            .unwrap();
+        let mut index = index::Builder::new();
+        let mut entry = index::Entry::default();
+        let matcher = Matcher::new(&request("💻")).unwrap();
+        let canceled = AtomicBool::new(false);
+        {
+            let row = "x".repeat(99) + "💻";
+            let text = row.repeat(5003);
+            index
+                .field(
+                    &mut entry,
+                    &Source::text(&text),
+                    &mut matcher.cursor(),
+                    "stream",
+                    "server message 2",
+                    &canceled,
+                )
+                .unwrap();
+        }
+        assert!(index.commit(&snapshot, entry));
+        let index = index.finish();
+        snapshot.last_sequence += 1;
+        let last = index.read(&snapshot, None, 5000).unwrap();
+        assert_eq!(last.matches.len(), 3);
+        assert_eq!(last.matches[2].start_utf16, 5002 * 101 + 99);
+        assert_eq!(last.matches[2].matched, "💻");
+        assert_eq!(last.matches[2].after, "");
+        assert!(!last.more_matches);
+        let previous = index.read(&snapshot, None, 399).unwrap();
+        assert_eq!(previous.matches.len(), 200);
+        assert_eq!(previous.matches[0].before, "x".repeat(80));
+        assert_eq!(previous.matches[199].start_utf16, 598 * 101 + 99);
+        assert!(previous.more_matches);
+        assert!(
+            index
+                .read(&snapshot, None, usize::MAX)
+                .unwrap()
+                .matches
+                .is_empty()
+        );
+        snapshot.stream_history.evicted += 1;
+        assert!(index.read(&snapshot, None, 0).is_err());
+    }
+
+    #[test]
+    fn streamed_pages_keep_unicode_context_and_offsets_across_decoder_boundaries() {
+        let text = format!(
+            "{}{}🚦BEGIN{}END{} AΣ{}!",
+            "abcdefgh".repeat(250),
+            "p".repeat(stream::CHUNK - 2002),
+            "💻".repeat(stream::CHUNK / 2),
+            "a".repeat(420),
+            "\u{301}".repeat(stream::CHUNK)
+        );
+        let app = url_fixture("http", "test.invalid", "test.invalid:80", 80);
+        let snapshot = app
+            .session_service()
+            .catalog()
+            .get_metadata(ExchangeId(1))
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        for (pattern, mode) in [
+            ("a", TrafficSearchMode::Text),
+            ("🚦BEGIN", TrafficSearchMode::Text),
+            ("ς", TrafficSearchMode::Text),
+            ("(?s)BEGIN.*END|🚦|$", TrafficSearchMode::Regex),
+            ("(?s)BEGIN.*absent|BEGIN|END", TrafficSearchMode::Regex),
+        ] {
+            let mut query = request(pattern);
+            query.mode = mode;
+            let matcher = Matcher::new(&query).unwrap();
+            let expected = matcher.locations(
+                &text,
+                "client-response",
+                "Decoded text body",
+                usize::MAX,
+                &mut 0,
+            );
+            assert!(!expected.is_empty(), "{pattern}");
+            let mut scan = Scan {
+                matcher: &matcher,
+                canceled: &cancel,
+                index: Some(index::Builder::new()),
+            };
+            let mut entry = index::Entry::default();
+            let mut writer = BodyWriter::new(&mut scan, &mut entry, "client-response", None);
+            for chunk in text.as_bytes().chunks(8192) {
+                writer.write_all(chunk).unwrap();
+            }
+            assert_eq!(writer.finish().unwrap(), Some(true));
+            let mut index = scan.index.unwrap();
+            assert!(index.commit(&snapshot, entry));
+            let index = index.finish();
+            let mut actual = Vec::new();
+            loop {
+                let page = index.read(&snapshot, None, actual.len()).unwrap();
+                assert!(!page.matches.is_empty());
+                actual.extend(page.matches);
+                if !page.more_matches {
+                    break;
+                }
+            }
+            assert_eq!(actual.len(), expected.len(), "{pattern}");
+            for (a, b) in actual.iter().zip(expected) {
+                assert_eq!(
+                    serde_json::to_value(a).unwrap(),
+                    serde_json::to_value(b).unwrap(),
+                    "{pattern}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_trailing_bytes_discard_early_matches_and_scoped_search_stays_private() {
+        let root = tempfile::tempdir().unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+        encoder.write_all(b"earlyneedle").unwrap();
+        encoder.write_all(&vec![b'a'; stream::CHUNK * 2]).unwrap();
+        encoder.write_all(&[0xff]).unwrap();
+        let app = encoded_fixture(root.path(), encoder.finish().unwrap()).await;
+        let result = app
+            .search_traffic(request("earlyneedle"), Arc::new(|_| {}))
+            .await
+            .unwrap();
+        assert_eq!(result.ids, [] as [String; 0]);
+        assert_eq!(result.unavailable_bodies, 1);
+        assert_eq!(result.binary_bodies, 1);
+        let mut both = request("needle");
+        both.request_headers = true;
+        let combined = app.search_traffic(both, Arc::new(|_| {})).await.unwrap();
+        assert_eq!(combined.ids.len(), 3);
+        for id in &combined.ids {
+            let page = app.traffic_search_entry(&combined.id, id).await.unwrap();
+            assert_eq!(page.matches.len(), 1);
+            assert_eq!(page.matches[0].boundary, "client-request");
+        }
+        let mut input = request("END-NEEDLE");
+        input.response_bodies = false;
+        input.request_headers = true;
+        let all = app
+            .query_sessions(SessionQueryInput::default())
+            .unwrap()
+            .sessions;
+        let scoped = search_scoped(
+            input,
+            vec![all[0].id.clone()],
+            app.service.clone(),
+            app.body_store.clone(),
+            |name| name.eq_ignore_ascii_case("X-Long"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(scoped.ids, [] as [String; 0]);
+        assert_eq!(app.searches.lock().results.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn page_over_occurrences_in_multiple_search_fields() {
+        let root = tempfile::tempdir().unwrap();
+        let app = fixture(root.path()).await;
+        let mut input = request("x");
+        input.response_bodies = false;
+        input.request_headers = true;
+        input.case_sensitive = true;
+        let result = app.search_traffic(input, Arc::new(|_| {})).await.unwrap();
+        let id = &result.ids[0];
+        let first = app.traffic_search_entry(&result.id, id).await.unwrap();
+        assert!(first.more_matches);
+        let next = app
+            .traffic_search_entry_page(&result.id, id, 200)
+            .await
+            .unwrap();
+        assert_eq!(next.matches[0].start_utf16, first.matches[199].end_utf16);
+        let last = app
+            .traffic_search_entry_page(&result.id, id, 6999)
+            .await
+            .unwrap();
+        // The final x in X-Long is followed by the x in Content-Type: text/plain.
+        assert_eq!(last.matches.len(), 2);
+        assert_ne!(last.matches[0].field, last.matches[1].field);
+        assert!(!last.more_matches);
+    }
+
+    #[test]
+    fn repeated_header_labels_leave_long_names_searchable() {
+        let name = "x".repeat(70_000) + "-tail";
+        let field = transmog_core::HeaderField::from_recorded(name, "value").unwrap();
+        let label = header_label(&field, 8);
+        assert!(label.ends_with("… · field 9"));
+        assert!(label.len() < 160);
+        let matcher = Matcher::new(&request("tail: value")).unwrap();
+        let hits = matcher.locations(&header_text(&field), "client-request", &label, 200, &mut 0);
+        assert_eq!(hits[0].start_utf16, 70_001);
+    }
+
     #[test]
     fn string_options_and_bounded_regex_are_independent() {
         let mut input = request("cafe");
@@ -858,12 +1459,71 @@ mod tests {
         app
     }
     #[tokio::test]
+    async fn changed_live_headers_invalidate_saved_matches_but_appends_do_not() {
+        use transmog_core::{
+            HeaderBlock, HeaderField, HttpLegVersion, RequestHead,
+            observe::{ObserverEvent, ObserverEventKind},
+            stream::StreamMessage,
+        };
+        let app = url_fixture("http", "live.test", "live.test:80", 80);
+        let service = app.session_service();
+        let catalog = service.catalog();
+        let id = ExchangeId(1);
+        let mut head = RequestHead {
+            method: "GET".into(),
+            target: catalog
+                .get_metadata(id)
+                .unwrap()
+                .metadata
+                .original_target
+                .as_target()
+                .clone(),
+            headers: HeaderBlock::from_fields(vec![
+                HeaderField::try_new("X-Old", "needle").unwrap(),
+            ]),
+            source_version: HttpLegVersion::Http1,
+        };
+        catalog.apply(ObserverEvent {
+            exchange_id: id,
+            sequence: 2,
+            kind: ObserverEventKind::RequestHeadFinalized(head.clone()),
+        });
+        let mut input = request("needle");
+        input.response_bodies = false;
+        input.request_headers = true;
+        let result = app.search_traffic(input, Arc::new(|_| {})).await.unwrap();
+        assert_eq!(result.ids.len(), 1);
+        let page = || app.traffic_search_entry(&result.id, &result.ids[0]);
+        catalog.apply(ObserverEvent {
+            exchange_id: id,
+            sequence: 3,
+            kind: ObserverEventKind::StreamMessage(StreamMessage::new(
+                "client",
+                "text",
+                bytes::Bytes::from_static(b"later"),
+            )),
+        });
+        assert_eq!(page().await.unwrap().matches[0].matched, "needle");
+        head.headers = HeaderBlock::new();
+        catalog.apply(ObserverEvent {
+            exchange_id: id,
+            sequence: 4,
+            kind: ObserverEventKind::RequestHeadObserved {
+                boundary: ExchangeBoundary::UpstreamRequest,
+                head,
+            },
+        });
+        assert!(page().await.is_err());
+    }
+
+    #[tokio::test]
     async fn stream_search_respects_direction_and_reports_retained_message_locations() {
         use transmog_core::{
             observe::{ObserverEvent, ObserverEventKind},
             stream::StreamMessage,
         };
         let app = url_fixture("http", "stream.test", "stream.test:80", 80);
+        let needle = "retained needle".to_owned() + &"x".repeat(5000);
         for (sequence, sender, kind) in [
             (2, "client", "text"),
             (3, "server", "text"),
@@ -875,11 +1535,11 @@ mod tests {
                 kind: ObserverEventKind::StreamMessage(StreamMessage::new(
                     sender,
                     kind,
-                    bytes::Bytes::from(format!("{sender} retained needle")),
+                    bytes::Bytes::from(format!("{sender} {needle}")),
                 )),
             });
         }
-        let input = request("retained needle");
+        let input = request(&needle);
         let result = app
             .search_traffic(input.clone(), Arc::new(|_| {}))
             .await
@@ -892,6 +1552,20 @@ mod tests {
         assert_eq!(entry.matches.len(), 1);
         assert_eq!(entry.matches[0].boundary, "stream");
         assert_eq!(entry.matches[0].field, "server message 3");
+        let page = app
+            .stream_page(&crate::StreamQuery {
+                session_id: result.ids[0].clone(),
+                offset: 0,
+                limit: 100,
+                tail: false,
+                anchor: None,
+                sender: Some("client".to_string()),
+                controls: false,
+                search: needle,
+            })
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.rows[0].sequence, 2);
         let mut upload = input;
         upload.response_bodies = false;
         upload.request_bodies = true;
@@ -1108,6 +1782,120 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn navigation_rejects_changed_archives_and_eviction_releases_affected_body_indexes() {
+        let root = tempfile::tempdir().unwrap();
+        let app = fixture(root.path()).await;
+        let result = app
+            .search_traffic(request("Unicode"), Arc::new(|_| {}))
+            .await
+            .unwrap();
+        let id = &result.ids[0];
+        let page = || app.traffic_search_entry(&result.id, id);
+        assert!(page().await.is_ok());
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(root.path().join("trace.saz"))
+            .unwrap()
+            .write_all(b"x")
+            .unwrap();
+        assert!(page().await.is_err());
+        let err = app
+            .search_traffic(request("Unicode"), Arc::new(|_| {}))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("Reopen"), "{}", err.message);
+
+        let evictions = BodyEvictions::default();
+        evictions.watch(&app.searches);
+        let index = Arc::downgrade(app.searches.lock().results[0].index.as_ref().unwrap());
+        let id = ExchangeId(inspector::parse_session_id(id).unwrap());
+        evictions.evicted(id, "client-request");
+        assert!(index.upgrade().is_some());
+        evictions.evicted(id, "client-response");
+        assert!(index.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn reducing_live_retention_drops_indexes_with_evicted_evidence() {
+        use transmog_core::{
+            intercept::{ExchangeFailure, ExchangeFailureKind, ExchangeStage},
+            observe::{ObserverEvent, ObserverEventKind},
+        };
+        let app = url_fixture("http", "live.test", "live.test:80", 80);
+        let catalog = app.service.catalog();
+        let id = ExchangeId(1);
+        let metadata = catalog.get_metadata(id).unwrap().metadata;
+        catalog.apply(ObserverEvent {
+            exchange_id: id,
+            sequence: 2,
+            kind: ObserverEventKind::Failed(ExchangeFailure {
+                metadata,
+                stage: ExchangeStage::Upstream,
+                kind: ExchangeFailureKind::Upstream,
+                request_committed: false,
+                response_committed: false,
+                message: "unavailable".into(),
+            }),
+        });
+        let mut input = request("/other");
+        input.response_bodies = false;
+        input.metadata = true;
+        app.search_traffic(input, Arc::new(|_| {})).await.unwrap();
+        let index = Arc::downgrade(app.searches.lock().results[0].index.as_ref().unwrap());
+        catalog.set_live_entry_limit(std::num::NonZeroUsize::new(3));
+        assert!(catalog.get_metadata(id).is_none());
+        assert!(index.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn permanent_release_expires_only_affected_indexes_and_blocks_late_publication() {
+        let app = url_fixture("http", "live.test", "live.test:80", 80);
+        let mut input = request("/other");
+        input.response_bodies = false;
+        input.metadata = true;
+        let first = app
+            .search_traffic(input.clone(), Arc::new(|_| {}))
+            .await
+            .unwrap();
+        let index = Arc::downgrade(app.searches.lock().results[0].index.as_ref().unwrap());
+        let clear = app.clear_traffic().await.unwrap();
+        assert!(clear.undoable && index.upgrade().is_some());
+        app.clear_traffic_replacing_undo(&clear.ids).await.unwrap();
+        assert!(index.upgrade().is_none());
+        assert!(app.searches.resolve(Some(&first.id)).is_ok());
+
+        let app = url_fixture("http", "live.test", "live.test:80", 80);
+        let registry = app.searches.clone();
+        let err = app
+            .search_traffic(
+                input.clone(),
+                Arc::new(move |progress| {
+                    if progress.completed != progress.total {
+                        return;
+                    }
+                    let unrelated = (10..10_010).map(ExchangeId).collect::<Vec<_>>();
+                    registry.forget(&unrelated);
+                    {
+                        let state = registry.lock();
+                        let operation = &state.operations["test-search"];
+                        assert_eq!(operation.retained.len(), 4);
+                        assert!(operation.evicted.is_empty());
+                    }
+                    registry.forget(&[ExchangeId(1)]);
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("evidence changed"), "{}", err.message);
+        assert!(app.searches.lock().results.is_empty());
+        app.search_traffic(input, Arc::new(|_| {})).await.unwrap();
+        app.searches.forget(&[ExchangeId(2)]);
+        assert!(app.searches.lock().results[0].index.is_some());
+        app.discard_traffic().unwrap();
+        assert!(app.searches.lock().results.is_empty());
     }
 
     #[tokio::test]

@@ -173,7 +173,6 @@ impl DurableScene {
 
     pub(crate) fn hydrate(
         self,
-        root: Arc<tempfile::TempDir>,
         load: &mut impl FnMut(&DurableResource) -> Result<CapturedResource, AppError>,
     ) -> Result<CapturedPage, AppError> {
         self.validate()?;
@@ -199,8 +198,7 @@ impl DurableScene {
                         .map_err(|_| error("Invalid saved demo capture order"))?,
                 });
         }
-        let overlay =
-            crate::captured_page_overlay::Overlay::hydrate(self.overlay, root.clone(), load)?;
+        let overlay = crate::captured_page_overlay::Overlay::hydrate(self.overlay, load)?;
         let mut report = self.report;
         reset_report(&mut report);
         Ok(CapturedPage {
@@ -213,7 +211,6 @@ impl DurableScene {
             diagnostics: CapturedPageDiagnostics::new(report),
             navigation_time: self.navigation_time,
             positions: Mutex::new(HashMap::new()),
-            root,
         })
     }
 }

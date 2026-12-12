@@ -197,7 +197,13 @@ export class HexByteSource {
               handle: source.handle,
               request: { sourceId: source.sourceId, offset: offset.toString(), maxBytes: count },
             })
-          : await readBodyRange(source.sessionId, source.boundary, offset.toString(), count);
+          : await readBodyRange(
+              source.sessionId,
+              source.boundary,
+              offset.toString(),
+              count,
+              source.decoded,
+            );
       if (!this.live) {
         throw new Error("Byte view closed");
       }

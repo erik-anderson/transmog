@@ -1,14 +1,15 @@
 use super::{
     AppError, Body, ComparisonOptions, ComparisonRow, ComparisonState, Evidence, HashMap,
-    HeaderBlock, MAX_ROWS, MAX_TEXT, Operation, VecDeque, error, short,
+    HeaderBlock, Operation, VecDeque, error,
 };
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 
+#[path = "text.rs"]
+mod text;
+
 struct Rows {
     items: Vec<ComparisonRow>,
-    more: bool,
     tally: Tally,
 }
 #[derive(Default)]
@@ -23,8 +24,8 @@ impl Rows {
         section: &str,
         field: &str,
         state: ComparisonState,
-        left: impl AsRef<str>,
-        right: impl AsRef<str>,
+        left: impl Into<String>,
+        right: impl Into<String>,
         note: &str,
     ) {
         match state {
@@ -38,27 +39,15 @@ impl Rows {
         let row = ComparisonRow {
             index: self.items.len(),
             section: section.into(),
-            field: short(field),
+            field: field.into(),
             state,
-            left: short(left.as_ref()),
-            right: short(right.as_ref()),
-            note: short(note),
+            left: left.into(),
+            left_truncated: false,
+            right: right.into(),
+            right_truncated: false,
+            note: note.into(),
         };
-        if self.items.len() < MAX_ROWS {
-            self.items.push(row);
-        } else {
-            self.more = true;
-            if state == ComparisonState::Different
-                && !self
-                    .items
-                    .iter()
-                    .any(|r| r.state == ComparisonState::Different)
-            {
-                let mut row = row;
-                row.index = MAX_ROWS - 1;
-                self.items[MAX_ROWS - 1] = row;
-            }
-        }
+        self.items.push(row);
     }
     fn value(&mut self, section: &str, field: &str, left: Option<&str>, right: Option<&str>) {
         self.push(
@@ -76,16 +65,15 @@ impl Rows {
     }
 }
 
-#[allow(clippy::too_many_lines)] // Ordered comparison stages share one bounded row collector.
+#[allow(clippy::too_many_lines)] // Ordered comparison stages share one ordered row collector.
 pub(super) async fn compare(
     left: &Evidence,
     right: &Evidence,
     options: &ComparisonOptions,
     op: &Operation,
-) -> Result<(Vec<ComparisonRow>, bool, Tally), AppError> {
+) -> Result<(Vec<ComparisonRow>, Tally), AppError> {
     let mut rows = Rows {
         items: vec![],
-        more: false,
         tally: Tally::default(),
     };
     for (name, a, b) in [
@@ -246,12 +234,7 @@ pub(super) async fn compare(
             );
         }
     }
-    // Bound the serialized bridge page independently from source and hunk work.
-    while serde_json::to_vec(&rows.items).map_or(usize::MAX, |b| b.len()) > 1024 * 1024 {
-        rows.items.pop();
-        rows.more = true;
-    }
-    Ok((rows.items, rows.more, rows.tally))
+    Ok((rows.items, rows.tally))
 }
 
 #[allow(clippy::too_many_lines)] // Exact-value alignment, occurrence accounting and summary remain together.
@@ -415,10 +398,7 @@ fn header_value(f: &transmog_core::HeaderField) -> String {
             "{}: {}",
             String::from_utf8_lossy(f.name()),
             std::str::from_utf8(f.value()).map_or_else(
-                |_| format!(
-                    "hex {}",
-                    super::hex_text(&f.value()[..f.value().len().min(1024)])
-                ),
+                |_| format!("hex {}", super::hex_text(f.value())),
                 str::to_owned
             )
         )
@@ -446,29 +426,29 @@ async fn bodies(
             body.reason
         )
     };
-    if a.path.is_none() || b.path.is_none() || !a.complete || !b.complete {
+    if a.data.is_none() || b.data.is_none() || !a.complete || !b.complete {
         rows.push(section,"Body",if a.complete&&b.complete{ComparisonState::NotCompared}else{ComparisonState::Incomplete},describe(a),describe(b),"Unavailable/incomplete evidence is not empty. Open the source for retained prefix/ranges or Save as.");
-        if let (Some(left), Some(right)) = (&a.path, &b.path)
+        if let (Some(left), Some(right)) = (&a.data, &b.data)
             && a.representation == b.representation
         {
-            let length = a
-                .length
-                .unwrap_or(0)
-                .min(b.length.unwrap_or(0))
-                .min(64 * 1024);
+            let length = a.length.unwrap_or(0).min(b.length.unwrap_or(0));
             if length > 0 {
-                let read = |path: &std::path::Path| -> Result<Vec<u8>, AppError> {
-                    let file = std::fs::File::open(path)
-                        .map_err(|_| error("Frozen prefix unavailable"))?;
-                    let mut bytes = Vec::new();
-                    std::io::Read::take(file, length)
-                        .read_to_end(&mut bytes)
+                let mut left = left.reader(0);
+                let mut right = right.reader(0);
+                let mut remaining = length;
+                let (mut a, mut b) = (vec![0; 65536], vec![0; 65536]);
+                while remaining > 0 {
+                    op.check()?;
+                    let size = usize::try_from(remaining.min(65536)).expect("one block");
+                    left.read_exact(&mut a[..size])
+                        .and_then(|()| right.read_exact(&mut b[..size]))
                         .map_err(|_| error("Frozen prefix unreadable"))?;
-                    Ok(bytes)
-                };
-                let left = read(left)?;
-                let right = read(right)?;
-                rows.push(section,"Retained prefix bytes (partial)",if left==right{ComparisonState::Equal}else{ComparisonState::Different},format!("Bytes 0..{length}"),format!("Bytes 0..{length}"),"Only the common retained prefix is compared. Matching prefixes do not establish complete-body equality; use Original byte ranges below.");
+                    if a[..size] != b[..size] {
+                        break;
+                    }
+                    remaining -= size as u64;
+                }
+                rows.push(section,"Retained prefix bytes (partial)",if remaining==0{ComparisonState::Equal}else{ComparisonState::Different},format!("Bytes 0..{length}"),format!("Bytes 0..{length}"),"Only the common retained prefix is compared. Matching prefixes do not establish complete-body equality; use Original byte ranges below.");
             }
         }
         return Ok(());
@@ -488,203 +468,18 @@ async fn bodies(
         describe(b),
         "Hashes apply only to complete bytes in the same representation; HTTP/TLS framing excluded",
     );
-    if a.length.unwrap_or(u64::MAX) > MAX_TEXT as u64
-        || b.length.unwrap_or(u64::MAX) > MAX_TEXT as u64
-    {
-        rows.push(
-            section,
-            "Decoded/text body",
-            ComparisonState::NotCompared,
-            "Over 16 MiB decoding input budget",
-            "Over 16 MiB decoding input budget",
-            "Use paged original byte ranges; full source Hex/Save as remains available",
-        );
-        return Ok(());
-    }
-    let decode = async |body: &Body| {
-        let bytes = std::fs::read(body.path.as_ref().expect("checked path"))
-            .map_err(|_| error("Frozen bytes unreadable"))?;
-        crate::inspector::decode_content(&body.codings, bytes).await
-    };
-    let (Ok(a_bytes), Ok(b_bytes)) = (decode(a).await, decode(b).await) else {
+    if let Ok(result) = text::compare(a, b, options.normalize_newlines, op).await {
+        result.append(section, rows);
+    } else {
+        op.check()?;
         rows.push(
             section,
             "Decoded body",
             ComparisonState::Unavailable,
             "Decode unavailable",
             "Decode unavailable",
-            "Unsupported, invalid or over-budget content coding; original bytes remain available",
+            "Check content coding and available memory. Original bytes remain available",
         );
-        return Ok(());
-    };
-    op.check()?;
-    rows.push(
-        section,
-        "Decoded bytes",
-        if a_bytes == b_bytes {
-            ComparisonState::Equal
-        } else {
-            ComparisonState::Different
-        },
-        format!(
-            "{} bytes · {}",
-            a_bytes.len(),
-            hex::encode(Sha256::digest(&a_bytes))
-        ),
-        format!(
-            "{} bytes · {}",
-            b_bytes.len(),
-            hex::encode(Sha256::digest(&b_bytes))
-        ),
-        "Decoded bytes may be equal despite different content coding",
-    );
-    let (Some(mut left), Some(mut right)) = (
-        crate::inspector::decode_unicode(&a_bytes, a.charset.as_deref()),
-        crate::inspector::decode_unicode(&b_bytes, b.charset.as_deref()),
-    ) else {
-        rows.push(
-            section,
-            "Text body",
-            ComparisonState::NotApplicable,
-            "Binary / unsupported charset",
-            "Binary / unsupported charset",
-            "Use original byte ranges; replacement-character decoding cannot prove text equality",
-        );
-        return Ok(());
-    };
-    if options.normalize_newlines {
-        left = left.replace("\r\n", "\n").replace('\r', "\n");
-        right = right.replace("\r\n", "\n").replace('\r', "\n");
-    }
-    rows.push(
-        section,
-        "Decoded text",
-        if left == right {
-            ComparisonState::Equal
-        } else {
-            ComparisonState::Different
-        },
-        format!("{} Unicode characters", left.chars().count()),
-        format!("{} Unicode characters", right.chars().count()),
-        if options.normalize_newlines {
-            "Derived view: CRLF/CR normalized to LF; exact decoded bytes above remain authoritative"
-        } else {
-            "Faithful Unicode decoding; no whitespace, newline or JSON normalization"
-        },
-    );
-    if left != right {
-        text_hunks(section, &left, &right, op, rows)?;
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_lines)] // Bounded alignment and context emit one coherent hunk stream.
-fn text_hunks(
-    section: &str,
-    left: &str,
-    right: &str,
-    op: &Operation,
-    rows: &mut Rows,
-) -> Result<(), AppError> {
-    let left_lines = left.split_inclusive('\n').take(200_001).collect::<Vec<_>>();
-    let right_lines = right
-        .split_inclusive('\n')
-        .take(200_001)
-        .collect::<Vec<_>>();
-    if left_lines.len() > 200_000 || right_lines.len() > 200_000 {
-        rows.push(
-            section,
-            "Text changes",
-            ComparisonState::NotCompared,
-            "Over 200,000 line budget",
-            "Over 200,000 line budget",
-            "Exact equality classification is retained; use paged original bytes",
-        );
-        return Ok(());
-    }
-    let (mut left_index, mut right_index, mut hunks) = (0, 0, 0);
-    while left_index < left_lines.len() || right_index < right_lines.len() {
-        op.check()?;
-        if left_index < left_lines.len()
-            && right_index < right_lines.len()
-            && left_lines[left_index] == right_lines[right_index]
-        {
-            left_index += 1;
-            right_index += 1;
-            continue;
-        }
-        if hunks >= 128 {
-            rows.more = true;
-            break;
-        }
-        hunks += 1;
-        let mut left_count = usize::from(left_index < left_lines.len());
-        let mut right_count = usize::from(right_index < right_lines.len());
-        if left_index < left_lines.len() && right_index < right_lines.len() {
-            let ahead_b = (1..=32).find(|distance| {
-                right_index + distance < right_lines.len()
-                    && left_lines[left_index] == right_lines[right_index + distance]
-            });
-            let ahead_a = (1..=32).find(|distance| {
-                left_index + distance < left_lines.len()
-                    && left_lines[left_index + distance] == right_lines[right_index]
-            });
-            match (ahead_a, ahead_b) {
-                (Some(distance), None) => {
-                    left_count = distance;
-                    right_count = 0;
-                }
-                (None, Some(distance)) => {
-                    left_count = 0;
-                    right_count = distance;
-                }
-                (Some(left_distance), Some(right_distance)) if left_distance < right_distance => {
-                    left_count = left_distance;
-                    right_count = 0;
-                }
-                (Some(_), Some(right_distance)) => {
-                    left_count = 0;
-                    right_count = right_distance;
-                }
-                _ => {}
-            }
-        }
-        let mut left_context = left_lines[left_index..left_index + left_count]
-            .iter()
-            .take(8)
-            .copied()
-            .collect::<String>();
-        let mut right_context = right_lines[right_index..right_index + right_count]
-            .iter()
-            .take(8)
-            .copied()
-            .collect::<String>();
-        if left_count == 1 && right_count == 1 {
-            let prefix = left_context
-                .chars()
-                .zip(right_context.chars())
-                .take_while(|(left_lines, right_lines)| left_lines == right_lines)
-                .count();
-            let start = prefix.saturating_sub(80);
-            left_context = left_context.chars().skip(start).take(512).collect();
-            right_context = right_context.chars().skip(start).take(512).collect();
-            rows.push(section,&format!("Body change {hunks} · lines {} / {} · character {}",left_index+1,right_index+1,prefix+1),ComparisonState::Different,&left_context,&right_context,"Bounded context around the first changed character; original bytes remain available");
-        } else {
-            rows.push(
-                section,
-                &format!(
-                    "Body change {hunks} · lines {} / {}",
-                    left_index + 1,
-                    right_index + 1
-                ),
-                ComparisonState::Different,
-                left_context,
-                right_context,
-                "Deterministic line alignment with bounded context and 32-line lookahead",
-            );
-        }
-        left_index += left_count;
-        right_index += right_count;
     }
     Ok(())
 }

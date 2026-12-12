@@ -4,8 +4,6 @@ use crate::{AppError, ErrorCategory};
 use serde::Serialize;
 use std::collections::HashMap;
 
-const MAX_FINDINGS: usize = 16;
-
 #[derive(Clone, Copy)]
 enum Section {
     Timing,
@@ -197,7 +195,6 @@ fn detail(event: &NetlogEvent, request_start: Option<f64>, shared: bool) -> Stri
         event
             .fields
             .iter()
-            .take(6)
             .map(|field| format!("{} {}", field.label, field.value)),
     );
     parts.join(" · ")
@@ -334,7 +331,6 @@ fn findings(
             OrderFilter::Context,
         )?;
         let mut begins = HashMap::<String, OpenTiming>::new();
-        let mut remaining = 32;
         while let Some(row) = cursor.next()? {
             let record = row.record();
             if !shared
@@ -365,10 +361,6 @@ fn findings(
                 event.failed = false;
                 event.fields.clear();
             }
-            if remaining == 0 {
-                break;
-            }
-            remaining -= 1;
             let mut finding = NetlogFinding {
                 title: label(&event).to_owned(),
                 detail: detail(&event, start, shared),
@@ -377,11 +369,8 @@ fn findings(
             if pair && event.phase == "PHASE_BEGIN" {
                 let timing = begins.entry(event.event_type.clone()).or_default();
                 timing.count += 1;
-                timing.begin = (timing.count == 1 && result.len() < MAX_FINDINGS).then_some((
-                    event.index,
-                    event.timestamp_ms,
-                    result.len(),
-                ));
+                timing.begin =
+                    (timing.count == 1).then_some((event.index, event.timestamp_ms, result.len()));
             }
             if pair
                 && event.phase == "PHASE_END"
@@ -401,9 +390,6 @@ fn findings(
                 }
                 continue;
             }
-            if result.len() == MAX_FINDINGS {
-                continue;
-            }
             if matches!(section, Section::Connection) {
                 append_attempt_start(&mut finding, attempt_start(reader, &event)?);
             }
@@ -411,9 +397,6 @@ fn findings(
                 annotate_duration(&mut finding, &event, begin, end, start, shared);
             }
             result.push(finding);
-        }
-        if result.len() == MAX_FINDINGS {
-            break;
         }
     }
     Ok(result)
@@ -486,9 +469,6 @@ fn connection_findings(
         let mut event = reader.projection(record, meta)?;
         if event.phase == "PHASE_COMPLETE" {
             event.timestamp_ms = reader.end_time(record)?;
-        }
-        if connections.len() == MAX_FINDINGS {
-            connections.pop();
         }
         connections.insert(
             0,

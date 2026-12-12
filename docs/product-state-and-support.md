@@ -114,8 +114,8 @@ without the external file path. Historical body bytes use the ordinary capture
 store and its existing privacy, retention and eviction policy. Snapshot identity
 alone does not retain a complete body. Explicit TMCap recording/saving preserves
 the metadata and available body bytes; see [trace saving](trace-saving.md).
-Temporary serving files, like decoded preview files, may survive an abrupt exit;
-InPrivate is not a crash-erasure mechanism for those files.
+An abrupt exit can leave temporary files from serving live linked responses
+on disk. Captured-page previews keep their response snapshots in memory.
 
 [Literal response edits](automation.md#literal-edits-to-fresh-responses) persist
 with automation generations. Disabled drafts remain inactive; operation outcomes,
@@ -158,9 +158,9 @@ navigation can show unmasked values. Active auth values and reveal state are
 ephemeral, outside preferences and diagnostic history.
 
 Captured-page previews use fresh InPrivate browser sessions for each run. Reload
-keeps that run's state and frozen responses; updated previews start fresh. Profile
-cleanup and InPrivate do not guarantee removal of plaintext preview response files
-after a crash. See the [preview privacy boundary](captured-page-preview.md#isolation-and-implementation).
+keeps the session and its frozen responses. Transmog holds decoded responses in
+memory. After a crash, WebView2 profile files, paging files or crash dumps may
+still contain browser or response data. See the [preview privacy boundary](captured-page-preview.md#isolation-and-implementation).
 
 WebSocket/SSE history follows the request/client and response/server content
 privacy choices. Its message history is separate from the HTTP body buffer;

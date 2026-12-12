@@ -600,22 +600,48 @@ async fn strict_saz_primary_tls_metadata_survives_crowded_flags() {
         let id = only_id(&reopened);
         assert_inspection(&reopened, &id, &expected, TraceSaveFormat::SazStrict, 0);
         let snapshot = reopened.session_detail(&id).unwrap();
-        assert!(snapshot.performance.valid());
+        assert!(snapshot.performance.valid_for_capture(true));
         for transport in &snapshot.performance.transports {
             assert_eq!(transport.tls_version.as_deref(), Some("TLSv1.3"));
             assert_eq!(transport.cipher.as_deref(), Some("TLS_AES_128_GCM_SHA256"));
             let tls = transport.tls.as_ref().unwrap();
             assert_eq!(tls.server_name.as_deref(), Some("localhost"));
-            assert!(tls.details.len() <= 64);
+            let leg = if transport.leg == "client" {
+                "client"
+            } else {
+                "server"
+            };
+            for flag in 0..60 {
+                assert_eq!(
+                    tls.details[&format!("https-{leg}-aaaa-{flag:03}")],
+                    "diagnostic"
+                );
+            }
         }
-        // Imported annotations must not prevent saving a bounded native capture.
+        let native = root.path().join(format!("crowded-{conventional}.tmcap"));
         reopened
-            .save_traffic_trace(
-                root.path().join(format!("crowded-{conventional}.tmcap")),
-                TraceSaveOptions::default(),
-            )
+            .save_traffic_trace(native.clone(), TraceSaveOptions::default())
             .await
             .unwrap();
+        let restored = open(
+            &native,
+            &root.path().join(format!("cache-native-{conventional}")),
+            false,
+        )
+        .await;
+        let restored = restored.session_detail(&only_id(&restored)).unwrap();
+        for original in &snapshot.performance.transports {
+            let saved = restored
+                .performance
+                .transports
+                .iter()
+                .find(|item| item.leg == original.leg)
+                .unwrap();
+            assert_eq!(
+                saved.tls.as_ref().unwrap().details,
+                original.tls.as_ref().unwrap().details
+            );
+        }
     }
 }
 

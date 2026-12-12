@@ -1997,7 +1997,6 @@ export class TrafficWorkspace extends WorkspaceElement {
   @observable headerTableColumns: Array<HeaderColumn & { key: string; label: string }> = [];
   @observable headerSearchLabel = "";
   @observable headerSearchMessage = "";
-  @observable headerHighlightLimited = false;
   @observable headerMenuLabel = "";
   @observable headerMenuHighlighted = false;
   @observable headerMenuHasSearch = false;
@@ -3660,7 +3659,6 @@ export class TrafficWorkspace extends WorkspaceElement {
       return;
     }
     if (
-      value.length > 255 ||
       /[\p{Cc}]/u.test(value) ||
       (this.pickerNumeric &&
         (!/^\d+$/.test(value) ||
@@ -4060,8 +4058,8 @@ export class TrafficWorkspace extends WorkspaceElement {
     if (this.pickerDimension === "content-type") {
       value = value.split(";")[0]!.trim();
     }
-    if (!value || [...value].length > 255 || /[\p{Cc}]/u.test(value)) {
-      this.pickerError = "Enter a value of 1–255 characters without control characters.";
+    if (!value || /[\p{Cc}]/u.test(value)) {
+      this.pickerError = "Enter a value without control characters.";
       return;
     }
     let alternative: TrafficFilterValue;
@@ -4180,14 +4178,11 @@ export class TrafficWorkspace extends WorkspaceElement {
               ...this.favorites.flatMap((entry) => (entry.value ? [entry.value] : [])),
             ].map((value) => [filterValueKey(value), value]),
           ).values(),
-        ].slice(0, 256);
+        ];
         try {
           const offset = append ? this.pickerNextOffset! : 0,
-            limit = observed
-              ? append
-                ? Math.min(50, 200 - this.pickerObservedShown)
-                : Math.max(50, this.pickerObservedShown)
-              : 512;
+            desired = observed ? (append ? 50 : Math.max(50, this.pickerObservedShown)) : 512,
+            limit = Math.min(desired, 512);
           const extensionKey = extensionColumnKey(dimension);
           let page: TrafficFacetPage;
           if (extensionKey) {
@@ -4211,9 +4206,13 @@ export class TrafficWorkspace extends WorkspaceElement {
           }
           const options = [...page.options];
           const included = page.includedOptions;
-          const paged = dimension === "status" && page.nextOffset !== null;
+          const paged =
+            !extensionKey &&
+            (dimension === "status" || (observed && options.length < desired)) &&
+            page.nextOffset !== null;
           while (
-            dimension === "status" &&
+            paged &&
+            (dimension === "status" || options.length < desired) &&
             page.nextOffset !== null &&
             current() &&
             captureRevision === this.trafficRevision
@@ -4224,7 +4223,7 @@ export class TrafficWorkspace extends WorkspaceElement {
                 dimension,
                 search,
                 offset: page.nextOffset,
-                limit: 512,
+                limit: dimension === "status" ? 512 : Math.min(512, desired - options.length),
                 includeValues: required,
               },
             });
@@ -4258,17 +4257,13 @@ export class TrafficWorkspace extends WorkspaceElement {
           this.pickerNextOffset = observed ? page.nextOffset : null;
           this.pickerObservedTotal = page.totalOptions;
           this.pickerObservedShown = this.pickerCountOptions.length;
-          this.pickerCanMore =
-            observed && page.nextOffset !== null && this.pickerObservedShown < 200;
+          this.pickerCanMore = observed && page.nextOffset !== null;
           this.pickerSuggestionHint = observed
             ? "Showing " +
               this.pickerObservedShown +
               " of " +
               page.totalOptions +
-              (hasFilterPresets(dimension) ? " matching choices." : " observed values.") +
-              (this.pickerObservedShown >= 200 && page.nextOffset !== null
-                ? " Search to narrow the remaining values."
-                : "")
+              (hasFilterPresets(dimension) ? " matching choices." : " observed values.")
             : "";
           this.pickerLoading = false;
           this.updatePickerPreview();
@@ -4415,11 +4410,11 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.requestActionsMenu.hidePopover();
     await this.openFilterPicker(dimension);
     const text = option.value.kind === "text" ? option.value.value : "";
-    if ([...text].length > 255 || /[\p{Cc}]/u.test(text)) {
+    if (/[\p{Cc}]/u.test(text)) {
       this.pickerValues = [];
       this.pickerConstraints = [];
       this.pickerError =
-        "This value exceeds exact filter limits. Use Contains under Additional requirements.";
+        "This value contains control characters. Use Contains under Additional requirements.";
     } else {
       this.pickerValues = [option.value];
       this.pickerConstraints = [];
@@ -4607,6 +4602,8 @@ export class TrafficWorkspace extends WorkspaceElement {
   private matchCurrentId = "";
   private matchPreserveSelection = false;
   private matchMore = false;
+  private matchOffset = 0;
+  private matchPreviousOffsets: number[] = [];
   private matchReturnFocus: HTMLElement | null = null;
   private searchCancelRequested = false;
   @observable searchBodies = true;
@@ -6305,7 +6302,6 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.releaseView(this.trafficView);
     this.trafficView = view;
     this.appliedListRequest = listRequest;
-    this.headerHighlightLimited = view.headerHighlightLimited ?? false;
     this.rowRevision++;
     this.virtualList.reset(view.ids);
     if (!this.showingTimeline()) {
@@ -7094,7 +7090,7 @@ export class TrafficWorkspace extends WorkspaceElement {
         (result.unavailableBodies
           ? " " +
             result.unavailableBodies +
-            " text bodies were unavailable or beyond the search limit."
+            " text bodies were unavailable or could not be decoded."
           : "");
       this.followLatest = false;
       this.queryRevision++;
@@ -7169,6 +7165,9 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.matchBusy = true;
     this.matchError = "";
     this.matchEntryId = id;
+    this.matchOffset = 0;
+    this.matchPreviousOffsets = [];
+    this.matchMore = false;
     const current = () =>
       generation === this.matchGeneration && search === this.searchResultId && this.isConnected;
     try {
@@ -7228,9 +7227,9 @@ export class TrafficWorkspace extends WorkspaceElement {
       " · " +
       (match
         ? "Match " +
-          (this.matchIndex + 1) +
+          (this.matchOffset + this.matchIndex + 1) +
           " of " +
-          this.matchLocations.length +
+          (this.matchOffset + this.matchLocations.length) +
           (this.matchMore ? "+" : "")
         : "No current occurrences");
     const boundaries: Record<string, string> = {
@@ -7251,13 +7250,10 @@ export class TrafficWorkspace extends WorkspaceElement {
         match.startUtf16 +
         "–" +
         match.endUtf16 +
-        (match.shortened ? " · Long match shortened for display." : "") +
-        (this.matchMore
-          ? " · First 200 occurrences shown; refine your search for later matches."
-          : "")
+        (match.shortened ? " · Long match shortened for display." : "")
       : "The retained evidence may have changed since the search. Search again to refresh results.";
-    this.matchHasPrevious = this.matchIndex > 0;
-    this.matchHasNext = this.matchIndex + 1 < this.matchLocations.length;
+    this.matchHasPrevious = this.matchIndex > 0 || this.matchOffset > 0;
+    this.matchHasNext = this.matchIndex + 1 < this.matchLocations.length || this.matchMore;
     this.matchHasPreviousEntry = entry > 0;
     this.matchHasNextEntry = entry >= 0 && entry + 1 < this.searchMatchIds.length;
   }
@@ -7267,10 +7263,61 @@ export class TrafficWorkspace extends WorkspaceElement {
     }
     const next = this.matchIndex + step;
     if (next < 0 || next >= this.matchLocations.length) {
+      const offset =
+        next < 0
+          ? this.matchPreviousOffsets.at(-1)
+          : this.matchMore
+            ? this.matchOffset + this.matchLocations.length
+            : undefined;
+      if (offset !== undefined) {
+        void this.loadOccurrencePage(offset);
+      }
       return;
     }
     this.matchIndex = next;
     this.renderMatch();
+  }
+  private async loadOccurrencePage(offset: number): Promise<void> {
+    const generation = ++this.matchGeneration;
+    const searchId = this.searchResultId;
+    const id = this.matchEntryId;
+    this.matchBusy = true;
+    this.matchError = "";
+    const current = () =>
+      generation === this.matchGeneration && searchId === this.searchResultId && this.isConnected;
+    try {
+      const page = await invoke<TrafficSearchEntry>("traffic_search_entry", {
+        searchId,
+        id,
+        offset,
+      });
+      if (!current()) {
+        return;
+      }
+      if (!page.matches.length) {
+        this.matchError = "The matching evidence changed. Search again to refresh the results.";
+        return;
+      }
+      const forward = offset > this.matchOffset;
+      if (forward) {
+        this.matchPreviousOffsets.push(this.matchOffset);
+      } else {
+        this.matchPreviousOffsets.pop();
+      }
+      this.matchOffset = offset;
+      this.matchIndex = forward ? 0 : page.matches.length - 1;
+      this.matchLocations = page.matches;
+      this.matchMore = page.moreMatches;
+      this.renderMatch();
+    } catch (error: unknown) {
+      if (current()) {
+        this.matchError = "Matches could not be shown. " + describeError(error);
+      }
+    } finally {
+      if (generation === this.matchGeneration) {
+        this.matchBusy = false;
+      }
+    }
   }
   async moveMatchEntry(step: number): Promise<void> {
     if (this.matchBusy) {

@@ -16,7 +16,7 @@ use std::sync::{
 
 const MAX_EVENT_PAGE: usize = 50;
 const MAX_PAGE_BYTES: usize = 256 * 1024;
-pub(crate) const MAX_LINKS: usize = 32;
+const LINKS_PER_PAGE: usize = 32;
 const MAX_RECENT_CANCELLATIONS: usize = 128;
 pub(crate) const MAX_REQUEST_EVIDENCE_BYTES: usize = 512 * 1024;
 pub(crate) const FOLLOWED_BROWSER_REDIRECT: &str = "Browser followed the redirect";
@@ -111,7 +111,7 @@ pub struct NetlogSummary {
 }
 
 /// A named field projected from the original capture.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetlogField {
     /// Display name.
     pub label: String,
@@ -159,6 +159,12 @@ pub struct NetlogEventPage {
 pub struct NetlogEventQuery {
     /// Case-insensitive substring in projected event, source or request fields.
     pub search: Option<String>,
+    /// Also search the original JSON bytes, including private parameters.
+    #[serde(default)]
+    pub include_original: bool,
+    /// Number of request links already displayed for each selected event.
+    #[serde(default)]
+    pub request_offset: usize,
     /// Category to match. Omit to include all categories.
     pub category: Option<String>,
     /// Include only events with a recorded failure.
@@ -173,7 +179,7 @@ pub struct NetlogEventQuery {
     pub source_id: Option<u64>,
     /// Match one request hop and its recorded dependencies.
     pub original_request_id: Option<String>,
-    /// Restrict navigation to the first 50 supplied original record IDs.
+    /// Restrict navigation to the supplied original record IDs.
     #[serde(default)]
     pub records: Vec<usize>,
     /// Client token for canceling a search when its view is closed.
@@ -513,7 +519,11 @@ impl NetlogEvent {
             append(&dependency.source_type);
             append(&dependency.source_id.to_string());
         }
-        text.make_ascii_lowercase();
+        if text.is_ascii() {
+            text.make_ascii_lowercase();
+        } else {
+            *text = text.to_lowercase();
+        }
     }
 }
 
@@ -654,16 +664,14 @@ impl NetlogEvidence {
     pub(crate) fn saved_observations(
         &self,
         included: &HashSet<String>,
-    ) -> Result<(serde_json::Map<String, Value>, bool), AppError> {
+    ) -> Result<serde_json::Map<String, Value>, AppError> {
         let mut rows = serde_json::Map::new();
-        let mut limited = false;
         for request in self
             .lease
             .requests()
             .iter()
             .filter(|request| included.contains(&request.original))
         {
-            limited |= request.observations_limited;
             let row: Value = serde_json::from_str(&request.observations).map_err(|_| {
                 crate::traces::invalid("The recorded request observations are invalid")
             })?;
@@ -679,7 +687,7 @@ impl NetlogEvidence {
                 rows.insert(request.original.clone(), row);
             }
         }
-        Ok((rows, limited))
+        Ok(rows)
     }
 
     #[cfg(test)]
@@ -739,6 +747,8 @@ pub(crate) fn links_for(
     event: &NetlogEvent,
     meta: Event,
     link_available: &impl Fn(&str) -> bool,
+    mut skip: usize,
+    page_size: usize,
 ) -> (Vec<NetlogRequestRef>, bool) {
     let Some(source) = meta.source() else {
         return (Vec::new(), false);
@@ -753,6 +763,7 @@ pub(crate) fn links_for(
                     .filter(|owner| exact.is_none_or(|request| owner.original != request.original)),
             )
             .filter(|request| link_available(&request.exchange))
+            .skip(skip)
             .map(request_ref)
             .collect();
         return (links, false);
@@ -766,7 +777,11 @@ pub(crate) fn links_for(
         .filter(|request| request.shared(meta, event.index))
     {
         if link_available(&request.exchange) {
-            if links.len() == MAX_LINKS {
+            if skip != 0 {
+                skip -= 1;
+                continue;
+            }
+            if links.len() == page_size {
                 return (links, true);
             }
             links.push(request_ref(request));
@@ -890,10 +905,7 @@ fn search(
         .as_deref()
         .unwrap_or_default()
         .trim()
-        .chars()
-        .take(256)
-        .collect::<String>()
-        .to_ascii_lowercase();
+        .to_lowercase();
     let exact = query
         .original_request_id
         .as_deref()
@@ -920,7 +932,6 @@ fn search(
     let mut selected = query
         .records
         .iter()
-        .take(MAX_EVENT_PAGE)
         .copied()
         .filter(|record| (first..stop).contains(record))
         .collect::<Vec<_>>();
@@ -932,11 +943,15 @@ fn search(
         selected.len()
     };
     let request_matches = RequestMatches::new(requests, &text, &link_available, || reader.check())?;
-    let mut blocks = reader.search_blocks(&text)?;
+    let mut blocks = if query.include_original {
+        None
+    } else {
+        reader.search_blocks(&text)?
+    };
     let mut projected_text = String::new();
     let mut events = Vec::new();
     // Reserve room for the cursor fields and surrounding object.
-    let mut bytes = 128;
+    let mut bytes = 128_usize;
     let mut more = false;
     for ordinal in 0..count {
         reader.check()?;
@@ -988,6 +1003,7 @@ fn search(
             }
             event.searchable_text(&mut projected_text);
             projected_text.contains(&text)
+                || query.include_original && reader.original_contains(&text)
         });
         if !match_event && !request_matches.includes(requests, meta, record) {
             continue;
@@ -1002,14 +1018,23 @@ fn search(
         {
             continue;
         }
-        let (links, links_limited) = links_for(requests, &event, meta, &link_available);
+        let (links, links_limited) = links_for(
+            requests,
+            &event,
+            meta,
+            &link_available,
+            query.request_offset,
+            LINKS_PER_PAGE,
+        );
         event.requests = links;
         event.requests_limited = links_limited;
         let row_bytes = serde_json::to_vec(&event)
             .map_err(|_| crate::traces::invalid("The event page could not be encoded"))?
             .len()
             + 1;
-        if events.len() == limit || bytes + row_bytes > MAX_PAGE_BYTES {
+        if events.len() == limit
+            || !events.is_empty() && bytes.saturating_add(row_bytes) > MAX_PAGE_BYTES
+        {
             more = true;
             break;
         }

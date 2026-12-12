@@ -1,7 +1,7 @@
-//! Immutable, automatically removed body files for replay evidence.
+//! Shared immutable request and response bytes for replay evidence.
 use crate::{
-    AppError, BodyStore, BodyStoreConfig, ErrorCategory, body_store::SavedBodySource,
-    composer_response::ComposerResponse, inspector,
+    AppError, BodyStore, BodyStoreConfig, ErrorCategory, body_buffer::BodyBuffer,
+    body_store::SavedBodySource, composer_response::ComposerResponse, inspector,
 };
 use std::{
     io::{self, Read, Seek as _, Write as _},
@@ -10,28 +10,24 @@ use std::{
 use transmog_session::SessionSnapshot;
 
 #[derive(Debug)]
-pub(crate) struct SnapshotFile {
-    file: tempfile::NamedTempFile,
-    length: u64,
-}
-impl SnapshotFile {
-    pub(crate) fn reopen(&self) -> io::Result<std::fs::File> {
-        self.file.reopen()
-    }
-}
-impl SavedBodySource for SnapshotFile {
+pub(crate) struct Snapshot(pub(crate) Arc<BodyBuffer>);
+
+impl SavedBodySource for Snapshot {
     fn open(&self) -> io::Result<Box<dyn Read + Send>> {
         self.open_at(0)
     }
     fn open_at(&self, offset: u64) -> io::Result<Box<dyn Read + Send>> {
-        let mut file = self.file.reopen()?;
-        file.seek(io::SeekFrom::Start(offset))?;
-        Ok(Box::new(file))
+        let start = usize::try_from(offset)
+            .ok()
+            .filter(|&n| n <= self.0.len())
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        Ok(Box::new(self.0.reader(start)))
     }
     fn length(&self) -> Option<u64> {
-        Some(self.length)
+        Some(self.0.len() as u64)
     }
 }
+
 fn failed() -> AppError {
     AppError::new(
         ErrorCategory::Unavailable,
@@ -44,12 +40,12 @@ pub(crate) async fn snapshot_file(
     mut input: std::fs::File,
     length: u64,
     cancel: transmog_core::intercept::ExchangeCancellation,
-) -> Result<SnapshotFile, AppError> {
+) -> Result<Snapshot, AppError> {
     tokio::task::spawn_blocking(move || {
         use sha2::{Digest as _, Sha256};
         let before = input.metadata().map_err(|_| failed())?;
         if before.len() != length { return Err(failed()); }
-        let mut file = tempfile::NamedTempFile::new().map_err(|_| failed())?;
+        let mut data = BodyBuffer::default();
         let mut total = 0_u64;
         let mut digest = Sha256::new();
         let mut buffer = vec![0; 65536];
@@ -65,7 +61,7 @@ pub(crate) async fn snapshot_file(
             if total > length {
                 return Err(failed());
             }
-            file.write_all(&buffer[..count]).map_err(|_| failed())?;
+            data.write_all(&buffer[..count]).map_err(|_| failed())?;
             digest.update(&buffer[..count]);
         }
         if total != length {
@@ -86,8 +82,7 @@ pub(crate) async fn snapshot_file(
         if checked != length || after.len() != length || before.modified().ok() != after.modified().ok() || digest.finalize() != verified.finalize() {
             return Err(AppError::new(ErrorCategory::Unavailable, "The request body changed while preparing this send. Choose the file again and retry", true));
         }
-        file.flush().map_err(|_| failed())?;
-        Ok(SnapshotFile { file, length })
+        Ok(Snapshot(Arc::new(data)))
     })
     .await
     .map_err(|_| failed())?
@@ -109,13 +104,12 @@ pub(crate) fn freeze_exchange(
         let mut lease = source
             .open_context(snapshot.exchange_id, boundary, false)
             .map_err(|_| failed())?;
-        let mut file = tempfile::NamedTempFile::new().map_err(|_| failed())?;
-        let copied = io::copy(&mut lease.by_ref().take(metadata.retained_bytes), &mut file)
+        let mut data = BodyBuffer::default();
+        let copied = io::copy(&mut lease.by_ref().take(metadata.retained_bytes), &mut data)
             .map_err(|_| failed())?;
         if copied != metadata.retained_bytes {
             return Err(failed());
         }
-        file.flush().map_err(|_| failed())?;
         let headers = snapshot
             .request_heads
             .iter()
@@ -138,10 +132,7 @@ pub(crate) fn freeze_exchange(
             &metadata,
             headers,
             response,
-            Arc::new(SnapshotFile {
-                file,
-                length: copied,
-            }),
+            Arc::new(Snapshot(Arc::new(data))),
         );
     }
     submitted.acknowledge_non_idempotent = false;

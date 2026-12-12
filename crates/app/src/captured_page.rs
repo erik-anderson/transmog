@@ -6,7 +6,6 @@ use crate::{
 use std::fmt::Write as _;
 use std::{
     collections::HashMap,
-    path::PathBuf,
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -17,7 +16,7 @@ const MAX_RESOURCE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_SCENE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// A captured resource already decoded and materialized outside the UI thread.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CapturedResource {
     /// Exact decoded response byte identity.
     pub sha256: String,
@@ -27,10 +26,20 @@ pub struct CapturedResource {
     pub reason: String,
     /// Safe browser response headers, with transport framing repaired.
     pub headers: String,
-    /// Owned immutable body file, never a caller-selected filesystem path.
-    pub body_path: PathBuf,
+    /// Immutable decoded bytes shared with each browser response and comparison.
+    pub body: std::sync::Arc<[u8]>,
 }
-/// Frozen scene. Dropping it removes owned response files after consumers release it.
+// Response bytes and headers may be large and contain private data.
+impl std::fmt::Debug for CapturedResource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CapturedResource")
+            .field("status", &self.status)
+            .field("bytes", &self.body.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Frozen scene. Each consumer keeps only the response bytes it needs.
 pub struct CapturedPage {
     /// Original URL used for relative resource resolution and browser origin.
     pub url: String,
@@ -45,7 +54,6 @@ pub struct CapturedPage {
     pub(super) diagnostics: CapturedPageDiagnostics,
     navigation_time: u64,
     positions: Mutex<HashMap<(String, String), (u64, u128)>>,
-    root: std::sync::Arc<tempfile::TempDir>,
 }
 struct ResourceVariant {
     resource: CapturedResource,
@@ -491,11 +499,7 @@ pub(crate) async fn build(
             candidate.id.0,
         )
     });
-    let root = tempfile::Builder::new()
-        .prefix("transmog-captured-page-")
-        .tempdir()
-        .map_err(|_| error("Captured page storage is unavailable"))?;
-    let mut scene = preparation::SceneBuilder::new(numeric, root, anchor);
+    let mut scene = preparation::SceneBuilder::new(numeric, anchor);
     for candidate in candidates {
         scene.add(application, store, candidate, canceled).await?;
     }
@@ -537,7 +541,6 @@ pub(crate) fn fork(page: &CapturedPage) -> CapturedPage {
         diagnostics: CapturedPageDiagnostics::new(report),
         navigation_time: page.navigation_time,
         positions: Mutex::new(HashMap::new()),
-        root: page.root.clone(),
     }
 }
 
@@ -731,6 +734,21 @@ mod tests {
         io::{Cursor, Write},
         sync::{Arc, atomic::AtomicBool},
     };
+
+    #[test]
+    fn resource_debug_keeps_payload_and_headers_private() {
+        let resource = CapturedResource {
+            sha256: String::new(),
+            status: 200,
+            reason: "OK".into(),
+            headers: "X-Private: secret".into(),
+            body: Arc::from([123, 234]),
+        };
+        let debug = format!("{resource:?}");
+        assert!(debug.contains("bytes: 2"));
+        assert!(!debug.contains("secret"));
+        assert!(!debug.contains("123"));
+    }
 
     #[tokio::test]
     async fn remembered_page_requires_its_exact_capture_after_expiry_and_restart() {
@@ -1050,7 +1068,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            std::fs::read_to_string(response.body_path).unwrap(),
+            std::str::from_utf8(&response.body).unwrap(),
             "beta response"
         );
         let response = scene
@@ -1063,7 +1081,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            std::fs::read_to_string(response.body_path).unwrap(),
+            std::str::from_utf8(&response.body).unwrap(),
             "alpha response"
         );
         assert!(
@@ -1190,7 +1208,7 @@ mod tests {
             .resource("GET", "https://example.invalid/page#fragment")
             .unwrap();
         assert!(
-            std::fs::read_to_string(page.body_path)
+            std::str::from_utf8(&page.body)
                 .unwrap()
                 .contains("First source")
         );
@@ -1198,7 +1216,7 @@ mod tests {
             .resource("GET", "https://EXAMPLE.invalid:443/style.css")
             .unwrap();
         assert_eq!(
-            std::fs::read_to_string(css.body_path).unwrap(),
+            std::str::from_utf8(&css.body).unwrap(),
             "h1 {color: green;}"
         );
         assert!(scene.resource("GET", "https://missing.invalid/").is_none());
@@ -1467,10 +1485,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(
-            std::fs::read(&css.body_path).unwrap(),
-            b"h1 { color: blue; }"
-        );
+        assert_eq!(css.body.as_ref(), b"h1 { color: blue; }");
         assert!(
             page.resolve(
                 "GET",
@@ -1492,8 +1507,8 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            std::fs::read_to_string(
-                baseline
+            std::str::from_utf8(
+                &baseline
                     .resolve(
                         "GET",
                         "https://example.invalid/style.css",
@@ -1502,7 +1517,7 @@ mod tests {
                         false
                     )
                     .unwrap()
-                    .body_path
+                    .body
             )
             .unwrap()
             .contains("green")
@@ -1537,10 +1552,7 @@ mod tests {
         drop(prepared);
         drop(app);
         std::fs::remove_file(package_path).unwrap();
-        assert_eq!(
-            std::fs::read(css.body_path).unwrap(),
-            b"h1 { color: blue; }"
-        );
+        assert_eq!(css.body.as_ref(), b"h1 { color: blue; }");
     }
 
     #[tokio::test]
@@ -1647,7 +1659,7 @@ mod tests {
             let r = modified
                 .resolve("GET", &baseline.url, Some(&[]), None, true)
                 .unwrap();
-            assert_eq!(std::fs::read_to_string(r.body_path).unwrap(), "Modified");
+            assert_eq!(std::str::from_utf8(&r.body).unwrap(), "Modified");
             assert!(r.headers.contains("max-age=99"));
             assert!(r.headers.contains("default-src 'none'"));
             assert!(r.headers.contains("worker-src 'none'"));
@@ -1669,11 +1681,11 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            std::fs::read_to_string(
-                again
+            std::str::from_utf8(
+                &again
                     .resolve("GET", &baseline.url, None, None, true)
                     .unwrap()
-                    .body_path
+                    .body
             )
             .unwrap()
             .contains("Baseline")
@@ -1721,7 +1733,7 @@ mod tests {
         let head = missing
             .resolve("HEAD", "https://absent.invalid/", Some(&[]), None, false)
             .unwrap();
-        assert_eq!(std::fs::read(head.body_path).unwrap(), [] as [u8; 0]);
+        assert_eq!(head.body.as_ref(), [] as [u8; 0]);
         assert!(
             missing
                 .resolve("GET", "https://unknown.invalid/", None, None, false)
@@ -1764,10 +1776,7 @@ mod tests {
                 .resolve("GET", &baseline.url, Some(&[]), None, false)
                 .unwrap();
             assert_eq!(resource.status, status);
-            assert_eq!(
-                std::fs::read(&resource.body_path).unwrap().is_empty(),
-                status != 404
-            );
+            assert_eq!(resource.body.as_ref().is_empty(), status != 404);
             if matches!(status, 204 | 304) {
                 assert!(!resource.headers.contains("Content-Length:"));
             }

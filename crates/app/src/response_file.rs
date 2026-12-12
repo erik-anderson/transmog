@@ -7,9 +7,7 @@ use std::{
 use bytes::Bytes;
 use serde::Serialize;
 use transmog_content::{ContentCodingStack, ContentDecoder, ContentLimits};
-use transmog_core::{
-    BodyFrame, HeaderBlock, HeaderField, intercept::ExchangeId, observe::ExchangeBoundary,
-};
+use transmog_core::{HeaderBlock, HeaderField, intercept::ExchangeId, observe::ExchangeBoundary};
 use transmog_session::ApplicationSessionService;
 
 use crate::{
@@ -89,8 +87,45 @@ impl ResponseFile {
         }
     }
 
-    pub(crate) async fn write_to_cancellable(
+    pub(crate) async fn preview_bytes(
+        self,
+        limit: u64,
+        canceled: &std::sync::atomic::AtomicBool,
+    ) -> Result<std::sync::Arc<[u8]>, AppError> {
+        let mut bytes = Vec::new();
+        self.decode(&mut bytes, limit, canceled).await?;
+        Ok(bytes.into())
+    }
+
+    async fn decode(
         mut self,
+        output: &mut (impl Write + Send),
+        limit: u64,
+        canceled: &std::sync::atomic::AtomicBool,
+    ) -> Result<u64, AppError> {
+        let expected = self
+            .metadata
+            .length_known
+            .then_some(self.metadata.retained_bytes);
+        // Saving an empty response still creates an empty file. Inspection
+        // must validate the declared coding even when no bytes were retained.
+        decode_into(
+            self.reader.as_mut(),
+            output,
+            if expected == Some(0) {
+                &[]
+            } else {
+                &self.metadata.content_codings
+            },
+            expected,
+            limit,
+            canceled,
+        )
+        .await
+    }
+
+    async fn write_to_cancellable(
+        self,
         destination: &Path,
         limit: u64,
         canceled: &std::sync::atomic::AtomicBool,
@@ -107,50 +142,7 @@ impl ResponseFile {
             .ok_or_else(|| unavailable("Response destination is unavailable"))?;
         let mut output = tempfile::NamedTempFile::new_in(parent)
             .map_err(|_| unavailable("Response file could not be created"))?;
-        let mut decoders = response_decoders(&self.metadata, limit)?;
-        let (mut encoded_bytes, mut decoded_bytes) = (0_u64, 0_u64);
-        let mut buffer = vec![0_u8; 16 * 1024];
-        loop {
-            if canceled.load(std::sync::atomic::Ordering::Acquire) {
-                return Err(unavailable("Captured page preview canceled"));
-            }
-            let count = self
-                .reader
-                .read(&mut buffer)
-                .map_err(|_| unavailable("Retained response bytes could not be read"))?;
-            if count == 0 {
-                break;
-            }
-            encoded_bytes = encoded_bytes.saturating_add(count as u64);
-            if encoded_bytes > self.metadata.retained_bytes || encoded_bytes > limit {
-                return Err(unavailable("Retained response length changed"));
-            }
-            write_frames(
-                &mut output,
-                &mut decoded_bytes,
-                limit,
-                decode_frames(
-                    &mut decoders,
-                    vec![BodyFrame::Data(Bytes::copy_from_slice(&buffer[..count]))],
-                )
-                .await?,
-            )?;
-        }
-        if self.metadata.length_known && encoded_bytes != self.metadata.retained_bytes {
-            return Err(unavailable("Retained response is incomplete"));
-        }
-        for index in 0..decoders.len() {
-            let frames = decoders[index]
-                .finish()
-                .await
-                .map_err(|error| decode_error(&error))?;
-            write_frames(
-                &mut output,
-                &mut decoded_bytes,
-                limit,
-                decode_frames(&mut decoders[index + 1..], frames).await?,
-            )?;
-        }
+        let decoded_bytes = self.decode(&mut output, limit, canceled).await?;
         output
             .as_file()
             .sync_all()
@@ -254,11 +246,90 @@ pub(crate) fn prepare_with_path(
     })
 }
 
-fn response_decoders(
-    metadata: &StoredBodyMetadata,
+const DECODE_CHUNK: usize = 16 * 1024;
+
+/// Process the complete stream, retaining the decoder's work, ratio, window
+/// and layer protections independently of the destination's byte budget.
+pub(crate) async fn decode_into(
+    reader: &mut (dyn Read + Send),
+    output: &mut (impl Write + Send),
+    codings: &[String],
+    expected: Option<u64>,
     limit: u64,
-) -> Result<Vec<ContentDecoder>, AppError> {
-    if metadata.content_codings.is_empty() || metadata.retained_bytes == 0 {
+    canceled: &std::sync::atomic::AtomicBool,
+) -> Result<u64, AppError> {
+    decode(
+        reader,
+        Destination::Writer(output),
+        codings,
+        expected,
+        limit,
+        canceled,
+    )
+    .await
+}
+
+// The streaming destination applies backpressure while the other side of a
+// comparison catches up. Both paths share all codec and length validation.
+pub(crate) enum Destination<'a> {
+    Writer(&'a mut (dyn Write + Send)),
+    Stream(tokio::io::DuplexStream),
+}
+
+pub(crate) async fn decode(
+    reader: &mut (dyn Read + Send),
+    mut output: Destination<'_>,
+    codings: &[String],
+    expected: Option<u64>,
+    limit: u64,
+    canceled: &std::sync::atomic::AtomicBool,
+) -> Result<u64, AppError> {
+    let mut decoders = response_decoders(codings, limit)?;
+    let (mut encoded_bytes, mut decoded_bytes) = (0_u64, 0_u64);
+    let mut buffer = vec![0_u8; DECODE_CHUNK];
+    loop {
+        if canceled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(unavailable("Body decoding canceled"));
+        }
+        let count = reader
+            .read(&mut buffer)
+            .map_err(|_| unavailable("Retained response bytes could not be read"))?;
+        if count == 0 {
+            break;
+        }
+        encoded_bytes = encoded_bytes.saturating_add(count as u64);
+        if expected.is_some_and(|length| encoded_bytes > length) || encoded_bytes > limit {
+            return Err(unavailable("Retained response length changed"));
+        }
+        decode_frames(
+            &mut decoders,
+            Some(Bytes::copy_from_slice(&buffer[..count])),
+            &mut output,
+            &mut decoded_bytes,
+            limit,
+            canceled,
+        )
+        .await?;
+    }
+    if expected.is_some_and(|length| encoded_bytes != length) {
+        return Err(unavailable("Retained response is incomplete"));
+    }
+    for index in 0..decoders.len() {
+        decode_frames(
+            &mut decoders[index..],
+            None,
+            &mut output,
+            &mut decoded_bytes,
+            limit,
+            canceled,
+        )
+        .await?;
+    }
+    Ok(decoded_bytes)
+}
+
+fn response_decoders(codings: &[String], limit: u64) -> Result<Vec<ContentDecoder>, AppError> {
+    if codings.is_empty() {
         return Ok(Vec::new());
     }
     let bound = NonZeroUsize::new(usize::try_from(limit).unwrap_or(usize::MAX))
@@ -273,7 +344,7 @@ fn response_decoders(
         defaults.expansion_slack_bytes(),
         defaults.max_coding_layers(),
     );
-    let field = HeaderField::try_new("content-encoding", metadata.content_codings.join(", "))
+    let field = HeaderField::try_new("content-encoding", codings.join(", "))
         .map_err(|_| unavailable("Stored content-coding metadata is invalid"))?;
     let stack = ContentCodingStack::from_headers(
         &HeaderBlock::from_fields(vec![field]),
@@ -293,45 +364,58 @@ fn response_decoders(
         .collect()
 }
 
+// Drain depth first. A highly compressible layer can emit much more than
+// one input chunk. Feeding that whole expansion into the next layer would
+// multiply the intermediate allocation for every stacked content coding.
 async fn decode_frames(
     decoders: &mut [ContentDecoder],
-    mut frames: Vec<BodyFrame>,
-) -> Result<Vec<BodyFrame>, AppError> {
-    for decoder in decoders {
-        let mut output = Vec::new();
-        for frame in frames {
-            output.extend(
-                decoder
-                    .on_frame(frame)
-                    .await
-                    .map_err(|error| decode_error(&error))?,
-            );
-        }
-        frames = output;
-    }
-    Ok(frames)
-}
-
-fn write_frames(
-    output: &mut impl Write,
+    input: Option<Bytes>,
+    output: &mut Destination<'_>,
     count: &mut u64,
     limit: u64,
-    frames: Vec<BodyFrame>,
+    canceled: &std::sync::atomic::AtomicBool,
 ) -> Result<(), AppError> {
-    for frame in frames {
-        if let BodyFrame::Data(bytes) = frame {
-            *count = count.saturating_add(bytes.len() as u64);
-            if *count > limit {
-                return Err(AppError::new(
-                    ErrorCategory::Limit,
-                    "Decoded response exceeds the file size limit",
-                    false,
-                ));
+    if canceled.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(unavailable("Body decoding canceled"));
+    }
+    if let Some((decoder, rest)) = decoders.split_first_mut() {
+        let mut chunks = decoder
+            .chunks(input)
+            .map_err(|error| decode_error(&error))?;
+        while let Some(mut bytes) = chunks
+            .next_chunk()
+            .await
+            .map_err(|error| decode_error(&error))?
+        {
+            while !bytes.is_empty() {
+                let piece = bytes.split_to(bytes.len().min(DECODE_CHUNK));
+                Box::pin(decode_frames(
+                    rest,
+                    Some(piece),
+                    output,
+                    count,
+                    limit,
+                    canceled,
+                ))
+                .await?;
             }
-            output
-                .write_all(&bytes)
-                .map_err(|_| unavailable("Response file write failed"))?;
         }
+    } else if let Some(bytes) = input {
+        *count = count.saturating_add(bytes.len() as u64);
+        if *count > limit {
+            return Err(AppError::new(
+                ErrorCategory::Limit,
+                "Decoded response exceeds the file size limit",
+                false,
+            ));
+        }
+        match output {
+            Destination::Writer(writer) => writer.write_all(&bytes),
+            Destination::Stream(stream) => {
+                tokio::io::AsyncWriteExt::write_all(stream, &bytes).await
+            }
+        }
+        .map_err(|_| unavailable("Decoded response could not be written"))?;
     }
     Ok(())
 }
@@ -376,6 +460,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_evidence_does_not_bypass_content_coding_validation() {
+        let codings = vec!["compress".to_string()];
+        let canceled = std::sync::atomic::AtomicBool::new(false);
+        assert!(
+            decode_into(
+                &mut std::io::empty(),
+                &mut std::io::sink(),
+                &codings,
+                Some(0),
+                u64::MAX,
+                &canceled
+            )
+            .await
+            .is_err()
+        );
+        let root = tempfile::tempdir().unwrap();
+        let response = ResponseFile {
+            name: "empty.bin".to_owned(),
+            metadata: metadata(0, codings),
+            reader: Box::new(std::io::empty()),
+        };
+        let path = root.path().join("empty.bin");
+        response.save_to(path.clone()).await.unwrap();
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
+    }
+
+    #[tokio::test]
     async fn saves_exact_original_bytes_across_codings_and_chunks() {
         let root = tempfile::tempdir().unwrap();
         let mut entropy = 0x1234_5678_u32;
@@ -416,6 +527,28 @@ mod tests {
             );
         }
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn one_compressed_frame_drains_in_bounded_chunks_before_validation() {
+        let mut payload: Vec<_> = (0..500_000_u32).flat_map(u32::to_le_bytes).collect();
+        payload.extend(std::iter::repeat_n(b'a', 4 * 1024 * 1024));
+        let codings = vec!["gzip".to_owned()];
+        let encoded = crate::inspector::encode_content(&codings, payload.clone())
+            .await
+            .unwrap();
+        let mut decoder = response_decoders(&codings, u64::MAX).unwrap().remove(0);
+        let mut remaining = payload.as_slice();
+        for input in [Some(Bytes::from(encoded)), None] {
+            let mut chunks = decoder.chunks(input).unwrap();
+            while let Some(bytes) = chunks.next_chunk().await.unwrap() {
+                assert!(bytes.len() <= 64 * 1024);
+                assert!(remaining.starts_with(&bytes));
+                remaining = &remaining[bytes.len()..];
+            }
+        }
+        assert_eq!(remaining, &[] as &[u8]);
+        assert!(decoder.chunks(None).is_err());
     }
 
     #[tokio::test]

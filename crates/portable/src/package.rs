@@ -65,6 +65,7 @@ impl PackageManifest {
 #[derive(Clone)]
 pub struct Package {
     input: Arc<Mutex<Box<dyn ReadSeek>>>,
+    source: CheckedFile,
     members: BTreeMap<String, zip::Member>,
     manifest: PackageManifest,
     encrypted: bool,
@@ -99,7 +100,7 @@ impl Package {
             return Err(invalid("Package must be a regular file"));
         }
         let mut input = CheckedFile {
-            file,
+            file: Arc::new(file),
             length: metadata.len(),
             modified: metadata.modified()?,
         };
@@ -111,6 +112,7 @@ impl Package {
                 "Choose a Transmog case or rule collection in TMCap format".into(),
             ));
         }
+        let source = input.clone();
         let mut wrapped = ArtifactReader::new(input, password).map_err(capture_error)?;
         wrapped
             .verify(|| canceled.load(Ordering::Acquire))
@@ -155,6 +157,7 @@ impl Package {
         }
         let result = Self {
             input: Arc::new(Mutex::new(input)),
+            source,
             members,
             manifest,
             encrypted,
@@ -231,6 +234,7 @@ impl Package {
             .seek(SeekFrom::End(0))?;
         let mut input = PackageMember {
             input: self.input.clone(),
+            source: self.source.clone(),
             member: zip::Member {
                 offset: 0,
                 length,
@@ -303,6 +307,7 @@ impl Package {
             .ok_or_else(|| invalid("Missing package object"))?;
         Ok(PackageMember {
             input: self.input.clone(),
+            source: self.source.clone(),
             member: member.clone(),
             position: 0,
         })
@@ -332,6 +337,7 @@ impl Package {
 #[derive(Clone)]
 pub struct PackageMember {
     input: Arc<Mutex<Box<dyn ReadSeek>>>,
+    source: CheckedFile,
     member: zip::Member,
     position: u64,
 }
@@ -342,6 +348,17 @@ impl std::fmt::Debug for PackageMember {
             .finish_non_exhaustive()
     }
 }
+impl PackageMember {
+    /// Checks the pinned package's length and modification time without
+    /// reading, decrypting or moving the member cursor.
+    ///
+    /// # Errors
+    /// Returns an error if the package changed or its metadata is unavailable.
+    pub fn check_unchanged(&self) -> io::Result<()> {
+        self.source.check_unchanged()
+    }
+}
+
 impl Read for PackageMember {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let mut input = self
@@ -378,23 +395,30 @@ impl Seek for PackageMember {
         Ok(self.position)
     }
 }
+#[derive(Clone)]
 struct CheckedFile {
-    file: File,
+    file: Arc<File>,
     length: u64,
     modified: std::time::SystemTime,
 }
-impl Read for CheckedFile {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+impl CheckedFile {
+    fn check_unchanged(&self) -> io::Result<()> {
         let m = self.file.metadata()?;
         if m.len() != self.length || m.modified()? != self.modified {
             return Err(io::Error::other("Package changed since opening"));
         }
-        self.file.read(buffer)
+        Ok(())
+    }
+}
+impl Read for CheckedFile {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.check_unchanged()?;
+        self.file.as_ref().read(buffer)
     }
 }
 impl Seek for CheckedFile {
     fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-        self.file.seek(from)
+        self.file.as_ref().seek(from)
     }
 }
 fn check(canceled: &AtomicBool) -> Result<(), Error> {

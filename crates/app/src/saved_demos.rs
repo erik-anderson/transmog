@@ -512,31 +512,33 @@ impl SavedDemoRegistry {
         check_replace(&state, owner, incarnation, Some(expected))?;
         let stored = state.catalog.demos.get(&expected.id).ok_or_else(corrupt)?;
         let scene = self.read_scene(&stored.manifest)?;
-        let root = Arc::new(
-            tempfile::Builder::new()
-                .prefix("transmog-saved-demo-playback-")
-                .tempdir()
-                .map_err(|_| unavailable())?,
-        );
-        let mut page = scene.hydrate(root.clone(), &mut |resource| {
+        let mut bodies = HashMap::<String, Arc<[u8]>>::new();
+        let mut page = scene.hydrate(&mut |resource| {
             check_canceled(canceled)?;
-            let target = root.path().join(format!("{}.body", resource.sha256));
-            if !target.exists() {
+            let body = if let Some(data) = bodies.get(&resource.sha256) {
+                data.clone()
+            } else {
                 let mut input =
                     File::open(self.0.root.join(format!("body-{}.bin", resource.sha256)))
                         .map_err(|_| corrupt())?;
-                let mut output = File::create(&target).map_err(|_| unavailable())?;
-                let (bytes, digest) = copy_hashed(&mut input, &mut output, canceled)?;
-                if bytes != resource.bytes || digest != resource.sha256 {
+                let mut output = Vec::new();
+                let (_, digest) = copy_hashed(&mut input, &mut output, canceled)?;
+                if digest != resource.sha256 {
                     return Err(corrupt());
                 }
+                let data: Arc<[u8]> = output.into();
+                bodies.insert(digest, data.clone());
+                data
+            };
+            if body.len() as u64 != resource.bytes {
+                return Err(corrupt());
             }
             Ok(CapturedResource {
                 sha256: resource.sha256.clone(),
                 status: resource.status,
                 reason: resource.reason.clone(),
                 headers: resource.headers.clone(),
-                body_path: target,
+                body,
             })
         })?;
         let mut report = page.diagnostics().snapshot();
@@ -559,7 +561,7 @@ impl SavedDemoRegistry {
         if !valid_hash(&resource.sha256) {
             return Err(corrupt());
         }
-        let mut input = File::open(&resource.body_path).map_err(|_| unavailable())?;
+        let mut input = resource.body.as_ref();
         let mut temporary = tempfile::Builder::new()
             .prefix(".demo-tmp-")
             .tempfile_in(&self.0.root)

@@ -95,7 +95,7 @@ export async function checkTrafficAdvanced(page, root) {
       0,
       "A capture change appended an obsolete observation page",
     );
-    for (const n of [150, 200]) {
+    for (const n of [150, 200, 240]) {
       await picker.getByRole("button", { name: "Load more", exact: true }).click();
       await page.waitForFunction(
         (n) => document.querySelector("app-shell").traffic.pickerObservedShown === n,
@@ -106,7 +106,7 @@ export async function checkTrafficAdvanced(page, root) {
       await picker.getByRole("button", { name: "Load more", exact: true }).isVisible(),
       false,
     );
-    assert.match(await picker.textContent(), /Search to narrow/);
+    assert.equal(await picker.locator(".filter-options input").count(), 240);
     await picker.getByLabel("Search observed values").fill("host-239");
     await page.waitForFunction(() => !document.querySelector("app-shell").traffic.pickerLoading);
     assert.equal(

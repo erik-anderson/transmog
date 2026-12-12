@@ -18,7 +18,8 @@ pub use budget::{
     ContentBudget, ContentLimitError, ContentLimits, ContentWorkLimitError, ContentWorkLimits,
 };
 pub use codec::{
-    ContentCodecError, ContentDecoder, ContentDecoderOptions, ContentEncoder, DeflateCompatibility,
+    ContentCodecError, ContentDecoder, ContentDecoderOptions, ContentEncoder, DecodedChunks,
+    DeflateCompatibility,
 };
 pub use coding::{ContentCoding, ContentCodingError, ContentCodingStack};
 pub use pipeline::{ContentBodyPipeline, ContentPipelineError};

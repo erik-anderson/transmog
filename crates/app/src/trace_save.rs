@@ -88,9 +88,9 @@ fn project_sources(
                 if let Some((evidence, ids)) =
                     traces.netlog_source_evidence(&source.id).zip(selected)
                 {
-                    let (requests, limited) = evidence.saved_observations(ids)?;
+                    let requests = evidence.saved_observations(ids)?;
                     summary.insert("requests".into(), serde_json::Value::Object(requests));
-                    summary.insert("requestEvidenceLimited".into(), limited.into());
+                    summary.insert("requestEvidenceLimited".into(), false.into());
                 } else if let Some(requests) = summary
                     .get_mut("requests")
                     .and_then(serde_json::Value::as_object_mut)

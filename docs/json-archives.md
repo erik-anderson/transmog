@@ -11,7 +11,8 @@ text, page information, timings and any recorded payloads. Transmog accepts
 HAR 1.x. Choose **Files → Save copy…** and select HAR to export HAR 1.2.
 
 HAR stores decoded response content, sometimes as base64. Transmog keeps the
-original compression headers and displays the body as supplied. If the file
+original compression headers and displays the body as supplied. It retains
+each imported body in memory for as long as its request needs it. If the file
 omits the body text, the inspector shows it as unavailable. URL-encoded form
 parameters can reconstruct a request body. Multipart parameters alone omit
 the original framing bytes.
@@ -27,7 +28,10 @@ can explain a failed name lookup, connection or TLS handshake.
 
 1. Choose **View capture details** after importing, or open **Files → Capture
    details** later.
-2. Use **Recorded events** to search the accepted capture. Choose **Show
+2. Use **Recorded events** to search event and source details or request IDs.
+   Select **Include original JSON** to also scan the original event text,
+   including private parameters. This can take longer. Use **Show more
+   requests** to see the next 32 links for a shared event. Choose **Show
    original event** to see its JSON. For events longer than the 32 KiB preview,
    choose **Show full event** and page through the JSON. In a lookup or connection summary,
    **View source events** searches the full history recorded for that source.

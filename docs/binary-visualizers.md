@@ -95,7 +95,7 @@ and Microsoft's [Compact Binary encoding reference](https://github.com/microsoft
 
 In **Compare requests and responses**, open **Compare structured body fields**,
 choose a body and format, then **Compare fields**. This uses the comparison's
-frozen complete bodies, including HTTP content decoding, up to 2 MiB per side.
+frozen complete bodies, including HTTP content decoding.
 Field comparison requires materialized reader output; larger deferred Bond
 structures remain inspectable in their individual body viewers.
 Completion feedback stays beside the action; results appear below without
@@ -104,8 +104,8 @@ The ordinary enabled extension readers parse each side in isolated workers;
 native code then matches encoded map keys or field labels and ordered duplicate
 occurrences. It reports changes in typed values or wire encoding, including
 changes beyond displayed text previews. Incomplete/ambiguous parses never prove
-that an unmatched field is absent. Findings are limited to the first 512; the
-visible summary reports counts, parse coverage and additional findings. Each
+that an unmatched field is absent. The summary reports the full count of
+findings from the parsed fields and indicates parse coverage. Each
 finding starts with **Left** and **Right** values; expand **Evidence** for the
 complete field path, change reason and source ranges. Source offsets refer to
 decoded snapshot bodies, while **Original byte ranges** retains the frozen

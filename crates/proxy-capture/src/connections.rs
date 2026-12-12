@@ -291,7 +291,7 @@ impl ReaderContexts {
         let mut codec = base.clone();
         if stored.kind == "performance" {
             let referenced: ReferencedPerformance = serde_json::from_value(stored.payload.clone())?;
-            if referenced.transports.len() > 16 {
+            if !limits.uses_format_maximum() && referenced.transports.len() > 16 {
                 return Err(CaptureError::QuotaExceeded);
             }
             let mut selected = Definitions::new();
@@ -302,7 +302,7 @@ impl ReaderContexts {
                     .ok_or(CaptureError::MalformedRecord("missing connection context"))?;
                 selected.insert(transport.context, context.clone());
             }
-            // Immutable, at most sixteen references. Lazy body frames retain no dictionary.
+            // Keep only the connection definitions used by this record. Lazy body frames retain no dictionary.
             codec.connections = Arc::new(selected);
         }
         Ok(codec)
@@ -318,7 +318,7 @@ pub(crate) fn expand(
         validate_definition(stored, limits)?;
     } else if stored.kind == "performance" {
         let referenced: ReferencedPerformance = serde_json::from_value(stored.payload.clone())?;
-        if referenced.transports.len() > 16 {
+        if !limits.uses_format_maximum() && referenced.transports.len() > 16 {
             return Err(CaptureError::QuotaExceeded);
         }
         let mut evidence = PerformanceEvidence {

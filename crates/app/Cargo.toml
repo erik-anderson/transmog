@@ -25,6 +25,7 @@ http-body-util.workspace = true
 web_atoms = "=0.2.6"
 percent-encoding.workspace = true
 regex.workspace = true
+regex-automata.workspace = true
 unicode-normalization.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -36,6 +37,7 @@ sha2.workspace = true
 thiserror.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true
+zstd.workspace = true
 transmog-key-protection = { version = "=0.1.36", path = "../key-protection" }
 time.workspace = true
 tokio.workspace = true

@@ -5,7 +5,14 @@ import { describeError } from "../utilities.js";
 import type { VisualizerHandle } from "../extension-visualizer/models.js";
 
 export type HexSource =
-  | { kind?: "body"; sessionId: string; boundary: string; totalBytes: string; readLimit: number }
+  | {
+      kind?: "body";
+      decoded?: boolean;
+      sessionId: string;
+      boundary: string;
+      totalBytes: string;
+      readLimit: number;
+    }
   | {
       kind: "visualizer";
       handle: VisualizerHandle;

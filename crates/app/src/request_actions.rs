@@ -141,23 +141,15 @@ impl RequestFile {
         Ok(Some((hex::encode(digest.finalize()), total)))
     }
 
-    /// Stages a retained request in an anonymous, automatically removed file for
-    /// streamed replay, keeping an eviction lease until copying finishes.
-    ///
-    /// # Errors
-    /// Returns a body read, quota, incomplete-file, or worker failure.
-    pub async fn into_replay_file(self) -> Result<(std::fs::File, u64), AppError> {
-        self.into_replay_file_cancellable(transmog_core::intercept::ExchangeCancellation::new())
-            .await
-    }
-
-    pub(crate) async fn into_replay_file_cancellable(
+    // Validate the complete stream before dispatch. Replay history and the
+    // transport share this snapshot, including after the source is evicted.
+    pub(crate) async fn into_replay_snapshot(
         mut self,
         cancellation: transmog_core::intercept::ExchangeCancellation,
-    ) -> Result<(std::fs::File, u64), AppError> {
+        limit: u64,
+    ) -> Result<crate::replay_context::Snapshot, AppError> {
         tokio::task::spawn_blocking(move || {
-            let mut file = tempfile::tempfile()
-                .map_err(|_| unavailable("Replay body temporary file could not be created"))?;
+            let mut data = crate::body_buffer::BodyBuffer::default();
             let mut copied = 0_u64;
             let mut buffer = vec![0; 65536];
             let mut reader = self.reader.by_ref().take(self.bytes.saturating_add(1));
@@ -169,16 +161,19 @@ impl RequestFile {
                 if count == 0 {
                     break;
                 }
-                file.write_all(&buffer[..count])
+                if copied.saturating_add(count as u64) > limit {
+                    return Err(invalid(
+                        "The captured replay request exceeds the request budget",
+                    ));
+                }
+                data.write_all(&buffer[..count])
                     .map_err(|_| unavailable("Captured replay body could not be retained"))?;
                 copied += count as u64;
             }
             if copied > self.bytes || self.length_known && copied != self.bytes {
                 return Err(unavailable("Captured replay body is incomplete"));
             }
-            std::io::Seek::rewind(&mut file)
-                .map_err(|_| unavailable("Replay body could not be rewound"))?;
-            Ok((file, copied))
+            Ok(crate::replay_context::Snapshot(std::sync::Arc::new(data)))
         })
         .await
         .map_err(|_| unavailable("Replay body preparation worker failed"))?
@@ -408,7 +403,7 @@ pub(crate) fn composer_source(
             available = true;
             streamed = true;
             body_bytes = body.length_known.then_some(body.bytes);
-            notices.push("The complete captured body will stream from a temporary file. Choose a replacement file or use the body editor to change it.".into());
+            notices.push("The complete captured body will stream from a snapshot in memory. Choose a replacement file or use the body editor to change it.".into());
         }
         Err(_) => notices
             .push("The complete request body is unavailable. Supply it before sending.".into()),

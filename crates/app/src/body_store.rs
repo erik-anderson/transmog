@@ -355,8 +355,48 @@ impl Hash for BodyKey {
     }
 }
 
+type DecodedSlot = Arc<Mutex<Option<Arc<DecodedBody>>>>;
+
+#[derive(Debug)]
+pub(crate) struct DecodedBody(crate::body_buffer::BodyBuffer);
+
+fn decode_unavailable() -> crate::AppError {
+    crate::AppError::new(
+        crate::ErrorCategory::Unavailable,
+        "Decoded body storage is unavailable",
+        true,
+    )
+}
+
+impl DecodedBody {
+    pub(crate) fn read(&self, offset: u64, size: usize) -> Result<BodyRange, crate::AppError> {
+        let length = self.0.len();
+        let start = usize::try_from(offset)
+            .ok()
+            .filter(|&value| value <= length)
+            .ok_or_else(|| {
+                crate::AppError::new(
+                    crate::ErrorCategory::InvalidInput,
+                    "Offset exceeds the decoded body length",
+                    false,
+                )
+            })?;
+        let mut bytes = vec![0; size.min(length - start)];
+        self.0
+            .read_at(start, &mut bytes)
+            .map_err(|_| decode_unavailable())?;
+        Ok(BodyRange {
+            offset,
+            bytes,
+            retained_bytes: length as u64,
+            availability: BodyAvailability::Complete,
+        })
+    }
+}
+
 #[derive(Debug)]
 struct StoredBody {
+    decoded: Option<DecodedSlot>,
     source: Option<Arc<dyn SavedBodySource>>,
     source_size_deferred: bool,
     prepared_request: bool,
@@ -381,6 +421,7 @@ impl StoredBody {
         Self {
             source: None,
             source_size_deferred: false,
+            decoded: None,
             prepared_request: false,
             path: None,
             memory: (storage == BufferStorage::Memory).then(Vec::new),
@@ -628,6 +669,7 @@ struct StoreState {
     exchange_modes: HashMap<ExchangeId, ExchangeRetention>,
     records: HashMap<BodyKey, StoredBody>,
     terminal_order: VecDeque<BodyKey>,
+    decoded_order: VecDeque<BodyKey>,
     exchange_loss_reasons: HashMap<ExchangeId, &'static str>,
     completed_bodies: HashMap<ExchangeId, HashSet<BoundaryKey>>,
     last_sequences: HashMap<ExchangeId, u64>,
@@ -682,6 +724,7 @@ impl StoreState {
 }
 
 struct BodyStoreInner {
+    search_evictions: crate::search::BodyEvictions,
     redact_sensitive: AtomicBool,
     retain_requests: AtomicBool,
     request_limit: AtomicU64,
@@ -727,6 +770,13 @@ impl std::fmt::Debug for BodyStore {
 }
 
 impl BodyStore {
+    pub(crate) fn watch_search_evictions(&self, registry: &crate::search::SearchRegistry) {
+        self.inner.search_evictions.watch(registry);
+        if let Some(fallback) = &self.fallback {
+            fallback.source.watch_search_evictions(registry);
+        }
+    }
+
     pub(crate) fn saved_body_source(
         &self,
         id: ExchangeId,
@@ -880,6 +930,7 @@ impl BodyStore {
         }
         let (sender, receiver) = mpsc::sync_channel(config.queue_capacity.get());
         let inner = Arc::new(BodyStoreInner {
+            search_evictions: crate::search::BodyEvictions::default(),
             redact_sensitive: AtomicBool::new(false),
             retain_requests: AtomicBool::new(config.retain_requests),
             request_limit: AtomicU64::new(transmog_capture::DEFAULT_REQUEST_BODY_CAPTURE_BYTES),
@@ -896,6 +947,7 @@ impl BodyStore {
                 exchange_modes: HashMap::new(),
                 records: HashMap::new(),
                 terminal_order: VecDeque::new(),
+                decoded_order: VecDeque::new(),
                 exchange_loss_reasons: HashMap::new(),
                 completed_bodies: HashMap::new(),
                 last_sequences: HashMap::new(),
@@ -1183,6 +1235,67 @@ impl BodyStore {
         result
     }
 
+    // Called on a blocking worker. Only cache complete, immutable bodies.
+    pub(crate) fn decoded(
+        &self,
+        exchange_id: ExchangeId,
+        boundary: ExchangeBoundary,
+    ) -> Result<Arc<DecodedBody>, crate::AppError> {
+        if let Some(source) = self.live_source(exchange_id) {
+            return source.decoded(exchange_id, boundary);
+        }
+        let key = BodyKey {
+            exchange_id,
+            boundary: BoundaryKey::from_boundary(boundary),
+        };
+        let slot = {
+            let mut state = self.lock_state();
+            let record = state
+                .records
+                .get_mut(&key)
+                .filter(|record| {
+                    record.terminal
+                        && record.availability == BodyAvailability::Complete
+                        && !record.content_codings.is_empty()
+                })
+                .ok_or_else(decode_unavailable)?;
+            let slot = record
+                .decoded
+                .get_or_insert_with(DecodedSlot::default)
+                .clone();
+            state.decoded_order.retain(|item| *item != key);
+            state.decoded_order.push_back(key);
+            // Older entries can always be regenerated from retained bytes.
+            if state.decoded_order.len() > 4
+                && let Some(old) = state.decoded_order.pop_front()
+                && let Some(record) = state.records.get_mut(&old)
+            {
+                record.decoded = None;
+            }
+            slot
+        };
+        let mut cached = slot.lock().map_err(|_| decode_unavailable())?;
+        if let Some(body) = cached.as_ref() {
+            return Ok(body.clone());
+        }
+        let mut lease = self
+            .open_complete(exchange_id, boundary)
+            .map_err(|_| decode_unavailable())?;
+        let metadata = lease.metadata().clone();
+        let mut output = crate::body_buffer::BodyBuffer::default();
+        tokio::runtime::Handle::current().block_on(crate::response_file::decode_into(
+            &mut lease,
+            &mut output,
+            &metadata.content_codings,
+            metadata.length_known.then_some(metadata.retained_bytes),
+            u64::MAX,
+            &AtomicBool::new(false),
+        ))?;
+        let body = Arc::new(DecodedBody(output));
+        *cached = Some(body.clone());
+        Ok(body)
+    }
+
     /// Opens a complete retained body while preventing circular eviction.
     ///
     /// # Errors
@@ -1325,6 +1438,9 @@ impl BodyStore {
             .collect::<Vec<_>>();
         for key in &keys {
             if let Some(record) = state.records.remove(key) {
+                self.inner
+                    .search_evictions
+                    .evicted(key.exchange_id, key.boundary.name());
                 remove_record_file(&record);
                 state.counters.retained_bytes =
                     state
@@ -1804,7 +1920,7 @@ fn append_body(
 }
 
 fn make_capacity(
-    _inner: &BodyStoreInner,
+    inner: &BodyStoreInner,
     state: &mut StoreState,
     desired: u64,
     protected: Option<BodyKey>,
@@ -1842,6 +1958,10 @@ fn make_capacity(
             record.memory = None;
             record.retained_bytes = 0;
             record.availability = BodyAvailability::Evicted;
+            inner
+                .search_evictions
+                .evicted(candidate.exchange_id, candidate.boundary.name());
+            record.decoded = None;
             record.reason = Some("evicted by circular response-body quota".to_owned());
             record.sha256 = None;
             state.counters.evicted_bodies = state.counters.evicted_bodies.saturating_add(1);

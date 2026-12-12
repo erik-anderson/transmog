@@ -6,19 +6,17 @@ use super::{
 };
 use crate::AppError;
 use crate::netlog_evidence::{
-    MAX_LINKS, NetlogCookieDecision, NetlogDependency, NetlogEarlyHint, NetlogEvent,
-    NetlogEvidence, NetlogField, NetlogRedirect, NetlogRequestEvidence, NetlogSummary,
-    NetlogSummarySource, RequestEvidenceBudget, SharedAttribution, links_for,
+    NetlogCookieDecision, NetlogDependency, NetlogEarlyHint, NetlogEvent, NetlogEvidence,
+    NetlogField, NetlogRedirect, NetlogRequestEvidence, NetlogSummary, NetlogSummarySource,
+    RequestEvidenceBudget, SharedAttribution, links_for,
 };
 use crate::traces::json::netlog_store::{self as disk, EventWriter, Index, Range, Requests};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::AtomicBool;
 
-const MAX_SUMMARY_SOURCES: usize = 128;
-const MAX_SUMMARY_FIELDS: usize = 16;
-const MAX_HOP_OBSERVATIONS: usize = 32;
+type SourceFields = HashMap<u64, (usize, HashSet<NetlogField>)>;
 #[cfg(test)]
 const MAX_RAW_EVENT_BYTES: usize = disk::MAX_PREVIEW_BYTES;
 
@@ -26,21 +24,14 @@ const MAX_RAW_EVENT_BYTES: usize = disk::MAX_PREVIEW_BYTES;
 pub(super) struct Builder {
     summary: NetlogSummary,
     scan: CaptureScan,
-    dns_sources: HashMap<u64, usize>,
-    connection_sources: HashMap<u64, usize>,
+    dns_sources: SourceFields,
+    connection_sources: SourceFields,
     request_evidence_budget: RequestEvidenceBudget,
 }
 
 impl Builder {
-    pub(super) fn request(
-        &mut self,
-        id: &str,
-        row: NetlogRequestEvidence,
-        limited: bool,
-        bytes: usize,
-    ) {
+    pub(super) fn request(&mut self, id: &str, row: NetlogRequestEvidence, bytes: usize) {
         self.summary.request_count += 1;
-        self.request_evidence_budget.limited |= limited;
         if let Some(priority) = row.priority() {
             self.request_evidence_budget.insert(
                 &mut self.summary.requests,
@@ -167,12 +158,9 @@ impl Builder {
                     reader.check()?;
                     let meta = reader.meta(record)?;
                     let event = reader.projection(record, meta)?;
-                    let (links, _) = links_for(&requests, &event, meta, &|_| true);
+                    let (links, _) = links_for(&requests, &event, meta, &|_| true, 0, usize::MAX);
                     for link in links {
                         ids.insert(link.original_id);
-                        if ids.len() > MAX_LINKS {
-                            ids.pop_last();
-                        }
                     }
                 }
                 row.original_request_ids = ids.into_iter().collect();
@@ -318,19 +306,12 @@ impl CaptureScan {
     }
 }
 
-fn bounded_text(value: &str, maximum: usize) -> Option<String> {
-    if value.is_empty()
-        || value.chars().take(maximum + 1).count() > maximum
-        || value.chars().any(char::is_control)
-    {
-        return None;
-    }
-    Some(value.into())
+fn display_text(value: &str) -> Option<String> {
+    (!value.is_empty() && !value.chars().any(char::is_control)).then(|| value.to_owned())
 }
 
-fn symbol(value: &str, maximum: usize) -> Option<String> {
+fn symbol(value: &str) -> Option<String> {
     if value.is_empty()
-        || value.len() > maximum
         || !value.bytes().all(|c| {
             c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b' ' | b'/' | b'+')
         })
@@ -343,13 +324,13 @@ fn symbol(value: &str, maximum: usize) -> Option<String> {
 fn scalar(value: &Value) -> Option<String> {
     match value {
         Value::Bool(_) | Value::Number(_) => Some(value.to_string()),
-        Value::String(text) => symbol(text, 80),
+        Value::String(text) => symbol(text),
         _ => None,
     }
 }
 
 fn decoded_name(decoded: &str, value: &Value) -> String {
-    symbol(decoded, 96)
+    symbol(decoded)
         .or_else(|| scalar(value))
         .unwrap_or_else(|| "Unknown".into())
 }
@@ -373,10 +354,8 @@ pub(in crate::traces::json) fn project_record(
     if original.is_some() {
         row.source_original_id = value["source"]["originalId"]
             .as_str()
-            .and_then(|value| bounded_text(value, 128));
-        row.source_scope = value["source"]["scope"]
-            .as_str()
-            .and_then(|value| bounded_text(value, 128));
+            .and_then(display_text);
+        row.source_scope = value["source"]["scope"].as_str().and_then(display_text);
         row.original_record_index = original;
         if value["traceComplete"] == true {
             "PHASE_COMPLETE".clone_into(&mut row.phase);
@@ -443,15 +422,13 @@ fn push_field(fields: &mut Vec<NetlogField>, label: &'static str, value: Option<
             label: label.into(),
             value,
         };
-        if fields.len() < MAX_SUMMARY_FIELDS && !fields.contains(&field) {
-            fields.push(field);
-        }
+        fields.push(field);
     }
 }
 
 fn host(value: &Value) -> Option<String> {
     let text = value.as_str()?;
-    if text.len() > 320 || text.chars().any(char::is_control) {
+    if text.chars().any(char::is_control) {
         return None;
     }
     if let Ok(ip) = text.parse::<IpAddr>() {
@@ -486,7 +463,7 @@ fn projected_addresses(fields: &mut Vec<NetlogField>, params: &Value, depth: u8)
         "ipv6_endpoints",
     ] {
         if let Some(items) = params[key].as_array() {
-            for item in items.iter().take(8) {
+            for item in items {
                 push_field(fields, "Address", address(item));
                 if depth > 0 && item.is_object() {
                     projected_addresses(fields, item, depth - 1);
@@ -496,7 +473,7 @@ fn projected_addresses(fields: &mut Vec<NetlogField>, params: &Value, depth: u8)
     }
     if depth > 0 {
         if let Some(results) = params["results"].as_array() {
-            for item in results.iter().take(8) {
+            for item in results {
                 projected_addresses(fields, item, depth - 1);
             }
         } else if params["results"].is_object() {
@@ -512,7 +489,7 @@ fn proxy_choice(value: &Value) -> Option<String> {
     if text.contains(['@', '?', '#']) {
         return None;
     }
-    bounded_text(text, 160)
+    display_text(text)
 }
 
 fn event_fields(names: &Names<'_>, kind: &str, category: &str, params: &Value) -> Vec<NetlogField> {
@@ -521,7 +498,7 @@ fn event_fields(names: &Names<'_>, kind: &str, category: &str, params: &Value) -
         let value = names
             .errors
             .get(&code)
-            .and_then(|name| symbol(name, 80))
+            .and_then(|name| symbol(name))
             .map_or_else(|| code.to_string(), |name| format!("{name} ({code})"));
         push_field(&mut fields, "Network error", Some(value));
     }
@@ -591,7 +568,7 @@ fn event_fields(names: &Names<'_>, kind: &str, category: &str, params: &Value) -
         ] {
             let value = &params[key];
             push_field(&mut fields, "Proxy", proxy_choice(value));
-            for proxy in value.as_array().into_iter().flatten().take(4) {
+            for proxy in value.as_array().into_iter().flatten() {
                 push_field(&mut fields, "Proxy", proxy_choice(proxy));
             }
         }
@@ -613,6 +590,15 @@ fn event_fields(names: &Names<'_>, kind: &str, category: &str, params: &Value) -
     }
     if let Some(byte_count) = params["byte_count"].as_u64() {
         push_field(&mut fields, "Bytes", Some(byte_count.to_string()));
+    }
+    unique_fields(fields)
+}
+
+// DNS and PAC lists can contain thousands of distinct entries.
+fn unique_fields(mut fields: Vec<NetlogField>) -> Vec<NetlogField> {
+    if fields.len() > 1 {
+        let mut seen = HashSet::new();
+        fields.retain(|field| seen.insert(field.clone()));
     }
     fields
 }
@@ -666,17 +652,15 @@ fn request_fields(fields: &mut Vec<NetlogField>, kind: &str, params: &Value) {
 
 fn summarize_source(
     rows: &mut Vec<NetlogSummarySource>,
-    lookup: &mut HashMap<u64, usize>,
+    lookup: &mut SourceFields,
     id: u64,
     event: &NetlogEvent,
 ) {
     if event.fields.is_empty() && !socket_source(&event.source_type) {
         return;
     }
-    let row = if let Some(&index) = lookup.get(&id) {
-        &mut rows[index]
-    } else if rows.len() < MAX_SUMMARY_SOURCES {
-        lookup.insert(id, rows.len());
+    let (index, seen) = lookup.entry(id).or_insert_with(|| {
+        let index = rows.len();
         rows.push(NetlogSummarySource {
             source_id: id,
             source_type: event.source_type.clone(),
@@ -685,15 +669,11 @@ fn summarize_source(
             fields: Vec::new(),
             original_request_ids: Vec::new(),
         });
-        rows.last_mut().expect("summary row just added")
-    } else {
-        return;
-    };
+        (index, HashSet::new())
+    });
+    let row = &mut rows[*index];
     for field in &event.fields {
-        if field.label != "Bytes"
-            && row.fields.len() < MAX_SUMMARY_FIELDS
-            && !row.fields.contains(field)
-        {
+        if field.label != "Bytes" && seen.insert(field.clone()) {
             row.fields.push(field.clone());
             if row.supporting_records.last() != Some(&event.index) {
                 row.supporting_records.push(event.index);
@@ -722,7 +702,7 @@ fn browser_fields(document: &Value) -> Vec<NetlogField> {
         Some(NetlogField {
             label: label.into(),
             value: match &info[key] {
-                Value::String(text) => bounded_text(text, 128)?,
+                Value::String(text) => display_text(text)?,
                 value => scalar(value)?,
             },
         })
@@ -745,12 +725,9 @@ fn extension_fields(document: &Value) -> Vec<NetlogField> {
     .find_map(Value::as_array)
     .into_iter()
     .flatten()
-    .take(64)
     .filter_map(|entry| {
-        let name = entry["name"]
-            .as_str()
-            .and_then(|value| bounded_text(value, 128));
-        let id = entry["id"].as_str().and_then(|value| symbol(value, 64));
+        let name = entry["name"].as_str().and_then(display_text);
+        let id = entry["id"].as_str().and_then(symbol);
         let version = scalar(&entry["version"]);
         let value = match (name, id, version) {
             (Some(name), Some(id), Some(version)) => format!("{name} {version} ({id})"),
@@ -849,13 +826,10 @@ fn cookie_decision(kind: &str, params: &Value) -> Option<(&'static str, CookieDe
                 .map(str::trim)
             {
                 included |= flag == "INCLUDE";
-                if let Some(reason) = cookie_exclusion_flag(flag) {
-                    if reasons.len() == 16 {
-                        break;
-                    }
-                    if !reasons.contains(&reason) {
-                        reasons.push(reason);
-                    }
+                if let Some(reason) = cookie_exclusion_flag(flag)
+                    && !reasons.contains(&reason)
+                {
+                    reasons.push(reason);
                 }
             }
             if reasons.is_empty() {
@@ -913,15 +887,11 @@ impl Redirect {
                 self.reason = self
                     .reason
                     .or_else(|| redirect_reason(header_value(headers, "Non-Authoritative-Reason")));
-                self.destination =
-                    header_value(headers, "Location").and_then(|url| bounded_text(url, 1024));
+                self.destination = header_value(headers, "Location").and_then(display_text);
             }
             "URL_REQUEST_REDIRECTED" => {
                 self.followed = Some(index);
-                if let Some(location) = params["location"]
-                    .as_str()
-                    .and_then(|url| bounded_text(url, 1024))
-                {
+                if let Some(location) = params["location"].as_str().and_then(display_text) {
                     self.destination = Some(location);
                 }
             }
@@ -991,24 +961,15 @@ fn early_hints(
     if status != 103 {
         return None;
     }
-    let mut header_names = Vec::new();
-    for name in header_lines(headers).filter_map(|line| {
-        let name = line.split_once(':')?.0.trim();
-        if name.len() > 64 {
-            return None;
-        }
-        http::HeaderName::from_bytes(name.as_bytes()).ok()
-    }) {
-        if header_names.len() == MAX_SUMMARY_FIELDS {
-            break;
-        }
-        if !header_names
-            .iter()
-            .any(|existing| existing == name.as_str())
-        {
-            header_names.push(name.as_str().to_owned());
-        }
-    }
+    let mut seen = HashSet::new();
+    let header_names = header_lines(headers)
+        .filter_map(|line| {
+            let name = line.split_once(':')?.0.trim();
+            transmog_core::HeaderField::from_recorded(name, "").ok()?;
+            Some(name.to_ascii_lowercase())
+        })
+        .filter(|name| seen.insert(name.clone()))
+        .collect();
     Some(NetlogEarlyHint {
         event_index,
         status,
@@ -1019,7 +980,6 @@ fn early_hints(
 pub(super) struct RequestObservations {
     row: NetlogRequestEvidence,
     redirect: Redirect,
-    limited: bool,
 }
 
 impl RequestObservations {
@@ -1033,7 +993,6 @@ impl RequestObservations {
                 outcome: None,
             },
             redirect: Redirect::default(),
-            limited: false,
         }
     }
 
@@ -1044,11 +1003,7 @@ impl RequestObservations {
             self.observe_cookie(index, operation, decision);
         }
         if let Some(hint) = early_hints(kind, event, index) {
-            if self.row.early_hints.len() < MAX_HOP_OBSERVATIONS {
-                self.row.early_hints.push(hint);
-            } else {
-                self.limited = true;
-            }
+            self.row.early_hints.push(hint);
         }
     }
 
@@ -1073,16 +1028,6 @@ impl RequestObservations {
             }
             CookieDecision::Exclude(reasons) => (false, reasons),
         };
-        if self.row.cookies.len() == MAX_HOP_OBSERVATIONS {
-            self.limited = true;
-            if included {
-                return;
-            }
-            let Some(allowed) = self.row.cookies.iter().rposition(|row| row.included) else {
-                return;
-            };
-            self.row.cookies.remove(allowed);
-        }
         self.row.cookies.push(NetlogCookieDecision {
             event_index,
             operation,
@@ -1095,11 +1040,11 @@ impl RequestObservations {
         mut self,
         request_url: Option<&str>,
         next_url: Option<&str>,
-    ) -> (NetlogRequestEvidence, bool) {
+    ) -> NetlogRequestEvidence {
         if let Some(redirect) = self.redirect.evidence(request_url, next_url) {
             self.row.redirects.push(redirect);
         }
-        (self.row, self.limited)
+        self.row
     }
 }
 
@@ -1258,10 +1203,9 @@ mod tests {
         );
         assert!(!summary.to_string().contains("private-name"));
         let evidence = imported.netlog_evidence.unwrap();
-        let (saved, limited) = evidence
+        let saved = evidence
             .saved_observations(&["1:1".to_owned()].into())
             .unwrap();
-        assert!(!limited);
         assert_eq!(&saved["1:1"], summary);
         let page = evidence.events(
             &NetlogEventQuery {
@@ -1339,12 +1283,11 @@ mod tests {
         assert_eq!(summary["requestEvidenceLimited"], true);
 
         let included = (1..=6000).map(|id| format!("{id}:1")).collect();
-        let (rows, limited) = imported
+        let rows = imported
             .netlog_evidence
             .unwrap()
             .saved_observations(&included)
             .unwrap();
-        assert!(!limited);
         assert_eq!(&rows["5999:1"], included_cookie);
         assert_eq!(&rows["6000:1"], late);
         assert_eq!(rows["1:1"]["outcome"]["status"], 200);
@@ -1612,7 +1555,7 @@ mod tests {
             request(
                 "HTTP_TRANSACTION_READ_EARLY_HINTS_RESPONSE_HEADERS",
                 8,
-                json!({"headers":["HTTP/1.1 103 Early Hints","Link: </private-script>; rel=preload"]}),
+                json!({"headers":["HTTP/1.1 103 Early Hints","Link: </private-script>; rel=preload", "LINK: duplicate", format!("{}: private-value", "Z".repeat(70_000))]}),
             ),
             request(
                 "COOKIE_INCLUSION_STATUS",
@@ -1680,7 +1623,10 @@ mod tests {
             json!([{"eventIndex": 8, "operation": "store", "included": true, "reasons": []}])
         );
         assert_eq!(second["earlyHints"][0]["status"], 103);
-        assert_eq!(second["earlyHints"][0]["headerNames"], json!(["link"]));
+        assert_eq!(
+            second["earlyHints"][0]["headerNames"],
+            json!(["link", "z".repeat(70_000)])
+        );
         for secret in [
             "private-cookie",
             "private-value",
@@ -2898,6 +2844,17 @@ mod tests {
     }
 
     #[test]
+    fn long_browser_and_extension_details_are_preserved() {
+        let long = "A".repeat(1024);
+        let doc = json!({"clientInfo":{"name":long},"extensions":[{"name":long,"version":long,"id":long}]});
+        assert_eq!(browser_fields(&doc)[0].value, long);
+        assert_eq!(
+            extension_fields(&doc)[0].value,
+            format!("{long} {long} ({long})")
+        );
+    }
+
+    #[test]
     fn netlog_shared_record_search_matches_requests_beyond_the_link_display_limit() {
         let mut events = vec![event(
             100,
@@ -2905,7 +2862,7 @@ mod tests {
             "HTTP2_SESSION",
             "PHASE_BEGIN",
             0,
-            json!({}),
+            json!({"privatePayload": "q".repeat(300)+"CAFÉ"}),
         )];
         for source in 1..=40 {
             events.push(event(source, "URL_REQUEST", "URL_REQUEST_START_JOB", "PHASE_BEGIN", 1,
@@ -2937,7 +2894,8 @@ mod tests {
             false,
         )
         .unwrap();
-        let page = imported.netlog_evidence.unwrap().events(
+        let evidence = imported.netlog_evidence.unwrap();
+        let page = evidence.events(
             &NetlogEventQuery {
                 search: Some("9:1".into()),
                 ..NetlogEventQuery::default()
@@ -2947,6 +2905,33 @@ mod tests {
         assert_eq!(page.events[0].index, 0);
         assert_eq!(page.events[0].requests.len(), 32);
         assert!(page.events[0].requests_limited);
+        let next = evidence.events(
+            &NetlogEventQuery {
+                records: vec![0],
+                request_offset: 32,
+                ..Default::default()
+            },
+            |_| true,
+        );
+        assert_eq!(next.events[0].requests.len(), 8);
+        assert!(!next.events[0].requests_limited);
+        assert!(
+            next.events[0]
+                .requests
+                .iter()
+                .any(|link| link.original_id == "9:1")
+        );
+        for (end, count) in [("café", 1), ("abc", 0)] {
+            let page = evidence.events(
+                &NetlogEventQuery {
+                    search: Some("Q".repeat(300) + end),
+                    include_original: true,
+                    ..Default::default()
+                },
+                |_| true,
+            );
+            assert_eq!(page.events.len(), count);
+        }
         assert!(!page.events.iter().any(|event| event.index == late));
         assert!(
             !page.events[0]

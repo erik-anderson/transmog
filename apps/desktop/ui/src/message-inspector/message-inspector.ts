@@ -1634,20 +1634,25 @@ export class MessageInspector extends WebUIElement {
       this.sentExplicitPreviewGeneration = generation;
     }
     try {
-      if (this.viewer === "bytes") {
-        await this.inspectRawHex(previewKey, generation, refresh, "", acceptTrailingSnapshot);
+      if (this.viewer === "bytes" || expandDecodedHex) {
+        await this.inspectPagedHex(
+          previewKey,
+          generation,
+          refresh,
+          "",
+          acceptTrailingSnapshot,
+          expandDecodedHex,
+        );
         return;
       }
       const inspection = await invoke<BodyInspection>("inspect_body", {
         request: {
           sessionId: detail.id,
           boundary: this.boundary,
-          representation: expandDecodedHex ? "bytes" : this.viewer,
+          representation: this.viewer,
           decodeContent: this.viewer !== "bytes" && this.decodeContent,
           offset: 0,
-          // A decoded body already fits the decoder's range. Use that range
-          // for this view only, leaving the user's preview size intact.
-          maxBytes: expandDecodedHex ? Number(this.bodyLimit.max) : maxBytes,
+          maxBytes,
         },
       });
       if (
@@ -1703,7 +1708,7 @@ export class MessageInspector extends WebUIElement {
         inspection.bytesBase64 !== null &&
         !inspection.decoded
       ) {
-        await this.inspectRawHex(
+        await this.inspectPagedHex(
           previewKey,
           generation,
           refresh,
@@ -1769,7 +1774,7 @@ export class MessageInspector extends WebUIElement {
           bytes: decodeBytes(inspection.bytesBase64),
           offset: inspection.byteOffset,
           truncated: inspection.truncated,
-          decodedView: inspection.truncated ? "preview" : expandDecodedHex ? "full" : undefined,
+          decodedView: inspection.truncated ? "preview" : undefined,
         };
       } else {
         this.hexPreview = null;
@@ -2035,12 +2040,13 @@ export class MessageInspector extends WebUIElement {
     }
     return true;
   }
-  private async inspectRawHex(
+  private async inspectPagedHex(
     key: string,
     generation: number,
     refresh?: SentPreviewRefresh,
     warning = "",
     acceptTrailingSnapshot?: (snapshot: StoredBodyMetadata) => boolean,
+    decoded = false,
   ): Promise<void> {
     const detail = this.retainedDetail();
     if (!detail) {
@@ -2048,7 +2054,7 @@ export class MessageInspector extends WebUIElement {
     }
     const sessionId = detail.id,
       boundary = this.boundary;
-    const page = await readBodyRange(sessionId, boundary, "0", 65536);
+    const page = await readBodyRange(sessionId, boundary, "0", 65536, decoded);
     if (generation !== this.generation || !this.isConnected) {
       return;
     }
@@ -2076,18 +2082,28 @@ export class MessageInspector extends WebUIElement {
     this.imageUrl = "";
     this.bodyCopyLabel = "Body preview";
     this.viewerLabel = (this.viewer === "auto" ? "Auto · " : "") + "Hex";
-    this.bodySummary =
-      formatBytes(page.metadata.retainedBytes) + " retained · original bytes · paged";
+    this.bodySummary = decoded
+      ? formatBytes(Number(page.totalBytes)) + " decoded · paged"
+      : formatBytes(page.metadata.retainedBytes) + " retained · original bytes · paged";
     this.hexPreview = {
-      key,
+      key: decoded ? key + "-decoded" : key,
+      decodedView: decoded ? "full" : undefined,
       bytes: page.bytes,
       offset: "0",
       truncated: false,
-      source: { sessionId, boundary, totalBytes: page.totalBytes, readLimit: page.readLimit },
+      source: {
+        sessionId,
+        boundary,
+        decoded,
+        totalBytes: page.totalBytes,
+        readLimit: page.readLimit,
+      },
     };
     this.bodyText = "";
     this.setRetainedPreviewDetails(page.metadata, {
-      facts: " · All retained bytes available, loaded in pages · raw bytes",
+      facts: decoded
+        ? " · All decoded bytes available, loaded in pages"
+        : " · All retained bytes available, loaded in pages · raw bytes",
       notice: warning,
     });
   }

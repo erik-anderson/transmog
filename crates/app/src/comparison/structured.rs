@@ -1,5 +1,5 @@
 //! Native comparison over frozen snapshots, using the ordinary isolated format readers.
-use super::{AppError, Application, CancelOnDrop, Operation, error, token};
+use super::{AppError, Application, CancelOnDrop, FrozenBytes, Operation, error, token};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,9 +8,6 @@ use transmog_extensions::{
     BodyReference, BytePage, Diagnostic, Direction, Invocation, Limits, MessageInput, Node,
     ParseStatus, Presentation, Value, VisualizationDocument, VisualizationInput, VisualizationStep,
 };
-
-const MAX_BYTES: usize = 2 * 1024 * 1024;
-const MAX_FINDINGS: usize = 512;
 
 /// A native visualization; no extension identity, live worker or executable UI is exposed.
 #[derive(Clone, Debug, Serialize)]
@@ -76,30 +73,9 @@ impl Application {
             let message =
                 message.ok_or_else(|| error("The selected body boundary is unavailable"))?;
             let body = &message.body;
-            if !body.complete || body.length.is_none_or(|size| size > MAX_BYTES as u64) {
+            if !body.complete || body.length.is_none() {
                 return Err(error(
-                    "Field comparison needs complete bodies up to 2 MiB per side; original evidence remains available",
-                ));
-            }
-            let path = body
-                .path
-                .clone()
-                .ok_or_else(|| error("Frozen body bytes unavailable"))?;
-            let encoded = tokio::task::spawn_blocking(move || {
-                use std::io::Read;
-                let file =
-                    std::fs::File::open(path).map_err(|_| error("Frozen body unavailable"))?;
-                let mut bytes = Vec::new();
-                file.take((MAX_BYTES + 1) as u64)
-                    .read_to_end(&mut bytes)
-                    .map_err(|_| error("Frozen body unreadable"))?;
-                Ok::<_, AppError>(bytes)
-            })
-            .await
-            .map_err(|_| error("Frozen body read failed"))??;
-            if encoded.len() > MAX_BYTES || Some(encoded.len() as u64) != body.length {
-                return Err(error(
-                    "Frozen body length changed or exceeded the field comparison limit",
+                    "Field comparison needs complete bodies on both sides",
                 ));
             }
             if body.representation == "encoded entity bytes" {
@@ -115,15 +91,34 @@ impl Application {
                 )
                 .map_err(|_| error("Content-coding metadata is invalid or unsupported"))?;
             }
-            let bytes = crate::visualizers::decoding::decode(&body.codings, encoded, MAX_BYTES, MAX_BYTES)
-                .await.map_err(|_| error("HTTP decoding failed or exceeded the field comparison limit; encoded bytes were not interpreted"))?;
+            let data = body
+                .data
+                .clone()
+                .ok_or_else(|| error("Frozen body bytes unavailable"))?;
+            let codings = body.codings.clone();
+            let length = body.length;
+            let canceled = op.canceled.clone();
+            let mut bytes = tokio::task::spawn_blocking(move || {
+                tokio::runtime::Handle::current()
+                    .block_on(FrozenBytes::open(&data, &codings, length, canceled))
+            })
+            .await
+            .map_err(|_| error("Frozen body read failed"))??;
             op.check()?;
-            let document = parse(self.extensions(), format, &bytes, &message.headers, &op).await?;
+            let document =
+                parse(self.extensions(), format, &mut bytes, &message.headers, &op).await?;
             parsed.push((document, bytes));
         }
-        let (left, left_bytes) = &parsed[0];
-        let (right, right_bytes) = &parsed[1];
-        let document = compare(left, left_bytes, right, right_bytes, section, format)?;
+        let section = section.to_owned();
+        let format = format.to_owned();
+        let document = tokio::task::spawn_blocking(move || {
+            let [(left, left_bytes), (right, right_bytes)] = parsed.as_mut_slice() else {
+                return Err(error("Field comparison needs two bodies"));
+            };
+            compare(left, left_bytes, right, right_bytes, &section, &format)
+        })
+        .await
+        .map_err(|_| error("Field comparison failed"))??;
         op.check()?;
         Ok(StructuredComparison {
             id: token()?,
@@ -135,7 +130,7 @@ impl Application {
 async fn parse(
     registry: Registry,
     format: &str,
-    bytes: &[u8],
+    bytes: &mut FrozenBytes,
     headers: &transmog_core::HeaderBlock,
     op: &Operation,
 ) -> Result<VisualizationDocument, AppError> {
@@ -164,7 +159,7 @@ async fn parse(
         .map_err(|_| error("Format reader unavailable"))?;
     let input = reader_input(
         instance.id,
-        bytes.len(),
+        bytes.len,
         content_types(
             headers,
             instance
@@ -172,12 +167,13 @@ async fn parse(
                 .inputs
                 .response
                 .permits_header("content-type"),
+            instance.declaration.limits.input_bytes,
         )?,
     );
     let mut invocation = Invocation::Visualize {
         input: Box::new(input),
     };
-    for _ in 0..64 {
+    for _ in 0..crate::visualizers::MAX_READER_ROUNDS {
         op.check()?;
         let step = tokio::select! {
             result = runner.invoke(invocation) => result.map_err(|failure| error(&failure.message))?,
@@ -204,13 +200,15 @@ async fn parse(
                     let end = start
                         .checked_add(read.max_bytes)
                         .ok_or_else(|| error("Invalid reader range"))?;
-                    if read.source_id != "body" || read.max_bytes > 65_536 || end > bytes.len() {
+                    if read.source_id != "body" || read.max_bytes > 65_536 || end > bytes.len {
                         return Err(error("Format reader requested unavailable evidence"));
                     }
+                    let mut page = vec![0; read.max_bytes];
+                    bytes.read_at(start, &mut page)?;
                     pages.push(BytePage {
                         source_id: read.source_id,
                         offset: read.offset,
-                        bytes: bytes[start..end].to_vec(),
+                        bytes: page,
                     });
                 }
                 invocation = Invocation::Resume { token, pages };
@@ -261,36 +259,12 @@ struct Field<'a> {
 fn content_types(
     block: &transmog_core::HeaderBlock,
     permitted: bool,
+    mut remaining: usize,
 ) -> Result<Vec<transmog_extensions::Header>, AppError> {
     if !permitted {
         return Ok(vec![]);
     }
-    let mut headers = Vec::new();
-    let mut bytes = 0usize;
-    for (index, field) in block
-        .iter()
-        .enumerate()
-        .filter(|(_, field)| field.name().eq_ignore_ascii_case(b"content-type"))
-    {
-        bytes = bytes.saturating_add(field.value().len());
-        if headers.len() >= 16 || bytes > 65_536 {
-            return Err(error(
-                "Content-type metadata exceeds the field comparison limit",
-            ));
-        }
-        headers.push(transmog_extensions::Header {
-            source_id: None,
-            index: u32::try_from(index)
-                .map_err(|_| error("Header index exceeds the field comparison limit"))?,
-            name: String::from_utf8_lossy(field.name()).into_owned(),
-            value: (!field.is_redacted()).then(|| field.value().to_vec()),
-            redacted: field.is_redacted(),
-            original_bytes: field
-                .original_value_bytes()
-                .map(|length| length.to_string()),
-        });
-    }
-    Ok(headers)
+    crate::visualizers::project_headers(block, &["content-type".into()], &mut remaining)
 }
 
 fn comparable(document: &VisualizationDocument) -> bool {
@@ -314,12 +288,27 @@ async fn wait_canceled(op: &Operation) -> AppError {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
 }
-fn wire(node: &Node, bytes: &[u8], framing_only: bool) -> String {
+fn hash_range(
+    bytes: &mut FrozenBytes,
+    hash: &mut Sha256,
+    start: usize,
+    end: usize,
+) -> Result<(), AppError> {
+    let mut block = [0; 8192];
+    for offset in (start..end).step_by(block.len()) {
+        let length = block.len().min(end - offset);
+        bytes.read_at(offset, &mut block[..length])?;
+        hash.update(&block[..length]);
+    }
+    Ok(())
+}
+
+fn wire(node: &Node, bytes: &mut FrozenBytes, framing_only: bool) -> Result<String, AppError> {
     let mut hash = Sha256::new();
     for span in &node.spans {
         let start = span.offset.parse::<usize>().unwrap_or(usize::MAX);
         let length = span.length.parse::<usize>().unwrap_or(usize::MAX);
-        let Some(end) = start.checked_add(length).filter(|end| *end <= bytes.len()) else {
+        let Some(end) = start.checked_add(length).filter(|end| *end <= bytes.len) else {
             continue;
         };
         // Exclude child values, preserving every framing byte, including trailers
@@ -344,22 +333,22 @@ fn wire(node: &Node, bytes: &[u8], framing_only: bool) -> String {
         let mut cursor = start;
         for (start, end) in covered {
             if cursor < start {
-                hash.update(&bytes[cursor..start]);
+                hash_range(bytes, &mut hash, cursor, start)?;
             }
             cursor = cursor.max(end);
         }
-        hash.update(&bytes[cursor..end]);
+        hash_range(bytes, &mut hash, cursor, end)?;
     }
-    hex::encode(hash.finalize())
+    Ok(hex::encode(hash.finalize()))
 }
 
 fn flatten<'a>(
     nodes: &'a [Node],
-    bytes: &[u8],
+    bytes: &mut FrozenBytes,
     path: &str,
     label: &str,
     result: &mut BTreeMap<String, Field<'a>>,
-) {
+) -> Result<(), AppError> {
     let mut occurrences = BTreeMap::<String, usize>::new();
     for node in nodes {
         let label_name = node.name.strip_prefix("Partial ").unwrap_or(&node.name);
@@ -372,7 +361,7 @@ fn flatten<'a>(
         });
         let name = if let Some(key) = key {
             // Full encoded keys, including previewed/non-string keys, establish identity.
-            format!("key:{}", wire(key, bytes, false))
+            format!("key:{}", wire(key, bytes, false)?)
         } else {
             label_name
                 .split(" · ")
@@ -393,11 +382,12 @@ fn flatten<'a>(
             Field {
                 name: display.clone(),
                 node,
-                wire: wire(node, bytes, true),
+                wire: wire(node, bytes, true)?,
             },
         );
-        flatten(&node.children, bytes, &next, &display, result);
+        flatten(&node.children, bytes, &next, &display, result)?;
     }
+    Ok(())
 }
 
 fn node(id: String, name: String, value: Option<Value>, children: Vec<Node>) -> Node {
@@ -526,11 +516,7 @@ fn finding(
 }
 
 fn outcome(changes: usize, equal: usize, complete: bool) -> String {
-    let findings = if changes > MAX_FINDINGS {
-        format!("Showing {MAX_FINDINGS} of {changes} field findings")
-    } else {
-        format!("{changes} field findings")
-    };
+    let findings = format!("{changes} field findings");
     let coverage = if complete {
         "Both bodies fully parsed."
     } else {
@@ -541,16 +527,16 @@ fn outcome(changes: usize, equal: usize, complete: bool) -> String {
 
 fn compare(
     left: &VisualizationDocument,
-    left_bytes: &[u8],
+    left_bytes: &mut FrozenBytes,
     right: &VisualizationDocument,
-    right_bytes: &[u8],
+    right_bytes: &mut FrozenBytes,
     section: &str,
     format: &str,
 ) -> Result<VisualizationDocument, AppError> {
     let mut a = BTreeMap::new();
     let mut b = BTreeMap::new();
-    flatten(&left.roots, left_bytes, "", "", &mut a);
-    flatten(&right.roots, right_bytes, "", "", &mut b);
+    flatten(&left.roots, left_bytes, "", "", &mut a)?;
+    flatten(&right.roots, right_bytes, "", "", &mut b)?;
     let complete = left.status == ParseStatus::Complete && right.status == ParseStatus::Complete;
     let mut roots = Vec::new();
     let mut changes = 0;
@@ -567,29 +553,20 @@ fn compare(
             continue;
         }
         changes += 1;
-        if roots.len() >= MAX_FINDINGS {
-            continue;
-        }
         roots.push(finding(roots.len(), left, right, complete));
     }
-    let mut diagnostics = left
+    let diagnostics = left
         .diagnostics
         .iter()
         .map(|item| ("Left", item))
         .chain(right.diagnostics.iter().map(|item| ("Right", item)))
-        .take(32)
         .map(|(side, item)| Diagnostic {
             code: item.code.clone(),
             message: format!("{side}: {}", item.message),
             node_id: None,
         })
         .collect::<Vec<_>>();
-    let limited = changes > MAX_FINDINGS
-        || left.status == ParseStatus::Limited
-        || right.status == ParseStatus::Limited;
-    if changes > MAX_FINDINGS {
-        diagnostics.push(Diagnostic { code: "finding-limit".into(), message: "Showing the first 512 findings; additional changes remain. Narrow the body or inspect the source.".into(), node_id: None });
-    }
+    let limited = left.status == ParseStatus::Limited || right.status == ParseStatus::Limited;
     if roots.is_empty() {
         roots.push(node(
             "equal".into(),
@@ -603,7 +580,7 @@ fn compare(
             vec![],
         ));
     }
-    let document = VisualizationDocument {
+    let mut document = VisualizationDocument {
         title: format!(
             "{section} · {} field comparison",
             match format {
@@ -628,9 +605,17 @@ fn compare(
         sources: vec![],
         diagnostics,
     };
-    document
-        .validate(&BTreeMap::new(), Limits::default())
-        .map_err(|_| error("Field comparison exceeded its presentation limit"))?;
+    // Each reader result has already passed the extension protocol checks.
+    // Validate the derived presentation in groups, since a native finding
+    // includes both sides and can be much larger than its input nodes.
+    let all = std::mem::take(&mut document.roots);
+    for group in all.chunks(128) {
+        document.roots = group.to_vec();
+        document
+            .validate(&BTreeMap::new(), Limits::default())
+            .map_err(|_| error("Field comparison produced invalid presentation data"))?;
+    }
+    document.roots = all;
     Ok(document)
 }
 
@@ -638,6 +623,34 @@ fn compare(
 mod tests {
     use super::*;
     use transmog_extensions::Span;
+
+    fn compare(
+        left: &VisualizationDocument,
+        left_bytes: &[u8],
+        right: &VisualizationDocument,
+        right_bytes: &[u8],
+        section: &str,
+        format: &str,
+    ) -> Result<VisualizationDocument, AppError> {
+        let source = |data: &[u8]| {
+            use std::io::Write as _;
+            let mut buffer = crate::body_buffer::BodyBuffer::default();
+            buffer.write_all(data).unwrap();
+            FrozenBytes {
+                data: std::sync::Arc::new(buffer),
+                len: data.len(),
+                canceled: std::sync::Arc::default(),
+            }
+        };
+        super::compare(
+            left,
+            &mut source(left_bytes),
+            right,
+            &mut source(right_bytes),
+            section,
+            format,
+        )
+    }
 
     #[test]
     fn comparison_retains_only_declared_format_metadata_without_reapplying_codings() {
@@ -650,14 +663,32 @@ mod tests {
             transmog_core::HeaderField::try_new("Authorization", "private").unwrap(),
             hidden,
         ]);
-        assert_eq!(content_types(&block, false).unwrap(), []);
-        let projected = content_types(&block, true).unwrap();
+        assert_eq!(
+            content_types(&block, false, Limits::default().input_bytes).unwrap(),
+            []
+        );
+        let projected = content_types(&block, true, Limits::default().input_bytes).unwrap();
         assert_eq!(projected.len(), 2);
         assert_eq!(
             projected[0].value.as_deref(),
             Some(b"application/cbor-seq".as_slice())
         );
         assert!(projected[1].redacted && projected[1].value.is_none());
+        let long = transmog_core::HeaderBlock::from_fields(vec![
+                transmog_core::HeaderField::try_new(
+                    "Content-Type",
+                    "x".repeat(4096)
+                )
+                .unwrap();
+                20
+            ]);
+        assert_eq!(
+            content_types(&long, true, Limits::default().input_bytes)
+                .unwrap()
+                .len(),
+            20
+        );
+        assert!(content_types(&long, true, 4096).is_err());
     }
 
     #[test]
@@ -920,14 +951,14 @@ mod tests {
                 "Field 1",
                 Value::String("same preview".into()),
                 0,
-                2000,
+                131_073,
                 vec![],
             )],
             ParseStatus::Complete,
         );
-        let a = vec![b'a'; 2000];
+        let a = vec![b'a'; 131_073];
         let mut b = a.clone();
-        b[1999] = b'b';
+        b[131_072] = b'b';
         let result = compare(&document, &a, &document, &b, "Response", "protobuf").unwrap();
         assert!(result.roots[0].name.ends_with("changed"));
     }
@@ -1073,7 +1104,7 @@ mod tests {
         );
     }
     #[test]
-    fn finding_limits_remain_explicit_after_counting_all_changes() {
+    fn all_native_findings_remain_available() {
         let roots = (0..600)
             .map(|index| {
                 field(
@@ -1088,14 +1119,9 @@ mod tests {
         let a = doc(roots, ParseStatus::Complete);
         let b = doc(vec![], ParseStatus::Complete);
         let result = compare(&a, &vec![1; 600], &b, &[], "Response", "protobuf").unwrap();
-        assert_eq!(result.roots.len(), 512);
-        assert_eq!(result.status, ParseStatus::Limited);
-        assert!(
-            result
-                .summary
-                .unwrap()
-                .starts_with("Showing 512 of 600 field findings")
-        );
+        assert_eq!(result.roots.len(), 600);
+        assert_eq!(result.status, ParseStatus::Complete);
+        assert!(result.summary.unwrap().starts_with("600 field findings"));
     }
     #[test]
     fn visibility_cancels_field_operations_without_canceling_ordinary_comparisons() {

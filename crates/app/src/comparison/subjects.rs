@@ -1,11 +1,15 @@
 use super::{
-    AppError, Application, Body, ComparisonSide, ComparisonSubject, Evidence, HeaderBlock,
-    MAX_BODY, MAX_TEXT, Message, Operation, PreviewComparisonEvidence, Read, Seek, SeekFrom, error,
-    now, short,
+    AppError, Application, Body, BodyBuffer, ComparisonSide, ComparisonSubject, Evidence,
+    HeaderBlock, Message, Operation, PreviewComparisonEvidence, error, now,
 };
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
-use std::{fs::File, io::Write, path::Path};
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom, Write},
+    path::Path,
+    sync::Arc,
+};
 use transmog_core::{intercept::ExchangeId, observe::ExchangeBoundary};
 use transmog_session::SessionTerminal;
 
@@ -14,12 +18,10 @@ pub(super) async fn acquire(
     app: &Application,
     subject: &ComparisonSubject,
     preview: Option<PreviewComparisonEvidence>,
-    path: &Path,
     op: &Operation,
     response_only: bool,
 ) -> Result<Evidence, AppError> {
     op.check()?;
-    std::fs::create_dir(path).map_err(|_| error("Snapshot storage unavailable"))?;
     let side = ComparisonSide {
         label: String::new(),
         source: String::new(),
@@ -77,40 +79,6 @@ pub(super) async fn acquire(
                     .push("Source no longer retained; choose another subject".into());
                 return Ok(evidence);
             };
-            let header_bytes = snapshot
-                .request_heads
-                .iter()
-                .filter(|h| !response_only && h.boundary == request_stage)
-                .map(|h| &h.head.headers)
-                .chain(
-                    snapshot
-                        .response_heads
-                        .iter()
-                        .filter(|h| h.boundary == response_stage)
-                        .map(|h| &h.head.headers),
-                )
-                .flat_map(HeaderBlock::iter)
-                .map(|f| f.name().len() + f.value().len())
-                .sum::<usize>();
-            let header_fields = snapshot
-                .request_heads
-                .iter()
-                .filter(|h| !response_only && h.boundary == request_stage)
-                .map(|h| &h.head.headers)
-                .chain(
-                    snapshot
-                        .response_heads
-                        .iter()
-                        .filter(|h| h.boundary == response_stage)
-                        .map(|h| &h.head.headers),
-                )
-                .map(|h| h.iter().count())
-                .sum::<usize>();
-            if header_bytes > 4 * 1024 * 1024 || header_fields > 16_384 {
-                return Err(error(
-                    "Exchange headers exceed the 4 MiB comparison input budget; inspect source headers instead",
-                ));
-            }
             evidence.side.label = format!("Request #{}", snapshot.request_number);
             if let Some(matched) = crate::inspector::auto_response_match(&snapshot)
                 && let Some(selected) = matched.snapshot
@@ -149,19 +117,14 @@ pub(super) async fn acquire(
                     .traces
                     .metadata(&entry.trace_id)
                     .map_or_else(|| entry.trace_id.clone(), |m| m.name);
-                evidence.side.notes.push(short(&format!(
+                evidence.side.notes.push(format!(
                     "Original ID: {} · source {}",
                     entry.original_id, entry.trace_id
-                )));
+                ));
                 evidence
                     .side
                     .notes
-                    .extend(entry.diagnostics.iter().take(64).map(|s| short(s)));
-                if entry.diagnostics.len() > 64 {
-                    evidence.omissions.push(
-                        "Further source diagnostics omitted; open original source details".into(),
-                    );
-                }
+                    .extend(entry.diagnostics.iter().cloned());
                 if !entry.target_known {
                     evidence
                         .side
@@ -192,7 +155,7 @@ pub(super) async fn acquire(
                         .find(|h| h.boundary == boundary)
                         .map(|h| Message {
                             boundary: request_boundary.clone(),
-                            first: if request_line_available(&h.head) {
+                            first: {
                                 let target_marker = if h.head.target.path == "*" {
                                     "* · "
                                 } else {
@@ -203,13 +166,11 @@ pub(super) async fn acquire(
                                     h.head.method,
                                     crate::request_actions::url(&h.head)
                                 )
-                            } else {
-                                "Request method/target exceeds the 64 KiB comparison budget".into()
                             },
                             protocol: Some(format!("{:?}", h.head.source_version)),
                             headers: h.head.headers.clone(),
                             body: Body::missing("Body observation unavailable"),
-                            available: request_line_available(&h.head),
+                            available: true,
                             trailers: None,
                         })
                 } else {
@@ -250,7 +211,6 @@ pub(super) async fn acquire(
                             .or(app.body_store.as_ref()),
                         numeric,
                         boundary,
-                        &path.join(if request { "request" } else { "response" }),
                         op,
                     )?;
                     if let Some(meta) = replay
@@ -370,18 +330,16 @@ pub(super) async fn acquire(
             let (asset, file) = match app.response_assets.comparison_source(reference) {
                 Ok(source) => source,
                 Err(e) => {
-                    evidence.side.label = short(&format!("Response {reference}"));
+                    evidence.side.label = format!("Response {reference}");
                     evidence.side.source = "Saved response configuration".into();
                     evidence.side.boundary = "configured response".into();
                     evidence.side.notes.push(e.message);
                     return Ok(evidence);
                 }
             };
-            check_headers(&asset.headers)?;
             let linked = asset.linked_body.is_some();
             let mut body = match file {
-                Some(file) => freeze_reader(file, &path.join("response"), op)
-                    .unwrap_or_else(|e| Body::missing(e.message)),
+                Some(file) => freeze_reader(file, op).unwrap_or_else(|e| Body::missing(e.message)),
                 None => Body::missing(
                     "Saved response bytes are unavailable; configuration metadata is retained",
                 ),
@@ -429,13 +387,6 @@ pub(super) async fn acquire(
             base,
             body_path,
         } => {
-            check_headers(headers)?;
-            if label.len() > 512
-                || status.len() > 128
-                || decoded_body.as_ref().is_some_and(|b| b.len() > MAX_TEXT)
-            {
-                return Err(error("Draft exceeds comparison input limit"));
-            }
             if let Some(base) = base {
                 if !matches!(
                     base.as_ref(),
@@ -443,13 +394,7 @@ pub(super) async fn acquire(
                 ) {
                     return Err(error("A draft base must be an exchange or asset revision"));
                 }
-                let previous =
-                    Box::pin(acquire(app, base, None, &path.join("base"), op, true)).await?;
-                if let Some(request) = &previous.request
-                    && let Some(file) = &request.body.path
-                {
-                    let _ = std::fs::remove_file(file);
-                }
+                let previous = Box::pin(acquire(app, base, None, op, true)).await?;
                 evidence.response = previous.response;
                 evidence.versions = previous.versions;
             }
@@ -461,23 +406,15 @@ pub(super) async fn acquire(
                 .response
                 .take()
                 .map_or_else(|| Body::missing("Draft body unavailable"), |m| m.body);
-            if (body_path.is_some() || decoded_body.is_some())
-                && let Some(file) = body.path.take()
-            {
-                let _ = std::fs::remove_file(file);
-            }
             if let Some(file_path) = body_path {
-                body = freeze_file(file_path, &path.join("response"), op)
-                    .unwrap_or_else(|e| Body::missing(e.message));
+                body = freeze_file(file_path, op).unwrap_or_else(|e| Body::missing(e.message));
                 body.representation = "decoded bytes".into();
             } else if let Some(bytes) = decoded_body {
-                let file_path = path.join("response");
-                std::fs::write(&file_path, bytes)
-                    .map_err(|_| error("Draft snapshot storage unavailable"))?;
+                let (data, digest) = freeze(bytes.as_slice(), op)?;
                 body = Body {
-                    path: Some(file_path),
+                    data: Some(data),
                     length: Some(bytes.len() as u64),
-                    digest: Some(hex::encode(Sha256::digest(bytes))),
+                    digest: Some(digest),
                     complete: true,
                     representation: "decoded bytes".into(),
                     codings: vec![],
@@ -512,15 +449,19 @@ pub(super) async fn acquire(
                 evidence.side.label = preview.label.clone();
                 evidence.side.source = preview.label;
                 evidence.side.entry_id = preview.source_id;
-                evidence
-                    .side
-                    .notes
-                    .extend(preview.notes.iter().take(16).map(|n| short(n)));
+                evidence.side.notes.extend(preview.notes.iter().cloned());
                 let headers = parse_preview_headers(&preview.resource.headers)?;
-                let mut body =
-                    freeze_file(&preview.resource.body_path, &path.join("response"), op)?;
-                body.representation = "decoded bytes".into();
-                body.charset = charset(&headers);
+                let (data, digest) = freeze(preview.resource.body.as_ref(), op)?;
+                let mut body = Body {
+                    length: Some(data.len() as u64),
+                    data: Some(data),
+                    digest: Some(digest),
+                    complete: true,
+                    representation: "decoded bytes".into(),
+                    codings: vec![],
+                    charset: charset(&headers),
+                    reason: String::new(),
+                };
                 if body.complete && body.digest.as_deref() != Some(preview.resource.sha256.as_str())
                 {
                     body = Body::missing(
@@ -549,7 +490,6 @@ fn body(
     store: Option<&crate::BodyStore>,
     id: ExchangeId,
     boundary: ExchangeBoundary,
-    path: &Path,
     op: &Operation,
 ) -> Result<Body, AppError> {
     let Some(store) = store else {
@@ -563,7 +503,7 @@ fn body(
         return Ok(Body::missing("Body observation unavailable"));
     };
     let mut body = Body {
-        path: None,
+        data: None,
         length: Some(meta.retained_bytes),
         digest: None,
         complete: meta.availability == crate::BodyAvailability::Complete,
@@ -578,25 +518,17 @@ fn body(
             meta.reason.unwrap_or_default()
         ),
     };
-    if !body.complete || meta.retained_bytes > MAX_BODY {
-        body.complete = false;
-        if meta.retained_bytes > MAX_BODY {
-            body.reason.push_str(
-                " Body exceeds 32 MiB snapshot budget; source Hex/Save as retains complete access.",
-            );
-        }
+    if !body.complete {
         if meta.retained_bytes > 0
-            && let Ok(range) = store.read_paged_range(id, boundary, 0, 64 * 1024)
-            && !range.bytes.is_empty()
+            && let Ok(lease) = store.open_context(id, boundary, false)
         {
-            std::fs::write(path, &range.bytes)
-                .map_err(|_| error("Prefix snapshot storage unavailable"))?;
-            body.length = Some(range.bytes.len() as u64);
-            body.path = Some(path.into());
+            let (data, _) = freeze(lease.take(meta.retained_bytes), op)?;
+            let length = data.len() as u64;
+            body.length = Some(length);
+            body.data = Some(data);
             write!(
                 &mut body.reason,
-                " Frozen retained prefix only: {} bytes; no whole-body equality inferred.",
-                range.bytes.len()
+                " Frozen retained prefix only: {length} bytes; no whole-body equality inferred."
             )
             .expect("String write");
         }
@@ -607,34 +539,32 @@ fn body(
         body.reason = "Complete bytes expired or unreadable at acquisition".into();
         return Ok(body);
     };
-    let (length, digest) = copy(lease, path, op)?;
+    let (data, digest) = freeze(lease, op)?;
+    let length = data.len() as u64;
     if meta.length_known && length != meta.retained_bytes {
         return Err(error("Body source length changed during acquisition"));
     }
     body.length = Some(length);
     body.digest = Some(digest);
-    body.path = Some(path.into());
+    body.data = Some(data);
     body.reason.clear();
     Ok(body)
 }
 
-fn freeze_file(source: &Path, destination: &Path, op: &Operation) -> Result<Body, AppError> {
+fn freeze_file(source: &Path, op: &Operation) -> Result<Body, AppError> {
     let file = File::open(source).map_err(|_| error("Response file unavailable"))?;
-    freeze_reader(file, destination, op)
+    freeze_reader(file, op)
 }
-fn freeze_reader(mut file: File, destination: &Path, op: &Operation) -> Result<Body, AppError> {
+fn freeze_reader(mut file: File, op: &Operation) -> Result<Body, AppError> {
     let before = file
         .metadata()
         .map_err(|_| error("Response file metadata unavailable"))?;
     if !before.is_file() {
         return Err(error("Response file must be a regular file"));
     }
-    let limit = if before.len() > MAX_BODY {
-        64 * 1024
-    } else {
-        before.len()
-    };
-    let (length, digest) = copy((&mut file).take(limit), destination, op)?;
+    let limit = before.len();
+    let (data, digest) = freeze((&mut file).take(limit), op)?;
+    let length = data.len() as u64;
     file.seek(SeekFrom::Start(0))
         .map_err(|_| error("Response file could not be verified"))?;
     let mut verified = Sha256::new();
@@ -650,9 +580,6 @@ fn freeze_reader(mut file: File, destination: &Path, op: &Operation) -> Result<B
             break;
         }
         count += size as u64;
-        if count > MAX_BODY {
-            return Err(error("Response file changed during acquisition"));
-        }
         verified.update(&buffer[..size]);
     }
     let after = file
@@ -667,27 +594,19 @@ fn freeze_reader(mut file: File, destination: &Path, op: &Operation) -> Result<B
         return Err(error("Response file changed during acquisition; retry"));
     }
     Ok(Body {
-        path: Some(destination.into()),
+        data: Some(data),
         length: Some(length),
-        digest: (before.len() <= MAX_BODY).then_some(digest),
-        complete: before.len() <= MAX_BODY,
+        digest: Some(digest),
+        complete: true,
         representation: "decoded bytes".into(),
         codings: vec![],
         charset: None,
-        reason: if before.len() > MAX_BODY {
-            format!(
-                "Frozen retained prefix only: {length} of {} file bytes; 32 MiB complete-snapshot budget exceeded",
-                before.len()
-            )
-        } else {
-            String::new()
-        },
+        reason: String::new(),
     })
 }
-fn copy(mut reader: impl Read, path: &Path, op: &Operation) -> Result<(u64, String), AppError> {
-    let mut target = File::create(path).map_err(|_| error("Snapshot storage unavailable"))?;
+fn freeze(mut reader: impl Read, op: &Operation) -> Result<(Arc<BodyBuffer>, String), AppError> {
+    let mut target = BodyBuffer::default();
     let mut hasher = Sha256::new();
-    let mut length = 0;
     let mut buffer = vec![0; 65536];
     loop {
         op.check()?;
@@ -697,16 +616,12 @@ fn copy(mut reader: impl Read, path: &Path, op: &Operation) -> Result<(u64, Stri
         if size == 0 {
             break;
         }
-        length += size as u64;
-        if length > MAX_BODY {
-            return Err(error("Source grew beyond comparison snapshot limit"));
-        }
         target
             .write_all(&buffer[..size])
-            .map_err(|_| error("Snapshot storage full"))?;
+            .map_err(|_| error("Not enough memory for comparison snapshot"))?;
         hasher.update(&buffer[..size]);
     }
-    Ok((length, hex::encode(hasher.finalize())))
+    Ok((Arc::new(target), hex::encode(hasher.finalize())))
 }
 fn charset(headers: &HeaderBlock) -> Option<String> {
     headers
@@ -748,30 +663,6 @@ fn header_codings(headers: &HeaderBlock) -> Vec<String> {
                 .collect::<Vec<_>>()
         })
         .collect()
-}
-
-pub(super) fn request_line_available(head: &transmog_core::RequestHead) -> bool {
-    head.method.len()
-        + head.target.scheme.len()
-        + head.target.authority.len()
-        + head.target.path.len()
-        + head.target.query.as_ref().map_or(0, String::len)
-        <= 64 * 1024
-}
-
-fn check_headers(headers: &HeaderBlock) -> Result<(), AppError> {
-    if headers.iter().count() > 16_384
-        || headers
-            .iter()
-            .map(|f| f.name().len() + f.value().len())
-            .sum::<usize>()
-            > 4 * 1024 * 1024
-    {
-        return Err(error(
-            "Response headers exceed the 4 MiB / 16,384 field comparison budget",
-        ));
-    }
-    Ok(())
 }
 
 fn capture_time(value: std::time::SystemTime) -> String {
@@ -839,21 +730,17 @@ mod replay_tests {
             app.composer.retain_response(response());
         }
         assert!(app.composer.response(&format!("{:032x}", id.0)).is_none());
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("response");
         let operation = app.comparisons.begin("pinned-replay-body").unwrap();
         let acquired = body(
             Some(&held.store),
             id,
             ExchangeBoundary::ClientResponse,
-            &path,
             &operation,
         )
         .unwrap();
         assert!(acquired.complete);
-        assert_eq!(
-            std::fs::read(acquired.path.unwrap()).unwrap(),
-            b"immutable body"
-        );
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut acquired.data.unwrap().reader(0), &mut bytes).unwrap();
+        assert_eq!(bytes, b"immutable body");
     }
 }

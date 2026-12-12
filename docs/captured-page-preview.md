@@ -213,13 +213,13 @@ adapter checks InPrivate before showing content; failure blocks the preview. It 
 use host objects or exchange app messages. An audited COM adapter installs
 all-context, all-source WebView2 request interception before navigating away
 from a hidden `about:blank` window. Unsupported runtimes fail before showing
-content. Captured response files are decoded and bounded off the UI thread.
+content. Transmog decodes and checks captured responses in memory off the UI thread.
 
 A private deny-only loopback endpoint also blocks browser transport fallback;
 it never contacts origins, changes system proxy settings or installs roots.
 Render-only CSP blocks workers and privileged content, and every frame receives
 transport API restrictions. Normal app protocols reject preview window labels.
-The preview owns its response files and profile until its browser releases them.
+Each preview holds immutable response bytes in memory. WebView2 gets a separate memory stream for each request, including reloads.
 Profile deletion retries in the background while WebView2 releases file locks.
 
 Each new baseline or updated preview has separate cache, cookies and web storage.
@@ -228,11 +228,9 @@ session. Open an updated preview after saving edits to use a new snapshot and fr
 browser state. Captured and authored cache headers remain effective; Transmog does
 not rewrite them into a blanket cache bypass.
 
-InPrivate is not a zero-artifact or crash-proof erasure promise. WebView2 creates a
-backing profile, and Transmog currently prepares decoded responses in temporary
-files. An abrupt process exit can leave those files behind. Normal profile cleanup
-cannot provide confidentiality for abandoned plaintext responses, OS paging or
-crash dumps. See [Microsoft's profile contract](https://github.com/MicrosoftEdge/WebView2Feedback/blob/main/specs/MultiProfile.md).
+WebView2 creates a backing profile on disk. An abrupt exit can leave browser
+data behind. InPrivate cannot prevent operating system paging or crash dumps
+from containing response data. See [Microsoft's profile contract](https://github.com/MicrosoftEdge/WebView2Feedback/blob/main/specs/MultiProfile.md).
 
 At most three previews may be preparing or open at once.
 Capture viewers continue to offer captured baselines. To use workspace rules,

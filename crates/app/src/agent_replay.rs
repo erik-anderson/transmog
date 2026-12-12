@@ -188,24 +188,19 @@ impl Application {
     ) -> Result<Bytes, AppError> {
         let mut body = inline;
         if let Some(crate::ComposerBodySource::Captured { entry_id }) = &request.body_source {
-            let (mut file, length) = self
+            let snapshot = self
                 .prepare_request_file(entry_id)?
-                .into_replay_file()
+                .into_replay_snapshot(
+                    transmog_core::intercept::ExchangeCancellation::new(),
+                    ReplayLimits::default().max_request_body_bytes as u64,
+                )
                 .await?;
-            if length > ReplayLimits::default().max_request_body_bytes as u64 {
-                return Err(invalid(
-                    "The captured replay request exceeds the 4 MiB request budget",
-                ));
-            }
-            body = tokio::task::spawn_blocking(move || {
-                use std::io::Read as _;
-                let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes)
-                    .map_err(|_| failed("The captured replay body could not be read"))?;
-                Ok::<_, AppError>(Bytes::from(bytes))
-            })
-            .await
-            .map_err(|_| failed("The replay body worker failed"))??;
+            let mut bytes = vec![0; snapshot.0.len()];
+            snapshot
+                .0
+                .read_at(0, &mut bytes)
+                .map_err(|_| failed("The captured replay body could not be read"))?;
+            body = Bytes::from(bytes);
         }
         Ok(body)
     }

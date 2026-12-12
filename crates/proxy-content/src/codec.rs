@@ -88,6 +88,75 @@ pub struct ContentDecoder {
     terminal: bool,
 }
 
+const DECODE_CHUNK_BYTES: usize = 64 * 1024;
+
+enum Pump {
+    Complete,
+    NeedInput,
+    Chunk,
+}
+
+/// Bounded output for one encoded input or the final validation step.
+/// Read until [`None`] before supplying more input. Dropping this reader
+/// early leaves the decoder terminal, including on cancellation.
+pub struct DecodedChunks<'a> {
+    decoder: &'a mut ContentDecoder,
+    finishing: bool,
+    state: DrainState,
+    elapsed_before: Duration,
+}
+
+enum DrainState {
+    Pump,
+    Drained,
+    Done,
+    Failed,
+}
+
+impl DecodedChunks<'_> {
+    /// Returns the next decoded bytes, or [`None`] after draining this step.
+    /// Outputs remain provisional until successful end-of-stream validation.
+    ///
+    /// # Errors
+    /// Reports malformed or incomplete content, work and expansion limits,
+    /// and allocation failures. Errors leave the decoder terminal.
+    pub async fn next_chunk(&mut self) -> Result<Option<Bytes>, ContentCodecError> {
+        match self.state {
+            DrainState::Done => return Ok(None),
+            DrainState::Failed => {
+                return Err(ContentCodecError::AlreadyFinished {
+                    coding: self.decoder.coding,
+                });
+            }
+            DrainState::Drained => {}
+            DrainState::Pump => {
+                // Cancellation cannot turn a partially drained input into EOF.
+                self.state = DrainState::Failed;
+                let more = self.decoder.pump(self.finishing, true).await?;
+                let work = &self.decoder.work;
+                if work.elapsed.saturating_sub(self.elapsed_before)
+                    > work.limits.max_operation_duration()
+                {
+                    return Err(ContentCodecError::Timeout {
+                        coding: self.decoder.coding,
+                    });
+                }
+                self.state = if more {
+                    DrainState::Pump
+                } else {
+                    DrainState::Drained
+                };
+                if !self.decoder.pending.is_empty() {
+                    return Ok(Some(Bytes::from(std::mem::take(&mut self.decoder.pending))));
+                }
+            }
+        }
+        self.state = DrainState::Done;
+        self.decoder.terminal = self.finishing;
+        Ok(None)
+    }
+}
+
 impl ContentDecoder {
     /// Creates a decoder for a supported coding.
     ///
@@ -170,6 +239,9 @@ impl ContentDecoder {
         frame: BodyFrame,
     ) -> Result<Vec<BodyFrame>, ContentCodecError> {
         self.ensure_active()?;
+        // Cancellation during a cooperative yield can leave partial output.
+        // Only a completed operation may re-enable this decoder.
+        self.terminal = true;
         let result = match frame {
             BodyFrame::Data(bytes) => self.decode_data(&bytes).await,
             BodyFrame::Trailers(trailers) => {
@@ -180,9 +252,7 @@ impl ContentDecoder {
                 }
             }
         };
-        if result.is_err() {
-            self.terminal = true;
-        }
+        self.terminal = result.is_err();
         result
     }
 
@@ -198,22 +268,8 @@ impl ContentDecoder {
     pub async fn finish(&mut self) -> Result<Vec<BodyFrame>, ContentCodecError> {
         self.ensure_active()?;
         self.terminal = true;
-        if !self.stream_complete {
-            if let Some(probe) = self.deflate_probe.take() {
-                self.engine.push(Bytes::from(probe));
-            }
-            self.engine.finish_input();
-            if !self.pump().await? {
-                return Err(ContentCodecError::Codec {
-                    coding: self.coding,
-                });
-            }
-            self.stream_complete = true;
-        }
-        if self.engine.has_buffered_input() {
-            return Err(ContentCodecError::InvalidData {
-                coding: self.coding,
-            });
+        if self.begin_finish() {
+            self.pump(true, false).await?;
         }
         let mut output = self.drain_data();
         if let Some(trailers) = self.trailers.take() {
@@ -223,6 +279,54 @@ impl ContentDecoder {
     }
 
     async fn decode_data(&mut self, bytes: &Bytes) -> Result<Vec<BodyFrame>, ContentCodecError> {
+        if self.begin_data(bytes)? {
+            self.pump(false, false).await?;
+        }
+        Ok(self.drain_data())
+    }
+
+    /// Drains a data-only stream in bounded chunks, even when a single
+    /// encoded frame expands to a large part of the body. Pass Some(bytes)
+    /// for each input and None once at EOF to validate the compressed stream.
+    /// This interface does not accept trailers.
+    ///
+    /// # Errors
+    /// Reports an input limit, invalid frame ordering or a terminal decoder.
+    pub fn chunks(&mut self, input: Option<Bytes>) -> Result<DecodedChunks<'_>, ContentCodecError> {
+        self.ensure_active()?;
+        self.terminal = true;
+        if self.trailers.is_some() {
+            return Err(ContentCodecError::DataAfterTrailers);
+        }
+        let finishing = input.is_none();
+        let more = match input {
+            Some(bytes) => self.begin_data(&bytes)?,
+            None => self.begin_finish(),
+        };
+        Ok(DecodedChunks {
+            elapsed_before: self.work.elapsed,
+            decoder: self,
+            finishing,
+            state: if more {
+                DrainState::Pump
+            } else {
+                DrainState::Drained
+            },
+        })
+    }
+
+    fn begin_finish(&mut self) -> bool {
+        if self.stream_complete {
+            return false;
+        }
+        if let Some(probe) = self.deflate_probe.take() {
+            self.engine.push(Bytes::from(probe));
+        }
+        self.engine.finish_input();
+        true
+    }
+
+    fn begin_data(&mut self, bytes: &Bytes) -> Result<bool, ContentCodecError> {
         if self.trailers.is_some() {
             return Err(ContentCodecError::DataAfterTrailers);
         }
@@ -232,18 +336,7 @@ impl ContentDecoder {
             });
         }
         self.budget.record_encoded(bytes.len())?;
-        if !self.queue_encoded(bytes) {
-            return Ok(Vec::new());
-        }
-        if self.pump().await? {
-            self.stream_complete = true;
-            if self.engine.has_buffered_input() {
-                return Err(ContentCodecError::InvalidData {
-                    coding: self.coding,
-                });
-            }
-        }
-        Ok(self.drain_data())
+        Ok(self.queue_encoded(bytes))
     }
 
     fn queue_encoded(&mut self, bytes: &Bytes) -> bool {
@@ -269,17 +362,36 @@ impl ContentDecoder {
         true
     }
 
-    async fn pump(&mut self) -> Result<bool, ContentCodecError> {
+    // Return true only when another bounded output chunk may be ready.
+    async fn pump(&mut self, finishing: bool, chunked: bool) -> Result<bool, ContentCodecError> {
         let mut operation = self.work.begin(self.coding)?;
-        let result = self.pump_inner(&mut operation).await;
+        let result = self.pump_inner(&mut operation, chunked).await;
         self.work.complete(&operation)?;
-        result
+        match result? {
+            Pump::Chunk => return Ok(true),
+            Pump::NeedInput if finishing => {
+                return Err(ContentCodecError::Codec {
+                    coding: self.coding,
+                });
+            }
+            Pump::NeedInput => {}
+            Pump::Complete => {
+                self.stream_complete = true;
+                if self.engine.has_buffered_input() {
+                    return Err(ContentCodecError::InvalidData {
+                        coding: self.coding,
+                    });
+                }
+            }
+        }
+        Ok(false)
     }
 
     async fn pump_inner(
         &mut self,
         operation: &mut CodecWorkOperation,
-    ) -> Result<bool, ContentCodecError> {
+        chunked: bool,
+    ) -> Result<Pump, ContentCodecError> {
         loop {
             let mut bytes = [0_u8; 8 * 1024];
             let work_limit = operation.max_bytes_per_yield();
@@ -288,14 +400,17 @@ impl ContentDecoder {
                 // not `Send` and must never be retained across a yield point.
                 let waker = std::task::Waker::noop();
                 let mut context = Context::from_waker(waker);
-                let output_limit = bytes.len().min(work_limit);
+                let mut output_limit = bytes.len().min(work_limit);
+                if chunked {
+                    output_limit = output_limit.min(DECODE_CHUNK_BYTES - self.pending.len());
+                }
                 self.engine
                     .poll_read(&mut context, &mut bytes[..output_limit], work_limit)
             };
             match result {
                 Poll::Ready(Ok(0)) => {
                     operation.checkpoint(consumed).await?;
-                    return Ok(true);
+                    return Ok(Pump::Complete);
                 }
                 Poll::Ready(Ok(written)) => {
                     self.budget.record_decoded(written)?;
@@ -306,6 +421,14 @@ impl ContentDecoder {
                     }
                     self.pending.extend_from_slice(&bytes[..written]);
                     operation.checkpoint(consumed.max(written)).await?;
+                    if chunked && self.pending.len() == DECODE_CHUNK_BYTES {
+                        // A new pump starts a new work quantum. Yield before
+                        // returning even when the configured quantum is larger.
+                        if operation.work_since_yield > 0 {
+                            tokio::task::yield_now().await;
+                        }
+                        return Ok(Pump::Chunk);
+                    }
                 }
                 Poll::Ready(Err(error)) => {
                     return Err(map_decode_io_error(self.coding, &error));
@@ -315,7 +438,7 @@ impl ContentDecoder {
                 }
                 Poll::Pending => {
                     operation.checkpoint(consumed).await?;
-                    return Ok(false);
+                    return Ok(Pump::NeedInput);
                 }
             }
         }
@@ -1109,6 +1232,43 @@ mod tests {
         let frames = codec.finish().await?;
         assert!(append_frames(&mut output, frames).is_none());
         Ok(output)
+    }
+
+    #[tokio::test]
+    async fn canceled_decoder_cannot_resume_or_report_successful_validation() {
+        let coding = ContentCoding::Gzip;
+        let input = vec![b'x'; DECODE_CHUNK_BYTES * 4];
+        let encoded = Bytes::from(encode_with_chunks(coding, &input, input.len()).await);
+        let mut decoder = ContentDecoder::new(coding, generous_limits()).unwrap();
+        {
+            let mut frame = std::pin::pin!(decoder.on_frame(BodyFrame::Data(encoded.clone())));
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(frame.as_mut().poll(&mut cx).is_pending());
+            assert!(frame.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(matches!(
+            decoder.chunks(None),
+            Err(ContentCodecError::AlreadyFinished { .. })
+        ));
+        let limits = generous_limits().with_work_limits(work_limits(
+            DECODE_CHUNK_BYTES * 2,
+            Duration::from_secs(2),
+            Duration::from_secs(10),
+        ));
+        let mut decoder = ContentDecoder::new(coding, limits).unwrap();
+        {
+            let mut chunks = decoder.chunks(Some(encoded)).unwrap();
+            {
+                let mut next = std::pin::pin!(chunks.next_chunk());
+                let mut cx = Context::from_waker(std::task::Waker::noop());
+                assert!(next.as_mut().poll(&mut cx).is_pending());
+            }
+            assert!(matches!(
+                chunks.next_chunk().await,
+                Err(ContentCodecError::AlreadyFinished { .. })
+            ));
+        }
+        assert!(decoder.finish().await.is_err());
     }
 
     #[tokio::test]

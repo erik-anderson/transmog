@@ -11,9 +11,9 @@ use std::{
 use transmog_core::{HeaderBlock, intercept::ExchangeId, observe::ExchangeBoundary};
 use transmog_extension_registry::InstanceResources;
 use transmog_extensions::{
-    BodyAccess, BodyReference, BytePage, Direction, Header, InputAccess, MessageInput, ParseStatus,
-    ReadRequest, UpdatePolicy, VisualizationDocument, VisualizationInput, Visualizer, decimal,
-    header_source_id, sha256,
+    BodyAccess, BodyReference, BytePage, Direction, Header, MessageInput, ParseStatus, ReadRequest,
+    UpdatePolicy, VisualizationDocument, VisualizationInput, Visualizer, decimal, header_source_id,
+    sha256,
 };
 use transmog_session::SessionSnapshot;
 pub(super) enum Source {
@@ -378,7 +378,11 @@ pub(super) fn project_input(
             .as_bytes(),
         );
         let captured_headers = headers;
-        let mut headers = project_headers(headers, declaration.inputs.side(side), &mut remaining)?;
+        let mut headers = project_headers(
+            headers,
+            &declaration.inputs.side(side).headers,
+            &mut remaining,
+        )?;
         for header in &mut headers {
             if let Some(value) = &header.value {
                 let id = header_source_id(side, &evidence, header.index);
@@ -580,9 +584,9 @@ pub(super) fn source_infos(
     }
     info
 }
-fn project_headers(
+pub(crate) fn project_headers(
     block: &HeaderBlock,
-    access: &InputAccess,
+    allowed: &[String],
     remaining: &mut usize,
 ) -> Result<Vec<Header>, AppError> {
     let mut projected = Vec::new();
@@ -590,7 +594,7 @@ fn project_headers(
     for (index, field) in block
         .iter()
         .enumerate()
-        .filter(|(_, f)| access.headers.iter().any(|name| f.name_eq(name)))
+        .filter(|(_, f)| allowed.iter().any(|name| f.name_eq(name)))
     {
         let bytes = field.name().len().saturating_add(if field.is_redacted() {
             0

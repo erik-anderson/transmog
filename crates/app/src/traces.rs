@@ -602,6 +602,7 @@ struct ImportCharge {
 
 #[derive(Clone)]
 pub(crate) struct ArtifactOrigin {
+    lazy_payloads: bool,
     netlog_evidence: Option<Arc<crate::netlog_evidence::NetlogEvidence>>,
     reader: SourceReader,
     key: String,
@@ -757,7 +758,13 @@ impl TraceRegistry {
                 && let Some(context) = source.context.as_object_mut()
             {
                 // Annotated sources can stay in the inventory after Clear.
-                for key in ["netlog", "constants", "polledData", "userComments"] {
+                for key in [
+                    "netlog",
+                    "netlogRequestIssues",
+                    "constants",
+                    "polledData",
+                    "userComments",
+                ] {
                     context.remove(key);
                 }
             }
@@ -864,6 +871,35 @@ impl TraceRegistry {
             .fold(0usize, usize::saturating_add);
         state.recount_metadata_bytes();
     }
+    // Validate each pinned file once per result, including original sources
+    // nested inside merged captures. Do not perform I/O under the registry lock.
+    pub(crate) fn check_search_sources(
+        &self,
+        ids: impl Iterator<Item = ExchangeId>,
+    ) -> Result<(), AppError> {
+        let readers = {
+            let state = self.lock();
+            let mut readers = HashMap::new();
+            for id in ids {
+                if let Some(entry) = state.entries.get(&format!("{:032x}", id.0))
+                    && let Some(origin) = state.artifacts.get(&entry.trace_id)
+                    && origin.lazy_payloads
+                {
+                    readers
+                        .entry(entry.trace_id.clone())
+                        .or_insert_with(|| origin.reader.clone());
+                }
+            }
+            readers
+        };
+        if readers.values().any(|reader| !reader.unchanged()) {
+            return Err(unavailable(
+                "The original capture changed. Reopen it and search again.",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn source_id(&self, id: &str) -> Option<String> {
         self.lock()
             .entries
@@ -1634,9 +1670,14 @@ fn install_origins(
     loss: &Arc<Vec<Value>>,
 ) {
     if let Some(reader) = reader {
+        let lazy_payloads = state
+            .metadata
+            .get(trace_id)
+            .is_some_and(|trace| matches!(trace.format, "native" | "saz"));
         state.artifacts.insert(
             trace_id.into(),
             ArtifactOrigin {
+                lazy_payloads,
                 netlog_evidence: None,
                 reader: reader.clone(),
                 key: "root".into(),
@@ -1647,6 +1688,7 @@ fn install_origins(
             state.artifacts.insert(
                 id.clone(),
                 ArtifactOrigin {
+                    lazy_payloads,
                     netlog_evidence: None,
                     reader: reader.clone(),
                     key: key.clone(),
@@ -8324,13 +8366,17 @@ mod tests {
         assert!(source.body_available && source.body_streamed);
         assert_eq!(source.body, "");
         assert_eq!(source.body_bytes, Some(count as u64));
-        let (mut file, length) = app
+        let snapshot = app
             .prepare_request_file(&rows[0].id)
             .unwrap()
-            .into_replay_file()
+            .into_replay_snapshot(
+                transmog_core::intercept::ExchangeCancellation::new(),
+                u64::MAX,
+            )
             .await
             .unwrap();
-        assert_eq!(length, count as u64);
+        assert_eq!(snapshot.0.len(), count);
+        let mut file = snapshot.0.reader(0);
         let mut bytes = [1; 8192];
         let mut read = 0;
         loop {

@@ -26,3 +26,5 @@ dd { margin:0; }
 pre { max-height:35dvh; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; background:var(--panel-subtle); border:1px solid var(--line); padding:.6rem; }
 .text-button { min-height:1.65rem; padding:.1rem .15rem; color:var(--accent-strong); background:transparent; border:0; text-decoration:underline; font-weight:400; }
 }
+
+.event-search .raw-search { display:flex; align-items:center; align-self:center; }

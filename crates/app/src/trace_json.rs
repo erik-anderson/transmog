@@ -365,22 +365,11 @@ impl BodySpool {
         if let BodyOutput::Memory(buffer) = &mut self.output {
             let bytes = usize::try_from(bytes)
                 .map_err(|_| invalid("Recovered browser response body exceeds its length limit"))?;
-            buffer.try_reserve_exact(bytes).map_err(|_| {
-                unavailable("Recovered browser response bodies could not be held in memory")
-            })?;
+            buffer
+                .try_reserve_exact(bytes)
+                .map_err(|_| unavailable("Imported bodies could not be held in memory"))?;
         }
         Ok(())
-    }
-
-    fn new() -> Result<Self, AppError> {
-        Ok(Self {
-            output: BodyOutput::Disk(
-                tempfile::NamedTempFile::new()
-                    .map_err(|_| unavailable("Imported body cache could not be created"))?,
-            ),
-            directory: None,
-            pieces: Vec::new(),
-        })
     }
 
     fn in_capture(directory: Option<Arc<tempfile::TempDir>>) -> Result<Self, AppError> {
@@ -415,42 +404,13 @@ impl BodySpool {
                 .write_all(bytes)
                 .map_err(|_| unavailable("Imported body cache is full or unavailable")),
             BodyOutput::Memory(buffer) => {
-                buffer.try_reserve(bytes.len()).map_err(|_| {
-                    unavailable("Recovered browser response bodies could not be held in memory")
-                })?;
+                buffer
+                    .try_reserve(bytes.len())
+                    .map_err(|_| unavailable("Imported bodies could not be held in memory"))?;
                 buffer.extend_from_slice(bytes);
                 Ok(())
             }
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn add(
-        &mut self,
-        result: &mut ImportData,
-        snapshot: &mut SessionSnapshot,
-        boundary: ExchangeBoundary,
-        headers: HeaderBlock,
-        response: Option<ResponseHead>,
-        bytes: Option<Vec<u8>>,
-        observed: u64,
-    ) -> Result<(), AppError> {
-        let offset = self.position()?;
-        let complete = bytes.is_some();
-        let bytes = bytes.unwrap_or_default();
-        self.append(&bytes)?;
-        self.publish(
-            result,
-            snapshot,
-            boundary,
-            headers,
-            response,
-            offset,
-            bytes.len() as u64,
-            observed,
-            complete,
-        );
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -467,23 +427,21 @@ impl BodySpool {
         complete: bool,
     ) {
         self.pieces.push((result.bodies.len(), offset, bytes));
-        result.bodies.push(ImportedBody {
-            id: snapshot.exchange_id,
-            boundary,
-            headers,
-            response,
-            source: Arc::new(PendingBody),
-            observed,
-            complete,
-        });
-        snapshot.bodies.push(BodySnapshot {
-            boundary,
-            observed_bytes: observed,
-            retained_prefix: bytes::Bytes::new(),
-            truncated: !complete,
-            trailers: None,
-        });
+        add_json_body(
+            result,
+            snapshot,
+            ImportedBody {
+                id: snapshot.exchange_id,
+                boundary,
+                headers,
+                response,
+                source: Arc::new(PendingBody),
+                observed,
+                complete,
+            },
+        );
     }
+
     fn finish(self, result: &mut ImportData) -> u64 {
         let (storage, memory_bytes) = match self.output {
             BodyOutput::Disk(file) => (
@@ -515,6 +473,58 @@ impl BodySpool {
         }
         memory_bytes
     }
+}
+
+fn add_json_body(result: &mut ImportData, snapshot: &mut SessionSnapshot, body: ImportedBody) {
+    snapshot.bodies.push(BodySnapshot {
+        boundary: body.boundary,
+        observed_bytes: body.observed,
+        retained_prefix: bytes::Bytes::new(),
+        truncated: !body.complete,
+        trailers: None,
+    });
+    result.bodies.push(body);
+}
+
+fn add_har_body(
+    result: &mut ImportData,
+    snapshot: &mut SessionSnapshot,
+    boundary: ExchangeBoundary,
+    headers: HeaderBlock,
+    response: Option<ResponseHead>,
+    bytes: Option<Vec<u8>>,
+    observed: u64,
+) {
+    // HAR already supplies one decoded allocation per body. Move it into the
+    // source so removing a request can release its bytes independently.
+    let complete = bytes.is_some();
+    let bytes = bytes.unwrap_or_default();
+    if !result.unbounded {
+        // Account for retained payloads in the shared inspection memory budget.
+        result.index_bytes = result.index_bytes.saturating_add(bytes.capacity());
+    }
+    let source = JsonBody {
+        offset: 0,
+        bytes: bytes.len() as u64,
+        storage: if bytes.is_empty() {
+            JsonBodyStorage::Empty
+        } else {
+            JsonBodyStorage::Memory(netlog_store::MemoryBytes(Arc::new(bytes)))
+        },
+    };
+    add_json_body(
+        result,
+        snapshot,
+        ImportedBody {
+            id: snapshot.exchange_id,
+            boundary,
+            headers,
+            response,
+            source: Arc::new(source),
+            observed,
+            complete,
+        },
+    );
 }
 
 #[allow(clippy::too_many_lines)]
@@ -564,7 +574,6 @@ fn har(
     let mut result = empty("har", capture_context);
     result.unbounded = limits == ImportLimits::Local;
     result.index_bytes = certificate_bytes;
-    let mut spool = BodySpool::new()?;
     for (position, entry) in entries.iter().enumerate() {
         if canceled.load(Ordering::Acquire) {
             return Err(unavailable("Trace import canceled"));
@@ -801,7 +810,7 @@ fn har(
                 &request.headers,
             ));
         }
-        spool.add(
+        add_har_body(
             &mut result,
             &mut snapshot,
             ExchangeBoundary::ClientRequest,
@@ -809,7 +818,7 @@ fn har(
             None,
             request_body,
             request_observed,
-        )?;
+        );
         let content = &resp["content"];
         let response_body_utf8 = content["text"].is_string()
             && (string(content, "encoding").is_empty()
@@ -857,7 +866,7 @@ fn har(
             head.headers = body_headers.clone();
             head
         });
-        spool.add(
+        add_har_body(
             &mut result,
             &mut snapshot,
             ExchangeBoundary::ClientResponse,
@@ -865,7 +874,7 @@ fn har(
             storage_response,
             body,
             observed,
-        )?;
+        );
         let mut saz_source = entry
             .get("_transmogSazPipeReuse")
             .filter(|reuse| transmog_har && reuse.is_object())
@@ -921,7 +930,9 @@ fn har(
         result.sessions.push(snapshot);
         progress(position as u64 + 1, entries.len() as u64);
     }
-    spool.finish(&mut result);
+    if result.index_bytes > limits.index() {
+        return Err(invalid("Trace exceeds the viewer index limit"));
+    }
     result.notes.push("HAR body text is decoded content. Original headers and wire sizes are preserved; unavailable and multipart-only body data are not reconstructed.".into());
     Ok(result)
 }
@@ -1088,6 +1099,35 @@ mod tests {
         })
         .unwrap()
     }
+    #[test]
+    fn har_retains_independent_ranges_and_charges_restricted_inspections() {
+        let document = har_fixture();
+        let read = |limits| {
+            har(
+                &document,
+                1,
+                "fixture",
+                limits,
+                &AtomicBool::new(false),
+                &|_, _| {},
+            )
+            .unwrap()
+        };
+        let mut local = read(ImportLimits::Local);
+        let restricted = read(ImportLimits::Restricted);
+        assert!(restricted.index_bytes >= local.index_bytes + 4);
+        let source = local.bodies.pop().unwrap().source;
+        let mut tail = source.open_at(2).unwrap();
+        let mut beginning = source.open().unwrap();
+        drop((source, local));
+        let mut bytes = Vec::new();
+        tail.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, [2, 255]);
+        bytes.clear();
+        beginning.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, [0, 1, 2, 255]);
+    }
+
     fn har_fixture() -> Value {
         json!({"log":{"version":"1.2","creator":{"name":"Placeholder","version":"1"},"entries":[{"startedDateTime":"2026-01-01T00:00:00.000Z","time":6.5,"request":{"method":"GET","url":"https://placeholder.invalid:443/resource?placeholder=value","httpVersion":"HTTP/2","headers":[{"name":"X-Placeholder","value":"placeholder"}],"cookies":[],"queryString":[{"name":"placeholder","value":"value"}],"headersSize":-1,"bodySize":0},"response":{"status":200,"statusText":"","httpVersion":"HTTP/2","headers":[{"name":"Content-Encoding","value":"gzip"},{"name":"Content-Type","value":"application/octet-stream"}],"cookies":[],"headersSize":-1,"bodySize":24,"redirectURL":"","content":{"size":4,"mimeType":"application/octet-stream","encoding":"base64","text":"AAEC/w=="}},"cache":{},"timings":{"send":1,"wait":3.5,"receive":2,"dns":-1},"serverIPAddress":"192.0.2.1","connection":"placeholder"}]}})
     }

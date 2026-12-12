@@ -59,6 +59,11 @@ export class NetlogDiagnostics extends WebUIElement {
   @observable summaryDrillDown = false;
   @observable summaryEventHeight: string | null = null;
   @observable search = "";
+  @observable includeOriginal = false;
+  @observable dns: NetlogSummary["dns"] = [];
+  @observable connections: NetlogSummary["connections"] = [];
+  @observable loadingLinks = false;
+  @observable linksError = "";
   @observable events: Array<NetlogEvent & { heading: string; expanded: string }> = [];
   @observable eventStatus = "";
   @observable eventError = "";
@@ -77,6 +82,7 @@ export class NetlogDiagnostics extends WebUIElement {
   @observable tlsFailureCount = "";
   eventBrowser!: HTMLElement;
   searchInput!: HTMLInputElement;
+  originalInput!: HTMLInputElement;
   private eventsGeneration = 0;
   private rawGeneration = 0;
   private nextCursor: number | null = null;
@@ -92,6 +98,8 @@ export class NetlogDiagnostics extends WebUIElement {
     eventHeight: string;
     search: string;
     searchText: string;
+    includeOriginal: boolean;
+    originalChecked: boolean;
     category: string;
     rawIndex: number | null;
     page: PageCursor;
@@ -139,6 +147,10 @@ export class NetlogDiagnostics extends WebUIElement {
   private resetNavigationSearch(): void {
     const origin = this.summaryDrillDown ? null : this.summaryReturn;
     this.search = origin?.search ?? "";
+    this.includeOriginal = origin?.includeOriginal ?? false;
+    if (this.originalInput) {
+      this.originalInput.checked = origin?.originalChecked ?? false;
+    }
     this.category = origin?.category ?? "";
     if (this.searchInput) {
       this.searchInput.value = origin?.searchText ?? "";
@@ -177,6 +189,8 @@ export class NetlogDiagnostics extends WebUIElement {
       eventHeight: this.summaryEventHeight ?? `${this.eventBrowser.offsetHeight}px`,
       search: this.search,
       searchText: this.searchInput.value,
+      includeOriginal: this.includeOriginal,
+      originalChecked: this.originalInput.checked,
       category: this.category,
       rawIndex: this.rawIndex ?? this.pendingRawRestore ?? null,
       page: this.requestedPage,
@@ -216,6 +230,7 @@ export class NetlogDiagnostics extends WebUIElement {
   clearNavigation(): void {
     this.navigation = null;
     this.search = this.searchInput.value.trim();
+    this.includeOriginal = this.originalInput.checked;
     this.focusSearch();
     void this.loadEvents();
   }
@@ -228,6 +243,8 @@ export class NetlogDiagnostics extends WebUIElement {
       this.navigation = null;
     }
     const summary = this.summary;
+    this.dns = summary?.dns.slice(0, pageSize) ?? [];
+    this.connections = summary?.connections.slice(0, pageSize) ?? [];
     if (summary) {
       this.failureCount = quantity(summary.failedEventCount, "failure event");
       this.lookupCount = summary.dnsLookups
@@ -240,6 +257,10 @@ export class NetlogDiagnostics extends WebUIElement {
     }
     this.category = "";
     this.search = "";
+    this.includeOriginal = false;
+    if (this.originalInput) {
+      this.originalInput.checked = false;
+    }
     this.events = [];
     this.nextCursor = this.previousCursor = null;
     this.hasPrevious = this.hasNext = false;
@@ -249,15 +270,69 @@ export class NetlogDiagnostics extends WebUIElement {
     void this.loadEvents();
   }
 
+  moreSources(section: "dns" | "connections"): void {
+    if (this.summary) {
+      this[section] = this.summary[section].slice(0, this[section].length + pageSize);
+    }
+  }
+
+  async moreRequests(index: number): Promise<void> {
+    const event = this.events.find((row) => row.index === index);
+    if (!event || this.loadingLinks || this.eventBusy) {
+      return;
+    }
+    const generation = this.eventsGeneration;
+    const current = () => this.isConnected && generation === this.eventsGeneration;
+    this.loadingLinks = true;
+    this.linksError = "";
+    try {
+      const page = await invoke<NetlogEventPage>("netlog_events", {
+        traceId: this.traceId,
+        query: {
+          records: [index],
+          requestOffset: event.requests.length,
+          limit: 1,
+          searchId: crypto.randomUUID(),
+        },
+      });
+      if (!current()) {
+        return;
+      }
+      const next = page.events[0];
+      if (!next || next.index !== index) {
+        throw new Error("Request links unavailable.");
+      }
+      this.events = this.events.map((row) =>
+        row.index === index
+          ? {
+              ...row,
+              requests: [...row.requests, ...next.requests],
+              requestsLimited: next.requestsLimited,
+            }
+          : row,
+      );
+    } catch (error: unknown) {
+      if (current()) {
+        this.linksError = describeError(error);
+      }
+    } finally {
+      if (current()) {
+        this.loadingLinks = false;
+      }
+    }
+  }
+
   submitSearch(event: SubmitEvent): void {
     event.preventDefault();
     this.search = this.searchInput.value.trim();
+    this.includeOriginal = this.originalInput.checked;
     void this.loadEvents();
   }
 
   filterChanged(event: Event): void {
     this.category = (event.currentTarget as HTMLSelectElement).value;
     this.search = this.searchInput.value.trim();
+    this.includeOriginal = this.originalInput.checked;
     void this.loadEvents();
   }
 
@@ -266,6 +341,10 @@ export class NetlogDiagnostics extends WebUIElement {
     this.navigation = null;
     this.category = category;
     this.search = "";
+    this.includeOriginal = false;
+    if (this.originalInput) {
+      this.originalInput.checked = false;
+    }
     this.searchInput.value = "";
     void this.loadEvents();
     await this.$whenRendered();
@@ -320,6 +399,8 @@ export class NetlogDiagnostics extends WebUIElement {
     }
     this.cancelSearch();
     const generation = ++this.eventsGeneration;
+    this.loadingLinks = false;
+    this.linksError = "";
     this.rawGeneration++;
     this.cancelRawRead();
     this.rawIndex = null;
@@ -349,6 +430,7 @@ export class NetlogDiagnostics extends WebUIElement {
         traceId,
         query: {
           search: this.search,
+          includeOriginal: this.includeOriginal,
           category: category || null,
           failuresOnly: !!failure,
           limit: pageSize,

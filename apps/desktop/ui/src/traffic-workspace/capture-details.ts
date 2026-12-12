@@ -96,7 +96,7 @@ export function withoutNetlogDiagnostics(trace: TraceMetadata): TraceMetadata {
     return trace;
   }
   const remaining = { ...context };
-  for (const key of ["netlog", "constants", "polledData", "userComments"]) {
+  for (const key of ["netlog", "netlogRequestIssues", "constants", "polledData", "userComments"]) {
     delete remaining[key];
   }
   return { ...trace, context: remaining, contextTruncated: false };
@@ -116,12 +116,10 @@ const strings = (value: unknown): string[] =>
   Array.isArray(value) ? value.filter((item) => typeof item === "string") : [];
 const eventIndices = (value: unknown, first: number): number[] => {
   const indices = Array.isArray(value)
-    ? value
-        .filter(
-          (item): item is number =>
-            typeof item === "number" && Number.isSafeInteger(item) && item >= 0,
-        )
-        .slice(0, 50)
+    ? value.filter(
+        (item): item is number =>
+          typeof item === "number" && Number.isSafeInteger(item) && item >= 0,
+      )
     : [];
   return indices.length ? indices : [first];
 };

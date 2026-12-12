@@ -19,6 +19,10 @@ mod context;
 mod debugging;
 pub(crate) mod decoding;
 mod evidence;
+pub(crate) use evidence::project_headers;
+
+/// Prevent a reader that never finishes from requesting input forever.
+pub(crate) const MAX_READER_ROUNDS: usize = 512;
 pub use debugging::DebugVisualizerRequest;
 mod live;
 mod reload;
@@ -781,7 +785,7 @@ impl Application {
             .resources::<Resources>(&self.visualizers.owner, &instance.id)
             .map_err(|_| unavailable())?;
         let operation = async {
-            for _ in 0..512 {
+            for _ in 0..MAX_READER_ROUNDS {
                 if resources.stopped.load(Ordering::Acquire)
                     || ticket.canceled.load(Ordering::Acquire)
                 {

@@ -142,7 +142,7 @@ fn response(scene: &CapturedPage, path: &str, headers: &[(String, String)]) -> S
             false,
         )
         .unwrap();
-    std::fs::read_to_string(resource.body_path).unwrap()
+    String::from_utf8(resource.body.to_vec()).unwrap()
 }
 use sha2::Digest as _;
 

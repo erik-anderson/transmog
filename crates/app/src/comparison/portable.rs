@@ -36,16 +36,12 @@ impl Application {
         let mut choices = state
             .results
             .iter()
-            .filter(|s| {
-                s.subjects
-                    .iter()
-                    .all(|v| matches!(v, ComparisonSubject::Exchange { .. }))
-            })
-            .map(|s| {
-                (
+            .filter_map(|s| {
+                let subjects = s.recorded_subjects.as_ref()?;
+                Some((
                     s.result.id.clone(),
                     format!("{} / {}", s.result.left.label, s.result.right.label),
-                    s.subjects
+                    subjects
                         .iter()
                         .filter_map(|v| {
                             if let ComparisonSubject::Exchange { id, .. } = v {
@@ -55,7 +51,7 @@ impl Application {
                             }
                         })
                         .collect(),
-                )
+                ))
             })
             .collect::<Vec<_>>();
         choices.extend(pairing::case_choices(&state.captures));
@@ -94,16 +90,17 @@ impl Application {
                 }
                 let mut subjects = vec![];
                 let mut request = String::new();
-                for subject in &s.subjects {
+                let recorded = s.recorded_subjects.as_ref().ok_or_else(|| error(
+                        "Save recorded-request comparisons; draft, asset and preview comparisons are temporary.",
+                    ))?;
+                for subject in recorded {
                     let ComparisonSubject::Exchange {
                         id,
                         request_boundary,
                         response_boundary,
                     } = subject
                     else {
-                        return Err(error(
-                            "Save recorded-request comparisons; draft, asset and preview comparisons are temporary.",
-                        ));
+                        return Err(error("Missing recorded comparison source"));
                     };
                     if !request.is_empty() && request != *request_boundary {
                         return Err(error(

@@ -280,7 +280,7 @@ pub(crate) fn prepare_value(
             Ok(TrafficFilterValue::Number(parsed.to_string()))
         }
         TrafficFilterValue::Text(text) if !is_numeric(dimension) => {
-            validate_filter(Some(text))?;
+            super::validate_search(Some(text))?;
             let text = if dimension == TrafficDimension::Column(TrafficColumn::Protocol) {
                 canonical_protocol(text)
             } else if dimension == TrafficDimension::Column(TrafficColumn::Host) {
@@ -561,9 +561,6 @@ fn count_included(
 }
 
 fn prepare_included(request: &TrafficFacetInput) -> Result<BTreeSet<TrafficFilterValue>, AppError> {
-    if request.include_values.len() > 256 {
-        return Err(invalid("Request at most 256 explicit facet values"));
-    }
     request
         .include_values
         .iter()
@@ -644,7 +641,7 @@ pub(crate) fn facet_counts(
     traces: &crate::traces::TraceRegistry,
     matching: Option<&HashSet<String>>,
 ) -> Result<TrafficFacetPage, AppError> {
-    validate_filter(request.search.as_deref())?;
+    super::validate_search(request.search.as_deref())?;
     // Validate even constraints about to be excluded; malformed requests never succeed silently.
     let draft = Draft::new(request)?;
     validate_filter(request.query.method.as_deref())?;

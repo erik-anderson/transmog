@@ -660,6 +660,41 @@ async fn netlog_raw_preview_rejects_a_pre_canceled_read_token() {
 }
 
 #[tokio::test]
+async fn netlog_unsupported_request_diagnostics_include_late_sources() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = app(root.path());
+    let browser = root.path().join("skipped.netlog");
+    let events: Vec<_> = (1..=1000)
+        .map(|id| {
+            serde_json::json!({
+                "source":{"type":"URL_REQUEST","id":id},
+                "type":"URL_REQUEST_START_JOB","phase":"PHASE_BEGIN","time":id,
+                "params":{"url":"https://example.invalid/invalid target"}
+            })
+        })
+        .collect();
+    std::fs::write(
+        &browser,
+        serde_json::json!({"constants": {}, "events":events}).to_string(),
+    )
+    .unwrap();
+    let loaded = workspace
+        .import_trace(request(&browser), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    assert_eq!(loaded.issues.len(), 1000);
+    let issues = loaded.trace.context["netlogRequestIssues"]
+        .as_array()
+        .unwrap();
+    assert_eq!(issues.len(), 1000);
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue == "Source 1000: unsupported request URL")
+    );
+}
+
+#[tokio::test]
 async fn netlog_diagnostics_only_save_preserves_summary_and_releases_local_events() {
     let root = tempfile::tempdir().unwrap();
     let workspace = app(root.path());
@@ -1246,12 +1281,14 @@ async fn netlog_clear_undo_and_redo_accept_batches_above_the_selection_limit() {
     );
     assert!(workspace.netlog_raw_event(&trace.id, 0).is_ok());
 
-    let error = workspace
-        .remove_traffic_entries(&ids, false)
-        .await
-        .unwrap_err();
-    assert_eq!(error.category, crate::ErrorCategory::Limit);
-    assert!(workspace.netlog_raw_event(&trace.id, 0).is_ok());
+    assert_eq!(
+        workspace.remove_traffic_entries(&ids, false).await.unwrap(),
+        cleared.ids
+    );
+    assert_eq!(
+        workspace.remove_traffic_entries(&ids, true).await.unwrap(),
+        cleared.ids
+    );
     assert_eq!(
         workspace
             .redo_traffic_clear(&ids, cleared.undo_seconds.is_some())
@@ -1362,6 +1399,8 @@ async fn netlog_clear_reports_removed_metadata_and_keeps_requestless_annotations
         metadata.context["reproduction"] = "Test context".into();
         metadata.context["polledData"] = serde_json::json!({});
         metadata.context["userComments"] = "Browser comment".into();
+        metadata.context["netlogRequestIssues"] =
+            serde_json::json!(["Source 2: unsupported request URL"]);
         // Charge Clear at the non-undoable threshold without a large fixture.
         state.index_bytes = 1_000_000_000;
     }
@@ -1379,7 +1418,13 @@ async fn netlog_clear_reports_removed_metadata_and_keeps_requestless_annotations
     let remaining = workspace.traces.metadata(&diagnostics.id).unwrap();
     assert_eq!(remaining.context["incidentMarkers"], serde_json::json!([]));
     assert_eq!(remaining.context["reproduction"], "Test context");
-    for key in ["netlog", "constants", "polledData", "userComments"] {
+    for key in [
+        "netlog",
+        "netlogRequestIssues",
+        "constants",
+        "polledData",
+        "userComments",
+    ] {
         assert!(remaining.context.get(key).is_none());
     }
 }
@@ -2401,8 +2446,8 @@ fn metadata_budget_includes_sparse_object_node_allocations() {
     assert!(json_heap_bytes(&value) >= 1000 * 1024);
 }
 
-#[test]
-fn imported_stream_is_open_at_capture_and_reads_message_payload_lazily() {
+#[tokio::test]
+async fn imported_stream_is_open_at_capture_and_reads_message_payload_lazily() {
     use transmog_core::stream::{StreamMessage, StreamProtocol, StreamState, StreamStatus};
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("stream.tmcap");
@@ -2432,6 +2477,34 @@ fn imported_stream_is_open_at_capture_and_reads_message_payload_lazily() {
     assert!(item.message.payload.is_empty());
     assert!(item.source.is_some());
     assert_eq!(item.read().unwrap(), message);
+
+    let workspace = app(root.path());
+    workspace
+        .import_trace(request(&path), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let result = workspace
+        .search_traffic(
+            crate::TrafficSearchRequest {
+                operation_id: "stream-search".into(),
+                pattern: "live payload".into(),
+                mode: crate::TrafficSearchMode::Text,
+                case_sensitive: true,
+                ignore_diacritics: false,
+                metadata: false,
+                request_headers: false,
+                response_headers: false,
+                request_bodies: false,
+                response_bodies: true,
+            },
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+    let page = || workspace.traffic_search_entry_page(&result.id, &result.ids[0], 1000);
+    assert_eq!(page().await.unwrap().matches.len(), 200);
+    std::fs::File::create(&path).unwrap();
+    assert!(page().await.is_err());
 }
 
 #[test]

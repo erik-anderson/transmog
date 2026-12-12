@@ -191,7 +191,6 @@ impl Application {
     pub fn stream_page(&self, query: &StreamQuery) -> Result<StreamPage, AppError> {
         if query.limit == 0
             || query.limit > 200
-            || query.search.len() > 4096
             || query
                 .sender
                 .as_ref()
