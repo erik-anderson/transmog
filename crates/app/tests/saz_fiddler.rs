@@ -1223,6 +1223,7 @@ async fn assert_asterisk_is_searchable(
                     response_headers: false,
                     request_bodies: false,
                     response_bodies: false,
+                    body_limit_bytes: None,
                 },
                 Arc::new(|_| {}),
             )

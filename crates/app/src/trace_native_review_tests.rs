@@ -2496,6 +2496,7 @@ async fn imported_stream_is_open_at_capture_and_reads_message_payload_lazily() {
                 response_headers: false,
                 request_bodies: false,
                 response_bodies: true,
+                body_limit_bytes: None,
             },
             Arc::new(|_| {}),
         )

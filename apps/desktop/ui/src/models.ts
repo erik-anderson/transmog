@@ -602,6 +602,8 @@ export interface TrafficSearchResult {
   ids: string[];
   examined: number;
   binaryBodies: number;
+  oversizedBodies: number;
+  oversizedMessages: number;
   unavailableBodies: number;
 }
 export interface TrafficSearchProgress {

@@ -5,6 +5,7 @@ use regex_automata::nfa::thompson::{NFA, WhichCaptures};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    num::NonZeroU64,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -160,6 +161,9 @@ pub struct TrafficSearchRequest {
     pub request_bodies: bool,
     /// Include decoded text client-response bodies.
     pub response_bodies: bool,
+    /// Maximum bytes per stored body, decoding layer and text stream message.
+    /// None adds no size limit. Scoped HTTP searches also enforce their own budget.
+    pub body_limit_bytes: Option<NonZeroU64>,
 }
 /// Progress without changing existing results or selections.
 #[derive(Clone, Debug, Serialize)]
@@ -188,6 +192,10 @@ pub struct TrafficSearchResult {
     pub binary_bodies: usize,
     /// Text bodies unavailable or not safely decodable.
     pub unavailable_bodies: usize,
+    /// HTTP bodies skipped by the chosen size limit.
+    pub oversized_bodies: usize,
+    /// Individual text stream messages skipped by the chosen size limit.
+    pub oversized_messages: usize,
 }
 
 struct SavedSearch {
@@ -620,6 +628,7 @@ impl Scan<'_> {
                 entry.include_headers(head, headers);
             }
         }
+        let limit = request.body_limit_bytes.map_or(u64::MAX, NonZeroU64::get);
         for (enabled, direction) in [
             (request.request_bodies, true),
             (request.response_bodies, false),
@@ -628,11 +637,21 @@ impl Scan<'_> {
                 continue;
             }
             check_canceled(self.canceled)?;
-            match search_body(self, &mut entry, snapshot.exchange_id, store, direction).await? {
+            match search_body(
+                self,
+                &mut entry,
+                snapshot.exchange_id,
+                store,
+                direction,
+                limit,
+            )
+            .await?
+            {
                 BodyText::Searched(true) if scope.is_some() => return Ok(true),
                 BodyText::Searched(_) => {}
                 BodyText::Binary => result.binary_bodies += 1,
                 BodyText::Unavailable => result.unavailable_bodies += 1,
+                BodyText::Oversized => result.oversized_bodies += 1,
             }
         }
         for item in &snapshot.stream_history.items {
@@ -640,7 +659,16 @@ impl Scan<'_> {
             if !stream_searchable(item, request) {
                 continue;
             }
+            // Imported messages can be lazy. Check their recorded length before I/O.
+            if item.message.byte_count > limit {
+                result.oversized_messages += 1;
+                continue;
+            }
             if let Ok(message) = item.read() {
+                if message.payload.len() as u64 > limit {
+                    result.oversized_messages += 1;
+                    continue;
+                }
                 if self.field(
                     &mut entry,
                     "stream",
@@ -722,6 +750,8 @@ async fn scan(
         examined: entries.len(),
         binary_bodies: 0,
         unavailable_bodies: 0,
+        oversized_bodies: 0,
+        oversized_messages: 0,
     };
     for (position, id) in entries.iter().enumerate() {
         if canceled.load(Ordering::Acquire) {
@@ -803,6 +833,7 @@ pub(crate) async fn search_scoped(
 
 enum BodyText {
     Searched(bool),
+    Oversized,
     Binary,
     Unavailable,
 }
@@ -911,6 +942,7 @@ async fn search_body(
     id: ExchangeId,
     store: Option<&BodyStore>,
     request_body: bool,
+    limit: u64,
 ) -> Result<BodyText, AppError> {
     let canceled = scan.canceled;
     let restricted = scan.index.is_none();
@@ -943,18 +975,25 @@ async fn search_body(
     {
         return Ok(BodyText::Binary);
     }
-    if metadata.availability != BodyAvailability::Complete
-        || restricted && metadata.length_known && metadata.retained_bytes > MAX_TEXT_BYTES
-    {
+    if metadata.availability != BodyAvailability::Complete {
         return Ok(BodyText::Unavailable);
+    }
+    // Report a caller-selected skip separately from evidence unavailable
+    // under the scoped API's own HTTP decoding budget.
+    let (limit, oversized) = if restricted && limit > MAX_TEXT_BYTES {
+        (MAX_TEXT_BYTES, BodyText::Unavailable)
+    } else {
+        (limit, BodyText::Oversized)
+    };
+    if metadata.length_known && metadata.retained_bytes > limit {
+        return Ok(oversized);
     }
     let Ok(mut lease) = store.open_complete(id, boundary) else {
         return Ok(BodyText::Unavailable);
     };
     let before = entry.count;
     let mut text = BodyWriter::new(scan, entry, metadata.boundary, metadata.charset.as_deref());
-    let limit = if restricted { MAX_TEXT_BYTES } else { u64::MAX };
-    if crate::response_file::decode_into(
+    if let Err(error) = crate::response_file::decode_into(
         &mut lease,
         &mut text,
         &metadata.content_codings,
@@ -963,14 +1002,17 @@ async fn search_body(
         canceled,
     )
     .await
-    .is_err()
     {
         if let Some(error) = text.error {
             return Err(error);
         }
         check_canceled(canceled)?;
         entry.rollback(before);
-        return Ok(BodyText::Unavailable);
+        return Ok(if error.category == ErrorCategory::Limit {
+            oversized
+        } else {
+            BodyText::Unavailable
+        });
     }
     check_canceled(canceled)?;
     let Some(matched) = text.finish()? else {
@@ -1030,6 +1072,7 @@ mod tests {
             response_headers: false,
             request_bodies: false,
             response_bodies: true,
+            body_limit_bytes: None,
         }
     }
     async fn fixture(root: &std::path::Path) -> Application {
@@ -1100,6 +1143,76 @@ mod tests {
         application
     }
     #[tokio::test]
+    async fn search_size_limit_is_per_body_and_inclusive() {
+        let root = tempfile::tempdir().unwrap();
+        let app = fixture(root.path()).await;
+        let mut query = request("Upload");
+        query.request_bodies = true;
+        let length = "Upload Café".len() as u64;
+        query.body_limit_bytes = NonZeroU64::new(length - 1);
+        let skipped = app
+            .search_traffic(query.clone(), Arc::new(|_| {}))
+            .await
+            .unwrap();
+        assert_eq!(skipped.ids, [] as [String; 0]);
+        assert_eq!(skipped.oversized_bodies, 5);
+        assert_eq!(skipped.binary_bodies, 1);
+        assert_eq!(skipped.unavailable_bodies, 0);
+
+        query.body_limit_bytes = NonZeroU64::new(length);
+        let included = app.search_traffic(query, Arc::new(|_| {})).await.unwrap();
+        assert_eq!(included.ids.len(), 3);
+        assert_eq!(included.oversized_bodies, 2);
+        assert_eq!(included.binary_bodies, 1);
+
+        let mut scoped = request("Upload");
+        scoped.request_bodies = true;
+        scoped.response_bodies = false;
+        scoped.body_limit_bytes = NonZeroU64::new(length - 1);
+        let result = app
+            .search_traffic_scoped(scoped, included.ids, |_| false)
+            .await
+            .unwrap();
+        assert_eq!(result.ids, [] as [String; 0]);
+        assert_eq!(result.oversized_bodies, 3);
+        assert_eq!(result.unavailable_bodies, 0);
+    }
+
+    #[tokio::test]
+    async fn decoded_size_limit_discards_early_matches_but_preserves_headers() {
+        let root = tempfile::tempdir().unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(b"earlyneedle").unwrap();
+        for i in 0..10_000 {
+            writeln!(encoder, "repeated log entry {i:05}").unwrap();
+        }
+        let compressed = encoder.finish().unwrap();
+        let limit = stream::CHUNK * 2;
+        assert!(compressed.len() < limit);
+        let app = encoded_fixture(root.path(), compressed).await;
+        let mut query = request("needle");
+        query.request_headers = true;
+        query.body_limit_bytes = NonZeroU64::new(limit as u64);
+        let result = app
+            .search_traffic(query.clone(), Arc::new(|_| {}))
+            .await
+            .unwrap();
+        assert_eq!(result.ids.len(), 3);
+        assert_eq!(result.oversized_bodies, 1);
+        assert_eq!(result.unavailable_bodies, 0);
+        for id in &result.ids {
+            let page = app.traffic_search_entry(&result.id, id).await.unwrap();
+            assert_eq!(page.matches.len(), 1);
+            assert_eq!(page.matches[0].boundary, "client-request");
+        }
+        query.body_limit_bytes = None;
+        query.request_headers = false;
+        let full = app.search_traffic(query, Arc::new(|_| {})).await.unwrap();
+        assert_eq!(full.ids.len(), 1);
+        assert_eq!(full.oversized_bodies, 0);
+    }
+
+    #[tokio::test]
     async fn desktop_search_and_decoded_pages_reach_past_the_old_body_budget() {
         let root = tempfile::tempdir().unwrap();
         let offset = 16 * 1024 * 1024 + 100;
@@ -1113,6 +1226,16 @@ mod tests {
         let result = app.search_traffic(query, Arc::new(|_| {})).await.unwrap();
         assert_eq!(result.ids.len(), 1);
         let id = &result.ids[0];
+        let mut scoped = request("end");
+        scoped.body_limit_bytes = NonZeroU64::new(32 * 1024 * 1024);
+        let bounded = app
+            .search_traffic_scoped(scoped, vec![id.clone()], |_| false)
+            .await
+            .unwrap();
+        assert_eq!(bounded.ids, [] as [String; 0]);
+        assert_eq!(bounded.oversized_bodies, 0);
+        assert_eq!(bounded.unavailable_bodies, 1);
+
         let preview = app
             .inspect_body(crate::BodyInspectionRequest {
                 session_id: id.clone(),
@@ -1540,6 +1663,12 @@ mod tests {
             });
         }
         let input = request(&needle);
+        let mut limited = input.clone();
+        limited.body_limit_bytes = NonZeroU64::new(1024);
+        let skipped = app.search_traffic(limited, Arc::new(|_| {})).await.unwrap();
+        assert_eq!(skipped.ids, [] as [String; 0]);
+        assert_eq!(skipped.oversized_bodies, 0);
+        assert_eq!(skipped.oversized_messages, 1);
         let result = app
             .search_traffic(input.clone(), Arc::new(|_| {}))
             .await

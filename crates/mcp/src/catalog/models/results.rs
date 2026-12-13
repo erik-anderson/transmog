@@ -132,7 +132,7 @@ fn body_metadata() -> Value {
 }
 fn header_view() -> Value {
     object(
-        json!({"index":count(),"valueBytes":nullable(count()),"fieldBytes":nullable(count()),"name":text(4096),"value":text(16_384),"binary":flag(),"sensitive":flag()}),
+        json!({"index":count(),"valueBytes":nullable(count()),"fieldBytes":nullable(count()),"name":text(4096),"value":text(16_384),"binary":flag(),"sensitive":flag(),"truncated":flag()}),
         &[
             "index",
             "valueBytes",

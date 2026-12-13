@@ -290,6 +290,29 @@ function pickerFieldChoice(
   };
 }
 
+function searchCoverage(result: TrafficSearchResult, limitMiB: number): string {
+  const { oversizedBodies, oversizedMessages, unavailableBodies } = result;
+  const skipped = [];
+  if (oversizedBodies) {
+    skipped.push(oversizedBodies === 1 ? "1 body" : `${oversizedBodies} bodies`);
+  }
+  if (oversizedMessages) {
+    skipped.push(
+      oversizedMessages === 1 ? "1 stream message" : `${oversizedMessages} stream messages`,
+    );
+  }
+  let coverage = skipped.length
+    ? ` Skipped ${skipped.join(" and ")} over ${limitMiB} MiB. Change the limit in Search options.`
+    : "";
+  if (unavailableBodies) {
+    coverage +=
+      unavailableBodies === 1
+        ? " 1 text body was unavailable or could not be decoded."
+        : ` ${unavailableBodies} text bodies were unavailable or could not be decoded.`;
+  }
+  return coverage;
+}
+
 export class TrafficWorkspace extends WorkspaceElement {
   requestMessage!: MessageInspector;
   responseMessage!: MessageInspector;
@@ -4607,8 +4630,10 @@ export class TrafficWorkspace extends WorkspaceElement {
   private matchReturnFocus: HTMLElement | null = null;
   private searchCancelRequested = false;
   @observable searchBodies = true;
+  @observable searchBodyLimitMiB = 16;
   @observable selectSearchMatches = false;
   @observable contentSearchStatus = "";
+  @observable contentSearchCoverage = "";
   @observable contentSearchLabel = "";
   @observable contentMatchCount = 0;
   @observable contentSearchActive = false;
@@ -6035,6 +6060,9 @@ export class TrafficWorkspace extends WorkspaceElement {
           viewId: view.id,
           offset: view.ids.length,
         });
+        if (!current()) {
+          throw new Error("Traffic query superseded.");
+        }
         if (!ids.length || ids.length > view.page.totalMatched - view.ids.length) {
           throw new Error("Traffic ordering could not be loaded.");
         }
@@ -7003,6 +7031,9 @@ export class TrafficWorkspace extends WorkspaceElement {
   ): void {
     this[option] = (event.currentTarget as HTMLInputElement).checked;
   }
+  setSearchBodyLimit(event: Event): void {
+    this.searchBodyLimitMiB = Number((event.currentTarget as HTMLSelectElement).value);
+  }
   setSearchMode(event: Event): void {
     this.searchMode = (event.currentTarget as HTMLSelectElement).value;
   }
@@ -7024,12 +7055,15 @@ export class TrafficWorkspace extends WorkspaceElement {
     }
     this.searchingTraffic = true;
     this.searchCancelRequested = false;
+    const bodyLimit = this.searchBodyLimitMiB;
     this.contentSearchStatus = "Searching captured traffic…";
     const operationId = crypto.randomUUID();
     this.searchOperation = operationId;
+    const current = () =>
+      this.isConnected && this.searchOperation === operationId && !this.searchCancelRequested;
     const onProgress = new Channel<TrafficSearchProgress>();
     onProgress.onmessage = (progress) => {
-      if (this.isConnected && this.searchOperation === progress.operationId) {
+      if (current() && progress.operationId === operationId) {
         this.contentSearchStatus = `Searching captured traffic · ${progress.completed} of ${progress.total} entries checked…`;
       }
     };
@@ -7046,10 +7080,12 @@ export class TrafficWorkspace extends WorkspaceElement {
           responseHeaders: this.searchResponseHeaders,
           requestBodies: this.searchRequestBodies,
           responseBodies: this.searchBodies,
+          bodyLimitBytes: bodyLimit ? bodyLimit * 1024 * 1024 : null,
         },
         onProgress,
       });
-      if (!this.isConnected || this.searchOperation !== operationId) {
+      onProgress.onmessage = () => {};
+      if (!current()) {
         return;
       }
       let view: TrafficView, revision: number;
@@ -7057,9 +7093,9 @@ export class TrafficWorkspace extends WorkspaceElement {
         revision = this.queryRevision;
         view = await this.queryTrafficView(
           this.trafficQuery({ ...this.headerProjection(), searchResultId: result.id }),
-          () => this.isConnected && this.searchOperation === operationId,
+          current,
         );
-        if (!this.isConnected || this.searchOperation !== operationId) {
+        if (!current()) {
           this.releaseView(view);
           return;
         }
@@ -7067,12 +7103,6 @@ export class TrafficWorkspace extends WorkspaceElement {
           this.releaseView(view);
         }
       } while (revision !== this.queryRevision);
-      if (this.searchCancelRequested) {
-        this.releaseView(view);
-        this.contentSearchStatus =
-          "Search canceled. Previous results and selections are unchanged.";
-        return;
-      }
       const ids = view.ids;
       this.closeMatches();
       this.searchResultId = result.id;
@@ -7086,12 +7116,9 @@ export class TrafficWorkspace extends WorkspaceElement {
         (ids.length === 1 ? "entry" : "entries") +
         " in " +
         result.examined +
-        " searched entries." +
-        (result.unavailableBodies
-          ? " " +
-            result.unavailableBodies +
-            " text bodies were unavailable or could not be decoded."
-          : "");
+        " searched entries.";
+      // Coverage belongs to the displayed results, even if a later retry fails.
+      this.contentSearchCoverage = searchCoverage(result, bodyLimit);
       this.followLatest = false;
       this.queryRevision++;
       this.matchRevision = this.queryRevision;
@@ -7101,12 +7128,11 @@ export class TrafficWorkspace extends WorkspaceElement {
         this.clearTrafficSelection();
       }
       const appliedRevision = this.matchRevision;
+      // The result and selection are committed. Rendering or inspecting the
+      // first match may still take time, but cancellation can no longer undo it.
+      this.searchingTraffic = false;
       await this.applyView(view, true);
-      if (
-        !this.isConnected ||
-        this.searchOperation !== operationId ||
-        appliedRevision !== this.queryRevision
-      ) {
+      if (!current() || appliedRevision !== this.queryRevision) {
         return;
       }
       this.queryLoaded = true;
@@ -7114,11 +7140,7 @@ export class TrafficWorkspace extends WorkspaceElement {
       this.renderSessionState();
       this.renderFollowState();
       await this.$whenRendered();
-      if (
-        !this.isConnected ||
-        this.searchOperation !== operationId ||
-        appliedRevision !== this.queryRevision
-      ) {
+      if (!current() || appliedRevision !== this.queryRevision) {
         return;
       }
       this.measurePinnedColumns();
@@ -7127,7 +7149,11 @@ export class TrafficWorkspace extends WorkspaceElement {
         await this.applySearchSelection();
       }
     } catch (error: unknown) {
-      if (this.isConnected && this.searchOperation === operationId) {
+      if (current()) {
+        if (!this.searchingTraffic) {
+          this.contentSearchStatus = "Could not display search results. " + describeError(error);
+          return;
+        }
         this.contentSearchStatus = describeError(error).includes("canceled")
           ? "Search canceled. Previous results and selections are unchanged."
           : "Search failed: " +
@@ -7137,6 +7163,10 @@ export class TrafficWorkspace extends WorkspaceElement {
     } finally {
       onProgress.onmessage = () => {};
       if (this.searchOperation === operationId) {
+        if (this.searchCancelRequested) {
+          this.contentSearchStatus =
+            "Search canceled. Previous results and selections are unchanged.";
+        }
         this.searchOperation = "";
         this.searchingTraffic = false;
       }
@@ -7404,12 +7434,20 @@ export class TrafficWorkspace extends WorkspaceElement {
   async selectAllSearchMatches(): Promise<void> {
     this.selectSearchMatches = true;
     const selection = this.trafficSelectionRevision;
+    const result = this.searchResultId;
     try {
       if ((await this.refreshSearchMatchIds()) && selection === this.trafficSelectionRevision) {
         await this.applySearchSelection();
       }
     } catch (error: unknown) {
-      this.contentSearchStatus = "Matches could not be selected: " + describeError(error);
+      if (
+        this.isConnected &&
+        !this.searchingTraffic &&
+        result === this.searchResultId &&
+        selection === this.trafficSelectionRevision
+      ) {
+        this.contentSearchStatus = "Matches could not be selected: " + describeError(error);
+      }
     }
   }
   private async refreshSearchMatchIds(): Promise<boolean> {
@@ -7430,13 +7468,16 @@ export class TrafficWorkspace extends WorkspaceElement {
     return true;
   }
   async cancelContentSearch(): Promise<void> {
-    if (this.searchOperation) {
+    const operationId = this.searchOperation;
+    if (operationId && this.searchingTraffic) {
       this.searchCancelRequested = true;
       this.contentSearchStatus = "Canceling search…";
       try {
-        await invoke("cancel_traffic_search", { operationId: this.searchOperation });
+        await invoke("cancel_traffic_search", { operationId });
       } catch (error: unknown) {
-        this.contentSearchStatus = "Cancel failed: " + describeError(error);
+        if (this.isConnected && this.searchOperation === operationId) {
+          this.contentSearchStatus = "Cancel failed: " + describeError(error);
+        }
       }
     }
   }
@@ -7454,6 +7495,7 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.contentMatchCount = 0;
     this.contentSearchLabel = "";
     this.contentSearchStatus = "";
+    this.contentSearchCoverage = "";
     this.searchText = "";
     this.liveFilter = "";
     window.clearTimeout(this.searchTimer);
@@ -8987,6 +9029,7 @@ export class TrafficWorkspace extends WorkspaceElement {
       this.searchMatchIds = [];
       this.contentSearchActive = false;
       this.contentSearchStatus = "";
+      this.contentSearchCoverage = "";
       this.contentSearchLabel = "";
       this.contentMatchCount = 0;
       this.filters = [];

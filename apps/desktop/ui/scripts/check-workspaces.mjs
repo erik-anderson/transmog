@@ -3097,6 +3097,13 @@ await page.addInitScript(
               regex
                 ? regex.test(String(text))
                 : normalize(text).includes(normalize(request.pattern));
+            const overLimit = (row) =>
+              request.responseBodies &&
+              request.bodyLimitBytes &&
+              row.searchBodyBytes > request.bodyLimitBytes;
+            const oversizedBodies = state.sessions.filter(
+              (row) => !state.dismissedIds?.includes(row.id) && overLimit(row),
+            ).length;
             const ids = state.sessions
               .filter((row) => !state.dismissedIds?.includes(row.id))
               .filter(
@@ -3116,6 +3123,7 @@ await page.addInitScript(
                   (request.headers && match("X-Support: HeaderNeedle " + row.id)) ||
                   (request.responseBodies &&
                     row.contentType !== "image/webp" &&
+                    !overLimit(row) &&
                     match(row.searchBody ?? "body for " + row.id)),
               )
               .map((row) => row.id);
@@ -3127,6 +3135,8 @@ await page.addInitScript(
               ids,
               examined: state.sessions.length,
               binaryBodies: 1,
+              oversizedBodies,
+              oversizedMessages: 0,
               unavailableBodies: 0,
             };
           }
@@ -3463,6 +3473,13 @@ await page.addInitScript(
               state.trafficViews.set(view.id, { ...view, headerCells: new Map() });
               return { ...view, ids: view.ids.slice(0, 65_536) };
             }
+            if (
+              state.searchCanceled &&
+              args.query.searchResultId &&
+              args.query.searchResultId === state.searchResults?.at(-1)?.id
+            ) {
+              state.queriedCanceledResult = true;
+            }
             if (state.deferResultQuery && args.query.searchResultId) {
               state.deferResultQuery = false;
               state.resultQueryPending = true;
@@ -3556,6 +3573,11 @@ await page.addInitScript(
               view = { id, ids: rows.map((row) => row.id), page };
             (state.trafficViews ??= new Map()).set(id, { ...view, headerCells });
             state.rowMap = new Map(state.sessions.map((row) => [row.id, row]));
+            if (state.deferResultIds && args.query.searchResultId) {
+              state.deferResultIds = false;
+              state.pagedSearchId = id;
+              return { ...view, ids: [] };
+            }
             if (state.deferTrafficViewReply) {
               state.deferTrafficViewReply = false;
               await new Promise((resolve) => (state.releaseTrafficViewReply = resolve));
@@ -3568,6 +3590,12 @@ await page.addInitScript(
           case "traffic_view_ids": {
             const snapshot = state.trafficViews?.get(args.viewId);
             if (!snapshot) throw new Error("Traffic view expired");
+            if (args.viewId === state.pagedSearchId) {
+              if (args.offset === 0) {
+                await new Promise((resolve) => (state.releaseSearchIds = resolve));
+              }
+              return snapshot.ids.slice(args.offset, args.offset + 1);
+            }
             return snapshot.ids.slice(args.offset, args.offset + 65_536);
           }
           case "traffic_view_rows": {
@@ -11347,6 +11375,7 @@ try {
     const state = globalThis.__workspaceFixture;
     state.sessions.find((row) => row.id === "first").searchBody = "Café marker";
     state.sessions.find((row) => row.id === "second").searchBody = "CAFE other";
+    state.sessions.find((row) => row.id === "second").searchBodyBytes = 2 * 1024 * 1024;
   });
   const searchOptions = page.locator("#traffic-search-options");
   await page.getByLabel("Traffic search mode", { exact: true }).selectOption("contents");
@@ -11366,6 +11395,71 @@ try {
   await searchOptions.getByLabel("Response headers", { exact: true }).uncheck();
   await searchOptions.getByLabel("Ignore accents (text mode)", { exact: true }).check();
   await searchOptions.getByLabel("Select all matches after searching", { exact: true }).check();
+  const bodyLimit = searchOptions.getByLabel("Body size limit", { exact: true });
+  assert.equal(await bodyLimit.inputValue(), "16");
+  const responseBodies = searchOptions.getByLabel("Decoded text response bodies", { exact: true });
+  await responseBodies.uncheck();
+  assert.ok(await bodyLimit.isDisabled());
+  await responseBodies.check();
+  await bodyLimit.selectOption("1");
+  await page.screenshot({
+    path: resolve(root, "../../../target/ui-check/search-options-wide.png"),
+  });
+  await page.keyboard.press("Escape");
+  const searchInputField = page.getByLabel("Filter or search traffic", { exact: true });
+  await page.evaluate(() => {
+    globalThis.__workspaceFixture.deferNetlogSessionDetail = "first";
+    globalThis.__workspaceFixture.releaseNetlogSessionDetail = null;
+  });
+  await searchInputField.fill("cafe");
+  await searchInputField.press("Enter");
+  await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseNetlogSessionDetail);
+  assert.equal(await page.getByRole("button", { name: "Cancel search", exact: true }).count(), 0);
+  assert.ok(
+    await page
+      .locator("#traffic .filters")
+      .getByRole("button", { name: "Search", exact: true })
+      .isEnabled(),
+  );
+  await page
+    .locator(".content-search-status")
+    .filter({ hasText: /1 matching entry.*Skipped 1 body over 1 MiB/ })
+    .waitFor();
+  assert.equal(
+    await page.evaluate(() => globalThis.__workspaceFixture.lastContentSearch.bodyLimitBytes),
+    1024 * 1024,
+  );
+  const searchViewport = page.viewportSize();
+  await page.setViewportSize({ width: 800, height: 600 });
+  await page.getByRole("button", { name: "Search options", exact: true }).click();
+  assert.equal(await bodyLimit.inputValue(), "1");
+  await bodyLimit.selectOption("0");
+  await page.screenshot({
+    path: resolve(root, "../../../target/ui-check/search-options-compact.png"),
+  });
+  await page.keyboard.press("Escape");
+  await page.setViewportSize(searchViewport);
+  // A retry uses the new limit. Its failure or cancellation leaves the prior
+  // results on screen, including the limits that applied to those results.
+  const searchStatus = page.locator(".content-search-status");
+  await page.evaluate(() => (globalThis.__workspaceFixture.searchQueryFailure = true));
+  await searchInputField.press("Enter");
+  await searchStatus.filter({ hasText: /Search failed:/ }).waitFor();
+  assert.match(await searchStatus.textContent(), /Skipped 1 body over 1 MiB/);
+  await page.evaluate(() => {
+    globalThis.__workspaceFixture.deferNetlogSessionDetail = null;
+    globalThis.__workspaceFixture.releaseNetlogSessionDetail();
+    globalThis.__workspaceFixture.searchQueryFailure = false;
+    globalThis.__workspaceFixture.deferSearch = true;
+  });
+  await searchInputField.press("Enter");
+  await page.getByRole("button", { name: "Cancel search", exact: true }).click();
+  await page.evaluate(() => {
+    globalThis.__workspaceFixture.releaseSearch();
+    globalThis.__workspaceFixture.deferSearch = false;
+  });
+  await searchStatus.filter({ hasText: /Search canceled/ }).waitFor();
+  assert.match(await searchStatus.textContent(), /Skipped 1 body over 1 MiB/);
   await page.getByLabel("Traffic search mode", { exact: true }).selectOption("contents");
   await page.getByLabel("Filter or search traffic", { exact: true }).fill("cafe");
   await page
@@ -11382,7 +11476,14 @@ try {
     await page.evaluate(() => globalThis.__workspaceFixture.lastContentSearch.ignoreDiacritics),
     true,
   );
-  assert.doesNotMatch(await page.locator(".content-search-status").textContent(), /binary|image/i);
+  assert.equal(
+    await page.evaluate(() => globalThis.__workspaceFixture.lastContentSearch.bodyLimitBytes),
+    null,
+  );
+  assert.doesNotMatch(
+    await page.locator(".content-search-status").textContent(),
+    /binary|image|skipped/i,
+  );
   await page.getByRole("button", { name: "View matches…", exact: true }).click();
   const matchDialog = page.locator(".search-match-dialog[open]");
   await matchDialog.getByText(/Entry [12] of 2 · Match 1 of 2/).waitFor();
@@ -11553,8 +11654,10 @@ try {
         .searchResultId,
   );
   await page.evaluate(() => {
-    globalThis.__workspaceFixture.deferSearch = true;
-    globalThis.__workspaceFixture.ignoreSearchCancel = true;
+    const state = globalThis.__workspaceFixture;
+    state.deferSearch = true;
+    state.ignoreSearchCancel = true;
+    state.queriedCanceledResult = false;
   });
   await page
     .locator("#traffic .filters")
@@ -11588,8 +11691,38 @@ try {
     ),
     searchCancelSelection,
   );
+  const beforePages = await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.ignoreSearchCancel = false;
+    state.deferResultIds = true;
+    return state.calls.traffic_view_ids ?? 0;
+  });
+  await searchInputField.fill(".*");
+  await searchInputField.press("Enter");
+  await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseSearchIds);
+  await page.getByRole("button", { name: "Cancel search", exact: true }).click();
+  await page.evaluate(() => globalThis.__workspaceFixture.releaseSearchIds());
+  await searchStatus.filter({ hasText: /Search canceled/ }).waitFor();
+  const afterPages = await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    return {
+      queriedCanceledResult: state.queriedCanceledResult,
+      pages: state.calls.traffic_view_ids,
+      released: !state.trafficViews.has(state.pagedSearchId),
+      token: document.querySelector("app-shell").traffic.searchResultId,
+    };
+  });
+  assert.deepEqual(
+    afterPages,
+    {
+      queriedCanceledResult: false,
+      pages: beforePages + 1,
+      released: true,
+      token: previousSearchToken,
+    },
+    "Cancellation must stop loading the new ordering and release only its view",
+  );
   await page.evaluate(() => {
-    globalThis.__workspaceFixture.ignoreSearchCancel = false;
     globalThis.__workspaceFixture.searchQueryFailure = true;
   });
   await page

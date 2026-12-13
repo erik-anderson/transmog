@@ -550,7 +550,17 @@ literal text or regex, case sensitivity and accent handling. Content codings and
 supported text encodings are decoded.
 The bounded regex engine does not support backreferences or look-around.
 
-Search scans every entry in the snapshot. It streams bodies from the open
+**Body size limit** defaults to **16 MiB** for each request and response. Choose
+a smaller size for faster searches, or choose **Unlimited** and search again
+to include large bodies. The choice applies to later searches in this window.
+It also applies to each text stream message. Search skips a whole body if its
+stored size or any decoding layer exceeds the limit, even if the first part
+matches. Results show separate counts for skipped bodies and stream messages.
+If a retry fails or is canceled, the previous results keep their original counts.
+Search still checks other selected fields and the opposite direction.
+The original body and the individual body inspector are unaffected.
+
+Search scans every entry in the snapshot. It streams eligible bodies from the open
 trace or retained capture through the decoder and into the matcher. It releases
 text as soon as the matcher and snippets no longer need it. A pattern such as
 a greedy regex can keep a large part of a body in memory until the match is

@@ -290,14 +290,26 @@ pub(crate) async fn decode(
         if canceled.load(std::sync::atomic::Ordering::Acquire) {
             return Err(unavailable("Body decoding canceled"));
         }
+        // For an unknown length, one extra byte is enough to detect overflow.
+        let remaining = limit.saturating_sub(encoded_bytes).saturating_add(1);
+        let read_len = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(buffer.len());
         let count = reader
-            .read(&mut buffer)
+            .read(&mut buffer[..read_len])
             .map_err(|_| unavailable("Retained response bytes could not be read"))?;
         if count == 0 {
             break;
         }
         encoded_bytes = encoded_bytes.saturating_add(count as u64);
-        if expected.is_some_and(|length| encoded_bytes > length) || encoded_bytes > limit {
+        if encoded_bytes > limit {
+            return Err(AppError::new(
+                ErrorCategory::Limit,
+                "Encoded body exceeds the byte limit",
+                false,
+            ));
+        }
+        if expected.is_some_and(|length| encoded_bytes > length) {
             return Err(unavailable("Retained response length changed"));
         }
         decode_frames(
@@ -420,8 +432,18 @@ async fn decode_frames(
 }
 
 fn decode_error(error: &transmog_content::ContentCodecError) -> AppError {
+    use transmog_content::{ContentCodecError, ContentLimitError};
+    // Only absolute byte limits correspond to the caller's size setting.
+    let category = match error {
+        ContentCodecError::Limit(
+            ContentLimitError::EncodedBytes { .. }
+            | ContentLimitError::DecodedBytes { .. }
+            | ContentLimitError::OutputBytes { .. },
+        ) => ErrorCategory::Limit,
+        _ => ErrorCategory::Unavailable,
+    };
     AppError::new(
-        ErrorCategory::Unavailable,
+        category,
         format!("Response content decoding failed: {error}"),
         false,
     )
@@ -456,6 +478,23 @@ mod tests {
             sha256: None,
             reason: None,
         }
+    }
+
+    #[tokio::test]
+    async fn unknown_length_stops_after_one_overflow_byte() {
+        let mut reader = std::io::Cursor::new([0; 2048]);
+        let error = decode_into(
+            &mut reader,
+            &mut std::io::sink(),
+            &[],
+            None,
+            100,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.category, ErrorCategory::Limit);
+        assert_eq!(reader.position(), 101);
     }
 
     #[tokio::test]

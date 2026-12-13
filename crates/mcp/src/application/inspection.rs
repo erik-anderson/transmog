@@ -404,6 +404,7 @@ impl AgentApplication {
             response_headers: fields.contains(&"response-headers"),
             request_bodies: fields.contains(&"request-bodies"),
             response_bodies: fields.contains(&"response-bodies"),
+            body_limit_bytes: None,
         };
         let omit: fn(&str) -> bool = if grant.allows(Permission::ReadCredentials) {
             |_| false

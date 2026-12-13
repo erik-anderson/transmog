@@ -36,7 +36,7 @@ traffic-workspace { display:contents; }
 @supports (anchor-name:--search-options) {
   .search-options { position-anchor:--search-options; inset:auto; position-area:block-end span-inline-start; margin:.25rem 0 0; position-try-fallbacks:flip-inline,flip-block; }
 }
-.search-options label { display:flex; gap:.45rem; align-items:center; margin:.4rem 0; }
+.search-options label { display:flex; gap:.45rem; align-items:center; margin:.3rem 0; }
 .search-options select { flex:1; min-width:0; }
 .trace-import-status progress { width:8rem; }
 .trace-open-dialog, .trace-metadata-dialog { margin:auto; padding:1rem; border:1px solid var(--line); border-radius:8px; background:var(--panel); color:var(--text); }
