@@ -99,7 +99,7 @@ export function fieldCopyActions(name: string, read: CopyAction["read"] | null):
 export interface CopyTreeNode {
   name: string;
   value?: string | null;
-  children?: CopyTreeNode[];
+  children?: Iterable<CopyTreeNode>;
 }
 export function copyTree(root: CopyTreeNode): string {
   const lines: string[] = [];

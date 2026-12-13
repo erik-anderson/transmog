@@ -29,6 +29,8 @@ import {
   sourceDescription,
   tablePage,
   treeRows,
+  TREE_ROW_HEIGHT,
+  treeWindow,
   valueText,
   type LiveStatus,
   type LiveUpdate,
@@ -82,7 +84,7 @@ export class ExtensionVisualizer extends WebUIElement {
   @observable visualizerTitle = "";
   @observable visualizerStatus = "";
   @observable visualizerSummary = "";
-  @observable visualizerRows: TreeRow[] = [];
+  @observable visualizerRows: (TreeRow & { top: string })[] = [];
   @observable visualizerCanvasHeight = "0px";
   @observable visualizerActiveRow = "";
   @observable visualizerDetailsOpen = false;
@@ -831,11 +833,12 @@ export class ExtensionVisualizer extends WebUIElement {
     this.developerDetails = [this.lastGoodDetails];
     const preserveMode = !!this.root;
     const previousIndex = this.allRows.findIndex((row) => row.selected);
-    const previousTop = previousIndex * 26;
+    const previousTop = previousIndex * TREE_ROW_HEIGHT;
+    const previousWindow = this.treeWindow();
     const selectedWasVisible =
       previousIndex >= 0 &&
-      previousTop + 26 > this.treeViewport.scrollTop &&
-      previousTop < this.treeViewport.scrollTop + this.treeViewport.clientHeight;
+      previousTop + TREE_ROW_HEIGHT > previousWindow.top &&
+      previousTop < previousWindow.top + this.treeViewport.clientHeight;
     const previous = this.view,
       hex = this.visualizerHex;
     const retainHex =
@@ -930,6 +933,7 @@ export class ExtensionVisualizer extends WebUIElement {
     this.describeNode();
   }
   private updateRows(revealSelection = false): void {
+    const previous = this.treeWindow();
     this.allRows = this.root
       ? treeRows(
           this.root,
@@ -951,13 +955,28 @@ export class ExtensionVisualizer extends WebUIElement {
         this.snapshot?.nodePresentation,
       );
     }
-    this.visualizerCanvasHeight = this.allRows.length * 26 + "px";
+    // A branch changes the number of logical rows per scrollbar pixel.
+    // Keep the same logical offset through expansion and collapse.
+    const { scale } = this.treeWindow();
+    if (this.treeViewport && previous.scale !== scale) {
+      this.treeViewport.scrollTop = previous.top / scale;
+    }
     this.windowRows();
   }
+  private treeWindow() {
+    return treeWindow(
+      this.allRows.length,
+      this.treeViewport?.clientHeight ?? 260,
+      this.treeViewport?.scrollTop ?? 0,
+    );
+  }
   windowRows(): void {
-    const first = Math.max(0, Math.floor((this.treeViewport?.scrollTop ?? 0) / 26) - 4),
-      count = Math.ceil((this.treeViewport?.clientHeight ?? 260) / 26) + 8;
-    this.visualizerRows = this.allRows.slice(first, first + Math.max(12, count));
+    const { canvas, first, count, shift } = this.treeWindow();
+    this.visualizerCanvasHeight = canvas + "px";
+    this.visualizerRows = this.allRows.slice(first, first + count).map((row, index) => ({
+      ...row,
+      top: (first + index) * TREE_ROW_HEIGHT - shift + "px",
+    }));
     this.visualizerActiveRow =
       this.visualizerRows.find((row) => row.id === this.selected)?.domId ?? "";
   }
@@ -968,7 +987,18 @@ export class ExtensionVisualizer extends WebUIElement {
     this.visualizerDetailsOpen = openDetails;
     this.selected = id;
     this.tableOffset = 0;
-    this.updateRows(true);
+    const target = this.allRows.find((row) => row.id === id);
+    if (target) {
+      // Moving the selection does not change the structure of an expanded tree.
+      const previous = this.allRows.find((row) => row.selected);
+      if (previous) {
+        previous.selected = false;
+      }
+      target.selected = true;
+      this.windowRows();
+    } else {
+      this.updateRows(true);
+    }
     this.describeNode(this.visualizerMode === "hex");
     await this.scrollSelectedRow();
   }
@@ -997,12 +1027,15 @@ export class ExtensionVisualizer extends WebUIElement {
     if (index < 0) {
       return;
     }
-    const top = index * 26,
-      bottom = top + 26;
-    if (top < this.treeViewport.scrollTop) {
-      this.treeViewport.scrollTop = top;
-    } else if (bottom > this.treeViewport.scrollTop + this.treeViewport.clientHeight) {
-      this.treeViewport.scrollTop = bottom - this.treeViewport.clientHeight;
+    const viewport = this.treeWindow();
+    const top = index * TREE_ROW_HEIGHT,
+      bottom = top + TREE_ROW_HEIGHT;
+    if (top < viewport.top) {
+      this.treeViewport.scrollTop = Math.floor(top / viewport.scale);
+    } else if (bottom > viewport.top + this.treeViewport.clientHeight) {
+      this.treeViewport.scrollTop = Math.ceil(
+        (bottom - this.treeViewport.clientHeight) / viewport.scale,
+      );
     }
     this.windowRows();
   }

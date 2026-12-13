@@ -751,6 +751,26 @@ async function checkSentPreviewDecoding(page, sent) {
               "The body is captured. Content decoding becomes available after the exchange finishes.",
           };
         }
+        if (args.request.representation === "formatted") {
+          return {
+            metadata,
+            representation: "unavailable",
+            display: "",
+            displayBytes: 0,
+            decoded: true,
+            truncated: false,
+          };
+        }
+        if (args.request.representation === "original-text") {
+          return {
+            metadata,
+            representation: "original-text",
+            display: ")]}'\n1e400",
+            displayBytes: 10,
+            decoded: true,
+            truncated: false,
+          };
+        }
         return {
           metadata,
           representation: "original-text",
@@ -771,6 +791,18 @@ async function checkSentPreviewDecoding(page, sent) {
     .filter({ hasText: /^decoded prepared request preview$/ })
     .waitFor({ state: "attached" });
   await sent.getByText(/shown · content decoded/).waitFor();
+  const viewer = sent.getByLabel("Body viewer", { exact: true });
+  await viewer.selectOption("formatted");
+  await sent.getByRole("button", { name: "Fields", exact: true }).waitFor();
+  await sent.getByText(/XSSI prefix omitted/).waitFor();
+  await sent.evaluate((i) => i.refreshPreview());
+  assert.equal(await sent.evaluate((i) => i.viewerLabel), "JSON");
+  assert.match(await sent.locator(".body-notice").innerText(), /XSSI prefix omitted/);
+  await viewer.selectOption("auto");
+  await sent
+    .locator(".source-fallback")
+    .filter({ hasText: /^decoded prepared request preview$/ })
+    .waitFor({ state: "attached" });
 }
 
 async function checkSentPlainPreviewCopy(page, sent) {
@@ -1025,16 +1057,18 @@ async function checkSentPreviewAppend(page, sent, mode = "text") {
   const sessionId = "1".padStart(32, "0");
   const json = mode.startsWith("json-");
   const utf8 = mode.endsWith("-utf8");
+  const deep = mode === "json-full";
   const fieldsAtLimit = mode === "json-cap-fields";
   const fieldsWithExtension = mode === "json-fields-extension";
   const completeJson = fieldsAtLimit || fieldsWithExtension;
   const atLimit = mode === "json-cap" || fieldsAtLimit;
   const raw = mode === "auto-utf8";
   await page.evaluate(
-    ({ sessionId, json, utf8, atLimit, completeJson, fieldsWithExtension, raw }) => {
+    ({ sessionId, json, utf8, atLimit, completeJson, fieldsWithExtension, raw, deep }) => {
       const state = globalThis.__workspaceFixture;
       const invoke = window.__TAURI_INTERNALS__.invoke;
-      const jsonLines = "[\n" + '"retained request preview",\n'.repeat(300);
+      const jsonLines =
+        "[".repeat(deep ? 34 : 1) + "\n" + '"retained request preview",\n'.repeat(300);
       const lastLine = completeJson ? '"split line"\r\n]\n' : '"split line"\r';
       const padding = atLimit ? " ".repeat(262144 - jsonLines.length - lastLine.length) : "";
       const prefix = json
@@ -1042,7 +1076,8 @@ async function checkSentPreviewAppend(page, sent, mode = "text") {
         : "retained request preview\n".repeat(8_000) + "split line\r";
       const appended =
         prefix +
-        (completeJson ? " \t" : json ? "\n]\n" : `\n${utf8 ? "🎉 " : ""}newly captured tail\n`);
+        (completeJson ? " \t" : json ? "\n]\n" : `\n${utf8 ? "🎉 " : ""}newly captured tail\n`) +
+        (deep ? "]".repeat(33) : "");
       const full = appended + "more captured bytes\n".repeat(55_000) + "final captured line";
       const encoder = new TextEncoder();
       const splitLength = encoder.encode(prefix + "\n").length + 2;
@@ -1055,7 +1090,7 @@ async function checkSentPreviewAppend(page, sent, mode = "text") {
         const split = progress === "split" || progress === "full-split";
         const invalidTerminal = progress === "invalid-terminal";
         const fieldsTerminal = fieldsWithExtension && progress === "appended";
-        const terminal = invalidTerminal || fieldsTerminal;
+        const terminal = invalidTerminal || fieldsTerminal || (deep && progress === "appended");
         const text = { prefix, appended, whitespace: appended + " \t" }[progress] ?? full;
         // The split prefix ends after F0 9F, the first two bytes of the emoji.
         const retainedBytes = split
@@ -1147,13 +1182,16 @@ async function checkSentPreviewAppend(page, sent, mode = "text") {
             truncated: displayedText.length < text.length,
           };
         }
+        if (deep && command === "capture_body_page" && args.id === sessionId) {
+          return { text, truncated: false };
+        }
         if (command === "read_body_range" && args.request.sessionId === sessionId) {
           state.sentIdentityRawReads++;
         }
         return invoke(command, args);
       };
     },
-    { sessionId, json, utf8, atLimit, completeJson, fieldsWithExtension, raw },
+    { sessionId, json, utf8, atLimit, completeJson, fieldsWithExtension, raw, deep },
   );
   const viewerChoice = sent.getByRole("combobox", { name: "Body viewer" });
   await viewerChoice.selectOption(
@@ -1178,6 +1216,26 @@ async function checkSentPreviewAppend(page, sent, mode = "text") {
     .filter({ hasText: completeJson ? /split line"\s*\]\s*$/ : /split line"?\s*$/ })
     .waitFor({ state: "attached" });
   await source.locator(".source-code-host > .monaco-editor").waitFor();
+  if (deep) {
+    // The old text fits the byte preview but exceeds the nesting budget.
+    // Finish the capture while the user is reading that incomplete document.
+    await source.getByText(/structured preview limit/).waitFor();
+    await source.evaluate((viewer) => viewer.editor.focus());
+    await page.evaluate(() => (globalThis.__workspaceFixture.sentIdentityPreview = "appended"));
+    const deferred = sent.getByText(/Use Refresh preview to show/);
+    await deferred.waitFor();
+    await sent.getByRole("button", { name: "Load full JSON" }).click();
+    await sent.getByRole("button", { name: "Show preview", exact: true }).waitFor();
+    assert.equal(
+      await source.evaluate((viewer) => viewer.preview.originalText.endsWith("]".repeat(33))),
+      true,
+      "Full JSON includes the end of the completed capture",
+    );
+    await sent.getByRole("button", { name: "Fields", exact: true }).waitFor();
+    await sent.getByRole("button", { name: "Show preview", exact: true }).click();
+    await deferred.waitFor();
+    return;
+  }
   if (mode === "json-auto-copy") {
     const preview = await source.locator(".source-fallback").textContent();
     await source.evaluate((viewer) => {
@@ -1973,6 +2031,7 @@ async function followResponse(page, root, immediate, acknowledgment) {
       await checkSentPreviewAppend(page, sent, "text-first-refresh");
       await checkSentPreviewAppend(page, sent, "json-text");
       await checkSentPreviewAppend(page, sent, "json-auto");
+      await checkSentPreviewAppend(page, sent, "json-full");
       await checkSentPreviewAppend(page, sent, "json-auto-copy");
       await checkSentPreviewAppend(page, sent, "json-cap");
       await checkSentPreviewAppend(page, sent, "json-cap-fields");

@@ -110,7 +110,7 @@ or change capture/export redaction.
 ## JSON body fields
 
 **Fields** and reliably mapped source tokens use the original decoded JSON
-preview. Duplicate keys keep their order and remain separate occurrences;
+for the loaded preview or full document. Duplicate keys keep their order and remain separate occurrences;
 numbers retain their captured spelling, including wide integers, exponents and
 negative zero. Copy name, Copy value and Copy name and value follow the scalar
 escaping rules above. Containers offer **Copy subtree** using the readable
@@ -124,8 +124,9 @@ anti-XSSI prefix. **Copy JSON Pointer** escapes `/` and `~` in property names an
 uses array indices. The action is omitted for duplicate-key paths and their
 descendants, and for keys that cannot survive plain-text clipboard Unicode or
 line-ending handling without changing their identity. A pointer to the root is
-the empty string. These actions operate on the bounded preview; Save as remains
-the route to a complete retained response.
+the empty string. After **Load full JSON**, these actions use the full document.
+Clipboard limits still apply. Use **Save as…** to save the entire retained
+response.
 
 ## Limits and changing evidence
 

@@ -25,6 +25,39 @@ export function requestTextSources(id: string, head?: HeadView): CaptureTextSour
 
 type Page = { text: string; truncated: boolean; nextOffset?: number };
 
+/** Read the retained text from byte zero, following Unicode-safe byte cursors. */
+export async function readFullBodyText(
+  source: Extract<CaptureTextSource, { kind: "body" }>,
+  current: () => boolean,
+): Promise<string | null> {
+  const parts: string[] = [];
+  let offset = 0;
+  while (current()) {
+    const page = await invoke<Page>("capture_body_page", {
+      id: source.id,
+      boundary: source.boundary,
+      decoded: source.decoded,
+      offset,
+    });
+    if (!current()) {
+      return null;
+    }
+    parts.push(page.text);
+    if (!page.truncated) {
+      return parts.join("");
+    }
+    if (
+      page.nextOffset == null ||
+      !Number.isSafeInteger(page.nextOffset) ||
+      page.nextOffset <= offset
+    ) {
+      throw new Error("The next body page is unavailable.");
+    }
+    offset = page.nextOffset;
+  }
+  return null;
+}
+
 export class CaptureText extends WebUIElement {
   @observable source: CaptureTextSource | null = null;
   @observable preview = "";
@@ -90,6 +123,7 @@ export class CaptureText extends WebUIElement {
 
   async toggle(): Promise<void> {
     if (this.pageNumber || this.loading) {
+      this.$emit("text-navigation", this.source);
       this.collapse();
     } else {
       await this.load(1);
@@ -114,6 +148,7 @@ export class CaptureText extends WebUIElement {
     if (!source || this.loading || offset == null) {
       return;
     }
+    this.$emit("text-navigation", source);
     const generation = ++this.generation;
     const current = () => this.isConnected && generation === this.generation;
     this.loading = true;

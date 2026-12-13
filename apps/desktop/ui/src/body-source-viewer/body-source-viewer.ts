@@ -14,8 +14,10 @@ import { activeElement, captureFocus, renderPresentation, trackScrollInput } fro
 import { describeError } from "../utilities.js";
 import {
   SOURCE_EDITOR_BYTES,
+  isJsonSource,
   sourceLanguage,
   type BodySourcePreview,
+  type SourceFields,
   type SourceLanguage,
 } from "./source.js";
 import {
@@ -46,6 +48,7 @@ const sameSource = (current: BodySourcePreview, next: BodySourcePreview): boolea
   current.text === next.text &&
   current.originalText === next.originalText &&
   current.formatted === next.formatted &&
+  current.fullJson === next.fullJson &&
   current.mediaType === next.mediaType;
 const incompleteJsonNotice = (truncated: boolean): string =>
   truncated
@@ -80,6 +83,7 @@ export class BodySourceViewer extends WebUIElement {
   private jsonDocument: JsonSourceDocument | null = null;
   private displayDocument: JsonSourceDocument | null = null;
   private jsonPrepared = false;
+  private jsonLimited = false;
   private effectiveFormatted = false;
   private pendingReveal: string | null = null;
   private measuredText: string | null = null;
@@ -121,6 +125,10 @@ export class BodySourceViewer extends WebUIElement {
   };
 
   protected hydratedCallback(): void {
+    // A delayed read can unmount the prior viewer. Publish the new pane's initial
+    // capabilities even when a false default did not trigger an observable change.
+    this.sourceHasFieldsChanged();
+    this.sourceEditorLimitedChanged();
     this.editorHost.addEventListener("mousedown", this.pointerDown, true);
     this.editorHost.addEventListener("contextmenu", this.editorContext, true);
     this.editorHost.addEventListener("keydown", this.editorKey, true);
@@ -153,6 +161,10 @@ export class BodySourceViewer extends WebUIElement {
   sourceModeChanged(): void {
     if (this.sourceMode === "fields") {
       this.rememberFallbackScroll();
+    } else if (this.preview?.truncated && this.sourceHasFields) {
+      // A live update kept an already open snapshot while the prefix was unchanged.
+      // Once the user leaves it, only the incomplete source is current.
+      this.releaseJson(true);
     }
     this.generation++;
     this.reconcile();
@@ -165,28 +177,52 @@ export class BodySourceViewer extends WebUIElement {
     this.reconcile();
   }
   sourceHasFieldsChanged(): void {
-    this.$emit("source-fields", this.sourceHasFields);
+    this.$emit("source-fields", {
+      available: this.sourceHasFields,
+      formatted: this.effectiveFormatted,
+      prefixOmitted: this.effectiveFormatted && !!this.jsonDocument?.prefixLength,
+    } satisfies SourceFields);
   }
   sourceEditorLimitedChanged(): void {
     this.$emit("source-limited", this.sourceEditorLimited);
+  }
+  private canReuseDisplay(current: BodySourcePreview, next: BodySourcePreview): boolean {
+    if (!sameSource(current, next)) {
+      return false;
+    }
+    // Identical bytes can change from a complete JSON document to a prefix.
+    // Fields can retain its snapshot, but Source must show the original text.
+    return (
+      current.truncated === next.truncated ||
+      (next.truncated &&
+        (this.sourceSnapshot !== null ||
+          !this.effectiveFormatted ||
+          this.bodySourceText === next.originalText))
+    );
   }
   previewChanged(previous: BodySourcePreview | null | undefined): void {
     const { preview, editor, model } = this;
     if (
       preview &&
       previous?.key === preview.key &&
-      sameSource(previous, preview) &&
+      this.canReuseDisplay(previous, preview) &&
+      (previous.truncated === preview.truncated || preview.liveUpdate) &&
       previous.draftKey === preview.draftKey &&
       Boolean(previous.draftEdit) === Boolean(preview.draftEdit)
     ) {
-      if (previous.truncated !== preview.truncated) {
-        this.sourceStatus = this.sourceStatus.replace(
-          incompleteJsonNotice(previous.truncated),
-          incompleteJsonNotice(preview.truncated),
-        );
-        if (preview.draftEdit) {
-          this.draftBodyEditableChanged();
+      if (previous.truncated !== preview.truncated && this.jsonPrepared) {
+        if (this.sourceMode === "fields" && this.sourceSnapshot) {
+          // Retain the selected snapshot until the user leaves Fields.
+          this.jsonLimited = true;
+        } else {
+          // Refresh capabilities without replacing a live Monaco model or its selection.
+          this.releaseJson(true);
+          this.reconcile();
+          return;
         }
+      }
+      if (this.jsonLimited) {
+        this.$emit("source-json-limit", preview);
       }
       if (this.jsonEdit?.preview === previous) {
         this.jsonEdit.preview = preview;
@@ -265,7 +301,7 @@ export class BodySourceViewer extends WebUIElement {
   }
   shouldDeferLiveUpdate(next: BodySourcePreview | null): boolean {
     const current = this.preview;
-    if (!current || (next && sameSource(current, next))) {
+    if (!current || (next && this.canReuseDisplay(current, next))) {
       return false;
     }
     if (this.sourceMode === "fields" && this.sourceHasFields) {
@@ -367,11 +403,8 @@ export class BodySourceViewer extends WebUIElement {
     if (this.jsonPrepared || !this.preview) {
       return;
     }
-    const candidate =
-      this.preview.formatted ||
-      sourceLanguage(this.preview.mediaType, false) === "json" ||
-      this.language === "json";
-    if (!candidate) {
+    if (!isJsonSource(this.preview, this.language)) {
+      this.sourceHasFields = false;
       return;
     }
     this.jsonPrepared = true;
@@ -380,21 +413,44 @@ export class BodySourceViewer extends WebUIElement {
     if (source === null) {
       return;
     }
+    const mode = this.preview.fullJson ? "full" : "preview";
+    if (this.preview.truncated) {
+      this.bodySourceText = source;
+      this.sourceHasFields = false;
+      this.jsonLimited = true;
+      this.sourceStatus = incompleteJsonNotice(true);
+      this.$emit("source-json-limit", this.preview);
+      return;
+    }
     try {
-      const document = parseJsonSource(source);
+      const document = parseJsonSource(source, mode);
       if (this.preview.formatted) {
-        this.bodySourceText = formatJsonSource(document);
+        this.bodySourceText = formatJsonSource(document, mode);
         this.effectiveFormatted = true;
+        if (document.prefixLength && this.preview.fullJson) {
+          this.sourceStatus =
+            "XSSI prefix omitted from this formatted view. The original body is unchanged.";
+        }
       }
       this.jsonDocument = document;
       this.mapDisplay();
       this.sourceHasFields = true;
     } catch (error: unknown) {
       this.bodySourceText = source;
-      this.sourceStatus =
-        error instanceof JsonSourceError && error.reason === "limit"
-          ? "JSON fields exceed the structured preview limit. Showing original text preview."
-          : incompleteJsonNotice(this.preview.truncated);
+      this.sourceHasFields = false;
+      if (error instanceof JsonSourceError && error.reason === "limit") {
+        this.jsonLimited = true;
+        this.sourceStatus =
+          "JSON fields exceed the structured preview limit. Showing original text preview.";
+        this.$emit("source-json-limit", this.preview);
+      } else if (this.preview.fullJson) {
+        this.sourceStatus =
+          error instanceof JsonSourceError
+            ? "The full body is not valid JSON. Showing the original text."
+            : "Could not display the full JSON document. Showing the original text.";
+      } else {
+        this.sourceStatus = incompleteJsonNotice(this.preview.truncated);
+      }
     }
   }
   private releaseJson(clearCapability = false, keepSnapshotId = false): void {
@@ -406,6 +462,7 @@ export class BodySourceViewer extends WebUIElement {
     this.jsonDocument = null;
     this.displayDocument = null;
     this.jsonPrepared = false;
+    this.jsonLimited = false;
     this.effectiveFormatted = false;
     if (clearCapability) {
       this.sourceHasFields = false;
@@ -512,6 +569,20 @@ export class BodySourceViewer extends WebUIElement {
           : describeError(error);
     }
   }
+  private get usesFormattedRanges(): boolean {
+    return (
+      !!this.displayDocument &&
+      this.displayDocument === this.jsonDocument &&
+      !!this.displayDocument.root.formatted
+    );
+  }
+  private revealRange() {
+    const node = this.pendingReveal
+      ? this.displayDocument?.nodes.get(this.pendingReveal)
+      : undefined;
+    this.pendingReveal = null;
+    return this.usesFormattedRanges ? node?.formatted : node;
+  }
   private mapDisplay(): void {
     this.displayDocument = null;
     if (!this.jsonDocument) {
@@ -519,7 +590,14 @@ export class BodySourceViewer extends WebUIElement {
     }
     try {
       const text = this.model?.getValue() ?? this.bodySourceText;
-      const display = text === this.jsonDocument.source ? this.jsonDocument : parseJsonSource(text);
+      if (
+        text === this.jsonDocument.source ||
+        (this.jsonDocument.root.formatted && text === this.bodySourceText)
+      ) {
+        this.displayDocument = this.jsonDocument;
+        return;
+      }
+      const display = parseJsonSource(text, this.preview?.fullJson ? "full" : "preview");
       if (display.nodes.size !== this.jsonDocument.nodes.size) {
         return;
       }
@@ -547,8 +625,7 @@ export class BodySourceViewer extends WebUIElement {
     this.reconcile();
   }
   private revealJson(): void {
-    const node = this.pendingReveal && this.displayDocument?.nodes.get(this.pendingReveal);
-    this.pendingReveal = null;
+    const node = this.revealRange();
     if (!node || !this.editor || !this.model) {
       return;
     }
@@ -565,8 +642,7 @@ export class BodySourceViewer extends WebUIElement {
     this.editor.focus();
   }
   private revealFallback(): void {
-    const node = this.pendingReveal && this.displayDocument?.nodes.get(this.pendingReveal);
-    this.pendingReveal = null;
+    const node = this.revealRange();
     if (!node) {
       return;
     }
@@ -786,7 +862,11 @@ export class BodySourceViewer extends WebUIElement {
       }
     }
   }
-  languageChanged(): void {
+  languageChanged(previous?: string): void {
+    if (previous === "json" && this.preview && !isJsonSource(this.preview, this.language)) {
+      this.releaseJson(true);
+      this.sourceStatus = "";
+    }
     if (!this.jsonPrepared) {
       this.reconcile();
     }
@@ -886,7 +966,11 @@ export class BodySourceViewer extends WebUIElement {
           : editor.getPosition();
     const targetNode =
       this.displayDocument && targetPosition
-        ? jsonNodeAt(this.displayDocument, model.getOffsetAt(targetPosition))
+        ? jsonNodeAt(
+            this.displayDocument,
+            model.getOffsetAt(targetPosition),
+            this.usesFormattedRanges,
+          )
         : null;
     const position = editor.getPosition(),
       caret = position && editor.getScrolledVisiblePosition(position),
@@ -930,7 +1014,11 @@ export class BodySourceViewer extends WebUIElement {
       const prefix = selection.range.cloneRange();
       prefix.selectNodeContents(this.fallback);
       prefix.setEnd(selection.range.startContainer, selection.range.startOffset);
-      semanticId = jsonNodeAt(this.displayDocument, prefix.toString().length)?.id;
+      semanticId = jsonNodeAt(
+        this.displayDocument,
+        prefix.toString().length,
+        this.usesFormattedRanges,
+      )?.id;
     }
     this.openCopy(event, this.fallback, selection?.text ?? "", semanticId ? { semanticId } : {});
   }

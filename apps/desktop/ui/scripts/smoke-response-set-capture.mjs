@@ -2,6 +2,11 @@ import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { nativeResponseSetContext } from "./native-response-set-helpers.mjs";
 
+const cssApplied = `(() => {
+  const heading = document.getElementById('captured-heading');
+  return !!heading && getComputedStyle(heading).color === 'rgb(0, 0, 255)';
+})()`;
+
 // Captured CSS and JS are saved as whole current collections. The separate
 // lifecycle/intake/demos native probes cover their full dialogs and semantics.
 export async function smokeResponseSetCapture(options) {
@@ -118,13 +123,7 @@ export async function smokeResponseSetCapture(options) {
         preview = await connect(target);
       try {
         if (kind === "css")
-          await waitFor(
-            () =>
-              preview.evaluate(
-                `getComputedStyle(document.getElementById('captured-heading')).color==='rgb(0, 0, 255)'`,
-              ),
-            "Saved current CSS did not render",
-          );
+          await waitFor(() => preview.evaluate(cssApplied), "Saved current CSS did not render");
         else {
           await waitFor(
             () => preview.evaluate("globalThis.experimentApi"),
@@ -233,13 +232,18 @@ export async function smokeResponseSetCapture(options) {
           change: { action: "stop", id },
         });
         assert.deepEqual(state.rules, before.rules);
+        // The old page already satisfies the assertion, and the new page can
+        // have a script context before the captured heading has been parsed.
+        const previousOrigin = await preview.evaluate("performance.timeOrigin");
         await preview.call("Page.reload", { ignoreCache: false });
+        const appliedAfterReload =
+          kind === "css"
+            ? cssApplied
+            : `globalThis.experimentScriptValue==='patched'&&globalThis.experimentApi?.value===42`;
         await waitFor(
           () =>
             preview.evaluate(
-              kind === "css"
-                ? `getComputedStyle(document.getElementById('captured-heading')).color==='rgb(0, 0, 255)'`
-                : `globalThis.experimentScriptValue==='patched'&&globalThis.experimentApi?.value===42`,
+              `performance.timeOrigin !== ${previousOrigin} && document.readyState === 'complete' && (${appliedAfterReload})`,
             ),
           "Saved current/live changes altered a frozen preview",
         );

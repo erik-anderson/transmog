@@ -28,8 +28,7 @@ the message’s media type. Captured HTML appears as source and stays inert.
 Text previews up to 1 MiB of UTF-8 support syntax highlighting, folding, line
 numbers and **Ctrl+F** within the preview. Larger previews open as selectable
 plain text. Lower the preview limit to use highlighting or Find. For JSON,
-**Fields** and **Show in source** can still work in a larger preview within
-the limits below. In compact panes, Tab to a long warning and use the arrow
+**Fields** and **Show in source** also work with large documents. In compact panes, Tab to a long warning and use the arrow
 keys or End to read the rest.
 
 The default preview reads at most 256 KiB. In **Body options**, you can raise
@@ -64,10 +63,18 @@ value in Source. Right-click a field or a reliably mapped source token for
 semantic copying, including **Copy as JSON** and unambiguous **Copy JSON Pointer**.
 See [copying inspection values](copying-inspection-values.md#json-body-fields).
 Choosing JSON language also enables Fields for valid JSON sent as another text
-MIME type. The structured preview has a 16 MiB UTF-8, 10,000-value and depth-32
-limit. A limit keeps the original text preview available. Malformed or incomplete
-previews keep source copying; a limited preview is identified as incomplete
-without claiming the complete retained body is invalid.
+MIME type.
+
+Automatic JSON previews stop at 16 MiB of UTF-8, 10,000 values or 32 levels of
+nesting. When the text preview ends early or JSON reaches one of these limits,
+choose **Load full JSON** to inspect the entire retained document. This reads
+any missing content from the capture and builds the fields in memory. A very
+large document can slow the window or exhaust memory. You can cancel while
+pages are loading. **Show preview** returns to the smaller view.
+
+Full inspection requires a complete body. When capture omitted bytes, use
+**Show full text** to read the available pages. Full JSON for a paused draft
+is read-only. Loading it leaves the draft unchanged.
 
 Retained-body decoding accepts both zlib-wrapped and raw DEFLATE for
 `Content-Encoding: deflate`, including in protocol visualizers and saved response

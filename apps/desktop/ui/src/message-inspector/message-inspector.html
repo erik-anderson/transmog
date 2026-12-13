@@ -39,8 +39,26 @@
         <if condition="bodyChoice"><extension-visualizer w-ref="{bodyVisualization}" slot="{{bodySlot}}" ?automatic="{{viewer == 'auto'}}" @automatic-rejected="{automaticRejected(e)}" ?active="{{mode == 'body' || mode == 'split'}}" :selection="{{bodySelection}}" :choice="{{bodyChoice}}"></extension-visualizer></if>
         <div class="body-scroll" ?hidden="{{bodyExtension}}" ?data-hex="{{hexPreview != null}}">
           <if condition="bodyNotice"><pre ?data-copy-surface="{{!loading}}" data-copy-label="Explanation" class="body-notice" role="status" tabindex="0">{{bodyNotice}}</pre></if><if condition="hexPreview != null"><if condition="hexPreview.decodedView"><button class="secondary compact-button decoded-hex-toggle" type="button" aria-disabled="{{loading}}" aria-expanded="{{hexPreview.decodedView == 'full'}}" @click="{toggleDecodedHex()}"><if condition="hexPreview.decodedView == 'full'">Show preview</if><if condition="hexPreview.decodedView == 'preview'">Show full hex</if></button></if><hex-viewer w-ref="{hexViewer}" :preview="{{hexPreview}}"></hex-viewer></if>
-          <if condition="bodyExpansion && bodySource"><capture-text w-ref="{bodyTextPages}" :source="{{bodyExpansion}}"></capture-text></if>
-          <if condition="bodySource"><body-source-viewer w-ref="{bodySourceViewer}" :preview="{{bodySource}}" :language="{{bodySourceLanguage}}" :sourceWrap="{{bodySourceWrap}}" :sourceMode="{{bodySourceMode}}" ?draft-body-editable="{{draftBodyEditable}}" @source-fields="{sourceFields(e)}" @source-mode="{sourceMode(e)}" @source-ready="{sourceReady(e)}" @source-limited="{sourceLimited(e)}" @draft-json-edit-closed="{restoreDraftEditFocus(e)}" ?active="{{mode == 'body' || mode == 'split'}}"></body-source-viewer></if>
+          <if condition="bodySource">
+            <div class="body-expansion">
+              <if condition="bodyMetadata.availability == 'complete' || liveSource.kind == 'draft'">
+                <if condition="jsonLimited || bodySource.fullJson">
+                  <button class="secondary compact-button" type="button" @click="{toggleFullJson()}" ?disabled="{{loading}}" aria-describedby="{{pane}}-json-status">
+                    <if condition="jsonLoading">Cancel loading JSON</if>
+                    <if condition="!jsonLoading && !bodySource.fullJson">Load full JSON</if>
+                    <if condition="bodySource.fullJson">Show preview</if>
+                  </button>
+                  <span class="full-json" role="status" id="{{pane}}-json-status">
+                    <if condition="jsonLoading">Loading the full body…</if>
+                    <if condition="!jsonLoading && jsonLoadError">{{jsonLoadError}}</if>
+                    <if condition="!jsonLoading && !jsonLoadError && !bodySource.fullJson">Loading all JSON can use a lot of memory and slow this window.</if>
+                  </span>
+                </if>
+              </if>
+              <if condition="bodyExpansion && bodySource.truncated"><capture-text w-ref="{bodyTextPages}" :source="{{bodyExpansion}}" @text-navigation="{cancelJsonRead()}"></capture-text></if>
+            </div>
+          </if>
+          <if condition="bodySource"><body-source-viewer w-ref="{bodySourceViewer}" :preview="{{bodySource}}" :language="{{bodySourceLanguage}}" :sourceWrap="{{bodySourceWrap}}" :sourceMode="{{bodySourceMode}}" ?draft-body-editable="{{draftBodyEditable}}" @source-fields="{sourceFields(e)}" @source-json-limit="{sourceJsonLimit(e)}" @source-mode="{sourceMode(e)}" @source-ready="{sourceReady(e)}" @source-limited="{sourceLimited(e)}" @draft-json-edit-closed="{restoreDraftEditFocus(e)}" ?active="{{mode == 'body' || mode == 'split'}}"></body-source-viewer></if>
           <if condition="!bodySource && bodyText"><pre data-copy-surface class="body-preview" data-copy-label="{{bodyCopyLabel}}" tabindex="0">{{bodyText}}</pre></if>
           <if condition="imageUrl"><img class="body-image-preview" src="{{imageUrl}}" alt="Body image preview" decoding="async"></if>
         </div>

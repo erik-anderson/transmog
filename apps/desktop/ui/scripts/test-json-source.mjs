@@ -28,7 +28,7 @@ const {
 } = await import(
   "data:text/javascript;base64," + Buffer.from(bundled.outputFiles[0].text).toString("base64")
 );
-const { treeRows, tablePage } = await import(
+const { treeRows, tablePage, nodeAncestors, nodeIndex, treeWindow, TREE_ROW_HEIGHT } = await import(
   "data:text/javascript;base64," + Buffer.from(bundled.outputFiles[1].text).toString("base64")
 );
 
@@ -265,5 +265,101 @@ test("representative bounded preview sizes preserve token spelling without timin
     assert.equal(formatJsonSource(document), source);
     assert.equal(document.nodes.size, 1);
     context.diagnostic(`${bytes} byte JSON preview: ${(performance.now() - start).toFixed(1)} ms`);
+  }
+});
+
+test("full inspection retains exact values past automatic byte and value budgets", () => {
+  const large = '"' + "x".repeat(16 * 1024 * 1024) + '"';
+  assert.equal(formatJsonSource(parseJsonSource(large, "full"), "full"), large);
+  const many = "[" + "0,".repeat(10001) + '{"dup":1e400,"dup":9007199254740993}]';
+  const doc = parseJsonSource(many, "full");
+  const last = doc.root.children.at(-1);
+  assert.equal(last.pointer, "/10001");
+  assert.equal(last.children[0].pointer, null);
+  assert.equal(last.children[1].scalar, "9007199254740993");
+  assert.throws(
+    () => parseJsonSource(many + "!", "full"),
+    (e) => e.reason === "invalid",
+  );
+});
+
+test("deep full JSON supports formatting, field navigation, selection and bounded copying", () => {
+  const depth = 12000;
+  const source = "[".repeat(depth) + "1e+09" + "]".repeat(depth);
+  const doc = parseJsonSource(source, "full");
+  const leaf = jsonNodeAt(doc, depth);
+  assert.equal(leaf.pointer, "/0".repeat(depth));
+  const pretty = formatJsonSource(doc, "full");
+  assert.equal(parseJsonSource(pretty, "full").nodes.get(leaf.id).scalar, "1e+09");
+  const snapshot = jsonSnapshot(doc, "deep", () => {});
+  const root = snapshot.document.roots[0];
+  const ancestors = nodeAncestors(root, leaf.id);
+  assert.equal(ancestors.length, depth);
+  assert.equal(nodeIndex(root).size, depth + 1);
+  assert.equal(treeRows(root, new Set(ancestors), leaf.id, "deep").at(-1).id, leaf.id);
+  assert.throws(
+    () =>
+      jsonCopyActions(doc, doc.root)
+        .find((action) => action.id === "subtree")
+        .read(),
+    /copy depth/,
+  );
+});
+
+test("formatted full ranges identify duplicate keys, arrays and containers without changing original tokens", () => {
+  const source =
+    ")]}',\n" + String.raw`{"a":-0,"a":[ {},{"emoji":"😀","escape":"\\u1234"} ],"empty":[]}`;
+  const doc = parseJsonSource(source, "full");
+  const pretty = formatJsonSource(doc, "full");
+  const reference = parseJsonSource(pretty);
+  for (let offset = 0; offset < pretty.length; offset++) {
+    assert.equal(jsonNodeAt(doc, offset, true)?.id, jsonNodeAt(reference, offset)?.id);
+  }
+  for (const [id, node] of reference.nodes) {
+    const original = doc.nodes.get(id);
+    const range = original.formatted;
+    assert.equal(range.start, node.start);
+    assert.equal(range.end, node.end);
+    assert.equal(
+      jsonCopyActions(doc, original)
+        .find((a) => a.id === "json")
+        .read(),
+      source.slice(original.start, original.end),
+    );
+  }
+});
+
+test("subtree copy stops before accessing children beyond the clipboard budget", () => {
+  const doc = parseJsonSource("[" + "0,".repeat(10005) + "1]", "full");
+  Object.defineProperty(doc.root.children, 10004, {
+    get() {
+      throw new Error("Read past copy budget");
+    },
+  });
+  assert.throws(
+    () =>
+      jsonCopyActions(doc, doc.root)
+        .find((a) => a.id === "subtree")
+        .read(),
+    /copy depth or node limit/,
+  );
+});
+
+test("large field lists keep the final row reachable without changing displayed row heights", () => {
+  const height = 257;
+  for (const total of [100, 1_500_000, 10_000_000]) {
+    const start = treeWindow(total, height, 0);
+    assert.ok(start.canvas < 33554428);
+    assert.equal(start.first, 0);
+    if (total === 100) {
+      assert.equal(start.scale, 1);
+    }
+    const end = treeWindow(total, height, start.canvas - height);
+    assert.ok(end.first + end.count >= total);
+    assert.ok(Math.abs(total * TREE_ROW_HEIGHT - end.shift - end.canvas) < 0.01);
+    const middle = treeWindow(total, height, start.canvas / 2);
+    const row = Math.floor(middle.top / TREE_ROW_HEIGHT);
+    assert.ok(row >= middle.first && row < middle.first + middle.count);
+    assert.ok(Math.abs(row * TREE_ROW_HEIGHT - middle.shift - start.canvas / 2) < TREE_ROW_HEIGHT);
   }
 });

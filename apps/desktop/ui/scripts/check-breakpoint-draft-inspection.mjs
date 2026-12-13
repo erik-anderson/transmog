@@ -331,6 +331,20 @@ export async function checkBreakpointDraftInspection(page, root) {
       "A field edit preserves the source reading position when Auto switches to truncated text",
     );
 
+    await bodyViewer.selectOption("formatted");
+    const loadFull = inspector.getByRole("button", { name: "Load full JSON" });
+    const label = inspector.locator(".body-facts summary strong");
+    await loadFull.waitFor();
+    assert.equal(await label.innerText(), "Text");
+    await loadFull.click();
+    await inspector.getByRole("button", { name: "Show preview", exact: true }).waitFor();
+    await fieldsTab.waitFor();
+    assert.equal(await label.innerText(), "JSON");
+    await inspector.getByText("Full draft shown read-only.").waitFor();
+    await inspector.getByRole("button", { name: "Show preview", exact: true }).click();
+    await loadFull.waitFor();
+    assert.equal(await label.innerText(), "Text");
+    await bodyViewer.selectOption("auto");
     await setPreviewLimit(2 * 1024 * 1024);
     await sourceTab.click();
     await sourceEditor.waitFor();

@@ -6,9 +6,18 @@ export interface BodySourcePreview {
   mediaType: string | null;
   formatted: boolean;
   truncated: boolean;
+  /** User explicitly requested the complete retained JSON document. */
+  fullJson?: true;
+  decoded?: boolean;
   liveUpdate?: true;
   draftKey?: string;
   draftEdit?: (text: string) => void;
+}
+/** What the token viewer actually displayed, including native formatter fallbacks. */
+export interface SourceFields {
+  available: boolean;
+  formatted: boolean;
+  prefixOmitted: boolean;
 }
 export type SourceLanguage = "plaintext" | "json" | "html" | "xml" | "css" | "javascript";
 /** Larger loaded previews retain a scrollable plain-text surface. */
@@ -34,4 +43,14 @@ export function sourceLanguage(mediaType: string | null, formatted: boolean): So
     return "javascript";
   }
   return "plaintext";
+}
+
+/** Explicit JSON selection also enables fields for a body served as plain text. */
+export function isJsonSource(preview: BodySourcePreview, language: string): boolean {
+  return (
+    !!preview.fullJson ||
+    preview.formatted ||
+    sourceLanguage(preview.mediaType, false) === "json" ||
+    language === "json"
+  );
 }

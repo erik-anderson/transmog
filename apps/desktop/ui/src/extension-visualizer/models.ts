@@ -138,7 +138,6 @@ export interface TreeRow {
   position: number;
   setSize: number;
   indent: string;
-  top: string;
   name: string;
   value: string;
   format: string;
@@ -195,35 +194,64 @@ export function documentNode(document: VisualizerDocument): VisualizerNode {
     presentation: document.presentation,
   };
 }
+// Preorder traversal with one frame per open container, independent of call stack depth.
+function* walkTree(root: VisualizerNode, expanded?: Set<string>) {
+  const stack = [{ node: root, next: 0 }];
+  while (stack.length) {
+    const frame = stack[stack.length - 1]!;
+    const { node } = frame;
+    if (!frame.next) {
+      const parent = stack[stack.length - 2];
+      yield {
+        node,
+        parent: parent?.node.id ?? "",
+        level: stack.length,
+        position: parent?.next ?? 1,
+        setSize: parent?.node.children.length ?? 1,
+      };
+    }
+    const child = node.children[frame.next++];
+    if (child && (!expanded || expanded.has(node.id))) {
+      stack.push({ node: child, next: 0 });
+    } else {
+      stack.pop();
+    }
+  }
+}
 export function nodeIndex(root: VisualizerNode): Map<string, VisualizerNode> {
   const index = new Map<string, VisualizerNode>();
-  const visit = (node: VisualizerNode): void => {
+  for (const { node } of walkTree(root)) {
     index.set(node.id, node);
-    for (const child of node.children) {
-      visit(child);
-    }
-  };
-  visit(root);
+  }
   return index;
 }
 /** Ancestors of an already materialized node; revealing it never requests more data. */
 export function nodeAncestors(root: VisualizerNode, id: string): string[] {
   const ancestors: string[] = [];
-  const visit = (node: VisualizerNode): boolean => {
+  for (const { node, level } of walkTree(root)) {
+    ancestors.length = level - 1;
     if (node.id === id) {
-      return true;
+      return ancestors;
     }
     ancestors.push(node.id);
-    for (const child of node.children) {
-      if (visit(child)) {
-        return true;
-      }
-    }
-    ancestors.pop();
-    return false;
-  };
-  return visit(root) ? ancestors : [];
+  }
+  return [];
 }
+export const TREE_ROW_HEIGHT = 26;
+// WebView2 clamps very tall elements. Scale the scrollbar, never the rows.
+const TREE_CANVAS_HEIGHT = 8_000_000;
+export function treeWindow(rows: number, viewport: number, scroll: number) {
+  const height = rows * TREE_ROW_HEIGHT;
+  const canvas = Math.min(TREE_CANVAS_HEIGHT, height);
+  const travel = Math.max(0, canvas - viewport);
+  const scale = travel > 0 ? (height - viewport) / travel : 1;
+  const physical = Math.min(travel, Math.max(0, scroll));
+  const top = physical * scale;
+  const first = Math.max(0, Math.floor(top / TREE_ROW_HEIGHT) - 4);
+  const count = Math.max(12, Math.ceil(viewport / TREE_ROW_HEIGHT) + 8);
+  return { canvas, first, count, top, scale, shift: top - physical };
+}
+
 export function treeRows(
   root: VisualizerNode,
   expanded: Set<string>,
@@ -232,13 +260,7 @@ export function treeRows(
   presentation?: NodePresentation,
 ): TreeRow[] {
   const rows: TreeRow[] = [];
-  const visit = (
-    node: VisualizerNode,
-    parent: string,
-    level: number,
-    position: number,
-    setSize: number,
-  ): void => {
+  for (const { node, parent, level, position, setSize } of walkTree(root, expanded)) {
     const expandable = !!(node.children.length || node.childrenToken),
       open = expanded.has(node.id),
       display = presentation?.(node.id),
@@ -250,8 +272,7 @@ export function treeRows(
       level,
       position,
       setSize,
-      indent: (level - 1) * 16 + "px",
-      top: rows.length * 26 + "px",
+      indent: Math.min(level - 1, 32) * 16 + "px",
       name,
       value: (display?.value ?? valueText(node.value)).slice(0, 512),
       format: formatText(node.format),
@@ -261,13 +282,7 @@ export function treeRows(
       selected: selected === node.id,
       toggleLabel: (open ? "Collapse " : "Expand ") + name,
     });
-    if (open) {
-      node.children.forEach((child, i) =>
-        visit(child, node.id, level + 1, i + 1, node.children.length),
-      );
-    }
-  };
-  visit(root, "", 1, 1, 1);
+  }
   return rows;
 }
 export interface TableCopyCell {

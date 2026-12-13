@@ -1475,3 +1475,27 @@ test("a complete response edited to status 205 needs an empty body", () => {
     },
   );
 });
+
+test("paused inspection can load full JSON beyond the text and structure previews without enabling edits", () => {
+  const text = "[".repeat(100) + "1e400" + "]".repeat(100);
+  const source = draftBodySource(bytes(text), "application/json");
+  for (const limit of [3, 262144]) {
+    const preview = inspectPausedDraft(source, "formatted", limit, source.bodyKey);
+    assert.equal(preview.source.text, text.slice(0, limit));
+    assert.equal(preview.source.fullJson, undefined);
+  }
+  const full = inspectPausedDraft(source, "formatted", "full", source.bodyKey).source;
+  assert.equal(full.originalText, text);
+  assert.equal(full.truncated, false);
+  assert.equal(full.fullJson, true);
+  assert.equal(full.draftEdit, undefined);
+});
+
+test("a valid JSON prefix in a paused draft stays verbatim until the full load", () => {
+  const prefix = ")]}'\n123";
+  const source = draftBodySource(bytes(prefix + "456"), "application/json");
+  const preview = inspectPausedDraft(source, "auto", prefix.length, source.bodyKey);
+  assert.equal(preview.source.text, prefix);
+  assert.equal(preview.source.formatted, false);
+  assert.equal(preview.notice, undefined);
+});

@@ -333,7 +333,7 @@ function draftText(
 export function inspectPausedDraft(
   source: DraftInspectorSource,
   viewer: string,
-  limit: number,
+  limit: number | "full",
   key: string,
 ): {
   notice?: string;
@@ -371,9 +371,12 @@ export function inspectPausedDraft(
   if (viewer === "bytes") {
     return { total, bytes: Uint8Array.from(bytes), truncated: false };
   }
-  const maxBytes = Number.isFinite(limit)
-    ? Math.min(Math.max(1, Math.trunc(limit)), MAX_RESPONSE_BODY_BYTES)
-    : 262144;
+  const maxBytes =
+    limit === "full"
+      ? total
+      : Number.isFinite(limit)
+        ? Math.min(Math.max(1, Math.trunc(limit)), MAX_RESPONSE_BODY_BYTES)
+        : 262144;
   const truncated = total > maxBytes;
   const contentType = source.contentType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
   const autoText =
@@ -384,7 +387,24 @@ export function inspectPausedDraft(
       ? draftText(bytes, maxBytes, source.contentType)
       : null;
   const json = contentType === "application/json" || contentType.endsWith("+json");
-  if (text !== null && (viewer === "formatted" || (viewer === "auto" && json))) {
+  if (limit === "full") {
+    return text === null
+      ? { total, notice: "The full body is not valid text." }
+      : {
+          total,
+          truncated: false,
+          source: {
+            key,
+            text,
+            originalText: text,
+            mediaType: source.contentType,
+            formatted: viewer !== "original-text",
+            truncated: false,
+            fullJson: true,
+          },
+        };
+  }
+  if (!truncated && text !== null && (viewer === "formatted" || (viewer === "auto" && json))) {
     try {
       const document = parseJsonSource(text);
       return {
@@ -401,14 +421,15 @@ export function inspectPausedDraft(
         },
       };
     } catch (error: unknown) {
-      if (viewer === "formatted") {
+      if (
+        viewer === "formatted" &&
+        !(error instanceof JsonSourceError && error.reason === "limit")
+      ) {
         return {
           total,
           truncated,
           notice:
-            error instanceof JsonSourceError && error.reason === "limit"
-              ? "JSON fields exceed the structured preview limit. Open Text to inspect the source."
-              : "The preview does not contain a complete JSON document. Open Text to inspect the source.",
+            "The preview does not contain a complete JSON document. Open Text to inspect the source.",
         };
       }
     }
@@ -422,7 +443,7 @@ export function inspectPausedDraft(
         text,
         originalText: text,
         mediaType: source.contentType,
-        formatted: false,
+        formatted: viewer === "formatted",
         truncated,
       },
     };

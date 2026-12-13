@@ -1,4 +1,4 @@
-import { requestTextSources } from "../capture-text/capture-text.js";
+import { readFullBodyText, requestTextSources } from "../capture-text/capture-text.js";
 import type { CaptureText, CaptureTextSource } from "../capture-text/capture-text.js";
 import { WebUIElement, attr, observable } from "@microsoft/webui-framework";
 import { captureFocus, captureRenderScope, renderPresentation } from "../rendering.js";
@@ -34,7 +34,11 @@ import type { ExtensionVisualizer } from "../extension-visualizer/extension-visu
 import type { AuthSelection, AuthSourceNavigation } from "../auth-inspector/models.js";
 import { authBodyFormats } from "../auth-inspector/models.js";
 import type { AuthInspector } from "../auth-inspector/auth-inspector.js";
-import type { BodySourcePreview } from "../body-source-viewer/source.js";
+import {
+  isJsonSource,
+  type BodySourcePreview,
+  type SourceFields,
+} from "../body-source-viewer/source.js";
 import type { BodySourceViewer } from "../body-source-viewer/body-source-viewer.js";
 import {
   breakpointJsonBody,
@@ -57,6 +61,7 @@ type SentPreviewRefresh = "background" | "explicit";
 
 type RetainedPreviewDetails = {
   facts: string;
+  formattedNotice?: string;
   notice: string;
   updateDeferred?: true;
   refreshFailed?: true;
@@ -431,12 +436,174 @@ export class MessageInspector extends WebUIElement {
   @observable requestFields: CaptureTextSource[] = [];
   @observable bodyText = "";
   @observable bodySource: BodySourcePreview | null = null;
-  @observable bodyExpansion: CaptureTextSource | null = null;
+  @observable bodyExpansion: Extract<CaptureTextSource, { kind: "body" }> | null = null;
   @observable bodySourceLanguage = "auto";
   @observable bodySourceWrap = true;
   @observable bodySourceReady = false;
   @observable bodySourceLimited = false;
   @observable bodySourceFields = false;
+  @observable jsonLimited = false;
+  @observable jsonLoading = false;
+  @observable jsonLoadError = "";
+  private restoreJsonPreview: (() => void) | null = null;
+  private jsonRead = 0;
+  cancelJsonRead(): void {
+    if (this.jsonLoading) {
+      this.jsonRead++;
+      this.jsonLoading = false;
+    }
+  }
+  modeChanged(): void {
+    if (this.mode !== "body" && this.mode !== "split") {
+      this.cancelJsonRead();
+    }
+  }
+  private resetJsonLoad(): void {
+    this.cancelJsonRead();
+    this.jsonLimited = false;
+    this.jsonLoadError = "";
+  }
+  bodySourceChanged(): void {
+    if (!this.bodySource?.fullJson) {
+      this.restoreJsonPreview = null;
+    }
+    this.resetJsonLoad();
+  }
+  bodySourceLanguageChanged(): void {
+    if (this.bodySource && !isJsonSource(this.bodySource, this.bodySourceLanguage)) {
+      this.resetJsonLoad();
+    }
+  }
+  sourceJsonLimit(event: CustomEvent<BodySourcePreview>): void {
+    event.stopPropagation();
+    if (event.detail !== this.bodySource) {
+      return;
+    }
+    this.jsonLimited = true;
+    // A complete body can still exceed the automatic structure or formatting
+    // budget. In that case the viewer shows the original, including any prefix.
+    if (event.detail.formatted && !event.detail.truncated) {
+      this.viewerLabel = (this.viewer === "auto" ? "Auto · " : "") + "Text";
+      // A complete draft's only formatting notice describes an omitted prefix.
+      // Formatting can exceed its budget even after parsing succeeds.
+      if (this.liveSource?.kind === "draft") {
+        this.bodyNotice = "";
+      }
+      const details = this.retainedPreviewDetails;
+      if (details?.formattedNotice && this.bodyMetadata) {
+        this.setRetainedPreviewDetails(this.bodyMetadata, details);
+      }
+    }
+  }
+  async toggleFullJson(): Promise<void> {
+    if (this.jsonLoading) {
+      this.cancelJsonRead();
+      return;
+    }
+    const preview = this.bodySource;
+    const metadata = this.bodyMetadata;
+    if (!preview || this.loading) {
+      return;
+    }
+    if (preview.fullJson) {
+      this.restoreJsonPreview?.();
+      return;
+    }
+    if (!this.jsonLimited) {
+      return;
+    }
+    // Keep the small preview while expanded so collapse is immediate and the
+    // toggle keeps keyboard focus, even if the capture is no longer readable.
+    const {
+      bodyExpansion,
+      bodySummary,
+      bodyFacts,
+      bodyNotice,
+      viewerLabel,
+      retainedPreviewDetails,
+    } = this;
+    const restore = () => {
+      this.bodySourceMode = "source";
+      this.bodySource = preview;
+      this.jsonLimited = isJsonSource(preview, this.bodySourceLanguage);
+      this.bodyExpansion = bodyExpansion;
+      this.bodySummary = bodySummary;
+      this.bodyFacts = bodyFacts;
+      this.bodyNotice = bodyNotice;
+      this.viewerLabel = viewerLabel;
+      this.retainedPreviewDetails = retainedPreviewDetails;
+    };
+    if (this.liveSource?.kind === "draft") {
+      const result = inspectPausedDraft(this.liveSource, this.viewer, "full", preview.key);
+      if (!result.source) {
+        this.jsonLoadError = result.notice ?? "The full body is unavailable.";
+        return;
+      }
+      this.bodySourceMode = "source";
+      this.restoreJsonPreview = restore;
+      this.bodySource = result.source;
+      this.bodyNotice = "Full draft shown read-only.";
+      this.viewerLabel = "Text";
+      return;
+    }
+    if (metadata?.availability !== "complete") {
+      return;
+    }
+    // Only the latest choice between paged text and full JSON may publish.
+    // Leave a settled text page readable if the JSON load fails or is canceled.
+    if (this.bodyTextPages?.loading) {
+      this.bodyTextPages.collapse();
+    }
+    const read = ++this.jsonRead;
+    const generation = this.generation;
+    const current = () =>
+      this.isConnected &&
+      read === this.jsonRead &&
+      generation === this.generation &&
+      this.bodySource === preview &&
+      (this.mode === "body" || this.mode === "split");
+    this.jsonLoading = true;
+    this.jsonLoadError = "";
+    try {
+      const text = bodyExpansion
+        ? await readFullBodyText(bodyExpansion, current)
+        : preview.truncated
+          ? null
+          : (preview.originalText ?? preview.text);
+      if (!current()) {
+        return;
+      }
+      if (text === null) {
+        throw new Error("The full body is unavailable.");
+      }
+      this.restoreJsonPreview = restore;
+      const formatted = this.viewer !== "original-text";
+      this.bodyExpansion = null;
+      this.bodySourceMode = "source";
+      this.bodySource = {
+        ...preview,
+        originalText: text,
+        text,
+        formatted,
+        truncated: false,
+        fullJson: true,
+      };
+      this.viewerLabel = "Text";
+      this.bodySummary = "Full body";
+      this.setRetainedPreviewDetails(metadata, {
+        facts: " · full body" + (preview.decoded ? " · decoded" : ""),
+        notice: "",
+      });
+    } catch (error: unknown) {
+      if (current()) {
+        this.jsonLoadError = "Could not load the full body. " + describeError(error);
+      }
+    } finally {
+      if (this.jsonRead === read) {
+        this.jsonLoading = false;
+      }
+    }
+  }
   @observable bodySourceMode = "source";
   bodySourceViewer!: BodySourceViewer;
   hexViewer?: HexViewer;
@@ -453,9 +620,32 @@ export class MessageInspector extends WebUIElement {
     event.stopPropagation();
     this.bodySourceReady = event.detail;
   }
-  sourceFields(event: CustomEvent<boolean>): void {
+  sourceFields(event: CustomEvent<SourceFields>): void {
     event.stopPropagation();
-    this.bodySourceFields = event.detail;
+    const { available, formatted, prefixOmitted } = event.detail;
+    this.bodySourceFields = available;
+    if (!formatted || !this.bodySource) {
+      return;
+    }
+    if (this.bodySource.fullJson || this.viewer === "formatted") {
+      this.viewerLabel = "JSON";
+    }
+    // A native formatting rejection can still yield valid JSON in the token
+    // viewer (for example a number outside the native floating-point range).
+    const details = this.retainedPreviewDetails;
+    if (
+      prefixOmitted &&
+      !this.bodySource.fullJson &&
+      details &&
+      !details.formattedNotice &&
+      this.bodyMetadata
+    ) {
+      this.setRetainedPreviewDetails(this.bodyMetadata, {
+        ...details,
+        formattedNotice:
+          "XSSI prefix omitted from this formatted view. The original body is unchanged.",
+      });
+    }
   }
   sourceLimited(event: CustomEvent<boolean>): void {
     event.stopPropagation();
@@ -503,6 +693,7 @@ export class MessageInspector extends WebUIElement {
   }
   bodyTextPages?: CaptureText;
   async findSource(): Promise<void> {
+    this.cancelJsonRead();
     this.bodyTextPages?.collapse();
     const focus = captureFocus(this);
     this.bodyOptions.open = false;
@@ -1645,7 +1836,7 @@ export class MessageInspector extends WebUIElement {
         );
         return;
       }
-      const inspection = await invoke<BodyInspection>("inspect_body", {
+      let inspection = await invoke<BodyInspection>("inspect_body", {
         request: {
           sessionId: detail.id,
           boundary: this.boundary,
@@ -1662,6 +1853,31 @@ export class MessageInspector extends WebUIElement {
       ) {
         return;
       }
+      // The native formatter may reject valid deep documents or large numbers.
+      // Give the token-preserving viewer the decoded source in that case.
+      if (
+        this.viewer === "formatted" &&
+        inspection.representation === "unavailable" &&
+        inspection.metadata.availability === "complete"
+      ) {
+        inspection = await invoke<BodyInspection>("inspect_body", {
+          request: {
+            sessionId: detail.id,
+            boundary: this.boundary,
+            representation: "original-text",
+            decodeContent: this.decodeContent,
+            offset: 0,
+            maxBytes,
+          },
+        });
+        if (
+          generation !== this.generation ||
+          !this.isConnected ||
+          (refresh && this.deferSentPlainPreview(refresh))
+        ) {
+          return;
+        }
+      }
       const liveRaw =
         live?.kind === "sent" &&
         !inspection.decoded &&
@@ -1675,7 +1891,8 @@ export class MessageInspector extends WebUIElement {
             inspection.originalText ??
             (inspection.representation === "original-text" ? inspection.display : null),
           mediaType: inspection.metadata.mediaType,
-          formatted: inspection.representation === "formatted-json",
+          formatted: inspection.representation === "formatted-json" || this.viewer === "formatted",
+          decoded: inspection.decoded,
           truncated: inspection.truncated,
         };
       }
@@ -1695,6 +1912,9 @@ export class MessageInspector extends WebUIElement {
           this.setRetainedPreviewDetails(inspection.metadata, {
             facts: this.retainedPreviewDetails.facts,
             notice: this.retainedPreviewDetails.notice,
+            ...(this.retainedPreviewDetails.formattedNotice
+              ? { formattedNotice: this.retainedPreviewDetails.formattedNotice }
+              : {}),
             updateDeferred: true,
           });
           return;
@@ -1745,9 +1965,14 @@ export class MessageInspector extends WebUIElement {
         metadata: "Metadata",
         unavailable: "Unavailable",
       };
-      this.viewerLabel =
+      // Even a valid JSON prefix is shown verbatim. Do not describe it as
+      // formatted or claim an XSSI prefix was removed from the displayed text.
+      const rawPrefix = inspection.truncated && inspection.representation === "formatted-json";
+      const label =
         (this.viewer === "auto" ? "Auto · " : "") +
-        (labels[inspection.representation] ?? inspection.representation);
+        (rawPrefix ? "Text" : (labels[inspection.representation] ?? inspection.representation));
+      let formattedNotice =
+        inspection.representation === "formatted-json" && !rawPrefix ? inspection.warning : null;
       const facts =
         " · " +
         formatBytes(inspection.displayBytes) +
@@ -1760,7 +1985,7 @@ export class MessageInspector extends WebUIElement {
         (inspection.decoded ? "content decoded" : "no content decoding") +
         (inspection.truncated ? " · preview limited" : "");
       let notice = [
-        inspection.warning,
+        inspection.representation === "formatted-json" ? null : inspection.warning,
         inspection.truncated ? "Preview limited to the displayed portion." : "",
       ]
         .filter(Boolean)
@@ -1798,15 +2023,29 @@ export class MessageInspector extends WebUIElement {
         source.originalText !== preview.originalText ||
         source.mediaType !== preview.mediaType ||
         source.formatted !== preview.formatted ||
+        source.decoded !== preview.decoded ||
+        preview.fullJson ||
         source.truncated !== preview.truncated
       ) {
+        this.viewerLabel = label;
         this.bodySource = source;
+      } else {
+        // The same sent preview stays mounted across refreshes. Its viewer
+        // won't re-emit the actual formatting result or the prefix notice.
+        formattedNotice ??= this.retainedPreviewDetails?.formattedNotice ?? null;
       }
+      // A growing request can fit in the byte preview and already exceed the
+      // JSON structure budget. Keep its page source until a complete snapshot
+      // replaces it, even if a background refresh is deferred while reading.
       this.bodyExpansion =
-        inspection.truncated && source
+        source && (inspection.truncated || inspection.metadata.availability !== "complete")
           ? { kind: "body", id: detail.id, boundary: this.boundary, decoded: inspection.decoded }
           : null;
-      this.setRetainedPreviewDetails(inspection.metadata, { facts, notice });
+      this.setRetainedPreviewDetails(inspection.metadata, {
+        facts,
+        notice,
+        ...(formattedNotice ? { formattedNotice } : {}),
+      });
       this.imageUrl = inspection.previewHandle
         ? convertFileSrc("preview/" + inspection.previewHandle, "transmog-preview")
         : "";
@@ -1939,7 +2178,7 @@ export class MessageInspector extends WebUIElement {
       result.total == null ? "" : `${formatBytes(result.total)} · ${bodySizeSource}`;
     const label = result.bytes
       ? "Hex"
-      : result.source?.formatted
+      : result.source?.formatted && !result.truncated
         ? "JSON"
         : result.source
           ? "Text"
@@ -2117,6 +2356,7 @@ export class MessageInspector extends WebUIElement {
       body.availability === "complete" && !this.sentCaptureStatusUnavailable
         ? ""
         : this.retentionReason(body),
+      this.jsonLimited ? "" : details.formattedNotice,
       details.notice,
       details.refreshFailed
         ? "The preview could not be updated. Use Refresh preview to try again."
@@ -2282,6 +2522,7 @@ export class MessageInspector extends WebUIElement {
     }
   }
   disconnectedCallback(): void {
+    this.cancelJsonRead();
     this.choiceGeneration++;
     this.choiceVisible = false;
     this.choiceObserver?.disconnect();

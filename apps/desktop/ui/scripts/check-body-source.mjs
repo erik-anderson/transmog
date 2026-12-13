@@ -999,7 +999,14 @@ export async function checkJsonFields(page) {
     await page.keyboard.press("Shift+F10");
     await menu.getByRole("menuitem", { name: "Copy body preview", exact: true }).click();
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), text);
+    if (!truncated) {
+      await inspector.getByRole("button", { name: "Load full JSON" }).click();
+      await inspector.getByRole("button", { name: "Fields", exact: true }).waitFor();
+      assert.equal(await source.evaluate((v) => v.displayDocument.nodes.size), 35);
+    }
   }
+  await checkJsonPreviewLifecycle(inspector, source);
+  await checkFullJson(page, inspector, source);
   await inspector.evaluate((i) => i.inspectBody());
   await waitForBodySource(inspector);
   await inspector.getByRole("button", { name: "Fields", exact: true }).waitFor();
@@ -1020,6 +1027,368 @@ export async function checkJsonFields(page) {
     0,
   );
   await page.goto("https://workspace.test/");
+}
+
+async function checkJsonPreviewLifecycle(inspector, source) {
+  const fields = inspector.getByRole("button", { name: "Fields", exact: true });
+  const load = inspector.getByRole("button", { name: "Load full JSON" });
+  // A growing capture can keep the exact same preview bytes while the
+  // initially complete document becomes a prefix of a longer body.
+  const original = ")]}'\n" + '{"n":123}';
+  await inspector.evaluate((i, originalText) => {
+    i.bodySourceMode = "source";
+    i.bodySource = {
+      key: "formatted-live-prefix",
+      text: '{\n  "n": 123\n}',
+      originalText,
+      mediaType: "application/json",
+      formatted: true,
+      truncated: false,
+    };
+  }, original);
+  await fields.waitFor();
+  await waitForBodySource(inspector, '{\n  "n": 123\n}');
+  const defer = await source.evaluate((view) => {
+    view.editor.focus();
+    return view.shouldDeferLiveUpdate({ ...view.preview, truncated: true });
+  });
+  await inspector.evaluate((i) => {
+    i.bodySource = { ...i.bodySource, liveUpdate: true, truncated: true };
+  });
+  await load.waitFor();
+  await waitForBodySource(inspector, original);
+  assert.equal(await source.evaluate((view) => view.model.getValue()), original);
+  assert.equal(defer, true, "Keep the formatted view while the user is reading it");
+  await inspector.evaluate((i) => {
+    i.bodySourceLanguage = "json";
+    i.bodySource = {
+      key: "live-prefix",
+      text: "123",
+      originalText: "123",
+      mediaType: "text/plain",
+      formatted: false,
+      truncated: false,
+    };
+  });
+  await fields.click();
+  await source.getByRole("tree").waitFor();
+  await inspector.evaluate((i) => {
+    i.bodySource = { ...i.bodySource, liveUpdate: true, truncated: true };
+  });
+  await load.waitFor();
+  assert.equal(
+    await source.getByRole("tree").isVisible(),
+    true,
+    "retain the open snapshot during a status-only update",
+  );
+  await inspector.evaluate((i) => i.showMode("headers"));
+  await source.waitFor({ state: "hidden" });
+  await inspector.evaluate((i) => i.showMode("body"));
+  await waitForBodySource(inspector, "123");
+  assert.equal(
+    await fields.count(),
+    0,
+    "reopening an incomplete prefix must not leave an empty Fields view",
+  );
+  await inspector.evaluate((i) => {
+    i.bodySource = { ...i.bodySource };
+  });
+  await load.waitFor();
+  await inspector.evaluate((i) => {
+    i.bodySourceLanguage = "plaintext";
+  });
+  await load.waitFor({ state: "hidden" });
+  assert.equal(await source.locator(".source-status").count(), 0);
+  await inspector.evaluate((i) => {
+    i.bodySourceLanguage = "auto";
+    i.bodySourceMode = "source";
+  });
+}
+
+async function checkFullJson(page, inspector, source) {
+  await page.evaluate(() => {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.restoreJsonFixture = () => {
+      window.__TAURI_INTERNALS__.invoke = invoke;
+    };
+    window.jsonReads = [];
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command === "capture_body_page") {
+        window.jsonReads.push([args.offset, args.decoded, args.boundary]);
+        if (window.jsonFixture === "broken") return { text: "[", truncated: true, nextOffset: 0 };
+        if (window.jsonFixture === "invalid") return { text: "123?", truncated: false };
+        if (window.jsonFixture === "stale") {
+          await new Promise((resolve) => {
+            window.finishStaleJson = resolve;
+          });
+          return { text: "false", truncated: false };
+        }
+        if (args.offset === 0) return { text: ")]}'\n123", truncated: true, nextOffset: 16 };
+        if (window.jsonReads.length === 2)
+          await new Promise((resolve) => {
+            window.resumeJsonRead = resolve;
+          });
+        return { text: "45678901234567890", truncated: false };
+      }
+      const result = await invoke(command, args);
+      if (command !== "inspect_body") return result;
+      if (args.request.representation === "formatted")
+        return { ...result, representation: "unavailable", display: "", originalText: null };
+      if (args.request.representation === "original-text")
+        return {
+          ...result,
+          representation: "original-text",
+          display:
+            window.jsonFixture === "wide-number"
+              ? ")]}'\n1e400"
+              : "[".repeat(160) + "1e400" + "]".repeat(160),
+          originalText: null,
+          truncated: false,
+        };
+      if (window.jsonFixture === "complete") {
+        const value = "[".repeat(40) + "0" + "]".repeat(40);
+        return {
+          ...result,
+          representation: "formatted-json",
+          display: value,
+          originalText: ")]}'\n" + value,
+          warning: "XSSI prefix omitted from this formatted view.",
+          truncated: false,
+        };
+      }
+      // This prefix is itself a valid value. It must never appear as the complete document.
+      return {
+        ...result,
+        decoded: true,
+        representation: "formatted-json",
+        display: "123",
+        originalText: ")]}'\n123",
+        warning: "XSSI prefix omitted from this formatted view.",
+        truncated: true,
+      };
+    };
+  });
+  await inspector.getByLabel("Body viewer", { exact: true }).selectOption("auto");
+  await inspector.evaluate((i) => i.inspectBody());
+  const load = inspector.getByRole("button", { name: "Load full JSON" });
+  const fields = inspector.getByRole("button", { name: "Fields", exact: true });
+  await load.waitFor();
+  assert.equal(await fields.count(), 0);
+  assert.match(await inspector.locator(".full-json").innerText(), /memory/);
+  assert.doesNotMatch(await inspector.locator(".body-notice").innerText(), /XSSI/);
+  const viewport = page.viewportSize();
+  for (const [width, height] of [
+    [1440, 900],
+    [960, 720],
+  ]) {
+    await page.setViewportSize({ width, height });
+    await load.scrollIntoViewIfNeeded();
+    await inspector.screenshot({
+      path: resolve(import.meta.dirname, "../../../../target/ui-check/full-json-" + width + ".png"),
+    });
+  }
+  await page.setViewportSize(viewport);
+  await load.press("Enter");
+  await page.waitForFunction(() => !!window.resumeJsonRead);
+  await inspector.getByRole("button", { name: "Cancel loading JSON" }).click();
+  await page.evaluate(() => window.resumeJsonRead());
+  await load.waitFor();
+  assert.equal(await fields.count(), 0);
+  await load.click();
+  await fields.waitFor();
+  assert.equal(await source.evaluate((v) => v.jsonDocument.root.scalar), "12345678901234567890");
+  assert.match(await source.locator(".source-status").innerText(), /XSSI prefix omitted/);
+  assert.deepEqual(await page.evaluate(() => window.jsonReads.slice(-2)), [
+    [0, true, "client-response"],
+    [16, true, "client-response"],
+  ]);
+  const collapse = inspector.getByRole("button", { name: "Show preview", exact: true });
+  await collapse.press("Enter");
+  await load.waitFor();
+  await load.and(page.locator(":focus")).waitFor({ timeout: 3000 });
+  assert.equal(await fields.count(), 0);
+  // Opening the paged text should supersede a slow full JSON read.
+  const showText = inspector.getByRole("button", { name: "Show full text", exact: true });
+  const pages = inspector.locator(".body-expansion capture-text");
+  await page.evaluate(() => (window.jsonFixture = "stale"));
+  await load.click();
+  await page.waitForFunction(() => !!window.finishStaleJson);
+  await page.evaluate(() => (window.jsonFixture = ""));
+  await showText.click();
+  await pages.getByText("Page 1", { exact: true }).waitFor();
+  await page.evaluate(() => {
+    window.finishStaleJson();
+    delete window.finishStaleJson;
+  });
+  assert.equal(await load.isVisible(), true, "Paged text took ownership of the body view");
+  await pages.getByRole("button", { name: "Next page" }).click();
+  await pages.getByText("45678901234567890").waitFor();
+  await pages.getByRole("button", { name: "Show preview" }).click();
+
+  // A pending text page must not reappear after a later JSON request fails.
+  await page.evaluate(() => (window.jsonFixture = "stale"));
+  await showText.click();
+  await page.waitForFunction(() => !!window.finishStaleJson);
+  await page.evaluate(() => (window.jsonFixture = "broken"));
+  await load.click();
+  await inspector.getByText(/Could not load the full body/).waitFor();
+  await page.evaluate(() => {
+    window.finishStaleJson();
+    delete window.finishStaleJson;
+  });
+  assert.equal(await showText.isVisible(), true, "Late page did not replace the preview");
+
+  // Returning to Body must not revive a load abandoned in another tab.
+  await page.evaluate(() => (window.jsonFixture = "stale"));
+  await load.click();
+  await page.waitForFunction(() => !!window.finishStaleJson);
+  await inspector.evaluate((i) => i.showMode("headers"));
+  await source.waitFor({ state: "hidden" });
+  await inspector.evaluate((i) => i.showMode("body"));
+  await source.waitFor();
+  await page.evaluate(() => {
+    window.finishStaleJson();
+    delete window.finishStaleJson;
+  });
+  assert.equal(await load.isVisible(), true, "Returning to Body kept the preview");
+  await page.evaluate(() => (window.jsonFixture = "invalid"));
+  await load.click();
+  await source.getByText(/full body is not valid JSON/).waitFor();
+  assert.equal(await inspector.evaluate((i) => i.viewerLabel), "Text");
+  assert.equal(await fields.count(), 0);
+  await collapse.click();
+  await page.evaluate(() => (window.jsonFixture = "complete"));
+  await inspector.evaluate((i) => i.inspectBody());
+  await load.waitFor();
+  assert.match(await source.evaluate((v) => v.bodySourceText), /^\)\]\}'/);
+  assert.equal(await inspector.locator(".body-notice").count(), 0);
+  await page.evaluate(() => (window.jsonFixture = "stale"));
+  await inspector.evaluate((i) => i.inspectBody());
+  await load.click();
+  await page.waitForFunction(() => !!window.finishStaleJson);
+  await inspector.getByLabel("Body viewer", { exact: true }).selectOption("formatted");
+  await load.click();
+  await fields.waitFor();
+  await page.evaluate(() => window.finishStaleJson());
+  assert.equal(await source.evaluate((v) => v.displayDocument.nodes.size), 161);
+  await fields.click();
+  await source.getByRole("tree").waitFor();
+  await checkWideJsonTree(source.locator("extension-visualizer"));
+  await source.evaluate((v) => {
+    if (v.displayDocument !== v.jsonDocument) throw new Error("Full view built a duplicate tree");
+    const leaf = [...v.jsonDocument.nodes.values()].at(-1);
+    v.sourceSnapshot.showSource(leaf.id);
+  });
+  await waitForBodySource(inspector);
+  assert.equal(
+    await source.evaluate((v) => v.model.getValueInRange(v.editor.getSelection())),
+    "1e400",
+  );
+  await page.evaluate(() => (window.jsonFixture = "wide-number"));
+  await inspector.evaluate((i) => i.inspectBody());
+  await waitForBodySource(inspector, "1e400");
+  await fields.waitFor();
+  assert.equal(await inspector.evaluate((i) => i.viewerLabel), "JSON");
+  assert.match(await inspector.locator(".body-notice").innerText(), /XSSI prefix omitted/);
+  await page.evaluate(() => window.restoreJsonFixture());
+  await inspector.getByLabel("Body viewer", { exact: true }).selectOption("auto");
+}
+
+async function checkWideJsonTree(viewer) {
+  const tree = viewer.getByRole("tree");
+  // Expanding a large branch can switch to a scaled scrollbar mid-list.
+  // Use real expansion and layout, while sharing the offscreen leaf data.
+  const positions = await viewer.evaluate(async (v) => {
+    const original = v.root;
+    const viewport = v.treeViewport;
+    const leaves = Array.from({ length: 256 }, (_, i) => ({
+      id: "item-" + i,
+      name: String(i),
+      children: [],
+      spans: [],
+    }));
+    const branch = {
+      id: "wide-branch",
+      name: "Wide",
+      children: Array.from({ length: 350_000 }, (_, i) => leaves[i % leaves.length]),
+      spans: [],
+    };
+    try {
+      v.root = { ...original, children: [...leaves.slice(0, 80), branch, ...leaves.slice(80)] };
+      v.nodes.set(branch.id, branch);
+      v.updateRows();
+      await v.$whenRendered();
+      viewport.scrollTop = 26 * 78;
+      v.windowRows();
+      const position = async () => {
+        await v.$whenRendered();
+        const button = viewport.querySelector('[aria-label$=" Wide"]');
+        return button
+          ? button.getBoundingClientRect().top - viewport.getBoundingClientRect().top
+          : null;
+      };
+      const before = await position();
+      await v.toggleNode(branch.id);
+      const expanded = await position();
+      await v.toggleNode(branch.id);
+      return [before, expanded, await position()];
+    } finally {
+      viewport.scrollTop = 0;
+      v.root = original;
+      v.expanded.delete(branch.id);
+      v.nodes.delete(branch.id);
+      v.updateRows();
+      await v.$whenRendered();
+    }
+  });
+  assert.ok(
+    positions.every((y) => y !== null && Math.abs(y - positions[0]) < 2),
+    "Branch moved when changing scroll scale: " + JSON.stringify(positions),
+  );
+  // Exercise a logical tree taller than Chromium's layout maximum. Reuse offscreen
+  // rows so the fixture does not need a second million-node document.
+  await viewer.evaluate(async (v) => {
+    const [head, tail] = v.allRows;
+    const filler = Array.from({ length: 1024 }, (_, i) => ({
+      ...tail,
+      id: "filler-" + i,
+      domId: "test-row-" + i,
+      selected: false,
+    }));
+    v.allRows = Array.from({ length: 1_500_000 }, (_, i) => filler[i % filler.length]);
+    v.allRows[0] = head;
+    v.allRows[v.allRows.length - 1] = tail;
+    v.windowRows();
+    await v.$whenRendered();
+  });
+  try {
+    await tree.press("End");
+    const selected = tree.getByRole("treeitem", { selected: true });
+    await selected.filter({ hasText: "JSON" }).waitFor();
+    await viewer
+      .page()
+      .waitForFunction(
+        (v) => v.treeViewport.scrollTop > 0 && v.visualizerActiveRow === v.allRows.at(-1).domId,
+        await viewer.elementHandle(),
+      );
+    const visible = await selected.evaluate((row) => {
+      const viewport = row.closest('[role="tree"]').getBoundingClientRect();
+      const rect = row.getBoundingClientRect();
+      return (
+        rect.height === 26 && rect.top >= viewport.top - 1 && rect.bottom <= viewport.bottom + 1
+      );
+    });
+    assert.equal(visible, true, "End must reveal the final field at normal row height");
+    await tree.press("Home");
+    await viewer
+      .page()
+      .waitForFunction(
+        (v) => v.treeViewport.scrollTop === 0 && v.visualizerActiveRow === v.allRows[0].domId,
+        await viewer.elementHandle(),
+      );
+  } finally {
+    await viewer.evaluate((v) => v.updateRows());
+  }
 }
 
 export async function checkBodySourceBounds(page) {

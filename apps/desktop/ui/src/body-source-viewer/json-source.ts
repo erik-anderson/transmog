@@ -11,14 +11,18 @@ import {
 import type { StructuredSnapshot, Value, VisualizerNode } from "../extension-visualizer/models.js";
 
 export type JsonKind = "object" | "array" | "string" | "number" | "boolean" | "null";
-export interface JsonSourceNode {
+interface JsonRange {
+  nameStart: number;
+  start: number;
+  end: number;
+}
+export interface JsonSourceNode extends JsonRange {
   id: string;
   name: string;
   named: boolean;
   keyToken: string | null;
-  nameStart: number;
-  start: number;
-  end: number;
+  /** Display positions recorded by the full formatter. Source offsets stay original. */
+  formatted?: JsonRange;
   kind: JsonKind;
   /** Decoded strings and exact literal tokens; never rounded through Number. */
   scalar: string | null;
@@ -38,11 +42,14 @@ export class JsonSourceError extends Error {
 }
 const pointerPart = (value: string): string => value.replaceAll("~", "~0").replaceAll("/", "~1");
 
-/** A bounded JSON token parser. Object occurrences/order and literal spelling survive. */
-export function parseJsonSource(source: string): JsonSourceDocument {
+/** Only automatic previews are bounded. Object occurrences/order and literal spelling survive. */
+export function parseJsonSource(
+  source: string,
+  mode: "preview" | "full" = "preview",
+): JsonSourceDocument {
   if (
-    source.length > COPY_TEXT_BYTES ||
-    new TextEncoder().encode(source).length > COPY_TEXT_BYTES
+    mode === "preview" &&
+    (source.length > COPY_TEXT_BYTES || new TextEncoder().encode(source).length > COPY_TEXT_BYTES)
   ) {
     throw new JsonSourceError("limit");
   }
@@ -94,7 +101,7 @@ export function parseJsonSource(source: string): JsonSourceDocument {
     nameStart: number,
     id: string,
   ): JsonSourceNode => {
-    if (depth > 32 || nodes.size >= 10000) {
+    if (mode === "preview" && (depth > 32 || nodes.size >= 10000)) {
       throw new JsonSourceError("limit");
     }
     whitespace();
@@ -116,39 +123,7 @@ export function parseJsonSource(source: string): JsonSourceDocument {
     const character = source[offset];
     if (character === "{" || character === "[") {
       node.kind = character === "{" ? "object" : "array";
-      const close = character === "{" ? "}" : "]";
       offset++;
-      whitespace();
-      if (source[offset] !== close) {
-        for (;;) {
-          whitespace();
-          const nameAt = offset;
-          let childName = "[" + node.children.length + "]",
-            key: string | null = null;
-          if (node.kind === "object") {
-            const token = stringToken();
-            childName = token.value;
-            key = token.token;
-            whitespace();
-            if (source[offset++] !== ":") {
-              invalid();
-            }
-          }
-          node.children.push(
-            parse(depth + 1, childName, true, key, nameAt, `${id}.${node.children.length}`),
-          );
-          whitespace();
-          if (source[offset] === close) {
-            break;
-          }
-          if (source[offset++] !== ",") {
-            invalid();
-          }
-        }
-      }
-      if (source[offset++] !== close) {
-        invalid();
-      }
     } else if (character === '"') {
       node.kind = "string";
       node.scalar = stringToken().value;
@@ -178,13 +153,62 @@ export function parseJsonSource(source: string): JsonSourceDocument {
     node.end = offset;
     return node;
   };
+  // Keep nesting on the heap. Only open containers need a frame.
+  const open: JsonSourceNode[] = [];
+  const begin = (node: JsonSourceNode): void => {
+    if (node.kind === "object" || node.kind === "array") {
+      open.push(node);
+    }
+  };
   const root = parse(0, "JSON", false, null, prefixLength, "json-0");
+  begin(root);
+  while (open.length) {
+    const parent = open[open.length - 1]!;
+    const object = parent.kind === "object";
+    whitespace();
+    if (source[offset] === (object ? "}" : "]")) {
+      parent.end = ++offset;
+      open.pop();
+      continue;
+    }
+    const index = parent.children.length;
+    if (index) {
+      if (source[offset++] !== ",") {
+        invalid();
+      }
+      whitespace();
+    }
+    const nameAt = offset;
+    const key = object ? stringToken() : null;
+    if (object) {
+      whitespace();
+      if (source[offset++] !== ":") {
+        invalid();
+      }
+    }
+    // Bound the length of internal IDs even for arbitrarily deep inputs.
+    const id = open.length > 32 ? "json-n" + nodes.size : parent.id + "." + index;
+    const child = parse(
+      open.length,
+      key?.value ?? "[" + index + "]",
+      true,
+      key?.token ?? null,
+      nameAt,
+      id,
+    );
+    parent.children.push(child);
+    begin(child);
+  }
   whitespace();
   if (offset !== source.length) {
     invalid();
   }
-  const pointers = (node: JsonSourceNode, pointer: string | null): void => {
-    node.pointer = pointer;
+  // Nodes were inserted in parent-before-child order.
+  root.pointer = "";
+  for (const node of nodes.values()) {
+    if (!node.children.length || node.pointer === null) {
+      continue;
+    }
     const counts = new Map<string, number>();
     if (node.kind === "object") {
       for (const child of node.children) {
@@ -197,13 +221,9 @@ export function parseJsonSource(source: string): JsonSourceDocument {
       // and operating systems can normalize line-ending controls.
       // eslint-disable-next-line no-control-regex -- Only offer lossless plain pointers.
       const uncopyable = /[\u0000-\u001f\ud800-\udfff]/u.test(child.name);
-      pointers(
-        child,
-        pointer === null || counts.get(child.name)! > 1 || uncopyable ? null : pointer + "/" + part,
-      );
+      child.pointer = counts.get(child.name)! > 1 || uncopyable ? null : node.pointer + "/" + part;
     }
-  };
-  pointers(root, "");
+  }
   return { source, root, nodes, prefixLength };
 }
 
@@ -232,38 +252,66 @@ export function replaceJsonSourceValue(
 }
 
 /** Indentation changes whitespace only; keys, duplicate occurrences and tokens stay exact. */
-export function formatJsonSource(document: JsonSourceDocument): string {
+export function formatJsonSource(
+  document: JsonSourceDocument,
+  mode: "preview" | "full" = "preview",
+): string {
   let length = 0;
   const pieces: string[] = [];
   const add = (text: string): void => {
     length += text.length;
-    if (length > COPY_TEXT_BYTES) {
+    if (mode === "preview" && length > COPY_TEXT_BYTES) {
       throw new JsonSourceError("limit");
     }
     pieces.push(text);
   };
-  const render = (node: JsonSourceNode, depth: number): void => {
-    if (node.kind !== "object" && node.kind !== "array") {
-      add(document.source.slice(node.start, node.end));
-      return;
+  // Saturate indentation so deep documents don't create quadratic whitespace.
+  const indent = (depth: number) => "  ".repeat(Math.min(depth, 64));
+  // Record display positions as we go so full inspection never needs a second tree.
+  const push = (node: JsonSourceNode, nameStart: number) => {
+    if (mode === "full") {
+      node.formatted = { nameStart, start: length, end: length };
     }
+    return { node, next: 0 };
+  };
+  const stack = [push(document.root, 0)];
+  while (stack.length) {
+    const frame = stack[stack.length - 1]!;
+    const { node, next } = frame;
     const object = node.kind === "object";
-    add(object ? "{" : "[");
-    for (const [index, child] of node.children.entries()) {
-      add((index ? ",\n" : "\n") + "  ".repeat(depth + 1));
+    if (!object && node.kind !== "array") {
+      add(document.source.slice(node.start, node.end));
+      if (mode === "full") {
+        node.formatted!.end = length;
+      }
+      stack.pop();
+      continue;
+    }
+    if (!next) {
+      add(object ? "{" : "[");
+    }
+    const child = node.children[next];
+    if (child) {
+      add((next ? ",\n" : "\n") + indent(stack.length));
+      const nameStart = length;
       if (object) {
         add(child.keyToken! + ": ");
       }
-      render(child, depth + 1);
+      frame.next++;
+      stack.push(push(child, nameStart));
+    } else {
+      if (next) {
+        add("\n" + indent(stack.length - 1));
+      }
+      add(object ? "}" : "]");
+      if (mode === "full") {
+        node.formatted!.end = length;
+      }
+      stack.pop();
     }
-    if (node.children.length) {
-      add("\n" + "  ".repeat(depth));
-    }
-    add(object ? "}" : "]");
-  };
-  render(document.root, 0);
+  }
   const output = pieces.join("");
-  if (new TextEncoder().encode(output).length > COPY_TEXT_BYTES) {
+  if (mode === "preview" && new TextEncoder().encode(output).length > COPY_TEXT_BYTES) {
     throw new JsonSourceError("limit");
   }
   return output;
@@ -279,10 +327,16 @@ export function jsonCopyActions(document: JsonSourceDocument, node: JsonSourceNo
       ? [{ id: "value", label: "Copy value", read: () => copyScalar(node.scalar!) }]
       : [];
   if (!scalar) {
+    // Let copyTree stop at its clipboard budget without materializing wide subtrees.
+    function* children(item: JsonSourceNode): Iterable<CopyTreeNode> {
+      for (const child of item.children) {
+        yield tree(child);
+      }
+    }
     const tree = (item: JsonSourceNode): CopyTreeNode => ({
       name: item.name,
       value: item.scalar,
-      children: item.children.map(tree),
+      children: children(item),
     });
     actions.push({ id: "subtree", label: "Copy subtree", read: () => copyTree(tree(node)) });
   }
@@ -298,20 +352,26 @@ export function jsonCopyActions(document: JsonSourceDocument, node: JsonSourceNo
 }
 
 /** A pointer target is a field's key or value; whitespace targets its container. */
-export function jsonNodeAt(document: JsonSourceDocument, offset: number): JsonSourceNode | null {
-  const visit = (node: JsonSourceNode): JsonSourceNode | null => {
-    if (offset < Math.min(node.nameStart, node.start) || offset >= node.end) {
-      return null;
-    }
-    for (const child of node.children) {
-      const found = visit(child);
-      if (found) {
-        return found;
-      }
-    }
-    return node;
+export function jsonNodeAt(
+  document: JsonSourceDocument,
+  offset: number,
+  formatted = false,
+): JsonSourceNode | null {
+  const contains = (node: JsonSourceNode) => {
+    const range = formatted ? node.formatted : node;
+    return !!range && offset >= range.nameStart && offset < range.end;
   };
-  return visit(document.root);
+  let node = document.root;
+  if (!contains(node)) {
+    return null;
+  }
+  for (;;) {
+    const child = node.children.find(contains);
+    if (!child) {
+      return node;
+    }
+    node = child;
+  }
 }
 
 export function jsonSnapshot(
@@ -339,9 +399,21 @@ export function jsonSnapshot(
       value,
       format: { protocol: "JSON " + node.kind },
       spans: [],
-      children: node.children.map(convert),
+      children: [],
     };
   };
+  const root = convert(document.root);
+  const pending = [{ node: document.root, target: root }];
+  while (pending.length) {
+    const { node, target } = pending.pop()!;
+    for (const child of node.children) {
+      const entry = convert(child);
+      target.children.push(entry);
+      if (child.children.length) {
+        pending.push({ node: child, target: entry });
+      }
+    }
+  }
   return {
     id,
     document: {
@@ -349,7 +421,7 @@ export function jsonSnapshot(
       status: editValue ? "Draft" : "Read only",
       presentation: "tree",
       summary: document.nodes.size.toLocaleString() + " JSON values",
-      roots: [convert(document.root)],
+      roots: [root],
       sources: [],
       diagnostics: [],
     },
