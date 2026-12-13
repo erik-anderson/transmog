@@ -116,7 +116,7 @@ export async function checkSavedDemos(page, root) {
     true,
   );
   assert.equal(
-    await save.getByText("Resource exceeds the 32 MiB preview limit", { exact: true }).isVisible(),
+    await save.getByText("Retained response is incomplete", { exact: true }).isVisible(),
     true,
   );
   assert.equal(

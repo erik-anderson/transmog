@@ -259,6 +259,71 @@ fn preference_rows() -> Vec<Row> {
     rows
 }
 
+async fn many_variants(content: &'static str) {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("many.tmcap");
+    let mut rows = vec![row(1, "/page", 1, 10, None, "<p>large preview</p>")];
+    rows.extend((2_u64..=2049).map(|i| row(u128::from(i), "/version", i, 10, None, content)));
+    rows.push(row(2050, "/last", 2050, 10, None, "tail"));
+    fixture(&path, rows);
+    let app = Application::new(AppConfig {
+        body_store: Some(BodyStoreConfig::product_default(root.path().join("cache"))),
+        ..AppConfig::default()
+    })
+    .unwrap();
+    app.import_trace(
+        TraceImportRequest {
+            path,
+            operation_id: "many".into(),
+            password: None,
+            max_file_bytes: u64::MAX,
+        },
+        Arc::new(|_| {}),
+    )
+    .await
+    .unwrap();
+    let entry = candidates(&app, None, CapturedPageScope::AllLoaded)
+        .into_iter()
+        .find(|c| c.url.ends_with("/page"))
+        .unwrap();
+    let page = app
+        .prepare_captured_page(
+            format!("{:032x}", entry.id.0),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert_eq!((page.resources, page.skipped), (2050, 0));
+    assert_eq!(response(&page, "/last", &[]), "tail");
+    assert_eq!(
+        page.diagnostics().snapshot().bytes,
+        2048 * content.len() as u64 + b"<p>large preview</p>tail".len() as u64
+    );
+    let scene = durable::DurableScene::freeze(&page, &mut |resource| {
+        Ok(durable::DurableResource {
+            sha256: resource.sha256.clone(),
+            bytes: resource.body.len() as u64,
+            status: resource.status,
+            headers: resource.headers.clone(),
+            reason: resource.reason.clone(),
+        })
+    })
+    .unwrap();
+    scene.validate().unwrap();
+}
+
+#[tokio::test]
+async fn preview_includes_resources_past_2048_variants() {
+    many_variants("small").await;
+}
+
+#[tokio::test]
+#[ignore = "Builds a native trace with more than 256 MiB of decoded resources"]
+async fn preview_and_durable_manifest_span_more_than_256_mib() {
+    static BYTES: [u8; 128 * 1024] = [b'a'; 128 * 1024];
+    many_variants(std::str::from_utf8(&BYTES).unwrap()).await;
+}
+
 async fn preference_scene(root: &std::path::Path) -> CapturedPage {
     let path = root.join("placeholder.tmcap");
     fixture(&path, preference_rows());
@@ -320,6 +385,39 @@ async fn preference_scene(root: &std::path::Path) -> CapturedPage {
     )
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn expired_preview_reports_release_bodies_but_keep_request_history() {
+    let root = tempfile::tempdir().unwrap();
+    let scene = preference_scene(root.path()).await;
+    let report = scene.diagnostics();
+    let response = scene.resolve("GET", &scene.url, None, None, true).unwrap();
+    let body = Arc::downgrade(&response.body);
+    drop(response);
+    assert!(report.supplied_response(1).is_some());
+
+    // Misses roll old hits out of the report too.
+    let references = body.strong_count();
+    for _ in 0..256 {
+        scene.resolve("GET", "https://missing.invalid/", None, None, false);
+    }
+    assert_eq!(body.strong_count(), references - 1);
+    assert!(report.supplied_response(1).is_none());
+
+    scene.resolve("GET", &scene.url, None, None, true).unwrap();
+    assert!(report.supplied_response(258).is_some());
+    report.release_responses();
+    // The window may still serve the page after it leaves the host's recent runs.
+    scene.resolve("GET", &scene.url, None, None, true).unwrap();
+    drop(scene);
+    assert!(body.upgrade().is_none());
+    let snapshot = report.snapshot();
+    assert!(!snapshot.bytes_available);
+    assert_eq!(snapshot.hits, 3);
+    assert_eq!(snapshot.requests.last().unwrap().id, 259);
+    assert!(report.supplied_response(258).is_none());
+    assert!(report.supplied_response(259).is_none());
 }
 
 #[tokio::test]

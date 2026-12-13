@@ -17,6 +17,19 @@ impl Project for transmog_app::AppLifecycle {
         Ok(app_lifecycle_number(self))
     }
 }
+pub fn proxy_routing_mode_number(value: &transmog_app::ProxyRoutingMode) -> u32 {
+    match value {
+        transmog_app::ProxyRoutingMode::System => 0,
+        transmog_app::ProxyRoutingMode::Manual => 1,
+    }
+}
+impl Project for transmog_app::ProxyRoutingMode {
+    type View = u32;
+    fn project(&self, arena: &mut Arena) -> Result<Self::View, AppError> {
+        let _ = &arena;
+        Ok(proxy_routing_mode_number(self))
+    }
+}
 pub fn process_inspection_mode_number(value: &transmog_app::ProcessInspectionMode) -> u32 {
     match value {
         transmog_app::ProcessInspectionMode::All => 0,
@@ -75,6 +88,7 @@ impl FromAbi for transmog_app::ProcessInspectionPolicy {
 pub struct ViewAppStatus {
     pub lifecycle: u32,
     pub listener: Optional<Text>,
+    pub routing_mode: Optional<u32>,
     pub summary: Text,
     pub host_restore_pending: u32,
     pub process_inspection: ViewProcessInspectionPolicy,
@@ -88,6 +102,7 @@ impl Project for transmog_app::AppStatus {
         Ok(ViewAppStatus {
             lifecycle: self.lifecycle.project(arena)?,
             listener: self.listener.project(arena)?,
+            routing_mode: self.routing_mode.project(arena)?,
             summary: self.summary.project(arena)?,
             host_restore_pending: self.host_restore_pending.project(arena)?,
             process_inspection: self.process_inspection.project(arena)?,
@@ -612,6 +627,10 @@ impl Project for transmog_app::BufferLimit {
                 kind: 2,
                 ..Default::default()
             },
+            Self::Memory => ViewBufferLimit {
+                kind: 3,
+                ..Default::default()
+            },
         })
     }
 }
@@ -624,6 +643,7 @@ impl FromAbi for transmog_app::BufferLimit {
                 bytes: unsafe { FromAbi::read(&value.custom.bytes, budget) }?,
             },
             2 => Self::Unlimited,
+            3 => Self::Memory,
             _ => return Err(invalid("Invalid BufferLimit discriminant")),
         })
     }
@@ -916,6 +936,54 @@ impl FromAbi for transmog_app::ColumnPreference {
         })
     }
 }
+pub fn header_column_side_number(value: &transmog_app::HeaderColumnSide) -> u32 {
+    match value {
+        transmog_app::HeaderColumnSide::Request => 0,
+        transmog_app::HeaderColumnSide::Response => 1,
+    }
+}
+impl Project for transmog_app::HeaderColumnSide {
+    type View = u32;
+    fn project(&self, arena: &mut Arena) -> Result<Self::View, AppError> {
+        let _ = &arena;
+        Ok(header_column_side_number(self))
+    }
+}
+impl FromAbi for transmog_app::HeaderColumnSide {
+    unsafe fn read(value: &Self::View, budget: &mut InputBudget) -> Result<Self, AppError> {
+        let _ = &budget;
+        Ok(match *value {
+            0 => Self::Request,
+            1 => Self::Response,
+            _ => return Err(invalid("Invalid HeaderColumnSide discriminant")),
+        })
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ViewHeaderColumn {
+    pub side: u32,
+    pub name: Text,
+}
+impl Project for transmog_app::HeaderColumn {
+    type View = ViewHeaderColumn;
+    fn project(&self, arena: &mut Arena) -> Result<Self::View, AppError> {
+        let _ = &arena;
+        Ok(ViewHeaderColumn {
+            side: self.side.project(arena)?,
+            name: self.name.project(arena)?,
+        })
+    }
+}
+impl FromAbi for transmog_app::HeaderColumn {
+    unsafe fn read(value: &Self::View, budget: &mut InputBudget) -> Result<Self, AppError> {
+        let _ = &budget;
+        Ok(Self {
+            side: unsafe { FromAbi::read(&value.side, budget) }?,
+            name: unsafe { FromAbi::read(&value.name, budget) }?,
+        })
+    }
+}
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct ViewWorkspacePreferences {
@@ -931,6 +999,7 @@ pub struct ViewWorkspacePreferences {
     pub compact_rows: u32,
     pub columns: Slice<ViewColumnPreference>,
     pub extension_columns: Slice<Text>,
+    pub header_columns: Slice<ViewHeaderColumn>,
 }
 impl Project for transmog_app::WorkspacePreferences {
     type View = ViewWorkspacePreferences;
@@ -949,6 +1018,7 @@ impl Project for transmog_app::WorkspacePreferences {
             compact_rows: self.compact_rows.project(arena)?,
             columns: self.columns.project(arena)?,
             extension_columns: self.extension_columns.project(arena)?,
+            header_columns: self.header_columns.project(arena)?,
         })
     }
 }
@@ -968,8 +1038,7 @@ impl FromAbi for transmog_app::WorkspacePreferences {
             compact_rows: unsafe { FromAbi::read(&value.compact_rows, budget) }?,
             columns: unsafe { FromAbi::read(&value.columns, budget) }?,
             extension_columns: unsafe { FromAbi::read(&value.extension_columns, budget) }?,
-            // Product settings saves preserve the current desktop workspace layout.
-            header_columns: Vec::new(),
+            header_columns: unsafe { FromAbi::read(&value.header_columns, budget) }?,
         })
     }
 }
@@ -1405,6 +1474,31 @@ impl FromAbi for transmog_app::ClassificationFilter {
         })
     }
 }
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ViewHeaderColumnSearch {
+    pub column: ViewHeaderColumn,
+    pub value: Text,
+}
+impl Project for transmog_app::HeaderColumnSearch {
+    type View = ViewHeaderColumnSearch;
+    fn project(&self, arena: &mut Arena) -> Result<Self::View, AppError> {
+        let _ = &arena;
+        Ok(ViewHeaderColumnSearch {
+            column: self.column.project(arena)?,
+            value: self.value.project(arena)?,
+        })
+    }
+}
+impl FromAbi for transmog_app::HeaderColumnSearch {
+    unsafe fn read(value: &Self::View, budget: &mut InputBudget) -> Result<Self, AppError> {
+        let _ = &budget;
+        Ok(Self {
+            column: unsafe { FromAbi::read(&value.column, budget) }?,
+            value: unsafe { FromAbi::read(&value.value, budget) }?,
+        })
+    }
+}
 pub fn sort_direction_number(value: &transmog_app::SortDirection) -> u32 {
     match value {
         transmog_app::SortDirection::Ascending => 0,
@@ -1469,6 +1563,9 @@ pub struct ViewSessionQueryInput {
     pub filters: Slice<ViewSessionColumnFilter>,
     pub filter_groups: Slice<ViewTrafficFilterGroup>,
     pub extension_filters: Slice<ViewClassificationFilter>,
+    pub header_search: Optional<ViewHeaderColumnSearch>,
+    pub header_columns: Slice<ViewHeaderColumn>,
+    pub header_highlights: Slice<ViewHeaderColumn>,
     pub fetch_destinations: Slice<Text>,
     pub sort: Optional<ViewSessionSort>,
     pub offset: Optional<usize>,
@@ -1492,6 +1589,9 @@ impl Project for transmog_app::SessionQueryInput {
             filters: self.filters.project(arena)?,
             filter_groups: self.filter_groups.project(arena)?,
             extension_filters: self.extension_filters.project(arena)?,
+            header_search: self.header_search.project(arena)?,
+            header_columns: self.header_columns.project(arena)?,
+            header_highlights: self.header_highlights.project(arena)?,
             fetch_destinations: self.fetch_destinations.project(arena)?,
             sort: self.sort.project(arena)?,
             offset: self.offset.project(arena)?,
@@ -1518,13 +1618,47 @@ impl FromAbi for transmog_app::SessionQueryInput {
             filters: unsafe { FromAbi::read(&value.filters, budget) }?,
             filter_groups: unsafe { FromAbi::read(&value.filter_groups, budget) }?,
             extension_filters: unsafe { FromAbi::read(&value.extension_filters, budget) }?,
-            header_search: None,
-            header_columns: Vec::new(),
-            header_highlights: Vec::new(),
+            header_search: unsafe { FromAbi::read(&value.header_search, budget) }?,
+            header_columns: unsafe { FromAbi::read(&value.header_columns, budget) }?,
+            header_highlights: unsafe { FromAbi::read(&value.header_highlights, budget) }?,
             fetch_destinations: unsafe { FromAbi::read(&value.fetch_destinations, budget) }?,
             sort: unsafe { FromAbi::read(&value.sort, budget) }?,
             offset: unsafe { FromAbi::read(&value.offset, budget) }?,
             focus_id: unsafe { FromAbi::read(&value.focus_id, budget) }?,
+        })
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ViewTrafficHeaderValue {
+    pub text: Text,
+    pub repeated: u32,
+}
+impl Project for transmog_app::TrafficHeaderValue {
+    type View = ViewTrafficHeaderValue;
+    fn project(&self, arena: &mut Arena) -> Result<Self::View, AppError> {
+        let _ = &arena;
+        Ok(ViewTrafficHeaderValue {
+            text: self.text.project(arena)?,
+            repeated: self.repeated.project(arena)?,
+        })
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ViewTrafficHeaderCell {
+    pub column: ViewHeaderColumn,
+    pub values: Slice<ViewTrafficHeaderValue>,
+    pub limited: u32,
+}
+impl Project for transmog_app::TrafficHeaderCell {
+    type View = ViewTrafficHeaderCell;
+    fn project(&self, arena: &mut Arena) -> Result<Self::View, AppError> {
+        let _ = &arena;
+        Ok(ViewTrafficHeaderCell {
+            column: self.column.project(arena)?,
+            values: self.values.project(arena)?,
+            limited: self.limited.project(arena)?,
         })
     }
 }
@@ -1634,11 +1768,15 @@ impl Project for transmog_app::AutoResponseMatchView {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct ViewSessionSummary {
+    pub header_cells: Slice<ViewTrafficHeaderCell>,
     pub script_search: Slice<Text>,
     pub request_number: Text,
+    pub sequence: Text,
     pub id: Text,
     pub caller: ViewClientIdentityView,
     pub method: Text,
+    pub client_method: Optional<Text>,
+    pub opaque_connect: u32,
     pub host: Text,
     pub path: Text,
     pub protocol: Text,
@@ -1658,6 +1796,7 @@ pub struct ViewSessionSummary {
     pub capturing: u32,
     pub auto_response: Optional<ViewAutoResponseMatchView>,
     pub url: Text,
+    pub url_truncated: u32,
     pub started_at: u64,
     pub content_type: Optional<Text>,
     pub top_level_navigation: u32,
@@ -1668,11 +1807,15 @@ impl Project for transmog_app::SessionSummary {
     fn project(&self, arena: &mut Arena) -> Result<Self::View, AppError> {
         let _ = &arena;
         Ok(ViewSessionSummary {
+            header_cells: self.header_cells.project(arena)?,
             script_search: self.script_search.project(arena)?,
             request_number: self.request_number.project(arena)?,
+            sequence: self.sequence.project(arena)?,
             id: self.id.project(arena)?,
             caller: self.caller.project(arena)?,
             method: self.method.project(arena)?,
+            client_method: self.client_method.project(arena)?,
+            opaque_connect: self.opaque_connect.project(arena)?,
             host: self.host.project(arena)?,
             path: self.path.project(arena)?,
             protocol: self.protocol.project(arena)?,
@@ -1692,6 +1835,7 @@ impl Project for transmog_app::SessionSummary {
             capturing: self.capturing.project(arena)?,
             auto_response: self.auto_response.project(arena)?,
             url: self.url.project(arena)?,
+            url_truncated: self.url_truncated.project(arena)?,
             started_at: self.started_at.project(arena)?,
             content_type: self.content_type.project(arena)?,
             top_level_navigation: self.top_level_navigation.project(arena)?,
@@ -1950,6 +2094,7 @@ impl Project for transmog_core::AlpsEvidence {
 pub struct ViewPublicCertificate {
     pub sha256: Text,
     pub der: Slice<u8>,
+    pub recorded_fields: Slice<TextEntry>,
 }
 impl Project for transmog_core::PublicCertificate {
     type View = ViewPublicCertificate;
@@ -1958,6 +2103,7 @@ impl Project for transmog_core::PublicCertificate {
         Ok(ViewPublicCertificate {
             sha256: self.sha256.project(arena)?,
             der: self.der.project(arena)?,
+            recorded_fields: self.recorded_fields.project(arena)?,
         })
     }
 }
@@ -2261,6 +2407,7 @@ impl Project for transmog_app::HeaderSummary {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct ViewHeaderView {
+    pub truncated: u32,
     pub index: usize,
     pub value_bytes: Optional<usize>,
     pub field_bytes: Optional<usize>,
@@ -2274,6 +2421,7 @@ impl Project for transmog_app::HeaderView {
     fn project(&self, arena: &mut Arena) -> Result<Self::View, AppError> {
         let _ = &arena;
         Ok(ViewHeaderView {
+            truncated: self.truncated.project(arena)?,
             index: self.index.project(arena)?,
             value_bytes: self.value_bytes.project(arena)?,
             field_bytes: self.field_bytes.project(arena)?,
@@ -2290,7 +2438,10 @@ pub struct ViewHeadView {
     pub summary: ViewHeaderSummary,
     pub boundary: Text,
     pub method: Optional<Text>,
+    pub method_truncated: u32,
     pub target: Optional<Text>,
+    pub target_truncated: u32,
+    pub request_target: Optional<Text>,
     pub status: Optional<u16>,
     pub protocol: Text,
     pub headers: Slice<ViewHeaderView>,
@@ -2303,7 +2454,10 @@ impl Project for transmog_app::HeadView {
             summary: self.summary.project(arena)?,
             boundary: self.boundary.project(arena)?,
             method: self.method.project(arena)?,
+            method_truncated: self.method_truncated.project(arena)?,
             target: self.target.project(arena)?,
+            target_truncated: self.target_truncated.project(arena)?,
+            request_target: self.request_target.project(arena)?,
             status: self.status.project(arena)?,
             protocol: self.protocol.project(arena)?,
             headers: self.headers.project(arena)?,
@@ -2648,6 +2802,58 @@ impl Project for transmog_app::ScriptReportView {
         })
     }
 }
+pub fn script_execution_outcome_number(
+    value: &transmog_core::intercept::ScriptExecutionOutcome,
+) -> u32 {
+    match value {
+        transmog_core::intercept::ScriptExecutionOutcome::Succeeded => 0,
+        transmog_core::intercept::ScriptExecutionOutcome::Failed => 1,
+        transmog_core::intercept::ScriptExecutionOutcome::Skipped => 2,
+    }
+}
+impl Project for transmog_core::intercept::ScriptExecutionOutcome {
+    type View = u32;
+    fn project(&self, arena: &mut Arena) -> Result<Self::View, AppError> {
+        let _ = &arena;
+        Ok(script_execution_outcome_number(self))
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ViewScriptExecution {
+    pub callback: Text,
+    pub outcome: u32,
+    pub reason: Optional<Text>,
+}
+impl Project for transmog_core::intercept::ScriptExecution {
+    type View = ViewScriptExecution;
+    fn project(&self, arena: &mut Arena) -> Result<Self::View, AppError> {
+        let _ = &arena;
+        Ok(ViewScriptExecution {
+            callback: self.callback.project(arena)?,
+            outcome: self.outcome.project(arena)?,
+            reason: self.reason.project(arena)?,
+        })
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ViewScriptExecutionView {
+    pub script: Text,
+    pub phase: Text,
+    pub execution: ViewScriptExecution,
+}
+impl Project for transmog_app::ScriptExecutionView {
+    type View = ViewScriptExecutionView;
+    fn project(&self, arena: &mut Arena) -> Result<Self::View, AppError> {
+        let _ = &arena;
+        Ok(ViewScriptExecutionView {
+            script: self.script.project(arena)?,
+            phase: self.phase.project(arena)?,
+            execution: self.execution.project(arena)?,
+        })
+    }
+}
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct ViewHeaderChanges {
@@ -2749,6 +2955,8 @@ pub struct ViewSessionDetail {
     pub trace_id: Optional<Text>,
     pub original_id: Optional<Text>,
     pub saved_evidence: Slice<TextEntry>,
+    pub saz_pipe_reuse: Optional<Slice<BoolEntry>>,
+    pub saz_blind_connect: Optional<u32>,
     pub source_ip: Optional<Text>,
     pub id: Text,
     pub started_at: u64,
@@ -2760,11 +2968,13 @@ pub struct ViewSessionDetail {
     pub diagnostics: Slice<Text>,
     pub hook_effects: Slice<Text>,
     pub script_reports: Slice<ViewScriptReportView>,
+    pub script_executions: Slice<ViewScriptExecutionView>,
     pub header_effects: Slice<ViewHeaderEffectView>,
     pub body_edits: Slice<ViewBodyEditView>,
     pub auto_response: Optional<ViewAutoResponseMatchView>,
     pub route_selection: Optional<Text>,
     pub route_attempts: Slice<Text>,
+    pub raw_data_truncated: u32,
     pub terminal: Text,
     pub terminal_state: Text,
     pub websocket: Optional<Text>,
@@ -2787,6 +2997,8 @@ impl Project for transmog_app::SessionDetail {
             trace_id: self.trace_id.project(arena)?,
             original_id: self.original_id.project(arena)?,
             saved_evidence: self.saved_evidence.project(arena)?,
+            saz_pipe_reuse: self.saz_pipe_reuse.project(arena)?,
+            saz_blind_connect: self.saz_blind_connect.project(arena)?,
             source_ip: self.source_ip.project(arena)?,
             id: self.id.project(arena)?,
             started_at: self.started_at.project(arena)?,
@@ -2798,11 +3010,13 @@ impl Project for transmog_app::SessionDetail {
             diagnostics: self.diagnostics.project(arena)?,
             hook_effects: self.hook_effects.project(arena)?,
             script_reports: self.script_reports.project(arena)?,
+            script_executions: self.script_executions.project(arena)?,
             header_effects: self.header_effects.project(arena)?,
             body_edits: self.body_edits.project(arena)?,
             auto_response: self.auto_response.project(arena)?,
             route_selection: self.route_selection.project(arena)?,
             route_attempts: self.route_attempts.project(arena)?,
+            raw_data_truncated: self.raw_data_truncated.project(arena)?,
             terminal: self.terminal.project(arena)?,
             terminal_state: self.terminal_state.project(arena)?,
             websocket: self.websocket.project(arena)?,
@@ -2912,308 +3126,342 @@ pub fn layout(index: usize) -> usize {
         3 => std::mem::align_of::<Optional<Text>>(),
         4 => std::mem::size_of::<u32>(),
         5 => std::mem::align_of::<u32>(),
-        6 => std::mem::size_of::<Slice<Text>>(),
-        7 => std::mem::align_of::<Slice<Text>>(),
-        8 => std::mem::size_of::<ViewProcessInspectionPolicy>(),
-        9 => std::mem::align_of::<ViewProcessInspectionPolicy>(),
-        10 => std::mem::size_of::<Optional<u32>>(),
-        11 => std::mem::align_of::<Optional<u32>>(),
-        12 => std::mem::size_of::<ViewAppStatus>(),
-        13 => std::mem::align_of::<ViewAppStatus>(),
-        14 => std::mem::size_of::<ViewAllowedHttpProtocols>(),
-        15 => std::mem::align_of::<ViewAllowedHttpProtocols>(),
-        16 => std::mem::size_of::<u32>(),
-        17 => std::mem::align_of::<u32>(),
-        18 => std::mem::size_of::<u32>(),
-        19 => std::mem::align_of::<u32>(),
+        6 => std::mem::size_of::<Optional<u32>>(),
+        7 => std::mem::align_of::<Optional<u32>>(),
+        8 => std::mem::size_of::<u32>(),
+        9 => std::mem::align_of::<u32>(),
+        10 => std::mem::size_of::<Slice<Text>>(),
+        11 => std::mem::align_of::<Slice<Text>>(),
+        12 => std::mem::size_of::<ViewProcessInspectionPolicy>(),
+        13 => std::mem::align_of::<ViewProcessInspectionPolicy>(),
+        14 => std::mem::size_of::<Optional<u32>>(),
+        15 => std::mem::align_of::<Optional<u32>>(),
+        16 => std::mem::size_of::<ViewAppStatus>(),
+        17 => std::mem::align_of::<ViewAppStatus>(),
+        18 => std::mem::size_of::<ViewAllowedHttpProtocols>(),
+        19 => std::mem::align_of::<ViewAllowedHttpProtocols>(),
         20 => std::mem::size_of::<u32>(),
         21 => std::mem::align_of::<u32>(),
-        22 => std::mem::size_of::<ViewNetworkProfileSettings>(),
-        23 => std::mem::align_of::<ViewNetworkProfileSettings>(),
-        24 => std::mem::size_of::<ViewNetworkProfileSnapshot>(),
-        25 => std::mem::align_of::<ViewNetworkProfileSnapshot>(),
-        26 => std::mem::size_of::<Slice<ViewNetworkProfileSnapshot>>(),
-        27 => std::mem::align_of::<Slice<ViewNetworkProfileSnapshot>>(),
-        28 => std::mem::size_of::<ViewNetworkProfiles>(),
-        29 => std::mem::align_of::<ViewNetworkProfiles>(),
-        30 => std::mem::size_of::<Optional<u16>>(),
-        31 => std::mem::align_of::<Optional<u16>>(),
-        32 => std::mem::size_of::<u32>(),
-        33 => std::mem::align_of::<u32>(),
-        34 => std::mem::size_of::<Slice<TextEntry>>(),
-        35 => std::mem::align_of::<Slice<TextEntry>>(),
-        36 => std::mem::size_of::<ViewClientCertificateSelector>(),
-        37 => std::mem::align_of::<ViewClientCertificateSelector>(),
-        38 => std::mem::size_of::<ViewClientCertificateAction>(),
-        39 => std::mem::align_of::<ViewClientCertificateAction>(),
-        40 => std::mem::size_of::<ViewClientCertificateRule>(),
-        41 => std::mem::align_of::<ViewClientCertificateRule>(),
-        42 => std::mem::size_of::<Slice<ViewClientCertificateRule>>(),
-        43 => std::mem::align_of::<Slice<ViewClientCertificateRule>>(),
-        44 => std::mem::size_of::<ViewClientCertificatePolicy>(),
-        45 => std::mem::align_of::<ViewClientCertificatePolicy>(),
-        46 => std::mem::size_of::<u32>(),
-        47 => std::mem::align_of::<u32>(),
-        48 => std::mem::size_of::<ViewProductPreferences>(),
-        49 => std::mem::align_of::<ViewProductPreferences>(),
-        50 => std::mem::size_of::<ViewBufferLimit>(),
-        51 => std::mem::align_of::<ViewBufferLimit>(),
-        52 => std::mem::size_of::<Optional<usize>>(),
-        53 => std::mem::align_of::<Optional<usize>>(),
-        54 => std::mem::size_of::<Optional<u64>>(),
-        55 => std::mem::align_of::<Optional<u64>>(),
-        56 => std::mem::size_of::<ViewPrivacySettings>(),
-        57 => std::mem::align_of::<ViewPrivacySettings>(),
-        58 => std::mem::size_of::<Optional<i32>>(),
-        59 => std::mem::align_of::<Optional<i32>>(),
-        60 => std::mem::size_of::<ViewWindowState>(),
-        61 => std::mem::align_of::<ViewWindowState>(),
-        62 => std::mem::size_of::<u32>(),
-        63 => std::mem::align_of::<u32>(),
-        64 => std::mem::size_of::<ViewRecentArtifact>(),
-        65 => std::mem::align_of::<ViewRecentArtifact>(),
-        66 => std::mem::size_of::<Slice<ViewRecentArtifact>>(),
-        67 => std::mem::align_of::<Slice<ViewRecentArtifact>>(),
-        68 => std::mem::size_of::<u32>(),
-        69 => std::mem::align_of::<u32>(),
-        70 => std::mem::size_of::<u32>(),
-        71 => std::mem::align_of::<u32>(),
+        22 => std::mem::size_of::<u32>(),
+        23 => std::mem::align_of::<u32>(),
+        24 => std::mem::size_of::<u32>(),
+        25 => std::mem::align_of::<u32>(),
+        26 => std::mem::size_of::<ViewNetworkProfileSettings>(),
+        27 => std::mem::align_of::<ViewNetworkProfileSettings>(),
+        28 => std::mem::size_of::<ViewNetworkProfileSnapshot>(),
+        29 => std::mem::align_of::<ViewNetworkProfileSnapshot>(),
+        30 => std::mem::size_of::<Slice<ViewNetworkProfileSnapshot>>(),
+        31 => std::mem::align_of::<Slice<ViewNetworkProfileSnapshot>>(),
+        32 => std::mem::size_of::<ViewNetworkProfiles>(),
+        33 => std::mem::align_of::<ViewNetworkProfiles>(),
+        34 => std::mem::size_of::<Optional<u16>>(),
+        35 => std::mem::align_of::<Optional<u16>>(),
+        36 => std::mem::size_of::<u32>(),
+        37 => std::mem::align_of::<u32>(),
+        38 => std::mem::size_of::<Slice<TextEntry>>(),
+        39 => std::mem::align_of::<Slice<TextEntry>>(),
+        40 => std::mem::size_of::<ViewClientCertificateSelector>(),
+        41 => std::mem::align_of::<ViewClientCertificateSelector>(),
+        42 => std::mem::size_of::<ViewClientCertificateAction>(),
+        43 => std::mem::align_of::<ViewClientCertificateAction>(),
+        44 => std::mem::size_of::<ViewClientCertificateRule>(),
+        45 => std::mem::align_of::<ViewClientCertificateRule>(),
+        46 => std::mem::size_of::<Slice<ViewClientCertificateRule>>(),
+        47 => std::mem::align_of::<Slice<ViewClientCertificateRule>>(),
+        48 => std::mem::size_of::<ViewClientCertificatePolicy>(),
+        49 => std::mem::align_of::<ViewClientCertificatePolicy>(),
+        50 => std::mem::size_of::<u32>(),
+        51 => std::mem::align_of::<u32>(),
+        52 => std::mem::size_of::<ViewProductPreferences>(),
+        53 => std::mem::align_of::<ViewProductPreferences>(),
+        54 => std::mem::size_of::<ViewBufferLimit>(),
+        55 => std::mem::align_of::<ViewBufferLimit>(),
+        56 => std::mem::size_of::<Optional<usize>>(),
+        57 => std::mem::align_of::<Optional<usize>>(),
+        58 => std::mem::size_of::<Optional<u64>>(),
+        59 => std::mem::align_of::<Optional<u64>>(),
+        60 => std::mem::size_of::<ViewPrivacySettings>(),
+        61 => std::mem::align_of::<ViewPrivacySettings>(),
+        62 => std::mem::size_of::<Optional<i32>>(),
+        63 => std::mem::align_of::<Optional<i32>>(),
+        64 => std::mem::size_of::<ViewWindowState>(),
+        65 => std::mem::align_of::<ViewWindowState>(),
+        66 => std::mem::size_of::<u32>(),
+        67 => std::mem::align_of::<u32>(),
+        68 => std::mem::size_of::<ViewRecentArtifact>(),
+        69 => std::mem::align_of::<ViewRecentArtifact>(),
+        70 => std::mem::size_of::<Slice<ViewRecentArtifact>>(),
+        71 => std::mem::align_of::<Slice<ViewRecentArtifact>>(),
         72 => std::mem::size_of::<u32>(),
         73 => std::mem::align_of::<u32>(),
-        74 => std::mem::size_of::<ViewColumnPreference>(),
-        75 => std::mem::align_of::<ViewColumnPreference>(),
-        76 => std::mem::size_of::<Slice<ViewColumnPreference>>(),
-        77 => std::mem::align_of::<Slice<ViewColumnPreference>>(),
-        78 => std::mem::size_of::<ViewWorkspacePreferences>(),
-        79 => std::mem::align_of::<ViewWorkspacePreferences>(),
-        80 => std::mem::size_of::<ViewProductState>(),
-        81 => std::mem::align_of::<ViewProductState>(),
+        74 => std::mem::size_of::<u32>(),
+        75 => std::mem::align_of::<u32>(),
+        76 => std::mem::size_of::<u32>(),
+        77 => std::mem::align_of::<u32>(),
+        78 => std::mem::size_of::<ViewColumnPreference>(),
+        79 => std::mem::align_of::<ViewColumnPreference>(),
+        80 => std::mem::size_of::<Slice<ViewColumnPreference>>(),
+        81 => std::mem::align_of::<Slice<ViewColumnPreference>>(),
         82 => std::mem::size_of::<u32>(),
         83 => std::mem::align_of::<u32>(),
-        84 => std::mem::size_of::<ViewProxyStartRequest>(),
-        85 => std::mem::align_of::<ViewProxyStartRequest>(),
-        86 => std::mem::size_of::<ViewIncidentWindow>(),
-        87 => std::mem::align_of::<ViewIncidentWindow>(),
-        88 => std::mem::size_of::<Optional<ViewIncidentWindow>>(),
-        89 => std::mem::align_of::<Optional<ViewIncidentWindow>>(),
-        90 => std::mem::size_of::<u32>(),
-        91 => std::mem::align_of::<u32>(),
-        92 => std::mem::size_of::<ViewSessionColumnFilter>(),
-        93 => std::mem::align_of::<ViewSessionColumnFilter>(),
-        94 => std::mem::size_of::<Slice<ViewSessionColumnFilter>>(),
-        95 => std::mem::align_of::<Slice<ViewSessionColumnFilter>>(),
-        96 => std::mem::size_of::<u32>(),
-        97 => std::mem::align_of::<u32>(),
-        98 => std::mem::size_of::<ViewTrafficDimension>(),
-        99 => std::mem::align_of::<ViewTrafficDimension>(),
-        100 => std::mem::size_of::<ViewTrafficFilterValue>(),
-        101 => std::mem::align_of::<ViewTrafficFilterValue>(),
-        102 => std::mem::size_of::<Slice<ViewTrafficFilterValue>>(),
-        103 => std::mem::align_of::<Slice<ViewTrafficFilterValue>>(),
-        104 => std::mem::size_of::<u32>(),
-        105 => std::mem::align_of::<u32>(),
-        106 => std::mem::size_of::<ViewTrafficFilterGroup>(),
-        107 => std::mem::align_of::<ViewTrafficFilterGroup>(),
-        108 => std::mem::size_of::<Slice<ViewTrafficFilterGroup>>(),
-        109 => std::mem::align_of::<Slice<ViewTrafficFilterGroup>>(),
-        110 => std::mem::size_of::<ViewClassificationFilter>(),
-        111 => std::mem::align_of::<ViewClassificationFilter>(),
-        112 => std::mem::size_of::<Slice<ViewClassificationFilter>>(),
-        113 => std::mem::align_of::<Slice<ViewClassificationFilter>>(),
+        84 => std::mem::size_of::<ViewHeaderColumn>(),
+        85 => std::mem::align_of::<ViewHeaderColumn>(),
+        86 => std::mem::size_of::<Slice<ViewHeaderColumn>>(),
+        87 => std::mem::align_of::<Slice<ViewHeaderColumn>>(),
+        88 => std::mem::size_of::<ViewWorkspacePreferences>(),
+        89 => std::mem::align_of::<ViewWorkspacePreferences>(),
+        90 => std::mem::size_of::<ViewProductState>(),
+        91 => std::mem::align_of::<ViewProductState>(),
+        92 => std::mem::size_of::<u32>(),
+        93 => std::mem::align_of::<u32>(),
+        94 => std::mem::size_of::<ViewProxyStartRequest>(),
+        95 => std::mem::align_of::<ViewProxyStartRequest>(),
+        96 => std::mem::size_of::<ViewIncidentWindow>(),
+        97 => std::mem::align_of::<ViewIncidentWindow>(),
+        98 => std::mem::size_of::<Optional<ViewIncidentWindow>>(),
+        99 => std::mem::align_of::<Optional<ViewIncidentWindow>>(),
+        100 => std::mem::size_of::<u32>(),
+        101 => std::mem::align_of::<u32>(),
+        102 => std::mem::size_of::<ViewSessionColumnFilter>(),
+        103 => std::mem::align_of::<ViewSessionColumnFilter>(),
+        104 => std::mem::size_of::<Slice<ViewSessionColumnFilter>>(),
+        105 => std::mem::align_of::<Slice<ViewSessionColumnFilter>>(),
+        106 => std::mem::size_of::<u32>(),
+        107 => std::mem::align_of::<u32>(),
+        108 => std::mem::size_of::<ViewTrafficDimension>(),
+        109 => std::mem::align_of::<ViewTrafficDimension>(),
+        110 => std::mem::size_of::<ViewTrafficFilterValue>(),
+        111 => std::mem::align_of::<ViewTrafficFilterValue>(),
+        112 => std::mem::size_of::<Slice<ViewTrafficFilterValue>>(),
+        113 => std::mem::align_of::<Slice<ViewTrafficFilterValue>>(),
         114 => std::mem::size_of::<u32>(),
         115 => std::mem::align_of::<u32>(),
-        116 => std::mem::size_of::<ViewSessionSort>(),
-        117 => std::mem::align_of::<ViewSessionSort>(),
-        118 => std::mem::size_of::<Optional<ViewSessionSort>>(),
-        119 => std::mem::align_of::<Optional<ViewSessionSort>>(),
-        120 => std::mem::size_of::<ViewSessionQueryInput>(),
-        121 => std::mem::align_of::<ViewSessionQueryInput>(),
-        122 => std::mem::size_of::<Optional<u32>>(),
-        123 => std::mem::align_of::<Optional<u32>>(),
-        124 => std::mem::size_of::<ViewClientIdentityView>(),
-        125 => std::mem::align_of::<ViewClientIdentityView>(),
-        126 => std::mem::size_of::<u32>(),
-        127 => std::mem::align_of::<u32>(),
-        128 => std::mem::size_of::<Optional<u32>>(),
-        129 => std::mem::align_of::<Optional<u32>>(),
-        130 => std::mem::size_of::<ViewStreamLifetime>(),
-        131 => std::mem::align_of::<ViewStreamLifetime>(),
-        132 => std::mem::size_of::<Optional<ViewStreamLifetime>>(),
-        133 => std::mem::align_of::<Optional<ViewStreamLifetime>>(),
-        134 => std::mem::size_of::<ViewLocalResponseSnapshot>(),
-        135 => std::mem::align_of::<ViewLocalResponseSnapshot>(),
-        136 => std::mem::size_of::<Optional<ViewLocalResponseSnapshot>>(),
-        137 => std::mem::align_of::<Optional<ViewLocalResponseSnapshot>>(),
-        138 => std::mem::size_of::<ViewAutoResponseMatchView>(),
-        139 => std::mem::align_of::<ViewAutoResponseMatchView>(),
-        140 => std::mem::size_of::<Optional<ViewAutoResponseMatchView>>(),
-        141 => std::mem::align_of::<Optional<ViewAutoResponseMatchView>>(),
-        142 => std::mem::size_of::<ViewSessionSummary>(),
-        143 => std::mem::align_of::<ViewSessionSummary>(),
-        144 => std::mem::size_of::<Slice<ViewSessionSummary>>(),
-        145 => std::mem::align_of::<Slice<ViewSessionSummary>>(),
-        146 => std::mem::size_of::<ViewSessionPage>(),
-        147 => std::mem::align_of::<ViewSessionPage>(),
-        148 => std::mem::size_of::<ViewTrafficView>(),
-        149 => std::mem::align_of::<ViewTrafficView>(),
-        150 => std::mem::size_of::<u32>(),
-        151 => std::mem::align_of::<u32>(),
-        152 => std::mem::size_of::<ViewStreamState>(),
-        153 => std::mem::align_of::<ViewStreamState>(),
-        154 => std::mem::size_of::<ViewStreamSummary>(),
-        155 => std::mem::align_of::<ViewStreamSummary>(),
-        156 => std::mem::size_of::<Optional<ViewStreamSummary>>(),
-        157 => std::mem::align_of::<Optional<ViewStreamSummary>>(),
-        158 => std::mem::size_of::<ViewComposerOrigin>(),
-        159 => std::mem::align_of::<ViewComposerOrigin>(),
-        160 => std::mem::size_of::<Optional<ViewComposerOrigin>>(),
-        161 => std::mem::align_of::<Optional<ViewComposerOrigin>>(),
-        162 => std::mem::size_of::<u32>(),
-        163 => std::mem::align_of::<u32>(),
-        164 => std::mem::size_of::<ViewTimingPoint>(),
-        165 => std::mem::align_of::<ViewTimingPoint>(),
-        166 => std::mem::size_of::<Slice<ViewTimingPoint>>(),
-        167 => std::mem::align_of::<Slice<ViewTimingPoint>>(),
-        168 => std::mem::size_of::<u32>(),
-        169 => std::mem::align_of::<u32>(),
-        170 => std::mem::size_of::<ViewConnectionTiming>(),
-        171 => std::mem::align_of::<ViewConnectionTiming>(),
-        172 => std::mem::size_of::<Slice<ViewConnectionTiming>>(),
-        173 => std::mem::align_of::<Slice<ViewConnectionTiming>>(),
-        174 => std::mem::size_of::<Slice<u8>>(),
-        175 => std::mem::align_of::<Slice<u8>>(),
-        176 => std::mem::size_of::<ViewAlpsEvidence>(),
-        177 => std::mem::align_of::<ViewAlpsEvidence>(),
-        178 => std::mem::size_of::<Optional<ViewAlpsEvidence>>(),
-        179 => std::mem::align_of::<Optional<ViewAlpsEvidence>>(),
-        180 => std::mem::size_of::<Optional<ViewNetworkProfileSnapshot>>(),
-        181 => std::mem::align_of::<Optional<ViewNetworkProfileSnapshot>>(),
-        182 => std::mem::size_of::<ViewPublicCertificate>(),
-        183 => std::mem::align_of::<ViewPublicCertificate>(),
-        184 => std::mem::size_of::<Slice<ViewPublicCertificate>>(),
-        185 => std::mem::align_of::<Slice<ViewPublicCertificate>>(),
-        186 => std::mem::size_of::<ViewVerificationResult>(),
-        187 => std::mem::align_of::<ViewVerificationResult>(),
-        188 => std::mem::size_of::<Optional<ViewVerificationResult>>(),
-        189 => std::mem::align_of::<Optional<ViewVerificationResult>>(),
-        190 => std::mem::size_of::<ViewTlsEvidence>(),
-        191 => std::mem::align_of::<ViewTlsEvidence>(),
-        192 => std::mem::size_of::<Optional<ViewTlsEvidence>>(),
-        193 => std::mem::align_of::<Optional<ViewTlsEvidence>>(),
-        194 => std::mem::size_of::<ViewTcpObservation>(),
-        195 => std::mem::align_of::<ViewTcpObservation>(),
-        196 => std::mem::size_of::<Optional<ViewTcpObservation>>(),
-        197 => std::mem::align_of::<Optional<ViewTcpObservation>>(),
-        198 => std::mem::size_of::<Optional<i64>>(),
-        199 => std::mem::align_of::<Optional<i64>>(),
-        200 => std::mem::size_of::<ViewSocketIoObservation>(),
-        201 => std::mem::align_of::<ViewSocketIoObservation>(),
-        202 => std::mem::size_of::<Optional<ViewSocketIoObservation>>(),
-        203 => std::mem::align_of::<Optional<ViewSocketIoObservation>>(),
-        204 => std::mem::size_of::<ViewQuicObservation>(),
-        205 => std::mem::align_of::<ViewQuicObservation>(),
-        206 => std::mem::size_of::<Optional<ViewQuicObservation>>(),
-        207 => std::mem::align_of::<Optional<ViewQuicObservation>>(),
-        208 => std::mem::size_of::<ViewTransportObservation>(),
-        209 => std::mem::align_of::<ViewTransportObservation>(),
-        210 => std::mem::size_of::<Slice<ViewTransportObservation>>(),
-        211 => std::mem::align_of::<Slice<ViewTransportObservation>>(),
-        212 => std::mem::size_of::<ViewProtocolObservation>(),
-        213 => std::mem::align_of::<ViewProtocolObservation>(),
-        214 => std::mem::size_of::<Slice<ViewProtocolObservation>>(),
-        215 => std::mem::align_of::<Slice<ViewProtocolObservation>>(),
-        216 => std::mem::size_of::<ViewWorkTiming>(),
-        217 => std::mem::align_of::<ViewWorkTiming>(),
-        218 => std::mem::size_of::<Slice<ViewWorkTiming>>(),
-        219 => std::mem::align_of::<Slice<ViewWorkTiming>>(),
-        220 => std::mem::size_of::<ViewPerformanceEvidence>(),
-        221 => std::mem::align_of::<ViewPerformanceEvidence>(),
-        222 => std::mem::size_of::<ViewHeaderSummary>(),
-        223 => std::mem::align_of::<ViewHeaderSummary>(),
-        224 => std::mem::size_of::<ViewHeaderView>(),
-        225 => std::mem::align_of::<ViewHeaderView>(),
-        226 => std::mem::size_of::<Slice<ViewHeaderView>>(),
-        227 => std::mem::align_of::<Slice<ViewHeaderView>>(),
-        228 => std::mem::size_of::<ViewHeadView>(),
-        229 => std::mem::align_of::<ViewHeadView>(),
-        230 => std::mem::size_of::<Slice<ViewHeadView>>(),
-        231 => std::mem::align_of::<Slice<ViewHeadView>>(),
-        232 => std::mem::size_of::<ViewBodyView>(),
-        233 => std::mem::align_of::<ViewBodyView>(),
-        234 => std::mem::size_of::<Slice<ViewBodyView>>(),
-        235 => std::mem::align_of::<Slice<ViewBodyView>>(),
-        236 => std::mem::size_of::<u32>(),
-        237 => std::mem::align_of::<u32>(),
-        238 => std::mem::size_of::<ViewStoredBodyMetadata>(),
-        239 => std::mem::align_of::<ViewStoredBodyMetadata>(),
-        240 => std::mem::size_of::<Slice<ViewStoredBodyMetadata>>(),
-        241 => std::mem::align_of::<Slice<ViewStoredBodyMetadata>>(),
-        242 => std::mem::size_of::<ViewLogContext>(),
-        243 => std::mem::align_of::<ViewLogContext>(),
-        244 => std::mem::size_of::<ViewLogValue>(),
-        245 => std::mem::align_of::<ViewLogValue>(),
-        246 => std::mem::size_of::<Slice<ViewLogValue>>(),
-        247 => std::mem::align_of::<Slice<ViewLogValue>>(),
-        248 => std::mem::size_of::<u32>(),
-        249 => std::mem::align_of::<u32>(),
-        250 => std::mem::size_of::<ViewSourceLocation>(),
-        251 => std::mem::align_of::<ViewSourceLocation>(),
-        252 => std::mem::size_of::<Optional<ViewSourceLocation>>(),
-        253 => std::mem::align_of::<Optional<ViewSourceLocation>>(),
-        254 => std::mem::size_of::<u32>(),
-        255 => std::mem::align_of::<u32>(),
-        256 => std::mem::size_of::<Optional<u32>>(),
-        257 => std::mem::align_of::<Optional<u32>>(),
-        258 => std::mem::size_of::<ViewStackFrame>(),
-        259 => std::mem::align_of::<ViewStackFrame>(),
-        260 => std::mem::size_of::<Slice<ViewStackFrame>>(),
-        261 => std::mem::align_of::<Slice<ViewStackFrame>>(),
-        262 => std::mem::size_of::<ViewLogRecord>(),
-        263 => std::mem::align_of::<ViewLogRecord>(),
-        264 => std::mem::size_of::<Slice<ViewLogRecord>>(),
-        265 => std::mem::align_of::<Slice<ViewLogRecord>>(),
-        266 => std::mem::size_of::<ViewLogRun>(),
-        267 => std::mem::align_of::<ViewLogRun>(),
-        268 => std::mem::size_of::<Slice<ViewLogRun>>(),
-        269 => std::mem::align_of::<Slice<ViewLogRun>>(),
-        270 => std::mem::size_of::<u32>(),
-        271 => std::mem::align_of::<u32>(),
-        272 => std::mem::size_of::<ViewScriptAnnotation>(),
-        273 => std::mem::align_of::<ViewScriptAnnotation>(),
-        274 => std::mem::size_of::<Slice<ViewScriptAnnotation>>(),
-        275 => std::mem::align_of::<Slice<ViewScriptAnnotation>>(),
-        276 => std::mem::size_of::<ViewExceptionValue>(),
-        277 => std::mem::align_of::<ViewExceptionValue>(),
-        278 => std::mem::size_of::<Slice<ViewExceptionValue>>(),
-        279 => std::mem::align_of::<Slice<ViewExceptionValue>>(),
-        280 => std::mem::size_of::<ViewExceptionDiagnostic>(),
-        281 => std::mem::align_of::<ViewExceptionDiagnostic>(),
-        282 => std::mem::size_of::<Optional<ViewExceptionDiagnostic>>(),
-        283 => std::mem::align_of::<Optional<ViewExceptionDiagnostic>>(),
-        284 => std::mem::size_of::<ViewScriptReportView>(),
-        285 => std::mem::align_of::<ViewScriptReportView>(),
-        286 => std::mem::size_of::<Slice<ViewScriptReportView>>(),
-        287 => std::mem::align_of::<Slice<ViewScriptReportView>>(),
-        288 => std::mem::size_of::<ViewHeaderChanges>(),
-        289 => std::mem::align_of::<ViewHeaderChanges>(),
-        290 => std::mem::size_of::<ViewHeaderEffectView>(),
-        291 => std::mem::align_of::<ViewHeaderEffectView>(),
-        292 => std::mem::size_of::<Slice<ViewHeaderEffectView>>(),
-        293 => std::mem::align_of::<Slice<ViewHeaderEffectView>>(),
-        294 => std::mem::size_of::<ViewBodyEditReport>(),
-        295 => std::mem::align_of::<ViewBodyEditReport>(),
-        296 => std::mem::size_of::<ViewBodyEditView>(),
-        297 => std::mem::align_of::<ViewBodyEditView>(),
-        298 => std::mem::size_of::<Slice<ViewBodyEditView>>(),
-        299 => std::mem::align_of::<Slice<ViewBodyEditView>>(),
-        300 => std::mem::size_of::<ViewSessionDetail>(),
-        301 => std::mem::align_of::<ViewSessionDetail>(),
-        302 => std::mem::size_of::<ViewSessionHint>(),
-        303 => std::mem::align_of::<ViewSessionHint>(),
-        304 => std::mem::size_of::<u32>(),
-        305 => std::mem::align_of::<u32>(),
-        306 => std::mem::size_of::<ViewAppError>(),
-        307 => std::mem::align_of::<ViewAppError>(),
+        116 => std::mem::size_of::<ViewTrafficFilterGroup>(),
+        117 => std::mem::align_of::<ViewTrafficFilterGroup>(),
+        118 => std::mem::size_of::<Slice<ViewTrafficFilterGroup>>(),
+        119 => std::mem::align_of::<Slice<ViewTrafficFilterGroup>>(),
+        120 => std::mem::size_of::<ViewClassificationFilter>(),
+        121 => std::mem::align_of::<ViewClassificationFilter>(),
+        122 => std::mem::size_of::<Slice<ViewClassificationFilter>>(),
+        123 => std::mem::align_of::<Slice<ViewClassificationFilter>>(),
+        124 => std::mem::size_of::<ViewHeaderColumnSearch>(),
+        125 => std::mem::align_of::<ViewHeaderColumnSearch>(),
+        126 => std::mem::size_of::<Optional<ViewHeaderColumnSearch>>(),
+        127 => std::mem::align_of::<Optional<ViewHeaderColumnSearch>>(),
+        128 => std::mem::size_of::<u32>(),
+        129 => std::mem::align_of::<u32>(),
+        130 => std::mem::size_of::<ViewSessionSort>(),
+        131 => std::mem::align_of::<ViewSessionSort>(),
+        132 => std::mem::size_of::<Optional<ViewSessionSort>>(),
+        133 => std::mem::align_of::<Optional<ViewSessionSort>>(),
+        134 => std::mem::size_of::<ViewSessionQueryInput>(),
+        135 => std::mem::align_of::<ViewSessionQueryInput>(),
+        136 => std::mem::size_of::<ViewTrafficHeaderValue>(),
+        137 => std::mem::align_of::<ViewTrafficHeaderValue>(),
+        138 => std::mem::size_of::<Slice<ViewTrafficHeaderValue>>(),
+        139 => std::mem::align_of::<Slice<ViewTrafficHeaderValue>>(),
+        140 => std::mem::size_of::<ViewTrafficHeaderCell>(),
+        141 => std::mem::align_of::<ViewTrafficHeaderCell>(),
+        142 => std::mem::size_of::<Slice<ViewTrafficHeaderCell>>(),
+        143 => std::mem::align_of::<Slice<ViewTrafficHeaderCell>>(),
+        144 => std::mem::size_of::<Optional<u32>>(),
+        145 => std::mem::align_of::<Optional<u32>>(),
+        146 => std::mem::size_of::<ViewClientIdentityView>(),
+        147 => std::mem::align_of::<ViewClientIdentityView>(),
+        148 => std::mem::size_of::<u32>(),
+        149 => std::mem::align_of::<u32>(),
+        150 => std::mem::size_of::<Optional<u32>>(),
+        151 => std::mem::align_of::<Optional<u32>>(),
+        152 => std::mem::size_of::<ViewStreamLifetime>(),
+        153 => std::mem::align_of::<ViewStreamLifetime>(),
+        154 => std::mem::size_of::<Optional<ViewStreamLifetime>>(),
+        155 => std::mem::align_of::<Optional<ViewStreamLifetime>>(),
+        156 => std::mem::size_of::<ViewLocalResponseSnapshot>(),
+        157 => std::mem::align_of::<ViewLocalResponseSnapshot>(),
+        158 => std::mem::size_of::<Optional<ViewLocalResponseSnapshot>>(),
+        159 => std::mem::align_of::<Optional<ViewLocalResponseSnapshot>>(),
+        160 => std::mem::size_of::<ViewAutoResponseMatchView>(),
+        161 => std::mem::align_of::<ViewAutoResponseMatchView>(),
+        162 => std::mem::size_of::<Optional<ViewAutoResponseMatchView>>(),
+        163 => std::mem::align_of::<Optional<ViewAutoResponseMatchView>>(),
+        164 => std::mem::size_of::<ViewSessionSummary>(),
+        165 => std::mem::align_of::<ViewSessionSummary>(),
+        166 => std::mem::size_of::<Slice<ViewSessionSummary>>(),
+        167 => std::mem::align_of::<Slice<ViewSessionSummary>>(),
+        168 => std::mem::size_of::<ViewSessionPage>(),
+        169 => std::mem::align_of::<ViewSessionPage>(),
+        170 => std::mem::size_of::<ViewTrafficView>(),
+        171 => std::mem::align_of::<ViewTrafficView>(),
+        172 => std::mem::size_of::<u32>(),
+        173 => std::mem::align_of::<u32>(),
+        174 => std::mem::size_of::<ViewStreamState>(),
+        175 => std::mem::align_of::<ViewStreamState>(),
+        176 => std::mem::size_of::<ViewStreamSummary>(),
+        177 => std::mem::align_of::<ViewStreamSummary>(),
+        178 => std::mem::size_of::<Optional<ViewStreamSummary>>(),
+        179 => std::mem::align_of::<Optional<ViewStreamSummary>>(),
+        180 => std::mem::size_of::<ViewComposerOrigin>(),
+        181 => std::mem::align_of::<ViewComposerOrigin>(),
+        182 => std::mem::size_of::<Optional<ViewComposerOrigin>>(),
+        183 => std::mem::align_of::<Optional<ViewComposerOrigin>>(),
+        184 => std::mem::size_of::<u32>(),
+        185 => std::mem::align_of::<u32>(),
+        186 => std::mem::size_of::<ViewTimingPoint>(),
+        187 => std::mem::align_of::<ViewTimingPoint>(),
+        188 => std::mem::size_of::<Slice<ViewTimingPoint>>(),
+        189 => std::mem::align_of::<Slice<ViewTimingPoint>>(),
+        190 => std::mem::size_of::<u32>(),
+        191 => std::mem::align_of::<u32>(),
+        192 => std::mem::size_of::<ViewConnectionTiming>(),
+        193 => std::mem::align_of::<ViewConnectionTiming>(),
+        194 => std::mem::size_of::<Slice<ViewConnectionTiming>>(),
+        195 => std::mem::align_of::<Slice<ViewConnectionTiming>>(),
+        196 => std::mem::size_of::<Slice<u8>>(),
+        197 => std::mem::align_of::<Slice<u8>>(),
+        198 => std::mem::size_of::<ViewAlpsEvidence>(),
+        199 => std::mem::align_of::<ViewAlpsEvidence>(),
+        200 => std::mem::size_of::<Optional<ViewAlpsEvidence>>(),
+        201 => std::mem::align_of::<Optional<ViewAlpsEvidence>>(),
+        202 => std::mem::size_of::<Optional<ViewNetworkProfileSnapshot>>(),
+        203 => std::mem::align_of::<Optional<ViewNetworkProfileSnapshot>>(),
+        204 => std::mem::size_of::<ViewPublicCertificate>(),
+        205 => std::mem::align_of::<ViewPublicCertificate>(),
+        206 => std::mem::size_of::<Slice<ViewPublicCertificate>>(),
+        207 => std::mem::align_of::<Slice<ViewPublicCertificate>>(),
+        208 => std::mem::size_of::<ViewVerificationResult>(),
+        209 => std::mem::align_of::<ViewVerificationResult>(),
+        210 => std::mem::size_of::<Optional<ViewVerificationResult>>(),
+        211 => std::mem::align_of::<Optional<ViewVerificationResult>>(),
+        212 => std::mem::size_of::<ViewTlsEvidence>(),
+        213 => std::mem::align_of::<ViewTlsEvidence>(),
+        214 => std::mem::size_of::<Optional<ViewTlsEvidence>>(),
+        215 => std::mem::align_of::<Optional<ViewTlsEvidence>>(),
+        216 => std::mem::size_of::<ViewTcpObservation>(),
+        217 => std::mem::align_of::<ViewTcpObservation>(),
+        218 => std::mem::size_of::<Optional<ViewTcpObservation>>(),
+        219 => std::mem::align_of::<Optional<ViewTcpObservation>>(),
+        220 => std::mem::size_of::<Optional<i64>>(),
+        221 => std::mem::align_of::<Optional<i64>>(),
+        222 => std::mem::size_of::<ViewSocketIoObservation>(),
+        223 => std::mem::align_of::<ViewSocketIoObservation>(),
+        224 => std::mem::size_of::<Optional<ViewSocketIoObservation>>(),
+        225 => std::mem::align_of::<Optional<ViewSocketIoObservation>>(),
+        226 => std::mem::size_of::<ViewQuicObservation>(),
+        227 => std::mem::align_of::<ViewQuicObservation>(),
+        228 => std::mem::size_of::<Optional<ViewQuicObservation>>(),
+        229 => std::mem::align_of::<Optional<ViewQuicObservation>>(),
+        230 => std::mem::size_of::<ViewTransportObservation>(),
+        231 => std::mem::align_of::<ViewTransportObservation>(),
+        232 => std::mem::size_of::<Slice<ViewTransportObservation>>(),
+        233 => std::mem::align_of::<Slice<ViewTransportObservation>>(),
+        234 => std::mem::size_of::<ViewProtocolObservation>(),
+        235 => std::mem::align_of::<ViewProtocolObservation>(),
+        236 => std::mem::size_of::<Slice<ViewProtocolObservation>>(),
+        237 => std::mem::align_of::<Slice<ViewProtocolObservation>>(),
+        238 => std::mem::size_of::<ViewWorkTiming>(),
+        239 => std::mem::align_of::<ViewWorkTiming>(),
+        240 => std::mem::size_of::<Slice<ViewWorkTiming>>(),
+        241 => std::mem::align_of::<Slice<ViewWorkTiming>>(),
+        242 => std::mem::size_of::<ViewPerformanceEvidence>(),
+        243 => std::mem::align_of::<ViewPerformanceEvidence>(),
+        244 => std::mem::size_of::<Slice<BoolEntry>>(),
+        245 => std::mem::align_of::<Slice<BoolEntry>>(),
+        246 => std::mem::size_of::<Optional<Slice<BoolEntry>>>(),
+        247 => std::mem::align_of::<Optional<Slice<BoolEntry>>>(),
+        248 => std::mem::size_of::<ViewHeaderSummary>(),
+        249 => std::mem::align_of::<ViewHeaderSummary>(),
+        250 => std::mem::size_of::<ViewHeaderView>(),
+        251 => std::mem::align_of::<ViewHeaderView>(),
+        252 => std::mem::size_of::<Slice<ViewHeaderView>>(),
+        253 => std::mem::align_of::<Slice<ViewHeaderView>>(),
+        254 => std::mem::size_of::<ViewHeadView>(),
+        255 => std::mem::align_of::<ViewHeadView>(),
+        256 => std::mem::size_of::<Slice<ViewHeadView>>(),
+        257 => std::mem::align_of::<Slice<ViewHeadView>>(),
+        258 => std::mem::size_of::<ViewBodyView>(),
+        259 => std::mem::align_of::<ViewBodyView>(),
+        260 => std::mem::size_of::<Slice<ViewBodyView>>(),
+        261 => std::mem::align_of::<Slice<ViewBodyView>>(),
+        262 => std::mem::size_of::<u32>(),
+        263 => std::mem::align_of::<u32>(),
+        264 => std::mem::size_of::<ViewStoredBodyMetadata>(),
+        265 => std::mem::align_of::<ViewStoredBodyMetadata>(),
+        266 => std::mem::size_of::<Slice<ViewStoredBodyMetadata>>(),
+        267 => std::mem::align_of::<Slice<ViewStoredBodyMetadata>>(),
+        268 => std::mem::size_of::<ViewLogContext>(),
+        269 => std::mem::align_of::<ViewLogContext>(),
+        270 => std::mem::size_of::<ViewLogValue>(),
+        271 => std::mem::align_of::<ViewLogValue>(),
+        272 => std::mem::size_of::<Slice<ViewLogValue>>(),
+        273 => std::mem::align_of::<Slice<ViewLogValue>>(),
+        274 => std::mem::size_of::<u32>(),
+        275 => std::mem::align_of::<u32>(),
+        276 => std::mem::size_of::<ViewSourceLocation>(),
+        277 => std::mem::align_of::<ViewSourceLocation>(),
+        278 => std::mem::size_of::<Optional<ViewSourceLocation>>(),
+        279 => std::mem::align_of::<Optional<ViewSourceLocation>>(),
+        280 => std::mem::size_of::<u32>(),
+        281 => std::mem::align_of::<u32>(),
+        282 => std::mem::size_of::<Optional<u32>>(),
+        283 => std::mem::align_of::<Optional<u32>>(),
+        284 => std::mem::size_of::<ViewStackFrame>(),
+        285 => std::mem::align_of::<ViewStackFrame>(),
+        286 => std::mem::size_of::<Slice<ViewStackFrame>>(),
+        287 => std::mem::align_of::<Slice<ViewStackFrame>>(),
+        288 => std::mem::size_of::<ViewLogRecord>(),
+        289 => std::mem::align_of::<ViewLogRecord>(),
+        290 => std::mem::size_of::<Slice<ViewLogRecord>>(),
+        291 => std::mem::align_of::<Slice<ViewLogRecord>>(),
+        292 => std::mem::size_of::<ViewLogRun>(),
+        293 => std::mem::align_of::<ViewLogRun>(),
+        294 => std::mem::size_of::<Slice<ViewLogRun>>(),
+        295 => std::mem::align_of::<Slice<ViewLogRun>>(),
+        296 => std::mem::size_of::<u32>(),
+        297 => std::mem::align_of::<u32>(),
+        298 => std::mem::size_of::<ViewScriptAnnotation>(),
+        299 => std::mem::align_of::<ViewScriptAnnotation>(),
+        300 => std::mem::size_of::<Slice<ViewScriptAnnotation>>(),
+        301 => std::mem::align_of::<Slice<ViewScriptAnnotation>>(),
+        302 => std::mem::size_of::<ViewExceptionValue>(),
+        303 => std::mem::align_of::<ViewExceptionValue>(),
+        304 => std::mem::size_of::<Slice<ViewExceptionValue>>(),
+        305 => std::mem::align_of::<Slice<ViewExceptionValue>>(),
+        306 => std::mem::size_of::<ViewExceptionDiagnostic>(),
+        307 => std::mem::align_of::<ViewExceptionDiagnostic>(),
+        308 => std::mem::size_of::<Optional<ViewExceptionDiagnostic>>(),
+        309 => std::mem::align_of::<Optional<ViewExceptionDiagnostic>>(),
+        310 => std::mem::size_of::<ViewScriptReportView>(),
+        311 => std::mem::align_of::<ViewScriptReportView>(),
+        312 => std::mem::size_of::<Slice<ViewScriptReportView>>(),
+        313 => std::mem::align_of::<Slice<ViewScriptReportView>>(),
+        314 => std::mem::size_of::<u32>(),
+        315 => std::mem::align_of::<u32>(),
+        316 => std::mem::size_of::<ViewScriptExecution>(),
+        317 => std::mem::align_of::<ViewScriptExecution>(),
+        318 => std::mem::size_of::<ViewScriptExecutionView>(),
+        319 => std::mem::align_of::<ViewScriptExecutionView>(),
+        320 => std::mem::size_of::<Slice<ViewScriptExecutionView>>(),
+        321 => std::mem::align_of::<Slice<ViewScriptExecutionView>>(),
+        322 => std::mem::size_of::<ViewHeaderChanges>(),
+        323 => std::mem::align_of::<ViewHeaderChanges>(),
+        324 => std::mem::size_of::<ViewHeaderEffectView>(),
+        325 => std::mem::align_of::<ViewHeaderEffectView>(),
+        326 => std::mem::size_of::<Slice<ViewHeaderEffectView>>(),
+        327 => std::mem::align_of::<Slice<ViewHeaderEffectView>>(),
+        328 => std::mem::size_of::<ViewBodyEditReport>(),
+        329 => std::mem::align_of::<ViewBodyEditReport>(),
+        330 => std::mem::size_of::<ViewBodyEditView>(),
+        331 => std::mem::align_of::<ViewBodyEditView>(),
+        332 => std::mem::size_of::<Slice<ViewBodyEditView>>(),
+        333 => std::mem::align_of::<Slice<ViewBodyEditView>>(),
+        334 => std::mem::size_of::<ViewSessionDetail>(),
+        335 => std::mem::align_of::<ViewSessionDetail>(),
+        336 => std::mem::size_of::<ViewSessionHint>(),
+        337 => std::mem::align_of::<ViewSessionHint>(),
+        338 => std::mem::size_of::<u32>(),
+        339 => std::mem::align_of::<u32>(),
+        340 => std::mem::size_of::<ViewAppError>(),
+        341 => std::mem::align_of::<ViewAppError>(),
         _ => 0,
     }
 }

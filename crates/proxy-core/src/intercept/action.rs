@@ -1,4 +1,5 @@
 use crate::{CanonicalResponse, LocalStreamingResponse, RequestHead, ResponseHead, Target};
+use std::sync::{Arc, atomic::AtomicBool};
 
 use super::{
     BodyEditReport, BodyPlan, BodyPlanSelection, BodyRepresentation, HookAbort, HookContext,
@@ -50,6 +51,43 @@ pub struct ResponseBodyEvent {
     pub local_response: bool,
 }
 
+/// Resolved local response returned by a product-owned asset store.
+#[derive(Debug)]
+pub enum ResolvedResponse {
+    /// Small response represented by bounded in-memory frames.
+    Buffered(CanonicalResponse),
+    /// Large response represented by a backpressured stream.
+    Streaming {
+        /// Backpressured local response.
+        response: LocalStreamingResponse,
+        /// Exact selected entity, when the resolver froze mutable input.
+        snapshot: Option<super::LocalResponseSnapshot>,
+    },
+}
+
+/// Product-owned response asset resolver used by native rules and scripts.
+pub trait ResponseAssetResolver: Send + Sync {
+    /// Shared FIFO for mutable files that must be frozen before committing
+    /// headers. These native preparations run until completion or cancellation.
+    fn preparation_queue(&self, _asset_id: &str) -> Option<Arc<tokio::sync::Semaphore>> {
+        None
+    }
+
+    /// Validates a saved response revision or linked-file configuration.
+    /// Linked-file availability is checked when resolving each request so an
+    /// unavailable external file does not erase rules during application startup.
+    ///
+    /// # Errors
+    /// Returns a bounded reason when the reference cannot be activated.
+    fn validate(&self, asset_id: &str) -> Result<(), String>;
+
+    /// Opens a fresh response instance for one matching exchange.
+    ///
+    /// # Errors
+    /// Returns a bounded, operator-safe reason when an active asset cannot be served.
+    fn resolve(&self, asset_id: &str, canceled: &AtomicBool) -> Result<ResolvedResponse, String>;
+}
+
 /// Legal decision at the request-head phase.
 #[must_use = "request-head actions must be returned to the exchange engine"]
 pub enum RequestHeadAction {
@@ -68,6 +106,15 @@ pub enum RequestHeadAction {
     Respond(CanonicalResponse),
     /// Complete without contacting an upstream and stream the local body.
     RespondStreaming(LocalStreamingResponse),
+    /// Resolve an exact asset after the hook has completed its timed decision.
+    RespondWithAsset {
+        /// Native resolver for this registration.
+        resolver: Arc<dyn ResponseAssetResolver>,
+        /// Exact saved revision selected by the hook.
+        asset_id: String,
+        /// Preserve the selecting hook's error classification.
+        failure: fn(String) -> HookAbort,
+    },
     /// Abort the exchange.
     Abort(HookAbort),
 }
@@ -83,6 +130,10 @@ impl std::fmt::Debug for RequestHeadAction {
                 .field("target", target)
                 .finish(),
             Self::Respond(response) => formatter.debug_tuple("Respond").field(response).finish(),
+            Self::RespondWithAsset { asset_id, .. } => formatter
+                .debug_tuple("RespondWithAsset")
+                .field(asset_id)
+                .finish(),
             Self::RespondStreaming(response) => formatter
                 .debug_tuple("RespondStreaming")
                 .field(response)

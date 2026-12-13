@@ -7161,6 +7161,7 @@ dependencies = [
  "sha2 0.11.1",
  "webview2-com",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

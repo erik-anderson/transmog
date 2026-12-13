@@ -18,7 +18,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const MAX_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DEMOS: usize = 1024;
 
 /// Immutable identity and expected revision used for explicit replacement or deletion.
@@ -73,7 +72,7 @@ pub struct SavedDemo {
     pub scope: crate::CapturedPageScope,
     /// Retained response variants.
     pub available: usize,
-    /// Unavailable or bounded-out captured variants.
+    /// Unavailable captured variants.
     pub skipped: usize,
     /// Total decoded captured and rule bytes.
     pub bytes: u64,
@@ -433,13 +432,6 @@ impl SavedDemoRegistry {
             self.store_resource(resource, canceled)
         })?;
         let manifest = serde_json::to_vec(&scene).map_err(|_| unavailable())?;
-        if manifest.len() as u64 > MAX_DOCUMENT_BYTES {
-            return Err(AppError::new(
-                ErrorCategory::Limit,
-                "Saved demo metadata exceeds its 16 MiB limit",
-                false,
-            ));
-        }
         let manifest_hash = hash(&manifest);
         store_immutable(
             &self.0.root.join(format!("scene-{manifest_hash}.json")),
@@ -522,7 +514,7 @@ impl SavedDemoRegistry {
                     File::open(self.0.root.join(format!("body-{}.bin", resource.sha256)))
                         .map_err(|_| corrupt())?;
                 let mut output = Vec::new();
-                let (_, digest) = copy_hashed(&mut input, &mut output, canceled)?;
+                let (_, digest) = copy_hashed(&mut input, &mut output, resource.bytes, canceled)?;
                 if digest != resource.sha256 {
                     return Err(corrupt());
                 }
@@ -566,7 +558,12 @@ impl SavedDemoRegistry {
             .prefix(".demo-tmp-")
             .tempfile_in(&self.0.root)
             .map_err(|_| unavailable())?;
-        let (bytes, digest) = copy_hashed(&mut input, &mut temporary, canceled)?;
+        let (bytes, digest) = copy_hashed(
+            &mut input,
+            &mut temporary,
+            resource.body.len() as u64,
+            canceled,
+        )?;
         if digest != resource.sha256 {
             return Err(corrupt());
         }
@@ -576,6 +573,7 @@ impl SavedDemoRegistry {
             let (stored_bytes, stored_hash) = copy_hashed(
                 &mut File::open(&destination).map_err(|_| corrupt())?,
                 &mut std::io::sink(),
+                bytes,
                 canceled,
             )?;
             if stored_bytes != bytes || stored_hash != digest {
@@ -616,13 +614,6 @@ impl SavedDemoRegistry {
             catalog,
         };
         let bytes = serde_json::to_vec(&catalog).map_err(|_| unavailable())?;
-        if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
-            return Err(AppError::new(
-                ErrorCategory::Limit,
-                "Saved demo catalog is too large",
-                false,
-            ));
-        }
         store_immutable(
             &self
                 .0
@@ -797,6 +788,7 @@ fn check_canceled(canceled: &AtomicBool) -> Result<(), AppError> {
 fn copy_hashed(
     input: &mut impl Read,
     output: &mut impl Write,
+    expected: u64,
     canceled: &AtomicBool,
 ) -> Result<(u64, String), AppError> {
     let mut total = 0_u64;
@@ -808,18 +800,17 @@ fn copy_hashed(
         if size == 0 {
             break;
         }
-        total += size as u64;
-        if total > 32 * 1024 * 1024 {
-            return Err(AppError::new(
-                ErrorCategory::Limit,
-                "Saved demo response exceeds the 32 MiB limit",
-                false,
-            ));
+        total = total.checked_add(size as u64).ok_or_else(corrupt)?;
+        if total > expected {
+            return Err(corrupt());
         }
         output
             .write_all(&buffer[..size])
             .map_err(|_| unavailable())?;
         hasher.update(&buffer[..size]);
+    }
+    if total != expected {
+        return Err(corrupt());
     }
     Ok((total, hex::encode(hasher.finalize())))
 }
@@ -844,19 +835,7 @@ fn store_immutable(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
     Ok(())
 }
 fn read_document(path: &Path) -> Result<Vec<u8>, AppError> {
-    let mut file = File::open(path).map_err(|_| corrupt())?;
-    if file.metadata().map_err(|_| corrupt())?.len() > MAX_DOCUMENT_BYTES {
-        return Err(corrupt());
-    }
-    let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
-        .take(MAX_DOCUMENT_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| corrupt())?;
-    if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
-        return Err(corrupt());
-    }
-    Ok(bytes)
+    fs::read(path).map_err(|_| corrupt())
 }
 fn catalog_generation(name: &str) -> Option<u64> {
     let value = name.strip_prefix("catalog-")?.strip_suffix(".json")?;

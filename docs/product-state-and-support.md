@@ -107,15 +107,14 @@ as informational provenance, but serving uses stored bytes and never reopens it.
 These file paths belong to explicitly authored response assets, not preferences
 or retained Traffic. The copy/link choice lives in response asset storage.
 
-Linked responses use bounded temporary snapshots while serving. Identical active
-encoded snapshots share storage; files are released when their response consumers
-finish. Their hashes and selected rule/asset revisions are capture evidence,
+Live linked responses use in-memory snapshots. Identical active
+encoded responses share their bytes until the last consumer finishes. Their hashes and selected rule/asset revisions are capture evidence,
 without the external file path. Historical body bytes use the ordinary capture
 store and its existing privacy, retention and eviction policy. Snapshot identity
 alone does not retain a complete body. Explicit TMCap recording/saving preserves
 the metadata and available body bytes; see [trace saving](trace-saving.md).
-An abrupt exit can leave temporary files from serving live linked responses
-on disk. Captured-page previews keep their response snapshots in memory.
+Captures, explicitly copied assets, exports and saved demos can still contain
+response bytes on disk.
 
 [Literal response edits](automation.md#literal-edits-to-fresh-responses) persist
 with automation generations. Disabled drafts remain inactive; operation outcomes,
@@ -185,22 +184,29 @@ data. TMCap and SAZ exports offer password encryption. [Trace formats](trace-sav
 Live-entry retention has no count cap by default. An optional maximum evicts
 older completed live entries, preserves imported entries and allows active
 requests to finish before eviction. Changing that maximum applies immediately.
-It is separate from the body-byte budget.
+The count limit works independently of the memory settings.
 
-The circular body buffer defaults to half installed physical RAM across observed
-boundaries and stores those bytes in memory. Custom limits up to that threshold
-also use memory; larger limits and **No max size (writes to disk)** use the app's
-disk cache. Settings shows the resolved limit and storage mode. Body-policy
-changes apply to new boundaries without spilling retained memory bodies to disk.
-This quota is not a total application-memory ceiling: metadata, editors and
-processing have separate resource bounds. Imported bodies use their pinned source
-files and are independent of live eviction.
+**Automatic** keeps new bodies in memory with no hard byte limit. When the
+native Transmog process uses more than half of physical RAM, it removes the
+oldest completed live entries and their bodies in batches, checking memory
+again between batches. This includes memory used by other work in the process.
+Active transfers, the newest live request, pinned evidence and imported traces
+stay available. A single large exchange can exceed the threshold. If RAM or
+process usage is unavailable, cleanup waits for a valid reading. The system can
+still run out of memory.
 
-Request capture defaults to **25 MB** (25,000,000 bytes) per original/effective
-request boundary. **Custom limit** accepts decimal MB values from 1 MB to 1 TB (1,000,000 MB).
-**Unlimited** removes that per-request cap while keeping the
-chosen circular buffer budget. Reaching a retention cap records an incomplete
-prefix and full observed byte counts; it does not stop forwarding. Recordings
+**Keep all in memory** disables this cleanup. **Custom maximum** sets a hard
+body buffer budget. Custom limits up to half of RAM use memory, larger limits
+and **No max size (writes to disk)** use disk. Storage changes apply to new
+boundaries without moving retained memory bodies to disk.
+
+Desktop request capture defaults to **Unlimited**. You can choose **25 MB**
+(25,000,000 bytes) per original or effective request boundary, or set a custom
+limit from 1 MB to 1 TB (1,000,000 MB). Earlier versions saved the same value
+for the default and the 25 MB preset. On upgrade, Automatic storage switches
+that preset to Unlimited. Other storage modes and custom limits are preserved.
+Reaching an explicit retention cap records an incomplete prefix and full
+observed byte counts. Forwarding continues. Recordings
 snapshot their policy when started. Saved traces have no fixed byte-size or
 record-count ceiling, while metadata indexing and processing stay bounded.
 Oversized or unknown-length requests in Auto routing stream over HTTP/1 or HTTP/2

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::workspace::WorkspacePreferences;
 use crate::{AppError, ErrorCategory};
 
-const CURRENT_SCHEMA: u32 = 12;
+const CURRENT_SCHEMA: u32 = 13;
 const MAX_STATE_BYTES: u64 = 256 * 1024;
 const MAX_RECENT_ARTIFACTS: usize = 20;
 const MAX_GENERATIONS: usize = 3;
@@ -395,7 +395,7 @@ impl Default for PrivacySettings {
             buffer_limit: crate::BufferLimit::Automatic,
             max_live_entries: None,
             retain_request_bodies: true,
-            request_body_limit: default_request_body_limit(),
+            request_body_limit: None,
             custom_request_body_limit: false,
             redact_sensitive_headers: false,
             retain_response_bodies: true,
@@ -404,11 +404,6 @@ impl Default for PrivacySettings {
             include_paths_in_support_bundles: false,
         }
     }
-}
-
-#[allow(clippy::unnecessary_wraps)] // The default policy shares the optional Unlimited type.
-const fn default_request_body_limit() -> Option<u64> {
-    Some(transmog_capture::DEFAULT_REQUEST_BODY_CAPTURE_BYTES)
 }
 
 /// Type of a recent user-selected artifact.
@@ -751,6 +746,17 @@ impl ProductStateManager {
 }
 
 pub(crate) fn validate(mut state: ProductState) -> Result<ProductState, AppError> {
+    // Older settings persisted the Automatic preset even when never edited.
+    if (6..=12).contains(&state.schema_version)
+        && state.privacy.buffer_limit == crate::BufferLimit::Automatic
+        && !state.privacy.custom_request_body_limit
+        && state.privacy.request_body_limit == Some(25_000_000)
+    {
+        state.privacy.request_body_limit = None;
+    }
+    if state.schema_version == 12 {
+        state.schema_version = CURRENT_SCHEMA;
+    }
     if state.schema_version == 6 {
         state.preferences.network_profiles = crate::NetworkProfiles::migrate(
             state.preferences.allowed_outbound_protocols,
@@ -948,7 +954,7 @@ fn read_state(path: &Path) -> Result<ProductState, ()> {
         .get("schemaVersion")
         .and_then(serde_json::Value::as_u64)
         .ok_or(())?;
-    if schema != u64::from(CURRENT_SCHEMA) && !(6..=11).contains(&schema) {
+    if schema != u64::from(CURRENT_SCHEMA) && !(6..=12).contains(&schema) {
         return Err(());
     }
     if schema >= 7
@@ -1622,16 +1628,39 @@ mod tests {
     }
 
     #[test]
+    fn only_legacy_automatic_request_preset_migrates_to_unlimited() {
+        for (schema, policy, custom, expected) in [
+            (12, crate::BufferLimit::Automatic, false, None),
+            (12, crate::BufferLimit::Automatic, true, Some(25_000_000)),
+            (12, crate::BufferLimit::Unlimited, false, Some(25_000_000)),
+            (
+                CURRENT_SCHEMA,
+                crate::BufferLimit::Automatic,
+                false,
+                Some(25_000_000),
+            ),
+        ] {
+            let mut state = ProductState {
+                schema_version: schema,
+                ..ProductState::default()
+            };
+            state.privacy.request_body_limit = Some(25_000_000);
+            state.privacy.buffer_limit = policy;
+            state.privacy.custom_request_body_limit = custom;
+            let migrated = super::validate(state).unwrap();
+            assert_eq!(migrated.schema_version, CURRENT_SCHEMA);
+            assert_eq!(migrated.privacy.request_body_limit, expected);
+        }
+    }
+
+    #[test]
     fn validates_bounds_and_privacy() {
         let store = ProductStateManager::memory(ProductState::default());
         assert!(store.snapshot().privacy.retain_response_bodies);
         assert!(store.snapshot().privacy.retain_request_bodies);
         assert!(store.snapshot().privacy.retain_body_samples);
         assert!(!store.snapshot().privacy.redact_sensitive_headers);
-        assert_eq!(
-            store.snapshot().privacy.request_body_limit,
-            Some(25_000_000)
-        );
+        assert_eq!(store.snapshot().privacy.request_body_limit, None);
         let mut unlimited = store.snapshot();
         unlimited.privacy.request_body_limit = None;
         assert_eq!(
@@ -1660,7 +1689,7 @@ mod tests {
         let mut stale = store.snapshot();
         assert_eq!(stale.workspace, WorkspacePreferences::default());
         assert!(stale.privacy.retain_request_bodies);
-        assert_eq!(stale.privacy.request_body_limit, Some(25_000_000));
+        assert_eq!(stale.privacy.request_body_limit, None);
         assert!(!stale.privacy.redact_sensitive_headers);
         stale.privacy.redact_sensitive_headers = true;
         let mut layout = stale.workspace.clone();

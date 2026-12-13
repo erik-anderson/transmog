@@ -210,10 +210,10 @@ pub(super) async fn attach(
 ) -> Result<CapturedPage, AppError> {
     let selected = selected_rules(application, options)?;
     attach_selected(
-        |reference, limit| {
+        |reference| {
             application
                 .response_assets
-                .read_preview(reference, limit, canceled)
+                .read_preview(reference, canceled)
         },
         page,
         selected,
@@ -224,7 +224,7 @@ pub(super) async fn attach(
 }
 
 pub(crate) async fn attach_selected(
-    mut load: impl FnMut(&str, u64) -> Result<(crate::ResponseAsset, Vec<u8>), AppError>,
+    mut load: impl FnMut(&str) -> Result<(crate::ResponseAsset, Vec<u8>), AppError>,
     mut page: CapturedPage,
     selected: Vec<Rule>,
     variant: Option<crate::ExperimentSelection>,
@@ -249,11 +249,10 @@ pub(crate) async fn attach_selected(
             .expect("selected response");
         let matcher = CompiledRequestMatcher::new(&rule.matcher)
             .map_err(|why| error(&format!("{name}: {why}")))?;
-        let limit = (32 * 1024 * 1024).min((256 * 1024 * 1024_u64).saturating_sub(report.bytes));
         let (asset, input) =
-            load(reference, limit).map_err(|why| error(&format!("{name}: {}", why.message)))?;
+            load(reference).map_err(|why| error(&format!("{name}: {}", why.message)))?;
         let mut body = asset
-            .decode_preview(input, limit, canceled)
+            .decode_preview(input, canceled)
             .await
             .map_err(|why| error(&format!("{name}: {}", why.message)))?;
         if !(200..=599).contains(&asset.status) {
@@ -314,7 +313,7 @@ impl Application {
     /// Prepares an independent run from retained capture bytes and current saved rules.
     ///
     /// # Errors
-    /// Reports stale selections, unavailable assets, byte limits or cancellation.
+    /// Reports stale selections, unavailable assets or cancellation.
     pub async fn prepare_related_captured_page(
         &self,
         page: Arc<CapturedPage>,

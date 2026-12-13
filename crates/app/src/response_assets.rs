@@ -18,13 +18,11 @@ use transmog_core::{
     HttpLegVersion, LocalStreamingResponse, ResponseHead, intercept::ExchangeId,
     observe::ExchangeBoundary,
 };
-use transmog_script::{ScriptResolvedResponse, ScriptResponseAssetResolver};
 
 use crate::{AppError, BodyAvailability, BodyStore, ErrorCategory};
 
 const ASSET_SCHEMA_VERSION: u32 = 1;
 const MAX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_ASSET_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_AUTHORED_BYTES: usize = 16 * 1024 * 1024;
 const BUFFERED_RESPONSE_BYTES: u64 = 1024 * 1024;
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -126,7 +124,6 @@ impl ResponseAsset {
     pub(crate) async fn decode_preview(
         &self,
         bytes: Vec<u8>,
-        limit: u64,
         canceled: &std::sync::atomic::AtomicBool,
     ) -> Result<std::sync::Arc<[u8]>, AppError> {
         let codings = if self.linked_body.is_some() {
@@ -134,8 +131,14 @@ impl ResponseAsset {
         } else {
             asset_codings(&self.headers)
         };
+        if canceled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(unavailable("Preview preparation canceled"));
+        }
+        if codings.is_empty() {
+            return Ok(bytes.into());
+        }
         crate::response_file::ResponseFile::preview(bytes, codings)
-            .preview_bytes(limit, canceled)
+            .preview_bytes(canceled)
             .await
     }
 }
@@ -762,7 +765,7 @@ impl ResponseAssetStore {
     /// Reads selected-file availability without loading its body into memory.
     ///
     /// # Errors
-    /// Rejects missing, unreadable, non-regular or oversized files.
+    /// Rejects missing, unreadable, or non-regular files.
     pub fn body_file_info(
         &self,
         path: &Path,
@@ -801,13 +804,6 @@ impl ResponseAssetStore {
             .ok_or_else(|| invalid("response asset requires a retained client response"))?;
         if metadata.availability != BodyAvailability::Complete {
             return Err(invalid("response asset requires a complete retained body"));
-        }
-        if metadata.retained_bytes > MAX_ASSET_BYTES {
-            return Err(AppError::new(
-                ErrorCategory::Limit,
-                "response asset exceeds the one GiB limit",
-                false,
-            ));
         }
         let media_type = media_type.or_else(|| metadata.media_type.clone());
         let provenance = ResponseAssetProvenance::Session {
@@ -1054,6 +1050,13 @@ pub(crate) fn set_content_encoding(
 }
 
 impl ResponseAssetResolver for ResponseAssetStore {
+    fn preparation_queue(&self, asset_id: &str) -> Option<Arc<tokio::sync::Semaphore>> {
+        self.get(asset_id)
+            .ok()?
+            .linked_body
+            .map(|_| self.snapshots.queue.clone())
+    }
+
     fn validate(&self, asset_id: &str) -> Result<(), String> {
         let asset = self.get(asset_id).map_err(|error| error.message)?;
         if asset.linked_body.is_some() {
@@ -1164,11 +1167,10 @@ impl ResponseAssetStore {
         });
         Ok((asset, file))
     }
-    /// Materializes bounded, stable bytes without exposing an external path to a browser.
+    /// Materializes stable bytes without exposing an external path to a browser.
     pub(crate) fn read_preview(
         &self,
         reference: &str,
-        limit: u64,
         canceled: &std::sync::atomic::AtomicBool,
     ) -> Result<(ResponseAsset, Vec<u8>), AppError> {
         let asset = self.get(reference)?;
@@ -1185,9 +1187,9 @@ impl ResponseAssetStore {
         let (bytes, sha256) = snapshot::copy_checked(
             &mut snapshot::open(&path)?,
             &mut data,
-            limit,
+            u64::MAX,
             || canceled.load(std::sync::atomic::Ordering::Acquire),
-            || {},
+            |_| true,
         )?;
         if asset.linked_body.is_none() && (sha256 != asset.sha256 || bytes != asset.body_bytes) {
             return Err(unavailable(
@@ -1203,31 +1205,18 @@ impl ResponseAssetStore {
         linked: &LinkedResponseBody,
         canceled: &std::sync::atomic::AtomicBool,
     ) -> Result<AutomationResponse, String> {
-        let root = self
-            .root
-            .as_deref()
-            .ok_or_else(|| "Response snapshot storage is unavailable".to_owned())?;
-        let preparation = self
-            .snapshots
-            .preparation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if canceled.load(std::sync::atomic::Ordering::Acquire) {
-            return Err("Response snapshot preparation canceled".into());
-        }
-        let file = snapshot::open(&linked.path).map_err(|error| error.message)?;
-        let input = snapshot::acquire(file, root, MAX_ASSET_BYTES, || {
-            canceled.load(std::sync::atomic::Ordering::Acquire)
-        })
-        .map_err(|error| error.message)?;
-        let expected = input.bytes;
-        let mut headers = repair_headers(&asset.headers, expected, asset.media_type.as_deref())
-            .map_err(|error| error.message)?;
         let codings = if linked.apply_original_compression {
             linked.original_content_codings.clone()
         } else {
             Vec::new()
         };
+        let frozen = self
+            .snapshots
+            .prepare(&linked.path, &codings, canceled)
+            .map_err(|error| error.message)?;
+        let expected = frozen.bytes();
+        let mut headers = repair_headers(&asset.headers, expected, asset.media_type.as_deref())
+            .map_err(|error| error.message)?;
         let compressed = !codings.is_empty();
         set_content_encoding(&mut headers, &codings).map_err(|error| error.message)?;
         if compressed {
@@ -1238,36 +1227,12 @@ impl ResponseAssetStore {
             headers,
             source_version: HttpLegVersion::Http1,
         };
-        let frozen = if compressed {
-            let encoded = encode_file_temporary(
-                input
-                    .file
-                    .reopen()
-                    .map_err(|_| "Response snapshot could not be read")?,
-                expected,
-                &codings,
-                root,
-            )
-            .map_err(|error| error.message)?;
-            snapshot::owned(encoded, MAX_ASSET_BYTES).map_err(|error| error.message)?
-        } else {
-            input
-        };
-        if canceled.load(std::sync::atomic::Ordering::Acquire) {
-            return Err("Response snapshot preparation canceled".into());
-        }
-        let frozen = self.snapshots.admit(frozen)?;
-        drop(preparation);
         let evidence = transmog_core::intercept::LocalResponseSnapshot {
             status: asset.status,
-            body_bytes: frozen.bytes,
+            body_bytes: frozen.bytes(),
             sha256: frozen.sha256.clone(),
             content_codings: codings,
         };
-        let file = frozen
-            .file
-            .reopen()
-            .map_err(|_| "Response snapshot could not be opened")?;
         let (sender, body) =
             BodyStream::channel(NonZeroUsize::new(8).expect("file stream capacity is nonzero"));
         let errors = self.file_errors.clone();
@@ -1275,7 +1240,7 @@ impl ResponseAssetStore {
         std::thread::Builder::new()
             .name("transmog-linked-response".into())
             .spawn(move || {
-                let result = stream_file_handle(file, frozen.bytes, &sender);
+                let result = stream_reader(frozen.data.reader(0), frozen.bytes(), &sender);
                 drop(frozen);
                 if let Err(error) = result {
                     let message = error.to_string();
@@ -1320,8 +1285,7 @@ fn compression_stack(codings: &[String]) -> Result<ContentCodingStack, String> {
 
 fn content_encoders(codings: &[String]) -> Result<Vec<ContentEncoder>, String> {
     let defaults = ContentLimits::default();
-    let bytes = NonZeroUsize::new(usize::try_from(MAX_ASSET_BYTES).expect("file limit fits usize"))
-        .expect("asset limit is nonzero");
+    let bytes = NonZeroUsize::MAX;
     let limits = ContentLimits::new(
         bytes,
         bytes,
@@ -1337,11 +1301,14 @@ fn content_encoders(codings: &[String]) -> Result<Vec<ContentEncoder>, String> {
         .collect()
 }
 
-fn write_encoded_frames(file: &mut File, frames: Vec<BodyFrame>) -> Result<(), BodyStreamError> {
+fn write_encoded_frames(
+    output: &mut impl Write,
+    frames: Vec<BodyFrame>,
+) -> Result<(), BodyStreamError> {
     for frame in frames {
         if let BodyFrame::Data(bytes) = frame {
-            file.write_all(&bytes).map_err(|_| {
-                BodyStreamError::Failed("Compressed response file could not be written.".into())
+            output.write_all(&bytes).map_err(|_| {
+                BodyStreamError::Failed("Compressed response could not be retained.".into())
             })?;
         }
     }
@@ -1367,16 +1334,30 @@ async fn encode_chain(
     Ok(frames)
 }
 
-async fn encode_file_frames(
-    file: File,
-    expected: u64,
+async fn encode_frames(
+    mut reader: impl Read,
     mut encoders: Vec<ContentEncoder>,
-    output: &mut File,
+    output: &mut impl Write,
+    canceled: &std::sync::atomic::AtomicBool,
 ) -> Result<(), BodyStreamError> {
-    let mut reader = ExactFileReader::new(file, expected);
+    let check_canceled = || {
+        if canceled.load(std::sync::atomic::Ordering::Acquire) {
+            Err(BodyStreamError::Failed(
+                "Response snapshot preparation canceled".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    };
     let mut buffer = vec![0; STREAM_CHUNK_BYTES];
     loop {
-        let read=reader.read(&mut buffer).map_err(|_|BodyStreamError::Failed("Response file changed or became unreadable while serving. Try again or choose another file.".into()))?;
+        check_canceled()?;
+        let read = reader.read(&mut buffer).map_err(|_| {
+            BodyStreamError::Failed(
+                "Response changed or became unreadable. Try again or choose another file.".into(),
+            )
+        })?;
+        check_canceled()?;
         if read == 0 {
             break;
         }
@@ -1388,6 +1369,7 @@ async fn encode_file_frames(
         write_encoded_frames(output, frames)?;
     }
     for index in 0..encoders.len() {
+        check_canceled()?;
         let frames = encoders[index]
             .finish()
             .await
@@ -1395,7 +1377,7 @@ async fn encode_file_frames(
         let frames = encode_chain(&mut encoders[index + 1..], frames).await?;
         write_encoded_frames(output, frames)?;
     }
-    Ok(())
+    check_canceled()
 }
 
 fn encode_file_temporary(
@@ -1404,45 +1386,50 @@ fn encode_file_temporary(
     codings: &[String],
     root: &Path,
 ) -> Result<tempfile::NamedTempFile, AppError> {
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("transmog-snapshot-encoding".into())
-            .spawn_scoped(scope, move || {
-                encode_file_temporary_inner(file, expected, codings, root)
-            })
-            .map_err(|_| unavailable("Response compression worker could not start"))?
-            .join()
-            .map_err(|_| unavailable("Response compression worker failed"))?
-    })
-}
-
-fn encode_file_temporary_inner(
-    file: File,
-    expected: u64,
-    codings: &[String],
-    root: &Path,
-) -> Result<tempfile::NamedTempFile, AppError> {
     let mut output = tempfile::NamedTempFile::new_in(root)
         .map_err(|_| unavailable("Response compression temporary file is unavailable."))?;
-    let encoders = content_encoders(codings)
-        .map_err(|message| AppError::new(ErrorCategory::InvalidInput, message, false))?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| unavailable("Response compression worker could not start."))?;
-    runtime
-        .block_on(encode_file_frames(
-            file,
-            expected,
-            encoders,
-            output.as_file_mut(),
-        ))
-        .map_err(|error| AppError::new(ErrorCategory::Unavailable, error.to_string(), false))?;
+    encode_reader(
+        ExactFileReader::new(file, expected),
+        codings,
+        output.as_file_mut(),
+        &std::sync::atomic::AtomicBool::new(false),
+    )?;
     output
         .as_file_mut()
         .rewind()
         .map_err(|_| unavailable("Compressed response could not be read."))?;
     Ok(output)
+}
+
+// The synchronous resolver may already be on a Tokio worker. Drive the codec
+// on a dedicated thread so the same encoder can serve memory and file sinks.
+fn encode_reader(
+    reader: impl Read + Send,
+    codings: &[String],
+    output: &mut (impl Write + Send),
+    canceled: &std::sync::atomic::AtomicBool,
+) -> Result<(), AppError> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("transmog-snapshot-encoding".into())
+            .spawn_scoped(scope, move || {
+                let encoders = content_encoders(codings).map_err(|message| {
+                    AppError::new(ErrorCategory::InvalidInput, message, false)
+                })?;
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| unavailable("Response compression worker could not start."))?;
+                runtime
+                    .block_on(encode_frames(reader, encoders, output, canceled))
+                    .map_err(|error| {
+                        AppError::new(ErrorCategory::Unavailable, error.to_string(), false)
+                    })
+            })
+            .map_err(|_| unavailable("Response compression worker could not start"))?
+            .join()
+            .map_err(|_| unavailable("Response compression worker failed"))?
+    })
 }
 
 fn open_selected_file(path: &Path) -> Result<(File, ResponseBodyFileInfo), AppError> {
@@ -1454,10 +1441,8 @@ fn open_selected_file(path: &Path) -> Result<(File, ResponseBodyFileInfo), AppEr
     let metadata = file
         .metadata()
         .map_err(|_| unavailable("Response file metadata could not be read."))?;
-    if !metadata.is_file() || metadata.len() > MAX_ASSET_BYTES {
-        return Err(invalid(
-            "Choose a regular response file no larger than one GiB.",
-        ));
+    if !metadata.is_file() {
+        return Err(invalid("Choose a regular response file."));
     }
     let path = std::path::absolute(path).map_err(|_| invalid("Response file path is invalid."))?;
     Ok((
@@ -1501,45 +1486,24 @@ impl Read for ExactFileReader {
     }
 }
 
-impl ScriptResponseAssetResolver for ResponseAssetStore {
-    fn validate(&self, asset_ref: &str) -> Result<(), String> {
-        ResponseAssetResolver::validate(self, asset_ref)
-    }
-
-    fn resolve(&self, asset_ref: &str) -> Result<ScriptResolvedResponse, String> {
-        match ResponseAssetResolver::resolve(
-            self,
-            asset_ref,
-            &std::sync::atomic::AtomicBool::new(false),
-        )? {
-            AutomationResponse::Buffered(response) => {
-                Ok(ScriptResolvedResponse::Buffered(response))
-            }
-            AutomationResponse::Streaming { response, .. } => {
-                Ok(ScriptResolvedResponse::Streaming(response))
-            }
-        }
-    }
-}
-
 fn stream_file(path: PathBuf, expected: u64, sender: &transmog_core::BodyStreamSender) {
     let result = File::open(path)
         .map_err(|_| BodyStreamError::Failed("response asset body open failed".to_owned()))
-        .and_then(|file| stream_file_handle(file, expected, sender));
+        .and_then(|file| stream_reader(file, expected, sender));
     if let Err(error) = result {
         let _ = sender.blocking_send(Err(error));
     }
 }
 
-fn stream_file_handle(
-    mut file: File,
+fn stream_reader(
+    mut reader: impl Read,
     expected: u64,
     sender: &transmog_core::BodyStreamSender,
 ) -> Result<(), BodyStreamError> {
     let mut total = 0_u64;
     let mut buffer = vec![0_u8; STREAM_CHUNK_BYTES];
     loop {
-        let read = file
+        let read = reader
             .read(&mut buffer)
             .map_err(|_| BodyStreamError::Failed("response asset body read failed".to_owned()))?;
         if read == 0 {
@@ -1650,13 +1614,6 @@ fn store_body(root: &Path, mut reader: impl Read) -> Result<(u64, String), AppEr
             total = total.checked_add(read as u64).ok_or_else(|| {
                 AppError::new(ErrorCategory::Limit, "response asset is too large", false)
             })?;
-            if total > MAX_ASSET_BYTES {
-                return Err(AppError::new(
-                    ErrorCategory::Limit,
-                    "response asset exceeds the one GiB limit",
-                    false,
-                ));
-            }
             output
                 .write_all(&buffer[..read])
                 .map_err(|_| unavailable("response asset body write failed"))?;
@@ -1810,6 +1767,81 @@ mod preview_snapshot_tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
 
+    #[test]
+    fn linked_selection_accepts_files_above_one_gib_without_loading_them() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("large.bin");
+        let bytes = (1 << 30) + 1;
+        File::create(&path).unwrap().set_len(bytes).unwrap();
+        let store = ResponseAssetStore::load(Some(root.path().join("assets"))).unwrap();
+        let asset = store
+            .import_file(ImportResponseAsset {
+                id: "big".into(),
+                revision: 1,
+                status: 200,
+                headers: HeaderBlock::new(),
+                body_path: path,
+                body_file_mode: ResponseBodyFileMode::Linked,
+                media_type: None,
+            })
+            .unwrap();
+        assert_eq!(asset.body_bytes, bytes);
+        assert!(store.preparation_queue(&asset.asset_ref()).is_some());
+        drop(store);
+        let reopened = ResponseAssetStore::load(Some(root.path().join("assets"))).unwrap();
+        assert_eq!(reopened.get(&asset.asset_ref()).unwrap().body_bytes, bytes);
+    }
+
+    #[tokio::test]
+    #[ignore = "holds more than two GiB of response data and reads two large files"]
+    async fn simultaneous_live_streams_exceed_two_gib_and_match_their_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ResponseAssetStore::load(Some(root.path().join("assets"))).unwrap();
+        let mut active = Vec::new();
+        for revision in 1..=2 {
+            let size = (1u64 << 30) + revision;
+            let path = root.path().join(format!("body-{revision}.bin"));
+            File::create(&path).unwrap().set_len(size).unwrap();
+            let asset = store
+                .import_file(ImportResponseAsset {
+                    id: "large".into(),
+                    revision,
+                    status: 200,
+                    headers: HeaderBlock::new(),
+                    body_path: path.clone(),
+                    body_file_mode: ResponseBodyFileMode::Linked,
+                    media_type: None,
+                })
+                .unwrap();
+            let AutomationResponse::Streaming {
+                response,
+                snapshot: Some(snapshot),
+            } = ResponseAssetResolver::resolve(&store, &asset.asset_ref(), &AtomicBool::new(false))
+                .unwrap()
+            else {
+                panic!("Expected a linked response stream")
+            };
+            assert_eq!(response.body_length, Some(size));
+            assert_eq!(snapshot.body_bytes, size);
+            // Keep the first pump backpressured while preparing the second.
+            std::fs::remove_file(path).unwrap();
+            active.push((response, snapshot));
+        }
+        assert_ne!(active[0].1.sha256, active[1].1.sha256);
+        for (mut response, snapshot) in active {
+            let mut hasher = Sha256::new();
+            let mut length = 0;
+            while let Some(frame) = response.body.recv().await {
+                if let BodyFrame::Data(bytes) = frame.unwrap() {
+                    length += bytes.len() as u64;
+                    hasher.update(bytes);
+                }
+            }
+            assert_eq!(length, snapshot.body_bytes);
+            assert_eq!(hex::encode(hasher.finalize()), snapshot.sha256);
+        }
+    }
+
     #[tokio::test]
     async fn live_snapshot_is_fixed_before_a_backpressured_response_is_consumed() {
         let root = tempfile::tempdir().unwrap();
@@ -1839,6 +1871,13 @@ mod preview_snapshot_tests {
         else {
             panic!("Expected frozen stream")
         };
+        // The live pump is blocked on the unread channel at this point.
+        assert_eq!(
+            std::fs::read_dir(root.path().join("assets"))
+                .unwrap()
+                .count(),
+            original_files
+        );
         std::fs::write(&path, b"changed while the consumer is paused").unwrap();
         std::fs::remove_file(&path).unwrap();
         let mut received = Vec::new();
@@ -1864,11 +1903,12 @@ mod preview_snapshot_tests {
     }
 
     #[tokio::test]
-    async fn linked_preview_copies_bytes_and_reports_missing_changed_limits_and_cancellation() {
+    async fn large_linked_preview_keeps_verified_bytes_and_reports_missing_files_and_cancellation()
+    {
         let root = tempfile::tempdir().unwrap();
         let store = ResponseAssetStore::load(Some(root.path().join("assets"))).unwrap();
         let file = root.path().join("linked.css");
-        let payload = vec![b'a'; 25_000_001];
+        let payload = vec![b'a'; 32 * 1024 * 1024 + 1];
         std::fs::write(&file, &payload).unwrap();
         let asset = store
             .import_file(ImportResponseAsset {
@@ -1882,25 +1922,14 @@ mod preview_snapshot_tests {
             })
             .unwrap();
         assert!(asset.linked_body.is_some());
-        let limit = 32 * 1024 * 1024;
         let canceled = AtomicBool::new(false);
-        let (snapshot, input) = store
-            .read_preview(&asset.asset_ref(), limit, &canceled)
-            .unwrap();
-        let output = snapshot
-            .decode_preview(input, limit, &canceled)
-            .await
-            .unwrap();
+        let (snapshot, input) = store.read_preview(&asset.asset_ref(), &canceled).unwrap();
+        let output = snapshot.decode_preview(input, &canceled).await.unwrap();
         std::fs::write(&file, b"edited").unwrap();
         assert_eq!(output.as_ref(), payload);
         assert!(
             store
-                .read_preview(&asset.asset_ref(), 2, &AtomicBool::new(false))
-                .is_err()
-        );
-        assert!(
-            store
-                .read_preview(&asset.asset_ref(), 32 * 1024 * 1024, &AtomicBool::new(true))
+                .read_preview(&asset.asset_ref(), &AtomicBool::new(true))
                 .err()
                 .unwrap()
                 .message
@@ -1909,11 +1938,7 @@ mod preview_snapshot_tests {
         std::fs::remove_file(&file).unwrap();
         assert!(
             store
-                .read_preview(
-                    &asset.asset_ref(),
-                    32 * 1024 * 1024,
-                    &AtomicBool::new(false)
-                )
+                .read_preview(&asset.asset_ref(), &AtomicBool::new(false))
                 .err()
                 .unwrap()
                 .message

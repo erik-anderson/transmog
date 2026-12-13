@@ -25,6 +25,23 @@ typedef struct transmog_sdk_optional_text {
   uint32_t has_value;
   transmog_sdk_text value;
 } transmog_sdk_optional_text;
+// How clients reach an owned proxy run.
+#ifdef __cplusplus
+enum class transmog_sdk_proxy_routing_mode : uint32_t {
+  System = 0,
+  Manual = 1,
+};
+#else
+typedef uint32_t transmog_sdk_proxy_routing_mode;
+enum {
+  TRANSMOG_PROXY_ROUTING_MODE_SYSTEM = 0,
+  TRANSMOG_PROXY_ROUTING_MODE_MANUAL = 1,
+};
+#endif
+typedef struct transmog_sdk_optional_proxy_routing_mode {
+  uint32_t has_value;
+  transmog_sdk_proxy_routing_mode value;
+} transmog_sdk_optional_proxy_routing_mode;
 // Which caller processes may enter inspection.
 #ifdef __cplusplus
 enum class transmog_sdk_process_inspection_mode : uint32_t {
@@ -68,6 +85,8 @@ typedef struct transmog_sdk_app_status {
   transmog_sdk_app_lifecycle lifecycle;
   // Bound listener endpoint, when one exists.
   transmog_sdk_optional_text listener;
+  // Routing selected when the owned run started.
+  transmog_sdk_optional_proxy_routing_mode routing_mode;
   // Operator-safe status summary.
   transmog_sdk_text summary;
   // Whether exact host restoration remains pending.
@@ -339,12 +358,13 @@ typedef struct transmog_sdk_product_preferences {
   // Whether a proxy start should request current-user host integration.
   uint32_t configure_system_proxy;
 } transmog_sdk_product_preferences;
-// Persisted aggregate buffer limit. Automatic uses half of installed RAM.
+// Persisted storage and retention policy for live traffic.
 #ifdef __cplusplus
 enum class transmog_sdk_buffer_limit_kind : uint32_t {
   Automatic = 0,
   Custom = 1,
   Unlimited = 2,
+  Memory = 3,
 };
 #else
 typedef uint32_t transmog_sdk_buffer_limit_kind;
@@ -352,6 +372,7 @@ enum {
   TRANSMOG_BUFFER_LIMIT_KIND_AUTOMATIC = 0,
   TRANSMOG_BUFFER_LIMIT_KIND_CUSTOM = 1,
   TRANSMOG_BUFFER_LIMIT_KIND_UNLIMITED = 2,
+  TRANSMOG_BUFFER_LIMIT_KIND_MEMORY = 3,
 };
 #endif
 typedef struct transmog_sdk_buffer_limit_custom {
@@ -364,6 +385,7 @@ typedef struct transmog_sdk_buffer_limit {
   static transmog_sdk_buffer_limit Automatic() noexcept { transmog_sdk_buffer_limit value{}; value.kind = transmog_sdk_buffer_limit_kind::Automatic; return value; }
   static transmog_sdk_buffer_limit Custom(uint64_t bytes) noexcept { transmog_sdk_buffer_limit value{}; value.kind = transmog_sdk_buffer_limit_kind::Custom; value.custom = {bytes}; return value; }
   static transmog_sdk_buffer_limit Unlimited() noexcept { transmog_sdk_buffer_limit value{}; value.kind = transmog_sdk_buffer_limit_kind::Unlimited; return value; }
+  static transmog_sdk_buffer_limit Memory() noexcept { transmog_sdk_buffer_limit value{}; value.kind = transmog_sdk_buffer_limit_kind::Memory; return value; }
 #endif
 } transmog_sdk_buffer_limit;
 typedef struct transmog_sdk_optional_usize {
@@ -544,6 +566,35 @@ typedef struct transmog_sdk_slice_column_preference {
   const transmog_sdk_column_preference *end() const noexcept { return size ? data + size : data; }
 #endif
 } transmog_sdk_slice_column_preference;
+// Direction of a header displayed in Traffic.
+#ifdef __cplusplus
+enum class transmog_sdk_header_column_side : uint32_t {
+  Request = 0,
+  Response = 1,
+};
+#else
+typedef uint32_t transmog_sdk_header_column_side;
+enum {
+  TRANSMOG_HEADER_COLUMN_SIDE_REQUEST = 0,
+  TRANSMOG_HEADER_COLUMN_SIDE_RESPONSE = 1,
+};
+#endif
+// A case-insensitive header name and the message where it is observed.
+typedef struct transmog_sdk_header_column {
+  // Which side of the exchange supplies the header.
+  transmog_sdk_header_column_side side;
+  // Canonical lowercase HTTP field name.
+  transmog_sdk_text name;
+} transmog_sdk_header_column;
+typedef struct transmog_sdk_slice_header_column {
+  const transmog_sdk_header_column *data;
+  size_t size;
+#ifdef __cplusplus
+  const transmog_sdk_header_column &operator[](size_t index) const noexcept { return data[index]; }
+  const transmog_sdk_header_column *begin() const noexcept { return data; }
+  const transmog_sdk_header_column *end() const noexcept { return size ? data + size : data; }
+#endif
+} transmog_sdk_slice_header_column;
 // Durable layout and table presentation preferences.
 typedef struct transmog_sdk_workspace_preferences {
   // Optional guide history, preserved independently of layout writes.
@@ -570,6 +621,8 @@ typedef struct transmog_sdk_workspace_preferences {
   transmog_sdk_slice_column_preference columns;
   // Optional package-qualified static classification columns, with no captured values.
   transmog_sdk_slice_text extension_columns;
+  // User-chosen request or response header names. Values are never saved here.
+  transmog_sdk_slice_header_column header_columns;
 } transmog_sdk_workspace_preferences;
 // Complete versioned product state. Live sessions and control envelopes are
 // intentionally absent.
@@ -653,7 +706,7 @@ typedef struct transmog_sdk_session_column_filter {
   transmog_sdk_traffic_column column;
   // Comparison operation.
   transmog_sdk_filter_operator operator_;
-  // Text or base-ten integer, bounded to 255 characters.
+  // Text or base-ten integer.
   transmog_sdk_text value;
 } transmog_sdk_session_column_filter;
 typedef struct transmog_sdk_slice_session_column_filter {
@@ -815,6 +868,17 @@ typedef struct transmog_sdk_slice_classification_filter {
   const transmog_sdk_classification_filter *end() const noexcept { return size ? data + size : data; }
 #endif
 } transmog_sdk_slice_classification_filter;
+// Case-insensitive substring search in one recorded request or response header.
+typedef struct transmog_sdk_header_column_search {
+  // The field to search.
+  transmog_sdk_header_column column;
+  // Literal substring of the original value.
+  transmog_sdk_text value;
+} transmog_sdk_header_column_search;
+typedef struct transmog_sdk_optional_header_column_search {
+  uint32_t has_value;
+  transmog_sdk_header_column_search value;
+} transmog_sdk_optional_header_column_search;
 // Direction of a retained-traffic metadata sort.
 #ifdef __cplusplus
 enum class transmog_sdk_sort_direction : uint32_t {
@@ -848,6 +912,7 @@ typedef struct transmog_sdk_session_query_input {
   // Opaque continuation token returned by the prior page.
   transmog_sdk_optional_text cursor;
   // Return the newest matching bounded window without pagination.
+  // Sorted views return the trailing window of their chosen display order.
   uint32_t latest;
   // Requested page length; the session layer applies its configured cap.
   transmog_sdk_optional_usize limit;
@@ -867,6 +932,12 @@ typedef struct transmog_sdk_session_query_input {
   transmog_sdk_slice_traffic_filter_group filter_groups;
   // Header-only extension classifications, evaluated only when explicitly filtered.
   transmog_sdk_slice_classification_filter extension_filters;
+  // Optional literal search restricted to one request or response header.
+  transmog_sdk_optional_header_column_search header_search;
+  // Header cells to include in bounded desktop row windows.
+  transmog_sdk_slice_header_column header_columns;
+  // Header columns whose repeated values are highlighted in this desktop view.
+  transmog_sdk_slice_header_column header_highlights;
   // Original client fetch destinations, combined with OR within this group.
   transmog_sdk_slice_text fetch_destinations;
   // Sort all retained matching traffic before returning a bounded page.
@@ -876,6 +947,40 @@ typedef struct transmog_sdk_session_query_input {
   // Reveal the bounded page containing this retained exchange after sorting.
   transmog_sdk_optional_text focus_id;
 } transmog_sdk_session_query_input;
+// One retained field value rendered in a traffic column.
+typedef struct transmog_sdk_traffic_header_value {
+  // Display-safe, bounded preview, or an explicit empty/redacted label.
+  transmog_sdk_text text;
+  // At least one other matching Traffic row has the same complete value.
+  uint32_t repeated;
+} transmog_sdk_traffic_header_value;
+typedef struct transmog_sdk_slice_traffic_header_value {
+  const transmog_sdk_traffic_header_value *data;
+  size_t size;
+#ifdef __cplusplus
+  const transmog_sdk_traffic_header_value &operator[](size_t index) const noexcept { return data[index]; }
+  const transmog_sdk_traffic_header_value *begin() const noexcept { return data; }
+  const transmog_sdk_traffic_header_value *end() const noexcept { return size ? data + size : data; }
+#endif
+} transmog_sdk_slice_traffic_header_value;
+// Bounded values in one virtual Traffic cell, in original field order.
+typedef struct transmog_sdk_traffic_header_cell {
+  // Configured column identity.
+  transmog_sdk_header_column column;
+  // Preview of the first matching field occurrences.
+  transmog_sdk_slice_traffic_header_value values;
+  // More occurrences were recorded than fit in the cell.
+  uint32_t limited;
+} transmog_sdk_traffic_header_cell;
+typedef struct transmog_sdk_slice_traffic_header_cell {
+  const transmog_sdk_traffic_header_cell *data;
+  size_t size;
+#ifdef __cplusplus
+  const transmog_sdk_traffic_header_cell &operator[](size_t index) const noexcept { return data[index]; }
+  const transmog_sdk_traffic_header_cell *begin() const noexcept { return data; }
+  const transmog_sdk_traffic_header_cell *end() const noexcept { return size ? data + size : data; }
+#endif
+} transmog_sdk_slice_traffic_header_cell;
 typedef struct transmog_sdk_optional_u32 {
   uint32_t has_value;
   uint32_t value;
@@ -966,16 +1071,24 @@ typedef struct transmog_sdk_optional_auto_response_match_view {
 } transmog_sdk_optional_auto_response_match_view;
 // One bounded row in the live-session browser.
 typedef struct transmog_sdk_session_summary {
+  // Requested bounded header values. Empty for consumers that did not ask for columns.
+  transmog_sdk_slice_traffic_header_cell header_cells;
   // Script annotation metadata used for whole-catalog filtering, omitted from row payloads.
   transmog_sdk_slice_text script_search;
   // Exact workspace admission number, transported as decimal text.
   transmog_sdk_text request_number;
+  // Last catalog observation sequence, transported exactly as decimal text.
+  transmog_sdk_text sequence;
   // Opaque display identifier for subsequent detail queries.
   transmog_sdk_text id;
   // Best-effort caller identity captured when the connection opened.
   transmog_sdk_client_identity_view caller;
   // Last observed request method.
   transmog_sdk_text method;
+  // Original method received by the proxy, when retained.
+  transmog_sdk_optional_text client_method;
+  // Recorded CONNECT tunnel that bypassed the HTTP interception chain.
+  uint32_t opaque_connect;
   // Original target host.
   transmog_sdk_text host;
   // Original path and query.
@@ -1012,8 +1125,10 @@ typedef struct transmog_sdk_session_summary {
   uint32_t capturing;
   // Winning local autoresponse, when the origin was bypassed.
   transmog_sdk_optional_auto_response_match_view auto_response;
-  // Complete original request target.
+  // Original request target, shortened only for oversized desktop rows.
   transmog_sdk_text url;
+  // The desktop row shows a preview. Use the request for the complete URL.
+  uint32_t url_truncated;
   // Start timestamp in Unix milliseconds.
   uint64_t started_at;
   // Client-facing response content type, without parameters.
@@ -1285,6 +1400,8 @@ typedef struct transmog_sdk_public_certificate {
   // Exact public DER. Native captures store it in a shared certificate definition,
   // while message and transport records carry only the digest reference.
   transmog_sdk_slice_u8 der;
+  // Public certificate properties recorded by an archive that omits DER.
+  transmog_sdk_slice_text_entry recorded_fields;
 } transmog_sdk_public_certificate;
 typedef struct transmog_sdk_slice_public_certificate {
   const transmog_sdk_public_certificate *data;
@@ -1549,6 +1666,19 @@ typedef struct transmog_sdk_performance_evidence {
   // At most 128 named work groups, including an overflow group.
   transmog_sdk_slice_work_timing work;
 } transmog_sdk_performance_evidence;
+typedef struct transmog_sdk_slice_bool_entry {
+  const transmog_sdk_bool_entry *data;
+  size_t size;
+#ifdef __cplusplus
+  const transmog_sdk_bool_entry &operator[](size_t index) const noexcept { return data[index]; }
+  const transmog_sdk_bool_entry *begin() const noexcept { return data; }
+  const transmog_sdk_bool_entry *end() const noexcept { return size ? data + size : data; }
+#endif
+} transmog_sdk_slice_bool_entry;
+typedef struct transmog_sdk_optional_slice_bool_entry {
+  uint32_t has_value;
+  transmog_sdk_slice_bool_entry value;
+} transmog_sdk_optional_slice_bool_entry;
 // Complete measurements, independent of the bounded displayed header page.
 typedef struct transmog_sdk_header_summary {
   // Number of original fields, including duplicates.
@@ -1564,6 +1694,8 @@ typedef struct transmog_sdk_header_summary {
 } transmog_sdk_header_summary;
 // Display-safe ordered header field.
 typedef struct transmog_sdk_header_view {
+  // The name or retained value is shortened for display.
+  uint32_t truncated;
   // Original ordinal, independent of display sorting and pagination.
   size_t index;
   // Original field-value size, including a redacted value.
@@ -1596,8 +1728,14 @@ typedef struct transmog_sdk_head_view {
   transmog_sdk_text boundary;
   // Request method, when this is a request.
   transmog_sdk_optional_text method;
-  // Normalized request target, when this is a request.
+  // Whether the displayed method is only a prefix.
+  uint32_t method_truncated;
+  // Request URL, when this is a request.
   transmog_sdk_optional_text target;
+  // Whether the displayed URL is only a prefix.
+  uint32_t target_truncated;
+  // Asterisk form of the request target, when recorded.
+  transmog_sdk_optional_text request_target;
   // Response status, when this is a response.
   transmog_sdk_optional_u16 status;
   // Source protocol.
@@ -1671,7 +1809,7 @@ typedef struct transmog_sdk_stored_body_metadata {
   transmog_sdk_text exchange_id;
   // Explicit observation boundary.
   transmog_sdk_text boundary;
-  // Total bytes reported by the runtime observer.
+  // Entity size represented by this boundary, including prepared request sizes.
   uint64_t observed_bytes;
   // Complete observed entity bytes, still content-encoded; excludes HTTP framing and TLS.
   transmog_sdk_optional_u64 wire_body_bytes;
@@ -1927,7 +2065,7 @@ typedef struct transmog_sdk_optional_exception_diagnostic {
 } transmog_sdk_optional_exception_diagnostic;
 // Attributed script findings, separate from traffic-edit evidence.
 typedef struct transmog_sdk_script_report_view {
-  // Ephemeral native console streams, local inspection only.
+  // Ephemeral native console streams, subject to inspection disclosure.
   transmog_sdk_slice_log_run logs;
   // Exact script ID and applied revision.
   transmog_sdk_text script;
@@ -1951,6 +2089,48 @@ typedef struct transmog_sdk_slice_script_report_view {
   const transmog_sdk_script_report_view *end() const noexcept { return size ? data + size : data; }
 #endif
 } transmog_sdk_slice_script_report_view;
+// Whether a callback ran, separately from the exchange's network outcome.
+#ifdef __cplusplus
+enum class transmog_sdk_script_execution_outcome : uint32_t {
+  Succeeded = 0,
+  Failed = 1,
+  Skipped = 2,
+};
+#else
+typedef uint32_t transmog_sdk_script_execution_outcome;
+enum {
+  TRANSMOG_SCRIPT_EXECUTION_OUTCOME_SUCCEEDED = 0,
+  TRANSMOG_SCRIPT_EXECUTION_OUTCOME_FAILED = 1,
+  TRANSMOG_SCRIPT_EXECUTION_OUTCOME_SKIPPED = 2,
+};
+#endif
+// Observed callback execution, independent of findings or traffic changes.
+typedef struct transmog_sdk_script_execution {
+  // Declared callback name.
+  transmog_sdk_text callback;
+  // Succeeded, failed, or skipped.
+  transmog_sdk_script_execution_outcome outcome;
+  // Native selection reason when the callback was skipped.
+  transmog_sdk_optional_text reason;
+} transmog_sdk_script_execution;
+// Attributed native execution evidence without authored diagnostic text.
+typedef struct transmog_sdk_script_execution_view {
+  // Exact script ID and applied revision.
+  transmog_sdk_text script;
+  // Native hook phase.
+  transmog_sdk_text phase;
+  // Actual callback outcome or native skip reason.
+  transmog_sdk_script_execution execution;
+} transmog_sdk_script_execution_view;
+typedef struct transmog_sdk_slice_script_execution_view {
+  const transmog_sdk_script_execution_view *data;
+  size_t size;
+#ifdef __cplusplus
+  const transmog_sdk_script_execution_view &operator[](size_t index) const noexcept { return data[index]; }
+  const transmog_sdk_script_execution_view *begin() const noexcept { return data; }
+  const transmog_sdk_script_execution_view *end() const noexcept { return size ? data + size : data; }
+#endif
+} transmog_sdk_slice_script_execution_view;
 // Redacted structural header difference.
 typedef struct transmog_sdk_header_changes {
   // Header names introduced by the hook.
@@ -2043,6 +2223,10 @@ typedef struct transmog_sdk_session_detail {
   transmog_sdk_optional_text original_id;
   // Original saved timing and transport fields, without invented values.
   transmog_sdk_slice_text_entry saved_evidence;
+  // Pipe reuse observed in a SAZ source. Unlisted legs have no recorded value.
+  transmog_sdk_optional_slice_bool_entry saz_pipe_reuse;
+  // Whether the source explicitly recorded an opaque or decrypting CONNECT.
+  transmog_sdk_optional_bool saz_blind_connect;
   // Remote client IP, omitted for loopback clients.
   transmog_sdk_optional_text source_ip;
   // Opaque session identifier.
@@ -2065,6 +2249,8 @@ typedef struct transmog_sdk_session_detail {
   transmog_sdk_slice_text hook_effects;
   // Script-authored annotations and live diagnostics, with immutable revision attribution.
   transmog_sdk_slice_script_report_view script_reports;
+  // Ephemeral callback outcomes, including silent successes and native skips.
+  transmog_sdk_slice_script_execution_view script_executions;
   // Observed head edits in exchange-local execution order, excluding header values.
   transmog_sdk_slice_header_effect_view header_effects;
   // Actual bounded response-body edit outcomes, without body content.
@@ -2075,6 +2261,8 @@ typedef struct transmog_sdk_session_detail {
   transmog_sdk_optional_text route_selection;
   // Bounded route attempts.
   transmog_sdk_slice_text route_attempts;
+  // The Raw data tab has additional retained text or rows.
+  uint32_t raw_data_truncated;
   // Terminal outcome detail.
   transmog_sdk_text terminal;
   // Stable exchange state, independent of the terminal explanation.
@@ -2142,6 +2330,8 @@ namespace transmog::models {
 using Text = transmog_sdk_text;
 using AppLifecycle = transmog_sdk_app_lifecycle;
 using OptionalText = transmog_sdk_optional_text;
+using ProxyRoutingMode = transmog_sdk_proxy_routing_mode;
+using OptionalProxyRoutingMode = transmog_sdk_optional_proxy_routing_mode;
 using ProcessInspectionMode = transmog_sdk_process_inspection_mode;
 using SliceText = transmog_sdk_slice_text;
 using ProcessInspectionPolicy = transmog_sdk_process_inspection_policy;
@@ -2181,6 +2371,9 @@ using TrafficLayout = transmog_sdk_traffic_layout;
 using TrafficColumn = transmog_sdk_traffic_column;
 using ColumnPreference = transmog_sdk_column_preference;
 using SliceColumnPreference = transmog_sdk_slice_column_preference;
+using HeaderColumnSide = transmog_sdk_header_column_side;
+using HeaderColumn = transmog_sdk_header_column;
+using SliceHeaderColumn = transmog_sdk_slice_header_column;
 using WorkspacePreferences = transmog_sdk_workspace_preferences;
 using ProductState = transmog_sdk_product_state;
 using ProxyRoute = transmog_sdk_proxy_route;
@@ -2201,10 +2394,16 @@ using TrafficFilterGroup = transmog_sdk_traffic_filter_group;
 using SliceTrafficFilterGroup = transmog_sdk_slice_traffic_filter_group;
 using ClassificationFilter = transmog_sdk_classification_filter;
 using SliceClassificationFilter = transmog_sdk_slice_classification_filter;
+using HeaderColumnSearch = transmog_sdk_header_column_search;
+using OptionalHeaderColumnSearch = transmog_sdk_optional_header_column_search;
 using SortDirection = transmog_sdk_sort_direction;
 using SessionSort = transmog_sdk_session_sort;
 using OptionalSessionSort = transmog_sdk_optional_session_sort;
 using SessionQueryInput = transmog_sdk_session_query_input;
+using TrafficHeaderValue = transmog_sdk_traffic_header_value;
+using SliceTrafficHeaderValue = transmog_sdk_slice_traffic_header_value;
+using TrafficHeaderCell = transmog_sdk_traffic_header_cell;
+using SliceTrafficHeaderCell = transmog_sdk_slice_traffic_header_cell;
 using OptionalU32 = transmog_sdk_optional_u32;
 using ClientIdentityView = transmog_sdk_client_identity_view;
 using StreamProtocol = transmog_sdk_stream_protocol;
@@ -2256,6 +2455,8 @@ using SliceProtocolObservation = transmog_sdk_slice_protocol_observation;
 using WorkTiming = transmog_sdk_work_timing;
 using SliceWorkTiming = transmog_sdk_slice_work_timing;
 using PerformanceEvidence = transmog_sdk_performance_evidence;
+using SliceBoolEntry = transmog_sdk_slice_bool_entry;
+using OptionalSliceBoolEntry = transmog_sdk_optional_slice_bool_entry;
 using HeaderSummary = transmog_sdk_header_summary;
 using HeaderView = transmog_sdk_header_view;
 using SliceHeaderView = transmog_sdk_slice_header_view;
@@ -2289,6 +2490,10 @@ using ExceptionDiagnostic = transmog_sdk_exception_diagnostic;
 using OptionalExceptionDiagnostic = transmog_sdk_optional_exception_diagnostic;
 using ScriptReportView = transmog_sdk_script_report_view;
 using SliceScriptReportView = transmog_sdk_slice_script_report_view;
+using ScriptExecutionOutcome = transmog_sdk_script_execution_outcome;
+using ScriptExecution = transmog_sdk_script_execution;
+using ScriptExecutionView = transmog_sdk_script_execution_view;
+using SliceScriptExecutionView = transmog_sdk_slice_script_execution_view;
 using HeaderChanges = transmog_sdk_header_changes;
 using HeaderEffectView = transmog_sdk_header_effect_view;
 using SliceHeaderEffectView = transmog_sdk_slice_header_effect_view;

@@ -18,9 +18,7 @@ use transmog_runtime::{
 use transmog_session::{ApplicationSessionService, HostIntegration, HostIntegrationPlan};
 use transmog_tls::{CachedMitmCertificateResolver, ProxyCa, SystemTrustSource, TrustSnapshot};
 
-use crate::{
-    AppError, BodyStore, ErrorCategory, automation::AutomationRegistry, scripts::ScriptRegistry,
-};
+use crate::{AppError, ErrorCategory, automation::AutomationRegistry, scripts::ScriptRegistry};
 
 const MAX_CA_FILE_BYTES: u64 = 1024 * 1024;
 
@@ -115,7 +113,6 @@ pub(crate) struct ProxyStartResources<'a> {
     pub service: &'a ApplicationSessionService,
     pub runtime_ids: Arc<AtomicRuntimeIdGenerator>,
     pub runtime_limits: Option<transmog_runtime::RuntimeLimits>,
-    pub body_store: Option<&'a BodyStore>,
     pub automation: AutomationRegistry,
     pub scripts: ScriptRegistry,
     pub preferences: crate::ProductPreferences,
@@ -246,7 +243,6 @@ pub(crate) async fn start_proxy(
         service,
         runtime_ids,
         runtime_limits,
-        body_store,
         automation,
         scripts,
         preferences,
@@ -315,14 +311,6 @@ pub(crate) async fn start_proxy(
     if let Some(resolver) = client_certificate_resolver {
         components = components.with_client_certificate_resolver(resolver);
     }
-    if let Some(body_store) = body_store.filter(|_| !request.recording_only) {
-        components =
-            components.with_observer(Arc::new(body_store.clone()), body_store.observer_config());
-    }
-    // Enqueue each event for body retention before the session catalog. This
-    // narrows the terminal-publication race; completed detail reads then flush
-    // accepted body work, and the presentation layer handles the remaining
-    // cross-dispatcher scheduling window with a bounded refresh.
     let components = service.prepare_components_with_traffic(components, !request.recording_only);
     let server = ProxyServer::bind_with_components(config, trust, components)
         .await
@@ -1262,7 +1250,6 @@ mod tests {
                 service: &service,
                 runtime_ids: Arc::new(AtomicRuntimeIdGenerator::new()),
                 runtime_limits: None,
-                body_store: None,
                 automation: AutomationRegistry::load(None, Arc::new(assets.clone())).unwrap(),
                 scripts: ScriptRegistry::load(None, None, Arc::new(assets)).unwrap(),
                 preferences: crate::ProductPreferences::default(),

@@ -104,17 +104,12 @@ impl RequestFile {
         )
     }
 
-    /// Hashes complete encoded bytes under a finite preview budget without
-    /// retaining them in memory. None means the preview body budget was exceeded.
+    /// Hash the complete request for preview matching without retaining its bytes.
     pub(crate) fn fingerprint(
         mut self,
-        max_bytes: u64,
         canceled: &std::sync::atomic::AtomicBool,
-    ) -> Result<Option<(String, u64)>, AppError> {
+    ) -> Result<String, AppError> {
         use sha2::{Digest, Sha256};
-        if self.bytes > max_bytes {
-            return Ok(None);
-        }
         let mut digest = Sha256::new();
         let mut total = 0_u64;
         let mut buffer = vec![0; 64 * 1024];
@@ -130,15 +125,12 @@ impl RequestFile {
                 break;
             }
             total = total.saturating_add(count as u64);
-            if total > max_bytes {
-                return Ok(None);
-            }
             digest.update(&buffer[..count]);
         }
         if self.length_known && total != self.bytes {
             return Err(unavailable("Captured request body is incomplete"));
         }
-        Ok(Some((hex::encode(digest.finalize()), total)))
+        Ok(hex::encode(digest.finalize()))
     }
 
     // Validate the complete stream before dispatch. Replay history and the

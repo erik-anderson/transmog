@@ -19,6 +19,18 @@ internal struct NativeOptionalText
     internal uint HasValue;
     internal NativeText Value;
 }
+// How clients reach an owned proxy run.
+public enum ProxyRoutingMode : uint
+{
+    System = 0,
+    Manual = 1,
+}
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeOptionalProxyRoutingMode
+{
+    internal uint HasValue;
+    internal ProxyRoutingMode Value;
+}
 // Which caller processes may enter inspection.
 public enum ProcessInspectionMode : uint
 {
@@ -48,6 +60,7 @@ internal struct NativeOptionalBool
 public sealed record AppStatus(
     AppLifecycle Lifecycle,
     string? Listener,
+    ProxyRoutingMode? RoutingMode,
     string Summary,
     bool HostRestorePending,
     ProcessInspectionPolicy ProcessInspection,
@@ -58,6 +71,7 @@ internal struct NativeAppStatus
 {
     internal AppLifecycle Lifecycle;
     internal NativeOptionalText Listener;
+    internal NativeOptionalProxyRoutingMode RoutingMode;
     internal NativeText Summary;
     internal uint HostRestorePending;
     internal NativeProcessInspectionPolicy ProcessInspection;
@@ -269,12 +283,13 @@ internal struct NativeProductPreferences
     internal nuint SessionPageSize;
     internal uint ConfigureSystemProxy;
 }
-// Persisted aggregate buffer limit. Automatic uses half of installed RAM.
+// Persisted storage and retention policy for live traffic.
 public abstract record BufferLimit
 {
     public sealed record Automatic() : BufferLimit;
     public sealed record Custom(ulong Bytes) : BufferLimit;
     public sealed record Unlimited() : BufferLimit;
+    public sealed record Memory() : BufferLimit;
 }
 [StructLayout(LayoutKind.Sequential)]
 internal struct NativeBufferLimitCustom
@@ -417,6 +432,22 @@ internal struct NativeColumnPreference
     internal uint Visible;
     internal uint Pinned;
 }
+// Direction of a header displayed in Traffic.
+public enum HeaderColumnSide : uint
+{
+    Request = 0,
+    Response = 1,
+}
+// A case-insensitive header name and the message where it is observed.
+public sealed record HeaderColumn(
+    HeaderColumnSide Side,
+    string Name);
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeHeaderColumn
+{
+    internal HeaderColumnSide Side;
+    internal NativeText Name;
+}
 // Durable layout and table presentation preferences.
 public sealed record WorkspacePreferences(
     ResponseSetGuideHistory ResponseSetGuide,
@@ -430,7 +461,8 @@ public sealed record WorkspacePreferences(
     bool WrapCells,
     bool CompactRows,
     ColumnPreference[] Columns,
-    string[] ExtensionColumns);
+    string[] ExtensionColumns,
+    HeaderColumn[] HeaderColumns);
 [StructLayout(LayoutKind.Sequential)]
 internal struct NativeWorkspacePreferences
 {
@@ -446,6 +478,7 @@ internal struct NativeWorkspacePreferences
     internal uint CompactRows;
     internal NativeSlice Columns;
     internal NativeSlice ExtensionColumns;
+    internal NativeSlice HeaderColumns;
 }
 // Complete versioned product state. Live sessions and control envelopes are
 // intentionally absent.
@@ -632,6 +665,22 @@ internal struct NativeClassificationFilter
     internal NativeText Column;
     internal NativeSlice Values;
 }
+// Case-insensitive substring search in one recorded request or response header.
+public sealed record HeaderColumnSearch(
+    HeaderColumn Column,
+    string Value);
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeHeaderColumnSearch
+{
+    internal NativeHeaderColumn Column;
+    internal NativeText Value;
+}
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeOptionalHeaderColumnSearch
+{
+    internal uint HasValue;
+    internal NativeHeaderColumnSearch Value;
+}
 // Direction of a retained-traffic metadata sort.
 public enum SortDirection : uint
 {
@@ -669,6 +718,9 @@ public sealed record SessionQueryInput(
     SessionColumnFilter[] Filters,
     TrafficFilterGroup[] FilterGroups,
     ClassificationFilter[] ExtensionFilters,
+    HeaderColumnSearch? HeaderSearch,
+    HeaderColumn[] HeaderColumns,
+    HeaderColumn[] HeaderHighlights,
     string[] FetchDestinations,
     SessionSort? Sort,
     nuint? Offset,
@@ -689,10 +741,35 @@ internal struct NativeSessionQueryInput
     internal NativeSlice Filters;
     internal NativeSlice FilterGroups;
     internal NativeSlice ExtensionFilters;
+    internal NativeOptionalHeaderColumnSearch HeaderSearch;
+    internal NativeSlice HeaderColumns;
+    internal NativeSlice HeaderHighlights;
     internal NativeSlice FetchDestinations;
     internal NativeOptionalSessionSort Sort;
     internal NativeOptionalUsize Offset;
     internal NativeOptionalText FocusId;
+}
+// One retained field value rendered in a traffic column.
+public sealed record TrafficHeaderValue(
+    string Text,
+    bool Repeated);
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeTrafficHeaderValue
+{
+    internal NativeText Text;
+    internal uint Repeated;
+}
+// Bounded values in one virtual Traffic cell, in original field order.
+public sealed record TrafficHeaderCell(
+    HeaderColumn Column,
+    TrafficHeaderValue[] Values,
+    bool Limited);
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeTrafficHeaderCell
+{
+    internal NativeHeaderColumn Column;
+    internal NativeSlice Values;
+    internal uint Limited;
 }
 [StructLayout(LayoutKind.Sequential)]
 internal struct NativeOptionalU32
@@ -799,11 +876,15 @@ internal struct NativeOptionalAutoResponseMatchView
 }
 // One bounded row in the live-session browser.
 public sealed record SessionSummary(
+    TrafficHeaderCell[] HeaderCells,
     string[] ScriptSearch,
     string RequestNumber,
+    string Sequence,
     string Id,
     ClientIdentityView Caller,
     string Method,
+    string? ClientMethod,
+    bool OpaqueConnect,
     string Host,
     string Path,
     string Protocol,
@@ -823,6 +904,7 @@ public sealed record SessionSummary(
     bool Capturing,
     AutoResponseMatchView? AutoResponse,
     string Url,
+    bool UrlTruncated,
     ulong StartedAt,
     string? ContentType,
     bool TopLevelNavigation,
@@ -830,11 +912,15 @@ public sealed record SessionSummary(
 [StructLayout(LayoutKind.Sequential)]
 internal struct NativeSessionSummary
 {
+    internal NativeSlice HeaderCells;
     internal NativeSlice ScriptSearch;
     internal NativeText RequestNumber;
+    internal NativeText Sequence;
     internal NativeText Id;
     internal NativeClientIdentityView Caller;
     internal NativeText Method;
+    internal NativeOptionalText ClientMethod;
+    internal uint OpaqueConnect;
     internal NativeText Host;
     internal NativeText Path;
     internal NativeText Protocol;
@@ -854,6 +940,7 @@ internal struct NativeSessionSummary
     internal uint Capturing;
     internal NativeOptionalAutoResponseMatchView AutoResponse;
     internal NativeText Url;
+    internal uint UrlTruncated;
     internal ulong StartedAt;
     internal NativeOptionalText ContentType;
     internal uint TopLevelNavigation;
@@ -1063,12 +1150,14 @@ internal struct NativeOptionalNetworkProfileSnapshot
 // One public X.509 certificate, addressed by its SHA-256 digest.
 public sealed record PublicCertificate(
     string Sha256,
-    byte[] Der);
+    byte[] Der,
+    KeyValuePair<string, string>[] RecordedFields);
 [StructLayout(LayoutKind.Sequential)]
 internal struct NativePublicCertificate
 {
     internal NativeText Sha256;
     internal NativeSlice Der;
+    internal NativeSlice RecordedFields;
 }
 // Result of upstream certificate verification.
 public abstract record VerificationResult
@@ -1323,6 +1412,12 @@ internal struct NativePerformanceEvidence
     internal NativeSlice Protocols;
     internal NativeSlice Work;
 }
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeOptionalSliceBoolEntry
+{
+    internal uint HasValue;
+    internal NativeSlice Value;
+}
 // Complete measurements, independent of the bounded displayed header page.
 public sealed record HeaderSummary(
     nuint TotalFields,
@@ -1341,6 +1436,7 @@ internal struct NativeHeaderSummary
 }
 // Display-safe ordered header field.
 public sealed record HeaderView(
+    bool Truncated,
     nuint Index,
     nuint? ValueBytes,
     nuint? FieldBytes,
@@ -1351,6 +1447,7 @@ public sealed record HeaderView(
 [StructLayout(LayoutKind.Sequential)]
 internal struct NativeHeaderView
 {
+    internal uint Truncated;
     internal nuint Index;
     internal NativeOptionalUsize ValueBytes;
     internal NativeOptionalUsize FieldBytes;
@@ -1364,7 +1461,10 @@ public sealed record HeadView(
     HeaderSummary Summary,
     string Boundary,
     string? Method,
+    bool MethodTruncated,
     string? Target,
+    bool TargetTruncated,
+    string? RequestTarget,
     ushort? Status,
     string Protocol,
     HeaderView[] Headers);
@@ -1374,7 +1474,10 @@ internal struct NativeHeadView
     internal NativeHeaderSummary Summary;
     internal NativeText Boundary;
     internal NativeOptionalText Method;
+    internal uint MethodTruncated;
     internal NativeOptionalText Target;
+    internal uint TargetTruncated;
+    internal NativeOptionalText RequestTarget;
     internal NativeOptionalU16 Status;
     internal NativeText Protocol;
     internal NativeSlice Headers;
@@ -1636,6 +1739,37 @@ internal struct NativeScriptReportView
     internal NativeOptionalExceptionDiagnostic Exception;
     internal uint DetailsOmitted;
 }
+// Whether a callback ran, separately from the exchange's network outcome.
+public enum ScriptExecutionOutcome : uint
+{
+    Succeeded = 0,
+    Failed = 1,
+    Skipped = 2,
+}
+// Observed callback execution, independent of findings or traffic changes.
+public sealed record ScriptExecution(
+    string Callback,
+    ScriptExecutionOutcome Outcome,
+    string? Reason);
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeScriptExecution
+{
+    internal NativeText Callback;
+    internal ScriptExecutionOutcome Outcome;
+    internal NativeOptionalText Reason;
+}
+// Attributed native execution evidence without authored diagnostic text.
+public sealed record ScriptExecutionView(
+    string Script,
+    string Phase,
+    ScriptExecution Execution);
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeScriptExecutionView
+{
+    internal NativeText Script;
+    internal NativeText Phase;
+    internal NativeScriptExecution Execution;
+}
 // Redacted structural header difference.
 public sealed record HeaderChanges(
     string[] Added,
@@ -1712,6 +1846,8 @@ public sealed record SessionDetail(
     string? TraceId,
     string? OriginalId,
     KeyValuePair<string, string>[] SavedEvidence,
+    KeyValuePair<string, bool>[]? SazPipeReuse,
+    bool? SazBlindConnect,
     string? SourceIp,
     string Id,
     ulong StartedAt,
@@ -1723,11 +1859,13 @@ public sealed record SessionDetail(
     string[] Diagnostics,
     string[] HookEffects,
     ScriptReportView[] ScriptReports,
+    ScriptExecutionView[] ScriptExecutions,
     HeaderEffectView[] HeaderEffects,
     BodyEditView[] BodyEdits,
     AutoResponseMatchView? AutoResponse,
     string? RouteSelection,
     string[] RouteAttempts,
+    bool RawDataTruncated,
     string Terminal,
     string TerminalState,
     string? Websocket,
@@ -1745,6 +1883,8 @@ internal struct NativeSessionDetail
     internal NativeOptionalText TraceId;
     internal NativeOptionalText OriginalId;
     internal NativeSlice SavedEvidence;
+    internal NativeOptionalSliceBoolEntry SazPipeReuse;
+    internal NativeOptionalBool SazBlindConnect;
     internal NativeOptionalText SourceIp;
     internal NativeText Id;
     internal ulong StartedAt;
@@ -1756,11 +1896,13 @@ internal struct NativeSessionDetail
     internal NativeSlice Diagnostics;
     internal NativeSlice HookEffects;
     internal NativeSlice ScriptReports;
+    internal NativeSlice ScriptExecutions;
     internal NativeSlice HeaderEffects;
     internal NativeSlice BodyEdits;
     internal NativeOptionalAutoResponseMatchView AutoResponse;
     internal NativeOptionalText RouteSelection;
     internal NativeSlice RouteAttempts;
+    internal uint RawDataTruncated;
     internal NativeText Terminal;
     internal NativeText TerminalState;
     internal NativeOptionalText Websocket;
@@ -1825,6 +1967,7 @@ internal static unsafe class ModelMarshal
     internal static AppStatus ReadAppStatus(NativeAppStatus value) =>
         new(value.Lifecycle,
             (value.Listener.HasValue != 0 ? ModelMemory.Text(value.Listener.Value) : null),
+            (value.RoutingMode.HasValue != 0 ? value.RoutingMode.Value : null),
             ModelMemory.Text(value.Summary),
             value.HostRestorePending != 0,
             ReadProcessInspectionPolicy(value.ProcessInspection),
@@ -1990,6 +2133,7 @@ internal static unsafe class ModelMarshal
             0 => new BufferLimit.Automatic(),
             1 => new BufferLimit.Custom(value.Custom.Bytes),
             2 => new BufferLimit.Unlimited(),
+            3 => new BufferLimit.Memory(),
             _ => throw new InvalidOperationException("Unknown native BufferLimit discriminant."),
         };
     internal static NativeBufferLimit WriteBufferLimit(BufferLimit value, InputArena arena) =>
@@ -1998,6 +2142,7 @@ internal static unsafe class ModelMarshal
             BufferLimit.Automatic option => new() { Kind = 0 },
             BufferLimit.Custom option => new() { Kind = 1, Custom = new NativeBufferLimitCustom { Bytes = option.Bytes } },
             BufferLimit.Unlimited option => new() { Kind = 2 },
+            BufferLimit.Memory option => new() { Kind = 3 },
             _ => throw new ArgumentException("Invalid BufferLimit.", nameof(value)),
         };
     internal static PrivacySettings ReadPrivacySettings(NativePrivacySettings value) =>
@@ -2064,6 +2209,15 @@ internal static unsafe class ModelMarshal
             Visible = (value.Visible ? 1u : 0u),
             Pinned = (value.Pinned ? 1u : 0u),
         };
+    internal static HeaderColumn ReadHeaderColumn(NativeHeaderColumn value) =>
+        new(value.Side,
+            ModelMemory.Text(value.Name));
+    internal static NativeHeaderColumn WriteHeaderColumn(HeaderColumn value, InputArena arena) =>
+        new()
+        {
+            Side = value.Side,
+            Name = arena.Text(value.Name),
+        };
     internal static WorkspacePreferences ReadWorkspacePreferences(NativeWorkspacePreferences value) =>
         new(value.ResponseSetGuide,
             value.SidebarCollapsed != 0,
@@ -2076,7 +2230,8 @@ internal static unsafe class ModelMarshal
             value.WrapCells != 0,
             value.CompactRows != 0,
             ModelMemory.Array<NativeColumnPreference, ColumnPreference>(value.Columns, static item => ReadColumnPreference(item)),
-            ModelMemory.Array<NativeText, string>(value.ExtensionColumns, static item => ModelMemory.Text(item)));
+            ModelMemory.Array<NativeText, string>(value.ExtensionColumns, static item => ModelMemory.Text(item)),
+            ModelMemory.Array<NativeHeaderColumn, HeaderColumn>(value.HeaderColumns, static item => ReadHeaderColumn(item)));
     internal static NativeWorkspacePreferences WriteWorkspacePreferences(WorkspacePreferences value, InputArena arena) =>
         new()
         {
@@ -2092,6 +2247,7 @@ internal static unsafe class ModelMarshal
             CompactRows = (value.CompactRows ? 1u : 0u),
             Columns = arena.Array<ColumnPreference, NativeColumnPreference>(value.Columns, item => WriteColumnPreference(item, arena)),
             ExtensionColumns = arena.Array<string, NativeText>(value.ExtensionColumns, item => arena.Text(item)),
+            HeaderColumns = arena.Array<HeaderColumn, NativeHeaderColumn>(value.HeaderColumns, item => WriteHeaderColumn(item, arena)),
         };
     internal static ProductState ReadProductState(NativeProductState value) =>
         new(value.SchemaVersion,
@@ -2211,6 +2367,15 @@ internal static unsafe class ModelMarshal
             Column = arena.Text(value.Column),
             Values = arena.Array<TrafficFilterValue, NativeTrafficFilterValue>(value.Values, item => WriteTrafficFilterValue(item, arena)),
         };
+    internal static HeaderColumnSearch ReadHeaderColumnSearch(NativeHeaderColumnSearch value) =>
+        new(ReadHeaderColumn(value.Column),
+            ModelMemory.Text(value.Value));
+    internal static NativeHeaderColumnSearch WriteHeaderColumnSearch(HeaderColumnSearch value, InputArena arena) =>
+        new()
+        {
+            Column = WriteHeaderColumn(value.Column, arena),
+            Value = arena.Text(value.Value),
+        };
     internal static SessionSort ReadSessionSort(NativeSessionSort value) =>
         new(value.Column,
             value.Direction);
@@ -2234,6 +2399,9 @@ internal static unsafe class ModelMarshal
             ModelMemory.Array<NativeSessionColumnFilter, SessionColumnFilter>(value.Filters, static item => ReadSessionColumnFilter(item)),
             ModelMemory.Array<NativeTrafficFilterGroup, TrafficFilterGroup>(value.FilterGroups, static item => ReadTrafficFilterGroup(item)),
             ModelMemory.Array<NativeClassificationFilter, ClassificationFilter>(value.ExtensionFilters, static item => ReadClassificationFilter(item)),
+            (value.HeaderSearch.HasValue != 0 ? ReadHeaderColumnSearch(value.HeaderSearch.Value) : null),
+            ModelMemory.Array<NativeHeaderColumn, HeaderColumn>(value.HeaderColumns, static item => ReadHeaderColumn(item)),
+            ModelMemory.Array<NativeHeaderColumn, HeaderColumn>(value.HeaderHighlights, static item => ReadHeaderColumn(item)),
             ModelMemory.Array<NativeText, string>(value.FetchDestinations, static item => ModelMemory.Text(item)),
             (value.Sort.HasValue != 0 ? ReadSessionSort(value.Sort.Value) : null),
             (value.Offset.HasValue != 0 ? value.Offset.Value : null),
@@ -2254,11 +2422,21 @@ internal static unsafe class ModelMarshal
             Filters = arena.Array<SessionColumnFilter, NativeSessionColumnFilter>(value.Filters, item => WriteSessionColumnFilter(item, arena)),
             FilterGroups = arena.Array<TrafficFilterGroup, NativeTrafficFilterGroup>(value.FilterGroups, item => WriteTrafficFilterGroup(item, arena)),
             ExtensionFilters = arena.Array<ClassificationFilter, NativeClassificationFilter>(value.ExtensionFilters, item => WriteClassificationFilter(item, arena)),
+            HeaderSearch = (value.HeaderSearch is null ? default : new NativeOptionalHeaderColumnSearch { HasValue = 1, Value = WriteHeaderColumnSearch(value.HeaderSearch, arena) }),
+            HeaderColumns = arena.Array<HeaderColumn, NativeHeaderColumn>(value.HeaderColumns, item => WriteHeaderColumn(item, arena)),
+            HeaderHighlights = arena.Array<HeaderColumn, NativeHeaderColumn>(value.HeaderHighlights, item => WriteHeaderColumn(item, arena)),
             FetchDestinations = arena.Array<string, NativeText>(value.FetchDestinations, item => arena.Text(item)),
             Sort = (value.Sort is null ? default : new NativeOptionalSessionSort { HasValue = 1, Value = WriteSessionSort(value.Sort, arena) }),
             Offset = (value.Offset is null ? default : new NativeOptionalUsize { HasValue = 1, Value = value.Offset.Value }),
             FocusId = (value.FocusId is null ? default : new NativeOptionalText { HasValue = 1, Value = arena.Text(value.FocusId) }),
         };
+    internal static TrafficHeaderValue ReadTrafficHeaderValue(NativeTrafficHeaderValue value) =>
+        new(ModelMemory.Text(value.Text),
+            value.Repeated != 0);
+    internal static TrafficHeaderCell ReadTrafficHeaderCell(NativeTrafficHeaderCell value) =>
+        new(ReadHeaderColumn(value.Column),
+            ModelMemory.Array<NativeTrafficHeaderValue, TrafficHeaderValue>(value.Values, static item => ReadTrafficHeaderValue(item)),
+            value.Limited != 0);
     internal static ClientIdentityView ReadClientIdentityView(NativeClientIdentityView value) =>
         new(ModelMemory.Text(value.Kind),
             (value.ProcessName.HasValue != 0 ? ModelMemory.Text(value.ProcessName.Value) : null),
@@ -2285,11 +2463,15 @@ internal static unsafe class ModelMarshal
             value.BodyBytes,
             (value.Snapshot.HasValue != 0 ? ReadLocalResponseSnapshot(value.Snapshot.Value) : null));
     internal static SessionSummary ReadSessionSummary(NativeSessionSummary value) =>
-        new(ModelMemory.Array<NativeText, string>(value.ScriptSearch, static item => ModelMemory.Text(item)),
+        new(ModelMemory.Array<NativeTrafficHeaderCell, TrafficHeaderCell>(value.HeaderCells, static item => ReadTrafficHeaderCell(item)),
+            ModelMemory.Array<NativeText, string>(value.ScriptSearch, static item => ModelMemory.Text(item)),
             ModelMemory.Text(value.RequestNumber),
+            ModelMemory.Text(value.Sequence),
             ModelMemory.Text(value.Id),
             ReadClientIdentityView(value.Caller),
             ModelMemory.Text(value.Method),
+            (value.ClientMethod.HasValue != 0 ? ModelMemory.Text(value.ClientMethod.Value) : null),
+            value.OpaqueConnect != 0,
             ModelMemory.Text(value.Host),
             ModelMemory.Text(value.Path),
             ModelMemory.Text(value.Protocol),
@@ -2309,6 +2491,7 @@ internal static unsafe class ModelMarshal
             value.Capturing != 0,
             (value.AutoResponse.HasValue != 0 ? ReadAutoResponseMatchView(value.AutoResponse.Value) : null),
             ModelMemory.Text(value.Url),
+            value.UrlTruncated != 0,
             value.StartedAt,
             (value.ContentType.HasValue != 0 ? ModelMemory.Text(value.ContentType.Value) : null),
             value.TopLevelNavigation != 0,
@@ -2365,7 +2548,8 @@ internal static unsafe class ModelMarshal
             ModelMemory.Array<byte, byte>(value.PeerSettings, static item => item));
     internal static PublicCertificate ReadPublicCertificate(NativePublicCertificate value) =>
         new(ModelMemory.Text(value.Sha256),
-            ModelMemory.Array<byte, byte>(value.Der, static item => item));
+            ModelMemory.Array<byte, byte>(value.Der, static item => item),
+            ModelMemory.Array<NativeTextEntry, KeyValuePair<string, string>>(value.RecordedFields, static item => new(ModelMemory.Text(item.Key), ModelMemory.Text(item.Value))));
     internal static VerificationResult ReadVerificationResult(NativeVerificationResult value) =>
         value.Kind switch
         {
@@ -2462,7 +2646,8 @@ internal static unsafe class ModelMarshal
             ModelMemory.Text(value.Authorization),
             ModelMemory.Text(value.ProxyAuthorization));
     internal static HeaderView ReadHeaderView(NativeHeaderView value) =>
-        new(value.Index,
+        new(value.Truncated != 0,
+            value.Index,
             (value.ValueBytes.HasValue != 0 ? value.ValueBytes.Value : null),
             (value.FieldBytes.HasValue != 0 ? value.FieldBytes.Value : null),
             ModelMemory.Text(value.Name),
@@ -2473,7 +2658,10 @@ internal static unsafe class ModelMarshal
         new(ReadHeaderSummary(value.Summary),
             ModelMemory.Text(value.Boundary),
             (value.Method.HasValue != 0 ? ModelMemory.Text(value.Method.Value) : null),
+            value.MethodTruncated != 0,
             (value.Target.HasValue != 0 ? ModelMemory.Text(value.Target.Value) : null),
+            value.TargetTruncated != 0,
+            (value.RequestTarget.HasValue != 0 ? ModelMemory.Text(value.RequestTarget.Value) : null),
             (value.Status.HasValue != 0 ? value.Status.Value : null),
             ModelMemory.Text(value.Protocol),
             ModelMemory.Array<NativeHeaderView, HeaderView>(value.Headers, static item => ReadHeaderView(item)));
@@ -2554,6 +2742,14 @@ internal static unsafe class ModelMarshal
             ModelMemory.Array<NativeText, string>(value.Diagnostics, static item => ModelMemory.Text(item)),
             (value.Exception.HasValue != 0 ? ReadExceptionDiagnostic(value.Exception.Value) : null),
             value.DetailsOmitted != 0);
+    internal static ScriptExecution ReadScriptExecution(NativeScriptExecution value) =>
+        new(ModelMemory.Text(value.Callback),
+            value.Outcome,
+            (value.Reason.HasValue != 0 ? ModelMemory.Text(value.Reason.Value) : null));
+    internal static ScriptExecutionView ReadScriptExecutionView(NativeScriptExecutionView value) =>
+        new(ModelMemory.Text(value.Script),
+            ModelMemory.Text(value.Phase),
+            ReadScriptExecution(value.Execution));
     internal static HeaderChanges ReadHeaderChanges(NativeHeaderChanges value) =>
         new(ModelMemory.Array<NativeText, string>(value.Added, static item => ModelMemory.Text(item)),
             ModelMemory.Array<NativeText, string>(value.Removed, static item => ModelMemory.Text(item)),
@@ -2589,6 +2785,8 @@ internal static unsafe class ModelMarshal
             (value.TraceId.HasValue != 0 ? ModelMemory.Text(value.TraceId.Value) : null),
             (value.OriginalId.HasValue != 0 ? ModelMemory.Text(value.OriginalId.Value) : null),
             ModelMemory.Array<NativeTextEntry, KeyValuePair<string, string>>(value.SavedEvidence, static item => new(ModelMemory.Text(item.Key), ModelMemory.Text(item.Value))),
+            (value.SazPipeReuse.HasValue != 0 ? ModelMemory.Array<NativeBoolEntry, KeyValuePair<string, bool>>(value.SazPipeReuse.Value, static item => new(ModelMemory.Text(item.Key), item.Value != 0)) : null),
+            (value.SazBlindConnect.HasValue != 0 ? value.SazBlindConnect.Value != 0 : null),
             (value.SourceIp.HasValue != 0 ? ModelMemory.Text(value.SourceIp.Value) : null),
             ModelMemory.Text(value.Id),
             value.StartedAt,
@@ -2600,11 +2798,13 @@ internal static unsafe class ModelMarshal
             ModelMemory.Array<NativeText, string>(value.Diagnostics, static item => ModelMemory.Text(item)),
             ModelMemory.Array<NativeText, string>(value.HookEffects, static item => ModelMemory.Text(item)),
             ModelMemory.Array<NativeScriptReportView, ScriptReportView>(value.ScriptReports, static item => ReadScriptReportView(item)),
+            ModelMemory.Array<NativeScriptExecutionView, ScriptExecutionView>(value.ScriptExecutions, static item => ReadScriptExecutionView(item)),
             ModelMemory.Array<NativeHeaderEffectView, HeaderEffectView>(value.HeaderEffects, static item => ReadHeaderEffectView(item)),
             ModelMemory.Array<NativeBodyEditView, BodyEditView>(value.BodyEdits, static item => ReadBodyEditView(item)),
             (value.AutoResponse.HasValue != 0 ? ReadAutoResponseMatchView(value.AutoResponse.Value) : null),
             (value.RouteSelection.HasValue != 0 ? ModelMemory.Text(value.RouteSelection.Value) : null),
             ModelMemory.Array<NativeText, string>(value.RouteAttempts, static item => ModelMemory.Text(item)),
+            value.RawDataTruncated != 0,
             ModelMemory.Text(value.Terminal),
             ModelMemory.Text(value.TerminalState),
             (value.Websocket.HasValue != 0 ? ModelMemory.Text(value.Websocket.Value) : null),

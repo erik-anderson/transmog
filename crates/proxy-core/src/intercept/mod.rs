@@ -11,8 +11,9 @@ mod failure;
 use std::{future::Future, pin::Pin, sync::Arc};
 
 pub use action::{
-    RequestBodyAction, RequestBodyEvent, RequestHeadAction, RequestHeadEvent, ResponseBodyAction,
-    ResponseBodyEvent, ResponseHeadAction, ResponseHeadEvent,
+    RequestBodyAction, RequestBodyEvent, RequestHeadAction, RequestHeadEvent, ResolvedResponse,
+    ResponseAssetResolver, ResponseBodyAction, ResponseBodyEvent, ResponseHeadAction,
+    ResponseHeadEvent,
 };
 pub use audit::{
     BodyEditReport, BodyPlanKind, HeaderChanges, HeaderEditSnapshot, HookAuditTrail, HookEffect,

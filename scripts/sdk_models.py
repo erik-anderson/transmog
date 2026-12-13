@@ -187,10 +187,16 @@ class Generator:
         if kind in {"Vec", "BTreeSet"}:
             return "Slice" + self.name(t[1])
         if kind in {"BTreeMap", "HashMap"}:
-            if t[1:] != (("String",), ("String",)):
-                raise ValueError(f"Unsupported map: {t}")
-            return "SliceTextEntry"
+            return "Slice" + self.map_entry(t)
         raise ValueError(f"Unsupported projection: {t}")
+
+    @staticmethod
+    def map_entry(t):
+        if t[1:] == (("String",), ("String",)):
+            return "TextEntry"
+        if t[1:] == (("String",), ("bool",)):
+            return "BoolEntry"
+        raise ValueError(f"Unsupported map: {t}")
 
     def c(self, t):
         return C_PRIMITIVES[t[0]] if t[0] in PRIMITIVES else "transmog_sdk_" + snake(self.name(t))
@@ -208,7 +214,7 @@ class Generator:
         if k in {"Vec", "BTreeSet"}:
             return f"Slice<{self.rust(t[1])}>"
         if k in {"BTreeMap", "HashMap"}:
-            return "Slice<TextEntry>"
+            return f"Slice<{self.map_entry(t)}>"
         if k == "model":
             item = self.m.selected[t[1]]
             if item["kind"] == "enum" and not any(v["fields"] for v in item["variants"]):
@@ -229,7 +235,7 @@ class Generator:
         if k in {"Vec", "BTreeSet"}:
             return "NativeSlice" if native else self.cs(t[1])+"[]"
         if k in {"BTreeMap", "HashMap"}:
-            return "NativeSlice" if native else "KeyValuePair<string, string>[]"
+            return "NativeSlice" if native else f"KeyValuePair<string, {self.cs(t[2])}>[]"
         if k == "model":
             item=self.m.selected[t[1]]
             if item["kind"]=="enum" and not any(v["fields"] for v in item["variants"]):
@@ -317,7 +323,7 @@ class Generator:
             elif k=="Option":
                 out += [f"typedef struct {c} {{", "  uint32_t has_value;",f"  {self.c(t[1])} value;",f"}} {c};"]
             else:
-                element="transmog_sdk_text_entry" if k in {"BTreeMap","HashMap"} else self.c(t[1])
+                element="transmog_sdk_" + snake(self.map_entry(t)) if k in {"BTreeMap","HashMap"} else self.c(t[1])
                 out += [f"typedef struct {c} {{",f"  const {element} *data;", "  size_t size;", "#ifdef __cplusplus",f"  const {element} &operator[](size_t index) const noexcept {{ return data[index]; }}", f"  const {element} *begin() const noexcept {{ return data; }}",f"  const {element} *end() const noexcept {{ return size ? data + size : data; }}", "#endif",f"}} {c};"]
         out += ["#ifdef __cplusplus", "namespace transmog::models {", "using Text = transmog_sdk_text;"]
         for name in self.order:
@@ -414,7 +420,7 @@ class Generator:
             elif k=='Option':
                 definitions[name] = ('optional', typename(t[1]))
             else:
-                definitions[name] = ('slice', 'TextEntry' if k in {'BTreeMap','HashMap'} else typename(t[1]))
+                definitions[name] = ('slice', self.map_entry(t) if k in {'BTreeMap','HashMap'} else typename(t[1]))
         return '# Generated test-only ctypes descriptors from the Rust models.\nDEFINITIONS = '+pprint.pformat(definitions, width=110, sort_dicts=False)+'\n'
 
     def cs_read(self, t, expression):
@@ -430,7 +436,7 @@ class Generator:
         if k in {"Vec","BTreeSet"}:
             return f"ModelMemory.Array<{self.cs(t[1],True)}, {self.cs(t[1])}>({expression}, static item => {self.cs_read(t[1],'item')})"
         if k in {"BTreeMap","HashMap"}:
-            return f"ModelMemory.Array<NativeTextEntry, KeyValuePair<string, string>>({expression}, static item => new(ModelMemory.Text(item.Key), ModelMemory.Text(item.Value)))"
+            return f"ModelMemory.Array<Native{self.map_entry(t)}, KeyValuePair<string, {self.cs(t[2])}>>({expression}, static item => new(ModelMemory.Text(item.Key), {self.cs_read(t[2], 'item.Value')}))"
         item=self.m.selected[t[1]]
         if item["kind"]=="enum" and not any(v["fields"] for v in item["variants"]):
             return expression
@@ -450,7 +456,7 @@ class Generator:
         if k in {"Vec","BTreeSet"}:
             return f"arena.Array<{self.cs(t[1])}, {self.cs(t[1],True)}>({e}, item => {self.cs_write(t[1],'item')})"
         if k in {"BTreeMap","HashMap"}:
-            return f"arena.Array<KeyValuePair<string, string>, NativeTextEntry>({e}, item => new() {{ Key = arena.Text(item.Key), Value = arena.Text(item.Value) }})"
+            return f"arena.Array<KeyValuePair<string, {self.cs(t[2])}>, Native{self.map_entry(t)}>({e}, item => new() {{ Key = arena.Text(item.Key), Value = {self.cs_write(t[2], 'item.Value')} }})"
         if k in {"Arc","Box"}:
             return self.cs_write(t[1],e)
         item=self.m.selected[t[1]]

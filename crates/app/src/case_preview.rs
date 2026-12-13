@@ -160,7 +160,6 @@ async fn attach_package(
         .filter_map(|r| r.request.response_asset.as_ref())
         .collect::<HashSet<_>>();
     let mut assets = HashMap::new();
-    let mut total = 0_u64;
     for asset in &collection.assets {
         if !references.contains(&format!("{}@{}", asset.id, asset.revision)) {
             continue;
@@ -168,12 +167,6 @@ async fn attach_package(
         check_cancel(canceled)?;
         let metadata =
             crate::response_assets::ResponseAssetStore::portable_metadata(asset, asset.id.clone())?;
-        total = total.saturating_add(metadata.body_bytes);
-        if metadata.body_bytes > 32 * 1024 * 1024 || total > 256 * 1024 * 1024 {
-            return Err(invalid(
-                "Case preview asset limit: 32 MiB per response / 256 MiB total",
-            ));
-        }
         let object = collection
             .objects
             .iter()
@@ -182,11 +175,11 @@ async fn attach_package(
         assets.insert(metadata.asset_ref(), (metadata, object));
     }
     crate::captured_page_overlay::attach_selected(
-        |reference, limit| {
+        |reference| {
             let (asset, object) = assets
                 .get(reference)
                 .ok_or_else(|| invalid("Frozen response object unavailable"))?;
-            let data = read_case_body(package, asset, object, limit, canceled)?;
+            let data = read_case_body(package, asset, object, canceled)?;
             Ok((asset.clone(), data))
         },
         page,
@@ -201,12 +194,13 @@ fn read_case_body(
     package: &wire::Package,
     asset: &crate::ResponseAsset,
     object: &wire::Object,
-    limit: u64,
     canceled: &AtomicBool,
 ) -> Result<Vec<u8>, AppError> {
     use sha2::{Digest, Sha256};
-    if asset.body_bytes > limit || asset.body_bytes.to_string() != object.bytes {
-        return Err(invalid("Invalid or oversized case preview response"));
+    if asset.body_bytes.to_string() != object.bytes {
+        return Err(invalid(
+            "Case preview response length does not match its metadata",
+        ));
     }
     let mut input = package
         .open_object(&object.sha256)

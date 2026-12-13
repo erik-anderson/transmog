@@ -12,6 +12,8 @@ use std::{
     },
 };
 
+mod pressure;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -25,7 +27,7 @@ use transmog_core::{
     },
 };
 
-/// Default aggregate size of the response-body cache.
+/// Fallback memory/disk cutoff for explicit budgets when RAM is unknown.
 pub const DEFAULT_BODY_STORE_BYTES: u64 = 1024 * 1024 * 1024;
 /// Default maximum bytes returned by one inspector range read.
 pub const DEFAULT_BODY_READ_BYTES: usize = 256 * 1024;
@@ -54,11 +56,11 @@ pub enum BufferStorage {
     Disk,
 }
 
-/// Persisted aggregate buffer limit. Automatic uses half of installed RAM.
+/// Persisted storage and retention policy for live traffic.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "mode", rename_all = "kebab-case")]
 pub enum BufferLimit {
-    /// Half installed RAM, retained entirely in memory.
+    /// Keep traffic in memory and trim older entries under memory pressure.
     #[default]
     Automatic,
     /// An explicit byte budget; budgets over half installed RAM use disk.
@@ -68,6 +70,8 @@ pub enum BufferLimit {
     },
     /// No aggregate byte cap, using disk storage.
     Unlimited,
+    /// Keep all live traffic in memory without pressure-based eviction.
+    Memory,
 }
 
 /// Resolved live buffer configuration and usage.
@@ -78,6 +82,8 @@ pub struct BufferStatus {
     pub installed_ram: Option<u64>,
     /// Aggregate limit; None means no maximum.
     pub max_bytes: Option<u64>,
+    /// Process resident bytes above which older live entries are removed.
+    pub eviction_threshold: Option<u64>,
     /// Where new body boundaries are stored.
     pub storage: BufferStorage,
     /// Retained live body bytes, excluding imported file references.
@@ -85,24 +91,29 @@ pub struct BufferStatus {
 }
 
 impl BufferLimit {
-    /// Resolve the policy against installed RAM; unavailable RAM uses a conservative fallback.
+    /// Resolve the policy against installed RAM. Unknown RAM disables automatic eviction.
     pub fn resolve(self, installed_ram: Option<u64>) -> BufferStatus {
         let half = installed_ram
             .filter(|bytes| *bytes > 1)
-            .map_or(DEFAULT_BODY_STORE_BYTES, |bytes| bytes / 2);
-        let max_bytes = match self {
-            Self::Automatic => Some(half),
-            Self::Custom { bytes } => Some(bytes),
-            Self::Unlimited => None,
+            .map(|bytes| bytes / 2);
+        let (max_bytes, storage, eviction_threshold) = match self {
+            Self::Automatic => (None, BufferStorage::Memory, half),
+            Self::Memory => (None, BufferStorage::Memory, None),
+            Self::Custom { bytes } => {
+                let storage = if bytes <= half.unwrap_or(DEFAULT_BODY_STORE_BYTES) {
+                    BufferStorage::Memory
+                } else {
+                    BufferStorage::Disk
+                };
+                (Some(bytes), storage, None)
+            }
+            Self::Unlimited => (None, BufferStorage::Disk, None),
         };
         BufferStatus {
             installed_ram,
             max_bytes,
-            storage: if max_bytes.is_some_and(|bytes| bytes <= half) {
-                BufferStorage::Memory
-            } else {
-                BufferStorage::Disk
-            },
+            storage,
+            eviction_threshold,
             retained_bytes: 0,
         }
     }
@@ -140,17 +151,14 @@ pub struct BodyStoreConfig {
 }
 
 impl BodyStoreConfig {
-    /// Creates a memory-only circular cache using half installed RAM.
+    /// Creates a memory-only cache with no byte ceiling.
     pub fn product_default(root: PathBuf) -> Self {
         Self {
             root,
             use_product_preferences: true,
             mode: RetentionMode::Circular,
             storage: BufferStorage::Memory,
-            max_bytes: BufferLimit::Automatic
-                .resolve(installed_ram())
-                .max_bytes
-                .unwrap_or(DEFAULT_BODY_STORE_BYTES),
+            max_bytes: u64::MAX,
             max_body_bytes: u64::MAX,
             queue_capacity: NonZeroUsize::new(2_048).unwrap_or(NonZeroUsize::MIN),
             max_read_bytes: MAX_BODY_READ_BYTES,
@@ -346,6 +354,22 @@ impl BoundaryKey {
 struct BodyKey {
     exchange_id: ExchangeId,
     boundary: BoundaryKey,
+}
+
+impl BodyKey {
+    fn for_exchange(exchange_id: ExchangeId) -> impl Iterator<Item = Self> {
+        [
+            BoundaryKey::ClientRequest,
+            BoundaryKey::UpstreamRequest,
+            BoundaryKey::UpstreamResponse,
+            BoundaryKey::ClientResponse,
+        ]
+        .into_iter()
+        .map(move |boundary| Self {
+            exchange_id,
+            boundary,
+        })
+    }
 }
 
 impl Hash for BodyKey {
@@ -673,6 +697,9 @@ struct StoreState {
     exchange_loss_reasons: HashMap<ExchangeId, &'static str>,
     completed_bodies: HashMap<ExchangeId, HashSet<BoundaryKey>>,
     last_sequences: HashMap<ExchangeId, u64>,
+    // Only live stores need to reconcile independent catalog and body observers.
+    finished: Option<HashSet<ExchangeId>>,
+    exports: Vec<Arc<HashSet<ExchangeId>>>,
     discarded: HashSet<ExchangeId>,
     // The internal retained-byte field counts disk storage. Memory is charged
     // by allocation lifetime and combined when publishing counters.
@@ -702,12 +729,56 @@ impl ExchangeRetention {
 }
 
 enum WorkerCommand {
+    Track(pressure::LiveHistory),
     Event(Box<ObserverEvent>),
     Flush(mpsc::Sender<()>),
     Shutdown,
 }
 
 impl StoreState {
+    fn exporting(&self, id: ExchangeId) -> bool {
+        self.exports.iter().any(|selection| selection.contains(&id))
+    }
+
+    fn leased(&self, id: ExchangeId) -> bool {
+        self.exporting(id)
+            || BodyKey::for_exchange(id).any(|key| {
+                self.records
+                    .get(&key)
+                    .is_some_and(|record| record.leases > 0)
+            })
+    }
+
+    fn forget(&mut self, ids: &HashSet<ExchangeId>, unsynchronized: bool, live_eviction: bool) {
+        for &id in ids {
+            // The catalog and body observers drain independently. If eviction
+            // wins the race, ignore even a late start until its terminal event.
+            let finished = self.finished.as_mut().is_some_and(|ids| ids.remove(&id));
+            let started = self.exchange_modes.remove(&id).is_some();
+            if unsynchronized || started || (live_eviction && !finished) {
+                self.discarded.insert(id);
+            }
+            self.last_sequences.remove(&id);
+            self.exchange_loss_reasons.remove(&id);
+            self.completed_bodies.remove(&id);
+            for key in BodyKey::for_exchange(id) {
+                if let Some(record) = self.records.remove(&key) {
+                    remove_record_file(&record);
+                    if record.source.is_none() && record.memory.is_none() {
+                        self.counters.retained_bytes = self
+                            .counters
+                            .retained_bytes
+                            .saturating_sub(record.retained_bytes);
+                    }
+                }
+            }
+        }
+        self.terminal_order
+            .retain(|key| !ids.contains(&key.exchange_id));
+        self.decoded_order
+            .retain(|key| !ids.contains(&key.exchange_id));
+    }
+
     fn retained_bytes(&self) -> u64 {
         self.counters
             .retained_bytes
@@ -752,6 +823,19 @@ impl Drop for BodyStoreInner {
 pub struct BodyStore {
     fallback: Option<Arc<BodyFallback>>,
     inner: Arc<BodyStoreInner>,
+}
+
+pub(crate) struct ExportBodies<'a> {
+    store: &'a BodyStore,
+    ids: Arc<HashSet<ExchangeId>>,
+}
+
+impl Drop for ExportBodies<'_> {
+    fn drop(&mut self) {
+        let mut state = self.store.lock_state();
+        state.exports.retain(|ids| !Arc::ptr_eq(ids, &self.ids));
+        enforce_quota(&self.store.inner, &mut state);
+    }
 }
 
 struct BodyFallback {
@@ -933,13 +1017,14 @@ impl BodyStore {
             search_evictions: crate::search::BodyEvictions::default(),
             redact_sensitive: AtomicBool::new(false),
             retain_requests: AtomicBool::new(config.retain_requests),
-            request_limit: AtomicU64::new(transmog_capture::DEFAULT_REQUEST_BODY_CAPTURE_BYTES),
+            request_limit: AtomicU64::new(0),
             retain_responses: AtomicBool::new(true),
             state: Mutex::new(StoreState {
                 memory_bytes: Arc::default(),
                 mode: config.mode,
                 buffer: BufferStatus {
                     installed_ram: installed_ram(),
+                    eviction_threshold: None,
                     max_bytes: (config.max_bytes != u64::MAX).then_some(config.max_bytes),
                     storage: config.storage,
                     retained_bytes: 0,
@@ -951,6 +1036,8 @@ impl BodyStore {
                 exchange_loss_reasons: HashMap::new(),
                 completed_bodies: HashMap::new(),
                 last_sequences: HashMap::new(),
+                finished: None,
+                exports: Vec::new(),
                 discarded: HashSet::new(),
                 counters: BodyStoreCounters::default(),
             }),
@@ -966,6 +1053,50 @@ impl BodyStore {
             inner,
             fallback: None,
         })
+    }
+
+    // Reserve the selected IDs before taking metadata snapshots. Individual
+    // body readers open later, potentially minutes apart on a large export.
+    pub(crate) fn export_bodies(&self, ids: &[ExchangeId]) -> Vec<ExportBodies<'_>> {
+        // A separate inspection window can mix its own imported data and
+        // references to live bodies. Protect each body at its owning store.
+        let mut local = HashSet::new();
+        let mut shared = HashSet::new();
+        for &id in ids {
+            if self.live_source(id).is_some() {
+                shared.insert(id);
+            } else {
+                local.insert(id);
+            }
+        }
+        let mut holds = vec![self.hold_export(local)];
+        if let Some(fallback) = &self.fallback
+            && !shared.is_empty()
+        {
+            holds.push(fallback.source.hold_export(shared));
+        }
+        holds
+    }
+
+    fn hold_export(&self, ids: HashSet<ExchangeId>) -> ExportBodies<'_> {
+        // Build and release the selection outside the storage lock. Multiple
+        // overlapping saves can finish independently, including on error.
+        let ids = Arc::new(ids);
+        self.lock_state().exports.push(Arc::clone(&ids));
+        ExportBodies { store: self, ids }
+    }
+
+    pub(crate) fn track_live_history(
+        &self,
+        catalog: &transmog_session::SessionCatalog,
+    ) -> Result<(), BodyStoreError> {
+        self.inner
+            .sender
+            .send(WorkerCommand::Track(pressure::LiveHistory::new(
+                catalog,
+                &self.inner,
+            )))
+            .map_err(|_| BodyStoreError::WorkerUnavailable)
     }
 
     /// Runtime observer settings for exact response bytes and optional request
@@ -1420,8 +1551,8 @@ impl BodyStore {
             .map_err(|_| BodyStoreError::WorkerUnavailable)
     }
 
-    /// Explicitly removes terminal cache blobs while leaving active writes
-    /// alone. The count of deleted boundaries is returned.
+    /// Removes terminal cache blobs outside active reads and exports.
+    /// Returns the number of deleted boundaries.
     ///
     /// # Errors
     ///
@@ -1433,7 +1564,11 @@ impl BodyStore {
             .records
             .iter()
             .filter_map(|(key, record)| {
-                (record.terminal && record.leases == 0 && record.source.is_none()).then_some(*key)
+                (record.terminal
+                    && record.leases == 0
+                    && record.source.is_none()
+                    && !state.exporting(key.exchange_id))
+                .then_some(*key)
             })
             .collect::<Vec<_>>();
         for key in &keys {
@@ -1476,41 +1611,7 @@ impl BodyStore {
     pub(crate) fn forget_entries(&self, ids: &[ExchangeId]) -> Result<(), BodyStoreError> {
         let synchronized = self.flush();
         let ids = ids.iter().copied().collect::<HashSet<_>>();
-        let mut state = self.lock_state();
-        for id in &ids {
-            if synchronized.is_err() || state.exchange_modes.contains_key(id) {
-                state.discarded.insert(*id);
-            }
-            state.exchange_modes.remove(id);
-            state.last_sequences.remove(id);
-            state.exchange_loss_reasons.remove(id);
-            state.completed_bodies.remove(id);
-        }
-        let keys = state
-            .records
-            .keys()
-            .filter(|key| ids.contains(&key.exchange_id))
-            .copied()
-            .collect::<Vec<_>>();
-        for key in keys {
-            if let Some(record) = state.records.remove(&key) {
-                remove_record_file(&record);
-                if record.source.is_none() {
-                    state.counters.retained_bytes =
-                        state
-                            .counters
-                            .retained_bytes
-                            .saturating_sub(if record.memory.is_none() {
-                                record.retained_bytes
-                            } else {
-                                0
-                            });
-                }
-            }
-        }
-        state
-            .terminal_order
-            .retain(|key| !ids.contains(&key.exchange_id));
+        self.lock_state().forget(&ids, synchronized.is_err(), false);
         synchronized
     }
 
@@ -1568,16 +1669,32 @@ impl Observer for BodyStore {
 }
 
 fn worker_loop(inner: &std::sync::Weak<BodyStoreInner>, receiver: &mpsc::Receiver<WorkerCommand>) {
-    while let Ok(command) = receiver.recv() {
+    use std::sync::mpsc::RecvTimeoutError;
+    let mut history: Option<pressure::LiveHistory> = None;
+    loop {
+        let result = match history.as_ref() {
+            None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(history) => receiver.recv_timeout(history.until_sample()),
+        };
         let Some(inner) = inner.upgrade() else {
             break;
         };
-        match command {
-            WorkerCommand::Event(event) => process_event(&inner, *event),
-            WorkerCommand::Flush(done) => {
+        match result {
+            Ok(WorkerCommand::Event(event)) => process_event(&inner, *event),
+            Ok(WorkerCommand::Track(watch)) => history = Some(watch),
+            Ok(WorkerCommand::Flush(done)) => {
+                if let Some(history) = &mut history {
+                    history.release_evicted(&inner);
+                }
                 let _ = done.send(());
             }
-            WorkerCommand::Shutdown => break,
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(WorkerCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if let Some(history) = &mut history
+            && history.until_sample().is_zero()
+        {
+            history.sample(&inner);
         }
     }
 }
@@ -1934,6 +2051,7 @@ fn make_capacity(
     {
         let Some(candidate) = state.terminal_order.iter().copied().find(|key| {
             Some(*key) != protected
+                && !state.exporting(key.exchange_id)
                 && state
                     .records
                     .get(key)
@@ -1979,17 +2097,14 @@ fn finalize_exchange(
     exchange_id: ExchangeId,
     failure: Option<&transmog_core::intercept::ExchangeFailure>,
 ) {
+    if let Some(finished) = &mut state.finished {
+        finished.insert(exchange_id);
+    }
     let completed_bodies = state
         .completed_bodies
         .remove(&exchange_id)
         .unwrap_or_default();
-    let keys = state
-        .records
-        .keys()
-        .copied()
-        .filter(|key| key.exchange_id == exchange_id)
-        .collect::<Vec<_>>();
-    for key in keys {
+    for key in BodyKey::for_exchange(exchange_id) {
         let Some(record) = state.records.get_mut(&key) else {
             continue;
         };
@@ -3026,11 +3141,306 @@ mod tests {
     }
 
     #[test]
-    fn buffer_policy_uses_installed_ram_and_only_large_limits_write_disk() {
-        assert_eq!(
-            BufferLimit::Automatic.resolve(Some(32_000)).max_bytes,
-            Some(16_000)
+    fn automatic_trims_whole_entries_only_above_threshold_and_keeps_oversized_traffic() {
+        let root = root("pressure");
+        let store = BodyStore::new(BodyStoreConfig::product_default(root.clone())).unwrap();
+        let catalog =
+            transmog_session::SessionCatalog::new(transmog_session::SessionLimits::default());
+        let mut history = pressure::LiveHistory::new(&catalog, &store.inner);
+        store.lock_state().buffer = BufferLimit::Automatic.resolve(Some(32));
+        for id in 1..=3 {
+            let events = [
+                started(id),
+                boundary_chunk(id, 2, ExchangeBoundary::ClientRequest, &[1; 32]),
+                chunk(id, 3, &[2; 48]),
+                completed(id, 4),
+            ];
+            for event in &events {
+                catalog.apply(event.clone());
+            }
+            push(&store, events);
+        }
+        history.sample_with(&store.inner, || Some(16));
+        assert_eq!(store.buffer_status().retained_bytes, 240);
+        let lease = store
+            .open_complete(ExchangeId(1), ExchangeBoundary::UpstreamResponse)
+            .unwrap();
+        history.sample_with(&store.inner, || Some(17));
+        assert!(catalog.get(ExchangeId(2)).is_none());
+        assert_eq!(store.metadata(ExchangeId(2)), [] as [StoredBodyMetadata; 0]);
+        assert_eq!(store.buffer_status().retained_bytes, 160);
+        drop(lease);
+        history.sample_with(&store.inner, || None);
+        assert!(catalog.get(ExchangeId(1)).is_some());
+        store.set_buffer_limit(BufferLimit::Memory).unwrap();
+        history.sample_with(&store.inner, || panic!("disabled"));
+        assert_eq!(store.buffer_status().retained_bytes, 160);
+        store.set_buffer_limit(BufferLimit::Automatic).unwrap();
+        history.sample_with(&store.inner, || Some(u64::MAX));
+        assert_eq!(catalog.retained_ids(), [ExchangeId(3)]);
+        assert_eq!(store.buffer_status().retained_bytes, 80);
+        assert!(
+            store
+                .metadata(ExchangeId(3))
+                .iter()
+                .all(|body| body.availability == BodyAvailability::Complete)
         );
+        assert_eq!(store.counters().dropped_events, 0);
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn oversized_request_survives_real_worker_cleanup_and_idle_resampling() {
+        let store = BodyStore::new(BodyStoreConfig::product_default(root("oversized"))).unwrap();
+        let catalog =
+            transmog_session::SessionCatalog::new(transmog_session::SessionLimits::default());
+        store.track_live_history(&catalog).unwrap();
+        // Simulate tiny physical RAM, leaving sampling, observer delivery and
+        // eviction on the real storage worker.
+        store.lock_state().buffer.installed_ram = Some(32);
+        store.set_buffer_limit(BufferLimit::Automatic).unwrap();
+        for event in [started(1), chunk(1, 2, b"old"), completed(1, 3), started(2)] {
+            catalog.apply(event.clone());
+            store.enqueue(event);
+        }
+        let bytes = 25_000_001;
+        push(
+            &store,
+            [
+                boundary_chunk(2, 2, ExchangeBoundary::ClientRequest, &vec![5; bytes]),
+                completed(2, 3),
+            ],
+        );
+        catalog.apply(completed(2, 3));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while catalog.get(ExchangeId(1)).is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker did not trim live history"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        store.flush().unwrap();
+        assert_eq!(store.buffer_status().retained_bytes, bytes as u64);
+        assert_eq!(
+            store.metadata(ExchangeId(2))[0].availability,
+            BodyAvailability::Complete
+        );
+        assert_eq!(catalog.retained_ids(), [ExchangeId(2)]);
+    }
+
+    #[test]
+    fn exporting_a_shared_view_holds_live_bodies_only_at_the_source() {
+        let source = BodyStore::new(BodyStoreConfig::product_default(root("source"))).unwrap();
+        let catalog =
+            transmog_session::SessionCatalog::new(transmog_session::SessionLimits::default());
+        let view =
+            transmog_session::SessionCatalog::new(transmog_session::SessionLimits::default());
+        for id in 1..=2 {
+            catalog.apply(started(id));
+            catalog.apply(completed(id, 2));
+            push(
+                &source,
+                [started(id), chunk(id, 2, b"payload"), completed(id, 3)],
+            );
+        }
+        view.reference_exchanges(&catalog, &[ExchangeId(1)], Arc::new(|_| {}))
+            .unwrap();
+        let reader = BodyStore::new(BodyStoreConfig::product_default(root("viewer")))
+            .unwrap()
+            .with_live_source(source.clone(), view);
+        let export = reader.export_bodies(&[ExchangeId(1), ExchangeId(2)]);
+        assert_eq!(source.purge_terminal().unwrap(), 1);
+        assert_eq!(
+            source.metadata(ExchangeId(1))[0].availability,
+            BodyAvailability::Complete
+        );
+        drop(export);
+        assert_eq!(source.purge_terminal().unwrap(), 1);
+    }
+
+    #[test]
+    fn overlapping_exports_protect_only_selected_bodies_and_release_on_drop() {
+        let store = BodyStore::new(BodyStoreConfig::product_default(root("exports"))).unwrap();
+        for id in 1..=3 {
+            push(
+                &store,
+                [started(id), chunk(id, 2, b"payload"), completed(id, 3)],
+            );
+        }
+        let first = store.export_bodies(&[ExchangeId(1), ExchangeId(2)]);
+        let second = store.export_bodies(&[ExchangeId(1)]);
+        store
+            .set_buffer_limit(BufferLimit::Custom { bytes: 1 })
+            .unwrap();
+        assert_eq!(store.buffer_status().retained_bytes, 14);
+        assert_eq!(
+            store.metadata(ExchangeId(3))[0].availability,
+            BodyAvailability::Evicted
+        );
+        drop(first);
+        assert_eq!(store.buffer_status().retained_bytes, 7);
+        assert_eq!(
+            store.metadata(ExchangeId(1))[0].availability,
+            BodyAvailability::Complete
+        );
+        drop(second);
+        assert_eq!(store.buffer_status().retained_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn saving_traffic_protects_later_bodies_until_the_writer_finishes() {
+        let root = tempfile::tempdir().unwrap();
+        let app = crate::Application::new(crate::AppConfig {
+            body_store: Some(BodyStoreConfig::product_default(root.path().join("cache"))),
+            ..Default::default()
+        })
+        .unwrap();
+        let store = app.body_store().unwrap();
+        let catalog = app.service.catalog().clone();
+        for id in 1..=3 {
+            for event in [started(id), chunk(id, 2, b"payload"), completed(id, 3)] {
+                catalog.apply(event.clone());
+                store.enqueue(event);
+            }
+        }
+        let writer_store = store.clone();
+        let writer_catalog = catalog.clone();
+        let result = app
+            .save_traffic_trace_with_progress(
+                root.path().join("saved.tmcap"),
+                crate::TraceSaveOptions::default(),
+                Arc::new(move |progress| {
+                    if progress.phase == "writing" && progress.completed == 1 {
+                        assert_eq!(
+                            writer_catalog.evict_live_history(3, |id| Some(
+                                !writer_store.lock_state().leased(id)
+                            )),
+                            0
+                        );
+                        writer_catalog.set_live_entry_limit(NonZeroUsize::new(1));
+                        writer_store.flush().unwrap();
+                        assert_eq!(writer_store.buffer_status().retained_bytes, 21);
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.entries, 3);
+        assert_eq!(result.incomplete_bodies, 0);
+        assert_eq!(catalog.retained_ids(), [ExchangeId(3)]);
+        store.flush().unwrap();
+        assert_eq!(store.buffer_status().retained_bytes, 7);
+    }
+
+    #[test]
+    fn an_evicted_entry_releases_its_bytes_after_the_last_read() {
+        let store = BodyStore::new(BodyStoreConfig::product_default(root("leased"))).unwrap();
+        let catalog =
+            transmog_session::SessionCatalog::new(transmog_session::SessionLimits::default());
+        let mut history = pressure::LiveHistory::new(&catalog, &store.inner);
+        for event in [started(1), chunk(1, 2, b"old"), completed(1, 3)] {
+            catalog.apply(event.clone());
+            store.enqueue(event);
+        }
+        store.flush().unwrap();
+        catalog.set_live_entry_limit(NonZeroUsize::new(1));
+        catalog.apply(started(2));
+        let mut lease = store
+            .open_complete(ExchangeId(1), ExchangeBoundary::UpstreamResponse)
+            .unwrap();
+        history.release_evicted(&store.inner);
+        let mut original = Vec::new();
+        lease.read_to_end(&mut original).unwrap();
+        assert_eq!(&original, b"old");
+        assert_eq!(store.metadata(ExchangeId(1)).len(), 1);
+        drop(lease);
+        history.release_evicted(&store.inner);
+        assert_eq!(store.buffer_status().retained_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_finishes_partial_bodies_and_retires_late_event_tracking() {
+        let store = BodyStore::new(BodyStoreConfig::product_default(root("shutdown"))).unwrap();
+        let service = transmog_session::ApplicationSessionService::with_body_observer(
+            transmog_session::ServiceConfig::default(),
+            Some((Arc::new(store.clone()), store.observer_config())),
+        )
+        .unwrap();
+        let catalog = service.catalog();
+        store.track_live_history(catalog).unwrap();
+        for event in [
+            started(1),
+            chunk(1, 2, b"partial"),
+            started(2),
+            chunk(2, 2, b"newest"),
+        ] {
+            store.enqueue(event.clone());
+            catalog.apply(event);
+        }
+        catalog.set_live_entry_limit(NonZeroUsize::new(1));
+        service.stop().await.unwrap();
+        store.flush().unwrap();
+        assert_eq!(catalog.retained_ids(), [ExchangeId(2)]);
+        assert_eq!(
+            store.metadata(ExchangeId(2))[0].availability,
+            BodyAvailability::Lost
+        );
+        assert_eq!(store.buffer_status().retained_bytes, 6);
+        let state = store.lock_state();
+        assert!(state.discarded.is_empty());
+        assert!(state.exchange_modes.is_empty());
+        assert_eq!(state.finished, Some(HashSet::from([ExchangeId(2)])));
+    }
+
+    #[test]
+    fn count_eviction_releases_bodies_even_when_the_body_observer_lags() {
+        // An embedding can supply its own byte quota and still trim whole live entries.
+        let mut config = BodyStoreConfig::product_default(root("lag"));
+        config.use_product_preferences = false;
+        config.max_bytes = 1024;
+        let app = crate::Application::new(crate::AppConfig {
+            body_store: Some(config),
+            ..Default::default()
+        })
+        .unwrap();
+        let store = app.body_store().unwrap();
+        let catalog = app.service.catalog();
+        let mut removed = catalog.track_live_evictions();
+        drop(catalog.track_live_evictions());
+        catalog.set_live_entry_limit(NonZeroUsize::new(1));
+        for id in 1..=3 {
+            catalog.apply(started(id));
+            catalog.apply(completed(id, 2));
+            if id == 2 {
+                push(store, [started(id), chunk(id, 2, b"old"), completed(id, 3)]);
+            }
+        }
+        store.flush().unwrap();
+        assert_eq!(removed.try_recv().unwrap(), ExchangeId(1));
+        assert_eq!(removed.try_recv().unwrap(), ExchangeId(2));
+        push(store, [started(1), chunk(1, 2, b"late"), completed(1, 3)]);
+        assert_eq!(store.buffer_status().retained_bytes, 0);
+        let state = store.lock_state();
+        assert!(state.records.is_empty());
+        assert!(state.discarded.is_empty());
+        assert!(state.finished.as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn buffer_policy_uses_installed_ram_and_only_large_limits_write_disk() {
+        let auto = BufferLimit::Automatic.resolve(Some(32_000));
+        assert_eq!(auto.max_bytes, None);
+        assert_eq!(auto.eviction_threshold, Some(16_000));
+        assert_eq!(auto.storage, BufferStorage::Memory);
+        assert_eq!(
+            BufferLimit::Automatic.resolve(None).eviction_threshold,
+            None
+        );
+        let memory = BufferLimit::Memory.resolve(Some(32_000));
+        assert_eq!(memory.storage, BufferStorage::Memory);
+        assert_eq!(memory.max_bytes, None);
+        assert_eq!(memory.eviction_threshold, None);
         assert_eq!(
             BufferLimit::Custom { bytes: 16_000 }
                 .resolve(Some(32_000))

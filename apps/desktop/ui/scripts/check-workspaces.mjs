@@ -2113,7 +2113,7 @@ await page.addInitScript(
               resources: [
                 "304 has no representation body",
                 "Response bytes were evicted",
-                "Resource exceeds the 32 MiB preview limit",
+                "Retained response is incomplete",
               ].map((decision, index) => ({
                 entryId: "missing-" + index,
                 source: "fixture.saz",
@@ -2917,7 +2917,8 @@ await page.addInitScript(
           case "buffer_status":
             return {
               installedRam: 34359738368,
-              maxBytes: 17179869184,
+              maxBytes: null,
+              evictionThreshold: 17179869184,
               storage: "memory",
               retainedBytes: 0,
             };
@@ -2946,7 +2947,7 @@ await page.addInitScript(
                     maxLiveEntries: null,
                     bufferLimit: { mode: "automatic" },
                     retainRequestBodies: true,
-                    requestBodyLimit: 25000000,
+                    requestBodyLimit: null,
                     redactSensitiveHeaders: Boolean(settingsStartupFailure),
                     retainResponseBodies: true,
                     retainBodySamples: state.recordingDefaultBodies ?? false,
@@ -10680,6 +10681,17 @@ try {
     (await page.evaluate(() => globalThis.__workspaceFixture.savedProduct)).privacy.maxLiveEntries,
     25000,
   );
+  await preferences.getByLabel("Circular buffer limit", { exact: true }).selectOption("memory");
+  await preferences.getByRole("button", { name: "Save settings", exact: true }).click();
+  await page.waitForFunction(
+    () =>
+      !document.querySelector("app-shell").shadowRoot.querySelector("settings-workspace")
+        .settingsBusy,
+  );
+  assert.deepEqual(
+    (await page.evaluate(() => globalThis.__workspaceFixture.savedProduct)).privacy.bufferLimit,
+    { mode: "memory" },
+  );
   await preferences.getByLabel("Circular buffer limit", { exact: true }).selectOption("automatic");
   await preferences.getByRole("button", { name: "Save settings", exact: true }).click();
   await page.waitForFunction(
@@ -10706,7 +10718,7 @@ try {
     .check();
   assert.equal(
     await preferences.getByLabel("Request body limit", { exact: true }).inputValue(),
-    "25000000",
+    "unlimited",
   );
   await preferences.getByLabel("Request body limit", { exact: true }).selectOption("custom");
   const customBody = preferences.getByLabel("Limit (MB)", { exact: true });

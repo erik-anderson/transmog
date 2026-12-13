@@ -421,7 +421,7 @@ inferred from sample URLs.
 Saved response status, content type, ordered headers and body bytes remain editable
 after the original Traffic entry disappears. Body replacement from a file also
 supports binary responses. **Serve response body from file…** opens the file
-picker, then **File use** offers two explicit choices for files up to one GiB:
+picker, then **File use** offers two choices.
 
 - **Copy into response** (default) copies bytes when the rule is saved. External
   edits do not affect that revision. **Saved copy from** retains the source path
@@ -509,11 +509,19 @@ but does not provide a filesystem transaction against uncooperative writers.
 
 Compression completes against the frozen input. The response pump reads owned
 bytes, so an external edit, deletion or rename during transfer cannot alter them.
-Active snapshots deduplicate identical encoded content and are bounded to 128
-files / 2 GiB, plus one preparation with at most 1 GiB input and 1 GiB encoded
-output. These are temporary serving files, released with their consumers; limit
-pressure fails the request with a retry notice. This bound is separate from
-historical capture retention and does not change the existing one-GiB file limit.
+After a rule or script selects a linked file, preparation runs in arrival
+order on a shared queue. Script execution still has its usual deadline.
+Waiting and reading remain cancelable and can exceed the ordinary hook
+timeout. The queue is released as soon as the bytes are ready, so a slow
+transfer does not hold up the next preparation. Verification still runs on each request. If the input hash and
+compression choices match an active response, the new request shares the
+verified bytes and skips compression. The last consumer releases the snapshot.
+
+Live serving has no snapshot count or byte ceiling. Large files can exhaust
+available memory, especially while both input and encoded output are in use.
+[Automatic retention](product-state-and-support.md) can drop older completed
+Traffic entries under pressure. It never interrupts the transfer or spills the
+snapshot to a disk cache. Explicit portable exports have separate format limits.
 
 In Traffic, **Details → Timings → Response file evidence** shows the captured
 rule/asset revisions, selected encoded entity length/codings/SHA-256, and the

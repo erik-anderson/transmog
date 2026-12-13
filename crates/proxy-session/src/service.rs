@@ -18,7 +18,7 @@ use transmog_control_model::Handshake;
 use transmog_control_transport::TransportConfig;
 use transmog_core::{
     intercept::{ExchangeCancellation, InterceptorRegistration, InterceptorRequirement},
-    observe::Observer,
+    observe::{Observer, ObserverConfig, ObserverEventKind},
 };
 use transmog_runtime::{ProxyComponents, ProxyControl, ProxyServer, SensitiveHeaderRedaction};
 
@@ -135,6 +135,7 @@ struct Lifecycle {
 }
 
 struct ServiceInner {
+    body_observer: Option<(Arc<dyn Observer>, ObserverConfig)>,
     redact_sensitive: Arc<SensitiveHeaderRedaction>,
     catalog: SessionCatalog,
     capture: CaptureManager,
@@ -184,6 +185,18 @@ impl ApplicationSessionService {
     ///
     /// Returns a typed capture-worker or control-build-identity error.
     pub fn new(config: ServiceConfig) -> Result<Self, ServiceError> {
+        Self::with_body_observer(config, None)
+    }
+
+    /// Registers the owner's body worker for retained traffic, including
+    /// terminal failures synthesized after a run's dispatchers have drained.
+    ///
+    /// # Errors
+    /// Returns a typed capture-worker or control-build-identity error.
+    pub fn with_body_observer(
+        config: ServiceConfig,
+        body_observer: Option<(Arc<dyn Observer>, ObserverConfig)>,
+    ) -> Result<Self, ServiceError> {
         let capture = CaptureManager::new(config.capture_queue_capacity)?;
         let redact_sensitive = Arc::new(SensitiveHeaderRedaction::default());
         let controller = ControlConnector::with_redaction_policy(
@@ -193,6 +206,7 @@ impl ApplicationSessionService {
         .map_err(|error| ServiceError::Runtime(error.to_string()))?;
         Ok(Self {
             inner: Arc::new(ServiceInner {
+                body_observer,
                 catalog: SessionCatalog::new(config.sessions),
                 capture,
                 controller,
@@ -232,6 +246,13 @@ impl ApplicationSessionService {
         components: ProxyComponents,
         retain: bool,
     ) -> ProxyComponents {
+        // Admit body work before metadata so detail readers can flush it.
+        let components =
+            if let Some((store, config)) = self.inner.body_observer.as_ref().filter(|_| retain) {
+                components.with_observer(store.clone(), *config)
+            } else {
+                components
+            };
         let observer = SessionObserver::new(self.inner.catalog.clone(), self.inner.capture.clone())
             .with_control(self.inner.controller.clone())
             .with_revisioned_redaction_policy(Arc::clone(&self.inner.redact_sensitive))
@@ -988,6 +1009,13 @@ async fn finish_run(inner: &Arc<ServiceInner>) {
             control.finish_observation().await;
         }
         for event in inner.catalog.finish_live() {
+            // The runtime cannot emit these missing terminals after shutdown.
+            // Finish partial bodies even if retention already removed the row.
+            if matches!(event.kind, ObserverEventKind::Failed(_))
+                && let Some((store, _)) = &inner.body_observer
+            {
+                let _ = store.on_event(event.clone()).await;
+            }
             inner.capture.record(event).await;
         }
     })

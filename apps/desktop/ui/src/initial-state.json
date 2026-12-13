@@ -479,7 +479,7 @@
   "noticeTunnelStart": false,
   "decryptHttps": true,
   "customPortEnabled": false,
-  "requestBodyMode": "25000000",
+  "requestBodyMode": "unlimited",
   "noticeVisible": false,
   "noticeTitleText": "Action required",
   "noticeMessageText": "",

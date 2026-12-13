@@ -12,6 +12,11 @@
    succeeds. You can close the progress dialog and keep working. Choose
    **Save progress…** in Traffic to reopen it.
 
+While a save reads traffic, automatic memory cleanup keeps the selected live
+requests and their retained bodies available. This also applies when you save
+from a viewer. Large saves can temporarily keep memory above the cleanup
+threshold. Opening the inventory alone does not reserve evidence.
+
 ## Choose a format
 
 | Format | When to choose it |

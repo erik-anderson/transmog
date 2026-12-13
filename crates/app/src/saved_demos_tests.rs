@@ -147,6 +147,37 @@ fn bodies(root: &Path) -> usize {
 }
 
 #[test]
+fn large_demo_resource_survives_restart_and_rejects_trailing_data() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = SavedDemoRegistry::load(Some(root.path().into())).unwrap();
+    active(&registry, "owner", "creation-a");
+    let bytes = vec![b'x'; 32 * 1024 * 1024 + 1];
+    let saved = save(&registry, "owner", "creation-a", "Large", &bytes);
+    drop(registry);
+    let registry = SavedDemoRegistry::load(Some(root.path().into())).unwrap();
+    registry
+        .reconcile_owners(&HashMap::from([("owner".into(), "creation-a".into())]))
+        .unwrap();
+    let open = || {
+        registry.open(
+            "owner",
+            "creation-a",
+            &revision(&saved),
+            &AtomicBool::new(false),
+        )
+    };
+    assert_eq!(body(&open().unwrap()), bytes);
+    let blob = root.path().join(format!("body-{}.bin", hash(&bytes)));
+    fs::OpenOptions::new()
+        .append(true)
+        .open(blob)
+        .unwrap()
+        .write_all(b"x")
+        .unwrap();
+    assert!(open().is_err());
+}
+
+#[test]
 fn restart_uses_exact_frozen_overlay_and_fresh_playback_counters() {
     let root = tempfile::tempdir().unwrap();
     let registry = SavedDemoRegistry::load(Some(root.path().into())).unwrap();

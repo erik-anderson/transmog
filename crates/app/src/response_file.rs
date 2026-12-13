@@ -28,7 +28,7 @@ pub struct ResponseFile {
 pub struct ResponseFileResult {
     /// The selected filename, without its directory.
     pub file_name: String,
-    /// Original decoded body bytes written, independent of preview limits.
+    /// Original decoded body bytes written.
     pub bytes: u64,
 }
 
@@ -89,11 +89,10 @@ impl ResponseFile {
 
     pub(crate) async fn preview_bytes(
         self,
-        limit: u64,
         canceled: &std::sync::atomic::AtomicBool,
     ) -> Result<std::sync::Arc<[u8]>, AppError> {
         let mut bytes = Vec::new();
-        self.decode(&mut bytes, limit, canceled).await?;
+        self.decode(&mut bytes, u64::MAX, canceled).await?;
         Ok(bytes.into())
     }
 

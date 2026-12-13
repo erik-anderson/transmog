@@ -1,8 +1,5 @@
 //! Path-free, immutable scene representation for durable demo storage.
-use super::{
-    CapturedPage, CapturedResource, MAX_RESOURCE_BYTES, MAX_RESOURCES, MAX_SCENE_BYTES,
-    ResourceVariant, canonical_url, error,
-};
+use super::{CapturedPage, CapturedResource, ResourceVariant, canonical_url, error};
 use crate::{AppError, CapturedPageDiagnostics, CapturedPageReport};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -109,8 +106,6 @@ impl DurableScene {
     pub(crate) fn validate(&self) -> Result<(), AppError> {
         if canonical_url(&self.url).as_deref() != Some(&self.url)
             || self.variants.is_empty()
-            || self.variants.len() > MAX_RESOURCES + 1
-            || self.resources > MAX_RESOURCES
             || self.overlay.len() > crate::automation::MAX_RESPONSES
             || !self
                 .variants
@@ -127,37 +122,38 @@ impl DurableScene {
             .chain(self.overlay.iter().map(|r| &r.resource))
         {
             if !valid_hash(&resource.sha256)
-                || resource.bytes > MAX_RESOURCE_BYTES
                 || !(200..=599).contains(&resource.status)
-                || resource.headers.len() > 256 * 1024
-                || resource.reason.len() > 1024
+                || resource.headers.contains('\0')
+                || resource.reason.contains(['\r', '\n', '\0'])
             {
                 return Err(error("Saved demo contains an invalid frozen response"));
             }
-            total = total.saturating_add(resource.bytes);
+            total = total
+                .checked_add(resource.bytes)
+                .ok_or_else(|| error("Invalid saved demo byte count"))?;
         }
         // A selected POST also has a GET navigation alias for the same bytes.
-        let aliases = self
-            .variants
-            .iter()
-            .filter(|v| {
-                v.primary
-                    && self.variants.iter().any(|other| {
-                        !other.primary
-                            && other.entry_id == v.entry_id
-                            && other.resource.sha256 == v.resource.sha256
-                    })
-            })
-            .map(|v| v.resource.bytes)
-            .sum::<u64>();
-        if total.saturating_sub(aliases) > MAX_SCENE_BYTES
-            || self.report.bytes != total.saturating_sub(aliases)
+        let mut primary = self.variants.iter().filter(|variant| variant.primary);
+        let navigation = primary.next().expect("validated GET navigation");
+        let alias = self.variants.iter().any(|other| {
+            !other.primary
+                && other.entry_id == navigation.entry_id
+                && other.resource.sha256 == navigation.resource.sha256
+        });
+        if alias {
+            total -= navigation.resource.bytes;
+        }
+        if primary.next().is_some()
+            || self.resources != self.variants.len() - usize::from(alias)
+            || self.report.available != self.resources
+            || self.report.bytes != total
         {
-            return Err(error("Saved demo exceeds the 256 MiB scene limit"));
+            return Err(error(
+                "Saved demo resource counts do not match its contents",
+            ));
         }
         for variant in &self.variants {
-            if variant.method.len() > 32
-                || variant.url.len() > 16 * 1024
+            if variant.method.is_empty()
                 || canonical_url(&variant.url).as_deref() != Some(&variant.url)
                 || u128::from_str_radix(&variant.order, 16).is_err()
                 || variant.vary.as_ref().is_some_and(|v| v.len() > 32)

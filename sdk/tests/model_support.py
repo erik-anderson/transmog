@@ -26,7 +26,9 @@ def structure(name, fields):
 
 
 TYPES['Text'] = structure('Text', [('data', c.c_void_p), ('size', c.c_size_t)])
-TYPES['TextEntry'] = structure('TextEntry', [('key', TYPES['Text']), ('value', TYPES['Text'])])
+MAP_VALUES = {'TextEntry': 'Text', 'BoolEntry': 'bool'}
+for name, value_type in MAP_VALUES.items():
+    TYPES[name] = structure(name, [('key', TYPES['Text']), ('value', TYPES[value_type])])
 for name, spec in DEFINITIONS.items():
     kind = spec[0]
     if kind == 'struct':
@@ -49,8 +51,8 @@ def read(name, value):
         return bool(value) if name == 'bool' else value
     if name == 'Text':
         return c.string_at(value.data, value.size).decode('utf-8') if value.size else ''
-    if name == 'TextEntry':
-        return (read('Text', value.key), read('Text', value.value))
+    if name in MAP_VALUES:
+        return (read('Text', value.key), read(MAP_VALUES[name], value.value))
     spec = DEFINITIONS[name]
     kind = spec[0]
     if kind == 'struct':
@@ -60,7 +62,7 @@ def read(name, value):
     if kind == 'slice':
         items = c.cast(value.data, c.POINTER(TYPES[spec[1]]))
         result = [read(spec[1], items[i]) for i in range(value.size)]
-        return dict(result) if spec[1] == 'TextEntry' else result
+        return dict(result) if spec[1] in MAP_VALUES else result
     if isinstance(value, int):
         return kebab(spec[2][value - spec[1]][0])
     variant, fields = spec[2][value.kind - spec[1]]
@@ -84,8 +86,8 @@ def write(name, value, owners):
         buffer = c.create_string_buffer(data)
         owners.append(buffer)
         return TYPES[name](c.cast(buffer, c.c_void_p), len(data))
-    if name == 'TextEntry':
-        return TYPES[name](write('Text', value[0], owners), write('Text', value[1], owners))
+    if name in MAP_VALUES:
+        return TYPES[name](write('Text', value[0], owners), write(MAP_VALUES[name], value[1], owners))
     spec = DEFINITIONS[name]
     kind = spec[0]
     if kind == 'struct':
@@ -93,7 +95,7 @@ def write(name, value, owners):
     if kind == 'optional':
         return TYPES[name]() if value is None else TYPES[name](1, write(spec[1], value, owners))
     if kind == 'slice':
-        values = list(value.items()) if spec[1] == 'TextEntry' else value
+        values = list(value.items()) if spec[1] in MAP_VALUES else value
         array = (TYPES[spec[1]] * len(values))(*(write(spec[1], item, owners) for item in values))
         owners.append(array)
         return TYPES[name](c.cast(array, c.c_void_p), len(values))

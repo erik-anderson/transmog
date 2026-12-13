@@ -35,22 +35,12 @@ pub(super) fn snapshot(
     store
         .flush()
         .map_err(|_| invalid("Retained body metadata is unavailable"))?;
-    let sessions = app
-        .service
-        .catalog()
-        .project_retained(|s| {
-            if !review.ids.contains(&format!("{:032x}", s.exchange_id.0)) {
-                return None;
-            }
-            let mut copy = s.clone();
-            for body in &mut copy.bodies {
-                body.retained_prefix = bytes::Bytes::new();
-            }
-            Some(copy)
-        })
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
+    let (_bodies, sessions) = crate::trace_save::export_sessions(
+        app,
+        store,
+        Some(&review.ids),
+        &crate::trace_save::SaveScope::Traffic,
+    );
     if sessions.len() != review.ids.len() {
         return Err(invalid("Evidence changed after review"));
     }

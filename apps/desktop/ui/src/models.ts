@@ -628,7 +628,11 @@ export interface ProductState {
   privacy: {
     terminateWebsocketsOnClear: boolean;
     maxLiveEntries: number | null;
-    bufferLimit: { mode: "automatic" } | { mode: "custom"; bytes: number } | { mode: "unlimited" };
+    bufferLimit:
+      | { mode: "automatic" }
+      | { mode: "memory" }
+      | { mode: "custom"; bytes: number }
+      | { mode: "unlimited" };
     retainRequestBodies: boolean;
     requestBodyLimit: number | null;
     customRequestBodyLimit?: boolean;

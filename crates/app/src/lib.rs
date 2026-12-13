@@ -696,7 +696,16 @@ impl Application {
         let previews = preview::PreviewService::new(config.preview_worker_executable);
         let build_id = Arc::clone(&config.service.control_build_id);
         let entry_preferences = config.service.sessions.max_sessions.is_none();
-        let service = ApplicationSessionService::new(config.service).map_err(AppError::from)?;
+        let service = ApplicationSessionService::with_body_observer(
+            config.service,
+            body_store.as_ref().map(|store| {
+                (
+                    Arc::new(store.clone()) as Arc<dyn transmog_core::observe::Observer>,
+                    store.observer_config(),
+                )
+            }),
+        )
+        .map_err(AppError::from)?;
         let searches = search::SearchRegistry::default();
         service
             .catalog()
@@ -734,6 +743,11 @@ impl Application {
         }
         if let Some(store) = &body_store {
             let privacy = initial_state.privacy;
+            store
+                .track_live_history(service.catalog())
+                .map_err(|error| {
+                    AppError::new(ErrorCategory::Unavailable, error.to_string(), true)
+                })?;
             if apply_buffer_preferences {
                 store
                     .set_buffer_limit(privacy.buffer_limit)
@@ -2083,7 +2097,6 @@ impl Application {
                 service: &self.service,
                 runtime_ids: Arc::clone(&self.runtime_ids),
                 runtime_limits: self.runtime_limits.clone(),
-                body_store: self.body_store.as_ref(),
                 automation: self.automation.clone(),
                 scripts: self.scripts.clone(),
                 preferences,

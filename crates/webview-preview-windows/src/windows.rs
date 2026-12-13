@@ -18,11 +18,8 @@ use webview2_com::{
 use windows::{
     Win32::{
         Foundation::{E_ACCESSDENIED, E_POINTER, HWND},
-        System::{
-            Com::{IStream, STREAM_SEEK_SET},
-            Threading::GetCurrentThreadId,
-        },
-        UI::{Shell::SHCreateMemStream, WindowsAndMessaging::GetWindowThreadProcessId},
+        System::{Com::STREAM_SEEK_SET, Threading::GetCurrentThreadId},
+        UI::WindowsAndMessaging::GetWindowThreadProcessId,
     },
     core::{BOOL, HSTRING, Interface, PWSTR, Result},
 };
@@ -41,7 +38,7 @@ pub struct CapturedResponse {
 }
 /// Pure lookup. It must not perform I/O, access live app state or execute traffic.
 pub type Lookup = Arc<dyn Fn(&PreviewRequest) -> Option<CapturedResponse> + Send + Sync>;
-/// Bounded request facts obtained before any network request is permitted.
+/// Request facts obtained before any network request is permitted.
 #[derive(Clone, Debug)]
 pub struct PreviewRequest {
     /// Requested method.
@@ -50,12 +47,13 @@ pub struct PreviewRequest {
     pub url: String,
     /// Available request headers; none means native inspection failed or exceeded budget.
     pub headers: Option<Vec<(String, String)>>,
-    /// SHA-256 of complete encoded body bytes; none means unavailable/over budget.
+    /// SHA-256 of complete encoded body bytes; none means the body could not be read.
     pub body_sha256: Option<String>,
     /// True for a document request, including frame navigation.
     pub document: bool,
 }
-const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+#[path = "response_stream.rs"]
+mod response_stream;
 
 /// Installs fail-closed resource interception before navigating from about:blank.
 ///
@@ -238,14 +236,6 @@ pub fn attach(
     }
     Ok(())
 }
-fn response_stream(bytes: &[u8]) -> Result<IStream> {
-    u32::try_from(bytes.len()).map_err(|_| windows::core::Error::from_hresult(E_POINTER))?;
-    // SAFETY: SHCreateMemStream copies the slice during the call. The checked
-    // length fits the API, and the returned COM reference owns its storage.
-    unsafe { SHCreateMemStream(Some(bytes)) }
-        .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))
-}
-
 fn resource_response(
     environment: &ICoreWebView2Environment,
     args: &ICoreWebView2WebResourceRequestedEventArgs,
@@ -284,7 +274,7 @@ fn resource_response(
         {
             return Ok(None);
         }
-        let body = response_stream(&resource.body)?;
+        let body = response_stream::open(resource.body);
         environment
             .CreateWebResourceResponse(
                 &body,
@@ -332,8 +322,8 @@ fn request_body_hash(
     // original: every path supplies a synthetic response or stops navigation;
     // the body is never forwarded to a network endpoint.
     // Read receives initialized, correctly sized writable storage and a live
-    // byte-count slot. The returned count is checked before slicing. Inspection
-    // is bounded; failures leave the body preference unavailable.
+    // byte-count slot. Each count is checked before slicing. A read failure
+    // leaves the body preference unavailable.
     unsafe {
         let content = match request.Content() {
             Ok(content) => content,
@@ -345,7 +335,6 @@ fn request_body_hash(
         let stream = content.Clone().unwrap_or(content);
         let _ = stream.Seek(0, STREAM_SEEK_SET, None);
         let mut digest = Sha256::new();
-        let mut bytes = 0;
         let mut buffer = vec![0_u8; 16 * 1024];
         loop {
             let mut count = 0_u32;
@@ -363,43 +352,8 @@ fn request_body_hash(
             if count == 0 {
                 break;
             }
-            bytes += count;
-            if bytes > MAX_REQUEST_BYTES {
-                return Ok(None);
-            }
             digest.update(&buffer[..count]);
         }
         Ok(Some(hex::encode(digest.finalize())))
-    }
-}
-
-#[cfg(test)]
-mod memory_tests {
-    use super::*;
-
-    #[test]
-    fn response_stream_owns_bytes_and_supports_reloads_and_empty_responses() {
-        let mut source = vec![0, 254, 255];
-        let first = response_stream(&source).unwrap();
-        let second = response_stream(&source).unwrap();
-        source.fill(9);
-        drop(source);
-        let read = |stream: &IStream| {
-            let mut output = [0_u8; 3];
-            let mut count = 0;
-            // SAFETY: The output buffer holds three bytes. Both the stream
-            // and the count slot are alive on this thread for the entire call.
-            unsafe {
-                stream
-                    .Read(output.as_mut_ptr().cast(), 3, Some(&raw mut count))
-                    .ok()
-                    .unwrap();
-            }
-            output[..usize::try_from(count).unwrap()].to_vec()
-        };
-        assert_eq!(read(&first), [0, 254, 255]);
-        assert_eq!(read(&first), [] as [u8; 0]);
-        assert_eq!(read(&second), [0, 254, 255]);
-        assert_eq!(read(&response_stream(&[]).unwrap()), [] as [u8; 0]);
     }
 }

@@ -9,6 +9,8 @@ internal struct NativeText { internal nint Data; internal nuint Size; }
 internal struct NativeSlice { internal nint Data; internal nuint Size; }
 [StructLayout(LayoutKind.Sequential)]
 internal struct NativeTextEntry { internal NativeText Key; internal NativeText Value; }
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeBoolEntry { internal NativeText Key; internal uint Value; }
 
 internal static unsafe class ModelMemory
 {

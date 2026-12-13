@@ -11,10 +11,6 @@ use std::{
 };
 use transmog_core::{ResponseHead, intercept::ExchangeId, observe::ExchangeBoundary};
 
-const MAX_RESOURCES: usize = 2048;
-const MAX_RESOURCE_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_SCENE_BYTES: u64 = 256 * 1024 * 1024;
-
 /// A captured resource already decoded and materialized outside the UI thread.
 #[derive(Clone)]
 pub struct CapturedResource {
@@ -47,7 +43,7 @@ pub struct CapturedPage {
     pub user_agent: Option<String>,
     /// Number of response variants available in this scene.
     pub resources: usize,
-    /// Unavailable or bounded-out variants; misses still return network failures.
+    /// Unavailable variants; misses still return network failures.
     pub skipped: usize,
     files: std::sync::Arc<HashMap<(String, String), Vec<ResourceVariant>>>,
     pub(super) overlay: crate::captured_page_overlay::Overlay,
@@ -252,15 +248,6 @@ impl CapturedPage {
         body_sha256: Option<&str>,
         document: bool,
     ) -> Option<CapturedResource> {
-        if url.len() > 16 * 1024 || method.len() > 32 {
-            self.diagnostics.request(
-                method,
-                url,
-                None,
-                "Request URL or method exceeds the preview limit",
-            );
-            return None;
-        }
         // Reload resets captured sequence even when an overlay supplies the document.
         if document && method == "GET" && canonical_url(url).as_deref() == Some(&self.url) {
             self.positions

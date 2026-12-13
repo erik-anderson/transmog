@@ -1,9 +1,5 @@
-//! Owns finite decoded-resource and request-signature budgets while preparing
-//! an immutable preview away from the browser thread.
-use super::{
-    Candidate, CapturedPage, MAX_RESOURCE_BYTES, MAX_RESOURCES, MAX_SCENE_BYTES, ProcessContext,
-    ResourceVariant, browser_headers, error,
-};
+//! Prepares immutable responses and request fingerprints off the browser thread.
+use super::{Candidate, CapturedPage, ProcessContext, ResourceVariant, browser_headers, error};
 use crate::{
     AppError, Application, BodyStore, CapturedPageDiagnostics, CapturedPageReport,
     CapturedPageScope, CapturedResource, CapturedResourceDecision,
@@ -18,7 +14,6 @@ pub(super) struct SceneBuilder {
     numeric: ExchangeId,
     files: HashMap<(String, String), Vec<ResourceVariant>>,
     bytes: u64,
-    signature_bytes: u64,
     resources: usize,
     skipped: usize,
     decisions: Vec<CapturedResourceDecision>,
@@ -33,7 +28,6 @@ impl SceneBuilder {
             numeric,
             files: HashMap::new(),
             bytes: 0,
-            signature_bytes: 0,
             resources: 0,
             skipped: 0,
             decisions: Vec::new(),
@@ -53,27 +47,6 @@ impl SceneBuilder {
             self.decisions.push(row);
         }
     }
-    fn fingerprint(
-        &mut self,
-        application: &Application,
-        id: &str,
-        canceled: &AtomicBool,
-    ) -> Option<String> {
-        application
-            .prepare_request_file(id)
-            .and_then(|body| {
-                body.fingerprint(
-                    MAX_RESOURCE_BYTES.min(MAX_SCENE_BYTES - self.signature_bytes),
-                    canceled,
-                )
-            })
-            .ok()
-            .flatten()
-            .map(|(digest, size)| {
-                self.signature_bytes += size;
-                digest
-            })
-    }
     pub(super) async fn add(
         &mut self,
         application: &Application,
@@ -86,14 +59,6 @@ impl SceneBuilder {
         }
         let primary = candidate.id == self.numeric;
         let row = decision(&candidate);
-        if self.resources >= MAX_RESOURCES || self.bytes >= MAX_SCENE_BYTES {
-            self.record(
-                row,
-                "Preview limit reached (2,048 variants / 256 MiB decoded total)",
-                None,
-            );
-            return Ok(());
-        }
         if !(200..=599).contains(&candidate.head.status) {
             if primary {
                 return Err(error("The selected HTML status cannot be rendered"));
@@ -114,30 +79,20 @@ impl SceneBuilder {
             );
             return Ok(());
         }
-        let body_sha256 = self.fingerprint(application, &row.entry_id, canceled);
+        // Missing request evidence only disables the body matching preference.
+        let body_sha256 = application
+            .prepare_request_file(&row.entry_id)
+            .and_then(|body| body.fingerprint(canceled))
+            .ok();
         if canceled.load(Ordering::Acquire) {
             return Err(error("Captured page preview canceled"));
         }
-        let result = materialize(
-            application,
-            store,
-            &candidate,
-            MAX_RESOURCE_BYTES.min(MAX_SCENE_BYTES - self.bytes),
-            canceled,
-        )
-        .await;
+        let result = materialize(application, store, &candidate, canceled).await;
         let (resource, size) = match result {
             Ok(value) => value,
             Err(failure) if primary => return Err(failure),
             Err(failure) => {
-                self.record(
-                    row,
-                    &format!(
-                        "{}; preview limit 32 MiB per resource / 256 MiB total",
-                        failure.message
-                    ),
-                    None,
-                );
+                self.record(row, &failure.message, None);
                 return Ok(());
             }
         };
@@ -276,7 +231,6 @@ async fn materialize(
     application: &Application,
     store: &BodyStore,
     candidate: &Candidate,
-    limit: u64,
     canceled: &AtomicBool,
 ) -> Result<(CapturedResource, u64), AppError> {
     let body = crate::response_file::prepare(
@@ -285,7 +239,7 @@ async fn materialize(
         &format!("{:032x}", candidate.id.0),
         "client-response",
     )?;
-    let body = Box::pin(body.preview_bytes(limit, canceled)).await?;
+    let body = Box::pin(body.preview_bytes(canceled)).await?;
     let size = body.len() as u64;
     let reason = candidate.reason.clone().unwrap_or_else(|| {
         http::StatusCode::from_u16(candidate.head.status)

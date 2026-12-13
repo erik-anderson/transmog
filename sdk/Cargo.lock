@@ -3736,7 +3736,6 @@ dependencies = [
  "serde",
  "sha2 0.11.1",
  "thiserror",
- "tokio",
  "transmog-core",
 ]
 

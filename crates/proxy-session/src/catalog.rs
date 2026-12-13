@@ -7,7 +7,7 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use thiserror::Error;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use transmog_core::{
     HeaderBlock, RequestHead, ResponseHead,
     intercept::{
@@ -516,6 +516,7 @@ impl std::fmt::Debug for OnRelease {
 #[derive(Debug, Default)]
 struct CatalogState {
     on_release: Option<OnRelease>,
+    live_evictions: Vec<mpsc::UnboundedSender<ExchangeId>>,
     borrowed: HashMap<ExchangeId, views::Reference>,
     pins: HashMap<ExchangeId, usize>,
     retain_stream_content: [bool; 2],
@@ -552,6 +553,73 @@ impl SessionCatalog {
     /// back into the catalog. Reversible dismissal does not invoke it.
     pub fn set_release_handler(&self, handler: impl Fn(&[ExchangeId]) + Send + Sync + 'static) {
         self.lock_state().on_release = Some(OnRelease(Box::new(handler)));
+    }
+
+    /// Subscribe to permanent live retention evictions. Each observer must
+    /// drain its queue or drop the receiver. Delivery never waits for body
+    /// storage while the catalog is locked and must not lose cleanup IDs.
+    pub fn track_live_evictions(&self) -> mpsc::UnboundedReceiver<ExchangeId> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let mut state = self.lock_state();
+        state.live_evictions.retain(|sender| !sender.is_closed());
+        state.live_evictions.push(sender);
+        receiver
+    }
+
+    /// Whether there is any live history older than the newest request.
+    pub fn has_live_history(&self) -> bool {
+        let Ok(state) = self.inner.state.try_lock() else {
+            return false;
+        };
+        state.by_id.len().saturating_sub(state.imported_count) > 1
+    }
+
+    /// Relieve process memory pressure without displacing the most recently
+    /// admitted live exchange, active transfers, imports or pinned evidence.
+    /// The eligibility check runs under the catalog lock and must not block.
+    /// Return Some(false) to skip a protected entry or None to defer the
+    /// entire batch when eligibility cannot be determined.
+    pub fn evict_live_history(
+        &self,
+        batch: usize,
+        mut eligible: impl FnMut(ExchangeId) -> Option<bool>,
+    ) -> usize {
+        // An import holding the catalog lock may be waiting for a storage flush.
+        let Ok(mut state) = self.inner.state.try_lock() else {
+            return 0;
+        };
+        let newest = state.order.values().rev().copied().find(|id| {
+            state
+                .by_id
+                .get(id)
+                .is_some_and(|session| !session.is_imported())
+        });
+        if batch == 0 {
+            return 0;
+        }
+        let mut candidates = Vec::new();
+        for (admission, id) in eviction_candidates(&state) {
+            if Some(id) == newest {
+                continue;
+            }
+            match eligible(id) {
+                Some(true) => candidates.push((admission, id)),
+                Some(false) => continue,
+                None => return 0,
+            }
+            if candidates.len() == batch {
+                break;
+            }
+        }
+        if candidates.is_empty() {
+            return 0;
+        }
+        for &(admission, id) in &candidates {
+            evict_live(&mut state, admission, id);
+        }
+        drop(state);
+        self.notify_view_change(&[candidates[0].1]);
+        candidates.len()
     }
 
     /// Applies body privacy choices to subsequently retained client/server messages.
@@ -1615,19 +1683,29 @@ fn trim_live_entries(state: &mut CatalogState) {
     }
 }
 
-fn evict_oldest_terminal(state: &mut CatalogState) -> bool {
-    let candidate = state.order.iter().find_map(|(admission, exchange_id)| {
+fn eviction_candidates(state: &CatalogState) -> impl Iterator<Item = (u64, ExchangeId)> + '_ {
+    state.order.iter().filter_map(|(admission, exchange_id)| {
         state
             .by_id
             .get(exchange_id)
-            .filter(|session| !session.is_imported())
+            .filter(|session| {
+                !session.is_imported() && session.terminal.is_some() && !session.is_active()
+            })
             .filter(|_| !state.pins.contains_key(exchange_id))
-            .filter(|session| !session.is_active())
             .map(|_| (*admission, *exchange_id))
-    });
-    let Some((admission, exchange_id)) = candidate else {
+    })
+}
+
+fn evict_oldest_terminal(state: &mut CatalogState) -> bool {
+    let candidate = eviction_candidates(state).next();
+    let Some((admission, id)) = candidate else {
         return false;
     };
+    evict_live(state, admission, id);
+    true
+}
+
+fn evict_live(state: &mut CatalogState, admission: u64, exchange_id: ExchangeId) {
     state.order.remove(&admission);
     state.by_id.remove(&exchange_id);
     if let Some(handler) = &state.on_release {
@@ -1636,7 +1714,9 @@ fn evict_oldest_terminal(state: &mut CatalogState) -> bool {
     state.dismissed.remove(&exchange_id);
     state.dismissal_versions.remove(&exchange_id);
     state.counters.evicted = state.counters.evicted.saturating_add(1);
-    true
+    state
+        .live_evictions
+        .retain(|sender| sender.send(exchange_id).is_ok());
 }
 
 fn update_session(
@@ -3014,6 +3094,67 @@ mod tests {
                 .project_retained(|session| session.exchange_id)
                 .len(),
             2
+        );
+    }
+
+    #[test]
+    fn busy_body_store_defers_pressure_instead_of_skipping_to_younger_entries() {
+        let catalog = SessionCatalog::new(SessionLimits::default());
+        for id in 1..=4 {
+            start(&catalog, id, "live.test");
+            fail(&catalog, id, 2);
+        }
+        let mut removed = catalog.track_live_evictions();
+        let mut checked = Vec::new();
+        let count = catalog.evict_live_history(3, |id| {
+            checked.push(id);
+            (id != ExchangeId(2)).then_some(true)
+        });
+        assert_eq!(count, 0);
+        assert_eq!(checked, [ExchangeId(1), ExchangeId(2)]);
+        assert_eq!(catalog.evict_live_history(1, |_| Some(true)), 1);
+        assert_eq!(removed.try_recv().unwrap(), ExchangeId(1));
+        assert_eq!(
+            catalog.ordered_visible_ids(),
+            [ExchangeId(2), ExchangeId(3), ExchangeId(4)]
+        );
+    }
+
+    #[test]
+    fn pressure_keeps_active_newest_pinned_and_imported_entries() {
+        let catalog = SessionCatalog::new(SessionLimits::default());
+        let mut removed = catalog.track_live_evictions();
+        for id in 1..=6 {
+            start(&catalog, id, "live.test");
+            if id != 1 {
+                fail(&catalog, id, 2);
+            }
+        }
+        let imported = SessionCatalog::new(SessionLimits::default());
+        start(&imported, 7, "imported.test");
+        fail(&imported, 7, 2);
+        catalog
+            .import_sessions(vec![imported.get(ExchangeId(7)).unwrap()])
+            .unwrap();
+        let view = SessionCatalog::new(SessionLimits::default());
+        view.reference_exchanges(&catalog, &[ExchangeId(2)], Arc::new(|_| {}))
+            .unwrap();
+        assert_eq!(
+            catalog.evict_live_history(1, |id| Some(id != ExchangeId(3))),
+            1
+        );
+        assert_eq!(removed.try_recv().unwrap(), ExchangeId(4));
+        assert_eq!(catalog.evict_live_history(8, |_| Some(true)), 2);
+        assert_eq!(removed.try_recv().unwrap(), ExchangeId(3));
+        assert_eq!(removed.try_recv().unwrap(), ExchangeId(5));
+        assert!(matches!(
+            removed.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(catalog.evict_live_history(8, |_| Some(true)), 0);
+        assert_eq!(
+            catalog.ordered_visible_ids(),
+            [ExchangeId(1), ExchangeId(2), ExchangeId(6), ExchangeId(7)]
         );
     }
 

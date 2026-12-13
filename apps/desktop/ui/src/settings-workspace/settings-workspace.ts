@@ -116,7 +116,7 @@ export class SettingsWorkspace extends WorkspaceElement {
       this.settingsForm.elements.namedItem("limitEntries") as HTMLInputElement
     ).checked;
   }
-  @observable bufferSummary = "Automatic uses half of installed RAM and keeps bodies in memory.";
+  @observable bufferSummary = "Automatic keeps live traffic in memory.";
   updateBufferMode(): void {
     this.bufferMode = (
       this.settingsForm.elements.namedItem("bufferMode") as HTMLSelectElement
@@ -127,6 +127,7 @@ export class SettingsWorkspace extends WorkspaceElement {
       const status = await invoke<{
         installedRam: number | null;
         maxBytes: number | null;
+        evictionThreshold: number | null;
         storage: string;
         retainedBytes: number;
       } | null>("buffer_status");
@@ -135,16 +136,19 @@ export class SettingsWorkspace extends WorkspaceElement {
           (bytes / 1073741824).toLocaleString(undefined, { maximumFractionDigits: 2 }) + " GiB";
         this.bufferSummary =
           "Current buffer: " +
-          (status.maxBytes === null ? "No maximum" : format(status.maxBytes) + " maximum") +
+          (status.evictionThreshold != null
+            ? "Cleanup above " + format(status.evictionThreshold)
+            : status.maxBytes === null
+              ? "No maximum"
+              : format(status.maxBytes) + " maximum") +
           " · " +
           (status.storage === "memory" ? "Memory storage" : "Disk storage") +
           (status.installedRam === null
-            ? " · Installed RAM unavailable; automatic uses 1 GiB."
+            ? " · RAM unavailable. Automatic cleanup is off."
             : " · " + format(status.installedRam) + " installed RAM");
       }
     } catch {
-      this.bufferSummary =
-        "Buffer status unavailable. Automatic uses half installed RAM; larger or unlimited buffers write to disk.";
+      this.bufferSummary = "Buffer status unavailable.";
     }
   }
   @observable settingsSection: SettingsSection = "preferences";
@@ -1127,7 +1131,9 @@ export class SettingsWorkspace extends WorkspaceElement {
     state.privacy.bufferLimit =
       bufferMode === "custom"
         ? { mode: "custom", bytes: Math.round(Number(data.get("bufferSize")) * 1073741824) }
-        : { mode: bufferMode === "unlimited" ? "unlimited" : "automatic" };
+        : {
+            mode: bufferMode === "unlimited" || bufferMode === "memory" ? bufferMode : "automatic",
+          };
     const entryLimit = data.get("limitEntries") === "on" ? Number(data.get("maxEntries")) : null;
     if (entryLimit !== null && (!Number.isSafeInteger(entryLimit) || entryLimit < 1)) {
       throw new Error("Choose a positive whole number of live entries.");

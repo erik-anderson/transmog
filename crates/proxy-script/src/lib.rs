@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use transmog_core::{
-    CanonicalResponse, HeaderBlock, HeaderField, LocalStreamingResponse, RequestHead, ResponseHead,
+    CanonicalResponse, HeaderBlock, HeaderField, RequestHead, ResponseHead,
     intercept::{
         BodyHookError, BodyPlan, BoxBodyFuture, BoxHookFuture, BufferedBody, BufferedBodyHandler,
         ExchangeInterceptor, ExchangeMetadata, HookAbort, HookInitError, InterceptorFactory,
@@ -1027,28 +1027,7 @@ pub trait ScriptRunner: Send + Sync {
     }
 }
 
-/// Validated product response selected by a script action.
-pub enum ScriptResolvedResponse {
-    /// Small complete response held in bounded memory.
-    Buffered(CanonicalResponse),
-    /// Large response delivered through a finite backpressured stream.
-    Streaming(LocalStreamingResponse),
-}
-
-/// Product-owned exact response-asset lookup used by script actions.
-pub trait ScriptResponseAssetResolver: Send + Sync {
-    /// Validates an exact `id@revision` during activation.
-    ///
-    /// # Errors
-    /// Returns a bounded safe reason when the asset is not complete and usable.
-    fn validate(&self, asset_ref: &str) -> Result<(), String>;
-
-    /// Resolves an exact asset for one request-head action.
-    ///
-    /// # Errors
-    /// Returns a bounded safe reason when the exact asset can no longer be served.
-    fn resolve(&self, asset_ref: &str) -> Result<ScriptResolvedResponse, String>;
-}
+pub use transmog_core::intercept::ResponseAssetResolver as ScriptResponseAssetResolver;
 
 /// Deterministic closure-backed runner for conformance tests and embedders.
 pub struct FakeScriptRunner<F>(pub F);
@@ -1562,6 +1541,96 @@ mod tests {
             chain.hook_effects()[0].interceptor.id.as_str(),
             "script/example@3"
         );
+    }
+
+    #[tokio::test]
+    async fn selected_file_preparation_is_cancelable_and_keeps_snapshot_evidence() {
+        use transmog_core::intercept::{HookEffectAction, LocalResponseSnapshot, ResolvedResponse};
+
+        struct LinkedFile {
+            queue: Arc<tokio::sync::Semaphore>,
+            worker: std::thread::ThreadId,
+        }
+
+        impl ScriptResponseAssetResolver for LinkedFile {
+            fn validate(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn preparation_queue(&self, _: &str) -> Option<Arc<tokio::sync::Semaphore>> {
+                Some(self.queue.clone())
+            }
+
+            fn resolve(
+                &self,
+                asset: &str,
+                _: &std::sync::atomic::AtomicBool,
+            ) -> Result<ResolvedResponse, String> {
+                assert_eq!(asset, "file@1");
+                assert_ne!(std::thread::current().id(), self.worker);
+                let (_, body) = transmog_core::BodyStream::channel(NonZeroUsize::new(1).unwrap());
+                Ok(ResolvedResponse::Streaming {
+                    response: transmog_core::LocalStreamingResponse {
+                        head: ResponseHead {
+                            status: 200,
+                            headers: HeaderBlock::new(),
+                            source_version: HttpLegVersion::Http1,
+                        },
+                        body,
+                        body_length: Some(0),
+                    },
+                    snapshot: Some(LocalResponseSnapshot {
+                        status: 200,
+                        body_bytes: 0,
+                        sha256: source_hash(b""),
+                        content_codings: Vec::new(),
+                    }),
+                })
+            }
+        }
+
+        let mut manifest = manifest("", &[ScriptHandler::RequestHead]);
+        manifest.capabilities.respond = true;
+        let runner = Arc::new(FakeScriptRunner(|_| {
+            Ok(ScriptAction::Respond {
+                response: ScriptResponseSource::Asset {
+                    asset_ref: "file@1".into(),
+                },
+            })
+        }));
+        let queue = Arc::new(tokio::sync::Semaphore::new(0));
+        let resolver = Arc::new(LinkedFile {
+            queue: queue.clone(),
+            worker: std::thread::current().id(),
+        });
+        let hook = registration_with_assets(manifest, runner, Some(resolver)).unwrap();
+        let factory = InterceptorChainFactory::new(
+            vec![hook],
+            HookLimits {
+                callback_timeout: Duration::from_millis(20),
+                ..HookLimits::default()
+            },
+        );
+
+        let mut first = factory.create_exchange(metadata()).unwrap();
+        let cancellation = first.context().cancellation().clone();
+        let mut waiting = Box::pin(first.request_head(request()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut waiting)
+                .await
+                .is_err()
+        );
+        cancellation.cancel();
+        assert!(waiting.await.is_err());
+        queue.add_permits(1);
+        let mut second = factory.create_exchange(metadata()).unwrap();
+        assert!(matches!(
+            second.request_head(request()).await.unwrap(),
+            RequestHeadOutcome::RespondStreaming { .. }
+        ));
+        assert!(second.hook_effects().iter().any(|effect| matches!(
+            &effect.action, HookEffectAction::Respond { snapshot: Some(snapshot), .. } if snapshot.sha256 == source_hash(b"")
+        )));
     }
 
     #[tokio::test]

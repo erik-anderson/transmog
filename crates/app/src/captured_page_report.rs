@@ -146,59 +146,76 @@ pub struct CapturedPageReport {
 }
 /// Shared diagnostics survive the preview's close while its owner shows them.
 #[derive(Clone)]
-pub struct CapturedPageDiagnostics(
-    Arc<Mutex<CapturedPageReport>>,
-    Arc<Mutex<std::collections::VecDeque<(u64, crate::CapturedResource)>>>,
-);
+pub struct CapturedPageDiagnostics(Arc<Mutex<DiagnosticsState>>);
+
+struct DiagnosticsState {
+    report: CapturedPageReport,
+    responses: std::collections::HashMap<u64, crate::CapturedResource>,
+}
+
 impl CapturedPageDiagnostics {
-    pub(super) fn new(report: CapturedPageReport) -> Self {
-        Self(Arc::new(Mutex::new(report)), Arc::default())
+    pub(super) fn new(mut report: CapturedPageReport) -> Self {
+        // A new scene can be forked from an older run whose report just expired.
+        report.bytes_available = true;
+        Self(Arc::new(Mutex::new(DiagnosticsState {
+            report,
+            responses: std::collections::HashMap::new(),
+        })))
     }
-    /// Records the script choice made in the trusted warning before navigation.
-    pub fn script_choice(&self, enabled: bool) {
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, DiagnosticsState> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .scripts_enabled = Some(enabled);
+    }
+
+    /// Retire comparison bodies when the host releases a scene. An open
+    /// browser can still report requests, but cannot repopulate the cache.
+    pub fn release_responses(&self) {
+        let mut state = self.lock();
+        state.report.bytes_available = false;
+        state.responses.clear();
+    }
+
+    /// Records the script choice made in the trusted warning before navigation.
+    pub fn script_choice(&self, enabled: bool) {
+        self.lock().report.scripts_enabled = Some(enabled);
     }
     /// Records the native engine version without reading captured content.
     pub fn runtime(&self, runtime: String) {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .runtime = runtime;
+        self.lock().report.runtime = runtime;
     }
     /// Copies bounded diagnostics without accessing browser or traffic state.
     pub fn snapshot(&self) -> CapturedPageReport {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.lock().report.clone()
     }
     pub(super) fn request(&self, method: &str, url: &str, entry_id: Option<String>, reason: &str) {
         self.outcome(method, url, entry_id, None, None, reason);
     }
     pub(super) fn failed_response(&self, method: &str, url: &str, rule_id: String, reason: &str) {
-        self.record(CapturedPreviewRequest {
-            id: 0,
-            method: method.into(),
-            url: url.into(),
-            entry_id: None,
-            rule_id: Some(rule_id),
-            sha256: None,
-            reason: reason.into(),
-            outcome: "failed/unavailable".into(),
-        });
+        self.record(
+            CapturedPreviewRequest {
+                id: 0,
+                method: method.into(),
+                url: url.into(),
+                entry_id: None,
+                rule_id: Some(rule_id),
+                sha256: None,
+                reason: reason.into(),
+                outcome: "failed/unavailable".into(),
+            },
+            None,
+        );
     }
-    pub(super) fn outcome(
+    fn outcome(
         &self,
         method: &str,
         url: &str,
         entry_id: Option<String>,
         rule_id: Option<String>,
-        sha256: Option<String>,
+        resource: Option<&crate::CapturedResource>,
         reason: &str,
-    ) -> u64 {
+    ) {
         let outcome = if rule_id.is_some() {
             "auto-response"
         } else if entry_id.is_some() {
@@ -206,32 +223,23 @@ impl CapturedPageDiagnostics {
         } else {
             "missing"
         };
-        self.record(CapturedPreviewRequest {
-            id: 0,
-            method: method.chars().take(32).collect(),
-            url: url.chars().take(2048).collect(),
-            outcome: outcome.into(),
-            entry_id,
-            rule_id,
-            sha256,
-            reason: reason.into(),
-        })
+        self.record(
+            CapturedPreviewRequest {
+                id: 0,
+                method: method.chars().take(32).collect(),
+                url: url.chars().take(2048).collect(),
+                outcome: outcome.into(),
+                entry_id,
+                rule_id,
+                sha256: resource.map(|value| value.sha256.clone()),
+                reason: reason.into(),
+            },
+            resource,
+        );
     }
-    /// Read-only lookup; callers must retain the owning scene while reading its file.
+    /// Read-only lookup. The returned resource shares the immutable response bytes.
     pub fn supplied_response(&self, observation: u64) -> Option<crate::CapturedResource> {
-        let report = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !report.requests.iter().any(|r| r.id == observation) {
-            return None;
-        }
-        self.1
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .find(|(id, _)| *id == observation)
-            .map(|(_, resource)| resource.clone())
+        self.lock().responses.get(&observation).cloned()
     }
     pub(super) fn supplied(
         &self,
@@ -242,28 +250,15 @@ impl CapturedPageDiagnostics {
         resource: &crate::CapturedResource,
         reason: &str,
     ) {
-        let id = self.outcome(
-            method,
-            url,
-            entry,
-            rule,
-            Some(resource.sha256.clone()),
-            reason,
-        );
-        let mut responses = self
-            .1
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if responses.len() == 256 {
-            responses.pop_front();
-        }
-        responses.push_back((id, resource.clone()));
+        self.outcome(method, url, entry, rule, Some(resource), reason);
     }
-    fn record(&self, mut request: CapturedPreviewRequest) -> u64 {
-        let mut report = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn record(
+        &self,
+        mut request: CapturedPreviewRequest,
+        resource: Option<&crate::CapturedResource>,
+    ) {
+        let mut state = self.lock();
+        let DiagnosticsState { report, responses } = &mut *state;
         match request.outcome.as_str() {
             "missing" => report.misses = report.misses.saturating_add(1),
             "failed/unavailable" => report.failures = report.failures.saturating_add(1),
@@ -276,10 +271,14 @@ impl CapturedPageDiagnostics {
         request.method = request.method.chars().take(32).collect();
         request.url = request.url.chars().take(2048).collect();
         if report.requests.len() == 256 {
-            report.requests.remove(0);
+            let expired = report.requests.remove(0);
+            responses.remove(&expired.id);
         }
-        let id = request.id;
+        if report.bytes_available
+            && let Some(resource) = resource
+        {
+            responses.insert(request.id, resource.clone());
+        }
         report.requests.push(request);
-        id
     }
 }

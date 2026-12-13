@@ -16,10 +16,11 @@ pub struct Text {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub struct TextEntry {
+pub struct TextEntry<T = Text> {
     pub key: Text,
-    pub value: Text,
+    pub value: T,
 }
+pub type BoolEntry = TextEntry<u32>;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -262,8 +263,8 @@ impl<T: FromAbi> FromAbi for Option<T> {
         }
     }
 }
-impl Project for BTreeMap<String, String> {
-    type View = Slice<TextEntry>;
+impl<T: Project> Project for BTreeMap<String, T> {
+    type View = Slice<TextEntry<T::View>>;
     fn project(&self, arena: &mut Arena) -> Result<Self::View, AppError> {
         let entries = self
             .iter()
@@ -277,12 +278,12 @@ impl Project for BTreeMap<String, String> {
         Ok(arena.keep(entries))
     }
 }
-impl FromAbi for BTreeMap<String, String> {
+impl<T: FromAbi> FromAbi for BTreeMap<String, T> {
     unsafe fn read(value: &Self::View, budget: &mut InputBudget) -> Result<Self, AppError> {
         let mut result = Self::new();
         for pair in unsafe { budget.slice(value.data, value.size) }? {
             let key = unsafe { String::read(&pair.key, budget) }?;
-            let value = unsafe { String::read(&pair.value, budget) }?;
+            let value = unsafe { T::read(&pair.value, budget) }?;
             if result.insert(key, value).is_some() {
                 return Err(invalid("Duplicate SDK map key"));
             }

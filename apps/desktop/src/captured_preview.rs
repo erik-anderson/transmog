@@ -126,7 +126,7 @@ pub(super) fn captured_page_report(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .find(|run| run.owner == window.label() && run.label == label)
-        .map(|run| (run.diagnostics.clone(), run.page.is_some()))
+        .map(|run| run.diagnostics.clone())
         .ok_or_else(|| error("This preview report is unavailable or belongs to another window"))?;
     let retained = application
         .session_service()
@@ -134,11 +134,7 @@ pub(super) fn captured_page_report(
         .project_retained(|snapshot| format!("{:032x}", snapshot.exchange_id.0))
         .into_iter()
         .collect::<std::collections::HashSet<_>>();
-    let mut report = {
-        let mut snapshot = report.0.snapshot();
-        snapshot.bytes_available = report.1;
-        snapshot
-    };
+    let mut report = report.snapshot();
     for resource in &mut report.resources {
         resource.source_available = retained.contains(&resource.entry_id);
     }
@@ -505,9 +501,10 @@ fn retain_preview(
     if reports.len() == 8 {
         reports.pop_front();
     }
-    // Reports are cheap; retain at most three scenes (256 MiB/run) for iteration.
+    // Keep diagnostics for older runs without retaining their response bodies.
     while reports.iter().filter(|run| run.page.is_some()).count() >= 3 {
         if let Some(run) = reports.iter_mut().find(|run| run.page.is_some()) {
+            run.diagnostics.release_responses();
             run.page = None;
         }
     }

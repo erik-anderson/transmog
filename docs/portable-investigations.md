@@ -627,15 +627,15 @@ each time. The resource scope defaults to the document’s original source;
 additional case sources first when they are needed by that broader scope.
 
 Preview preparation reads the package’s verified immutable response objects into
-bounded owned snapshots. It neither imports nor activates automation, resolves
+immutable in-memory snapshots. It neither imports nor activates automation, resolves
 original linked-file paths, executes packaged automation scripts, nor changes the live
 pause switch. Ordinary saved responses explicitly selected for preview participate
 even if their saved enabled intent is false. Named variants retain each rule’s
 participation and recorded precedence. A variant containing participating live
 header/body transformations cannot run in this captured-response preview.
 Unavailable assets or an unsupported selection fail visibly; there is no fallback
-to a current workbench definition. Existing 1,000-response, 32 MiB/resource and 256 MiB
-scene bounds apply. See [page previews](captured-page-preview.md) for isolation,
+to a current workbench definition. A case preview accepts up to 1,000 selected
+auto-responses. Large resources and their decoded bytes can use substantial RAM. See [page previews](captured-page-preview.md) for isolation,
 network failures and browser limitations.
 
 Each opening creates an independent InPrivate WebView2 preview. The case review’s
@@ -686,7 +686,7 @@ bytes stay in the existing shared objects; summaries never contain copied bodies
 | Objects / ZIP file members | 16,384 objects plus one manifest; central directory at most 16 MiB, checked before ZIP index allocation. |
 | Member names | Exactly `manifest.json` or the derived ASCII digest path; no aliases, case variants, absolute/drive/UNC paths, `..`, backslashes or alternate data streams. |
 | Rules / operations / predicates / regex | 1,024 rules per compilation unit, 256 operations per rule/leg, 64 predicates per rule and 4 KiB per regex, matching current compiler limits. |
-| Response body object / script source | 1 GiB / 1 MiB, matching current serving/source limits. |
+| Response body object / script source | 1 GiB / 1 MiB for portable objects. |
 | Context attachments | At most 256 per case; 8 MiB per JSON/text object and depth 32 for parsed JSON. Existing collector limits still apply (1 MiB stdout per tool, 8 KiB stderr and 10 seconds); report failures without claiming complete output. |
 | Notes / IDs / reference text | 64 KiB UTF-8 per note; IDs as above; original IDs/source keys at most 512 UTF-8 bytes. All still share the manifest bound. |
 | Object transfer | At most 1 MiB buffered chunks; checked unsigned-64-bit lengths/sums, cancellation, disk-space and I/O failure handling. |

@@ -62,8 +62,8 @@ does not match that GET; the selected POST response remains the captured fallbac
 Edit the authored method explicitly when a GET override is intended.
 
 Opening freezes rule order, participation, revisions and exact response bytes,
-including bounded copies of linked files. A changed, unreadable or oversized
-selected asset blocks preparation with the rule's name. Rule edits, deletion,
+including the contents of linked files. If a selected asset changes during
+preparation or cannot be read, the error identifies the rule. Rule edits, deletion,
 reordering and external-file changes cannot alter an existing preview or F5.
 **Open baseline…** and **Open updated preview…** in Actions or diagnostics reuse
 the same frozen captured scene, while the updated preview snapshots current saved
@@ -73,9 +73,8 @@ choice. Titles and reports distinguish baseline/modified state and script choice
 The response editor's **File use → Read file on each request** also works for
 small CSS and JavaScript files. Saving an external edit affects a newly opened
 updated preview; it cannot change a running preview. **Copy into response** uses
-the saved bytes until you save a replacement. A preview still has its existing
-per-resource and scene limits even when a file is valid for a larger live
-response. See [file choices and repair](automation.md#saved-responses).
+the saved bytes until you save a replacement. Live serving has its own
+[file choices and limits](automation.md#saved-responses).
 
 Traffic marks identifiable top-level navigations with a subtle **Page** badge
 beside the path. This uses the original request's `Sec-Fetch-Dest: document`
@@ -106,8 +105,8 @@ response. Reloading the selected document resets this per-load sequence.
 **All loaded traffic in this window** can mix traces or users while keeping the
 selected HTML fixed. Hints are relaxed when no perfect match exists: an available
 response for the same method and URL is still served even with different or
-unavailable bodies, Vary, UA or other headers. Source scope and complete-response
-limits still apply; unknown URLs produce network failures. Missing capture bytes
+unavailable bodies, Vary, UA or other headers. Only complete responses in
+the chosen scope are available. Unknown URLs produce network failures. Missing capture bytes
 are not evidence of an original server 404: `fetch()` rejects and resource loads
 raise errors. The private deny endpoint closes the connection without an HTTP
 response and never contacts an origin. Genuine captured or authored HTTP error
@@ -120,13 +119,12 @@ representation for that URL; the preview's fresh browser profile has no original
 cache to satisfy them.
 
 This recreates captured evidence rather than a complete browser session.
-Linked-file freezing uses the same bounded coherent acquisition as live linked
-responses: Windows excludes in-place writers during acquisition, and input is
-verified by a second read/hash. Finish saving and retry when preparation detects
+Preview and live serving both check linked files for changes. Windows excludes
+in-place writers during acquisition. A second read verifies the content hash. Finish saving and retry when preparation detects
 a change. Preview hashes identify decoded frozen resources; live rule selection
 hashes identify the encoded local entity. Compare captured response boundaries
 to inspect the bytes retained from a historical live request after a file changes.
-Missing, incomplete or oversized resources remain unavailable. Original response
+Missing, incomplete or undecodable resources remain unavailable. Original response
 policies such as CSP still apply. Auto-response CSP, CORS, content type and cache
 headers remain effective alongside mandatory preview isolation. Content coding
 and framing are repaired after decoding; HEAD and no-body statuses deliver no
@@ -198,12 +196,15 @@ bytes and direct you to select HTML again. Closing the opening window releases i
 reports and closes its previews. Counters include requests that no longer fit in
 the displayed list. Headers and request bodies are excluded.
 
-Preparation allows 2,048 captured variants, 32 MiB per decoded resource and
-256 MiB of decoded capture plus rule bytes per run, with at most 1,000 selected responses.
-It also bounds request-body hashing.
-Oversized or unavailable resources remain missing; these processing budgets do
-not constrain capture or file-based Composer replay. The
-[preparation code](../crates/app/src/captured_page_build.rs) owns these limits.
+[Preparation](../crates/app/src/captured_page_build.rs) reads all eligible captured
+variants in the chosen scope. There is no fixed resource count, response size or
+combined size limit. Matching uses the full request body hash when the bytes are
+available. The automation limit of 1,000 selected saved responses still applies.
+
+Each open scene keeps its decoded responses in memory for matching and reloads.
+Large captures can take time to prepare and can exhaust available memory. Use
+the original trace scope to exclude unrelated traffic. Saved demos preserve all
+available variants, including those beyond the displayed diagnostic rows.
 
 ## Isolation and implementation
 
@@ -219,7 +220,7 @@ A private deny-only loopback endpoint also blocks browser transport fallback;
 it never contacts origins, changes system proxy settings or installs roots.
 Render-only CSP blocks workers and privileged content, and every frame receives
 transport API restrictions. Normal app protocols reject preview window labels.
-Each preview holds immutable response bytes in memory. WebView2 gets a separate memory stream for each request, including reloads.
+Each preview holds immutable response bytes in memory. WebView2 reads those same bytes through a separate read-only stream for each request, including reloads.
 Profile deletion retries in the background while WebView2 releases file locks.
 
 Each new baseline or updated preview has separate cache, cookies and web storage.
@@ -268,7 +269,8 @@ compare. Read-only lookup remains restricted to the preview's owning window.
 
 Reports retain only the last 256 intercepted requests and at most 256 preparation
 decisions. The host retains eight reports and scene handles for the latest three.
-Older response handles/bytes can expire while diagnostics remain. Comparison
-shows unavailable evidence rather than rereading a current file or claiming the
-whole run was compared. Closing a comparison releases its copied bytes without
+Each report releases a response when its request leaves the last 256 observations.
+When a scene expires, its report releases all remaining responses and keeps the
+request history. Open previews and comparisons can still use bytes they already
+hold. New comparisons show expired evidence as unavailable. Closing a comparison releases its copied bytes without
 extending preview-scene retention. See [comparison limits](traffic-inspection.md#comparison-limits).

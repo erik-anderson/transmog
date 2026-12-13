@@ -16,8 +16,9 @@ hex.workspace = true
 sha2.workspace = true
 transmog-core = { version = "=0.1.36", path = "../proxy-core" }
 thiserror.workspace = true
-tokio.workspace = true
 
+[dev-dependencies]
+tokio.workspace = true
 
 [lints]
 workspace = true

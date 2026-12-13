@@ -25,7 +25,8 @@ use super::{
     ExchangeFailure, ExchangeInterceptor, ExchangeMetadata, HookContext, HookEffect,
     HookEffectAction, HookExecutionError, HookInitError, HookPhase, InterceptorFactory,
     InterceptorId, InterceptorIdentity, RequestBodyEvent, RequestHeadAction, RequestHeadEvent,
-    ResponseBodyEvent, ResponseHeadAction, ResponseHeadEvent,
+    ResolvedResponse, ResponseAssetResolver, ResponseBodyEvent, ResponseHeadAction,
+    ResponseHeadEvent,
     audit::{body_plan_effect, request_changes, response_changes, response_summary},
 };
 
@@ -559,8 +560,8 @@ impl ExchangeChain {
                     source,
                 })?;
             self.record_script_report(&entry, super::HookPhase::RequestHead);
-            match action {
-                RequestHeadAction::Continue => {}
+            let local = match action {
+                RequestHeadAction::Continue => continue,
                 RequestHeadAction::Replace(replacement) => {
                     let changes = request_changes(&head, &replacement);
                     let did_change = !changes.is_empty();
@@ -571,6 +572,7 @@ impl ExchangeChain {
                         did_change,
                     );
                     head = replacement;
+                    continue;
                 }
                 RequestHeadAction::Reroute {
                     head: mut replacement,
@@ -590,49 +592,68 @@ impl ExchangeChain {
                     );
                     head = replacement;
                     reroute = Some(target);
+                    continue;
                 }
-                RequestHeadAction::Respond(response) => {
-                    self.context.audit().record(
-                        entry.identity,
-                        HookPhase::RequestHead,
-                        response_summary(&response),
-                        true,
-                    );
-                    return Ok(RequestHeadOutcome::Respond {
-                        request_head: head,
-                        response,
-                    });
-                }
-                RequestHeadAction::RespondStreaming(response) => {
-                    self.context.audit().record(
-                        entry.identity,
-                        HookPhase::RequestHead,
-                        super::audit::streaming_response_summary(
-                            &response,
-                            self.context
-                                .extensions()
-                                .remove::<super::LocalResponseSnapshot>()
-                                .map(|value| (*value).clone()),
-                        ),
-                        true,
-                    );
-                    return Ok(RequestHeadOutcome::RespondStreaming {
-                        request_head: head,
-                        response,
-                    });
-                }
-                RequestHeadAction::Abort(reason) => {
-                    self.context.audit().record(
-                        entry.identity,
-                        HookPhase::RequestHead,
-                        HookEffectAction::Abort(reason.clone()),
-                        true,
-                    );
-                    return Ok(RequestHeadOutcome::Abort(reason));
-                }
-            }
+                RequestHeadAction::Respond(response) => Ok(ResolvedResponse::Buffered(response)),
+                RequestHeadAction::RespondStreaming(response) => Ok(ResolvedResponse::Streaming {
+                    response,
+                    snapshot: None,
+                }),
+                RequestHeadAction::RespondWithAsset {
+                    resolver,
+                    asset_id,
+                    failure,
+                } => self
+                    .runner
+                    .prepare_response(resolver, asset_id, failure, &self.context)
+                    .await
+                    .map_err(|source| ChainExecutionError {
+                        name: Arc::clone(&entry.identity.name),
+                        source,
+                    })?,
+                RequestHeadAction::Abort(reason) => Err(reason),
+            };
+            return Ok(self.local_response(head, entry.identity, local));
         }
         Ok(RequestHeadOutcome::Continue { head, reroute })
+    }
+
+    fn local_response(
+        &self,
+        head: RequestHead,
+        identity: InterceptorIdentity,
+        local: Result<ResolvedResponse, super::HookAbort>,
+    ) -> RequestHeadOutcome {
+        let (outcome, effect) = match local {
+            Ok(ResolvedResponse::Buffered(response)) => {
+                let summary = response_summary(&response);
+                (
+                    RequestHeadOutcome::Respond {
+                        request_head: head,
+                        response,
+                    },
+                    summary,
+                )
+            }
+            Ok(ResolvedResponse::Streaming { response, snapshot }) => {
+                let summary = super::audit::streaming_response_summary(&response, snapshot);
+                (
+                    RequestHeadOutcome::RespondStreaming {
+                        request_head: head,
+                        response,
+                    },
+                    summary,
+                )
+            }
+            Err(reason) => (
+                RequestHeadOutcome::Abort(reason.clone()),
+                HookEffectAction::Abort(reason),
+            ),
+        };
+        self.context
+            .audit()
+            .record(identity, HookPhase::RequestHead, effect, true);
+        outcome
     }
 
     /// Selects request body plans in request registration order.
@@ -1015,6 +1036,14 @@ pub(super) struct CallbackGate {
     terminal_timeout: Duration,
 }
 
+struct CancelAssetPreparation(Arc<AtomicBool>);
+
+impl Drop for CancelAssetPreparation {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 impl CallbackGate {
     pub(super) fn new(limits: HookLimits) -> Self {
         Self {
@@ -1073,9 +1102,25 @@ impl CallbackGate {
         // The interactive transport has its own finite queue. Keep regular
         // callback permits available while an operator reads or edits.
         let permit = decision_timeout.is_none().then_some(permit);
+        let result = Self::supervise(context, task, clock, Some(budget)).await;
+        drop(permit);
+        result
+    }
+
+    async fn supervise<T: Send + 'static>(
+        context: &HookContext,
+        task: JoinHandle<T>,
+        clock: Option<&Arc<transmog_script_diagnostics::supervision::PauseClock>>,
+        budget: Option<Duration>,
+    ) -> Result<T, HookExecutionError> {
         let mut task = AbortOnDrop::new(task);
         let result = tokio::select! {
-            joined = transmog_script_diagnostics::supervision::wait_budget(budget,clock, task.handle()) => match joined {
+            joined = async {
+                match budget {
+                    Some(duration) => transmog_script_diagnostics::supervision::wait_budget(duration, clock, task.handle()).await,
+                    None => Ok(task.handle().await),
+                }
+            } => match joined {
                 Ok(Ok(value)) => Ok(value),
                 Ok(Err(error)) if error.is_panic() => Err(HookExecutionError::Panicked),
                 Ok(Err(_)) => Err(HookExecutionError::Cancelled),
@@ -1086,7 +1131,6 @@ impl CallbackGate {
         if result.is_err() && !task.is_finished() {
             task.abort_and_wait().await;
         }
-        drop(permit);
         result
     }
 
@@ -1142,6 +1186,57 @@ impl CallbackGate {
         let task = tokio::spawn(async move { interceptor.on_request_head(event).await });
         self.await_task_with_budget(context, task, permit, clock.as_ref(), decision_timeout)
             .await
+    }
+
+    // Selection, including any script execution, has already completed under
+    // the callback deadline. Only a native file queue can opt out of that
+    // deadline for I/O. A canceled wait must never start a blocking job.
+    async fn prepare_response(
+        &self,
+        resolver: Arc<dyn ResponseAssetResolver>,
+        asset_id: String,
+        failure: fn(String) -> super::HookAbort,
+        context: &HookContext,
+    ) -> Result<Result<ResolvedResponse, super::HookAbort>, HookExecutionError> {
+        let queue = catch_unwind(AssertUnwindSafe(|| resolver.preparation_queue(&asset_id)))
+            .map_err(|_| HookExecutionError::Panicked)?;
+        // A file queue must serialize actual work, even as cancellation drains.
+        // Ordinary callback capacity belongs to the timed wait, so stalled
+        // blocking I/O cannot starve unrelated hooks after a timeout.
+        let (queue_permit, callback_permit) = if let Some(queue) = queue {
+            let permit = tokio::select! {
+                biased;
+                () = context.cancellation().cancelled() => return Err(HookExecutionError::Cancelled),
+                permit = queue.acquire_owned() => permit.map_err(|_| HookExecutionError::ShuttingDown)?,
+            };
+            (Some(permit), None)
+        } else {
+            (None, Some(self.permit(context).await?))
+        };
+        let budget = callback_permit.as_ref().map(|_| self.callback_timeout);
+        let canceled = Arc::new(AtomicBool::new(false));
+        let _cancel = CancelAssetPreparation(canceled.clone());
+        let task = tokio::spawn(async move {
+            tokio::task::spawn_blocking(move || {
+                let _permit = queue_permit;
+                if canceled.load(Ordering::Acquire) {
+                    return Err(super::HookAbort::Rejected);
+                }
+                // The error mapper is also supplied by the interceptor. Keep
+                // it inside the same panic and cancellation boundary.
+                resolver.resolve(&asset_id, &canceled).map_err(failure)
+            })
+            .await
+        });
+        let result = Self::supervise(context, task, None, budget).await;
+        drop(callback_permit);
+        result?.map_err(|error| {
+            if error.is_panic() {
+                HookExecutionError::Panicked
+            } else {
+                HookExecutionError::Cancelled
+            }
+        })
     }
 
     async fn request_body(
@@ -1242,8 +1337,21 @@ mod tests {
         Abort,
         Wait,
         PanicRequest,
+        PanicAssetResolution,
+        PanicAssetFailure,
         PanicTerminal,
         Reroute,
+    }
+
+    impl ResponseAssetResolver for Behavior {
+        fn validate(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn resolve(&self, _: &str, _: &AtomicBool) -> Result<ResolvedResponse, String> {
+            assert_ne!(*self, Self::PanicAssetResolution, "resolver panic");
+            Err("missing asset".into())
+        }
     }
 
     struct RecordingFactory {
@@ -1292,6 +1400,17 @@ mod tests {
                     Behavior::Abort => RequestHeadAction::Abort(HookAbort::Rejected),
                     Behavior::Wait => pending().await,
                     Behavior::PanicRequest => panic!("request hook panic"),
+                    Behavior::PanicAssetResolution | Behavior::PanicAssetFailure => {
+                        RequestHeadAction::RespondWithAsset {
+                            resolver: Arc::new(self.behavior),
+                            asset_id: "missing".into(),
+                            failure: if self.behavior == Behavior::PanicAssetFailure {
+                                |_| panic!("failure mapper panic")
+                            } else {
+                                HookAbort::Policy
+                            },
+                        }
+                    }
                     Behavior::Reroute => {
                         let mut target = event.head.target.clone();
                         target.host = "rerouted.test".to_owned();
@@ -1852,6 +1971,86 @@ mod tests {
             let mut chain = factory.create_exchange(metadata(1)).unwrap();
             let error = chain.request_head(request_head()).await.unwrap_err();
             assert_eq!(error.source, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn asset_panics_are_contained_and_attributed_to_the_selecting_hook() {
+        for behavior in [Behavior::PanicAssetFailure, Behavior::PanicAssetResolution] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let created = Arc::new(AtomicUsize::new(0));
+            let factory = InterceptorChainFactory::new(
+                vec![registration("asset hook", behavior, &log, &created)],
+                HookLimits::default(),
+            );
+            let mut chain = factory.create_exchange(metadata(1)).unwrap();
+            let error = chain.request_head(request_head()).await.unwrap_err();
+            assert_eq!(&*error.name, "asset hook");
+            assert_eq!(error.source, HookExecutionError::Panicked);
+        }
+    }
+
+    #[tokio::test]
+    async fn canceling_active_asset_io_releases_only_callback_capacity() {
+        struct WaitingAsset {
+            queue: Option<Arc<Semaphore>>,
+            started: tokio::sync::Notify,
+            release: Mutex<std::sync::mpsc::Receiver<()>>,
+            canceled: AtomicBool,
+        }
+
+        impl ResponseAssetResolver for WaitingAsset {
+            fn preparation_queue(&self, _: &str) -> Option<Arc<Semaphore>> {
+                self.queue.clone()
+            }
+
+            fn validate(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn resolve(&self, _: &str, canceled: &AtomicBool) -> Result<ResolvedResponse, String> {
+                self.started.notify_one();
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+                self.canceled
+                    .store(canceled.load(Ordering::Acquire), Ordering::Release);
+                Err("stopped".into())
+            }
+        }
+
+        for queued in [false, true] {
+            let (release, wait) = std::sync::mpsc::channel();
+            let asset = Arc::new(WaitingAsset {
+                queue: queued.then(|| Arc::new(Semaphore::new(1))),
+                started: tokio::sync::Notify::new(),
+                release: Mutex::new(wait),
+                canceled: AtomicBool::new(false),
+            });
+            let gate = CallbackGate::new(limits(Duration::from_secs(5), 1));
+            let context = HookContext::new(metadata(1), gate.callback_timeout);
+            let cancel = async {
+                asset.started.notified().await;
+                context.cancellation().cancel();
+            };
+            let prepare =
+                gate.prepare_response(asset.clone(), "asset".into(), HookAbort::Policy, &context);
+            let (result, ()) = tokio::join!(prepare, cancel);
+            assert_eq!(result.unwrap_err(), HookExecutionError::Cancelled);
+            assert_eq!(gate.permits.available_permits(), 1);
+            if let Some(queue) = &asset.queue {
+                assert_eq!(queue.available_permits(), 0);
+            }
+            release.send(()).unwrap();
+            timeout(Duration::from_secs(5), async {
+                while !asset.canceled.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
         }
     }
 

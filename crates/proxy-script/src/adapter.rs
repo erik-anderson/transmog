@@ -19,10 +19,10 @@ use super::{
     RequestBodyAction, RequestBodyEvent, RequestHead, RequestHeadAction, RequestHeadEvent,
     ResponseBodyAction, ResponseBodyEvent, ResponseHead, ResponseHeadAction, ResponseHeadEvent,
     ScriptAction, ScriptBody, ScriptBodyFilter, ScriptContext, ScriptFailure, ScriptHandler,
-    ScriptHeaderOperation, ScriptInlineResponse, ScriptInvocation, ScriptManifest,
-    ScriptResolvedResponse, ScriptResponse, ScriptResponseAssetResolver, ScriptResponseSource,
-    ScriptResult, ScriptRunner, apply_header_operations, script_abort, script_failure_abort,
-    script_headers, script_request, valid_asset_ref,
+    ScriptHeaderOperation, ScriptInlineResponse, ScriptInvocation, ScriptManifest, ScriptResponse,
+    ScriptResponseAssetResolver, ScriptResponseSource, ScriptResult, ScriptRunner,
+    apply_header_operations, script_abort, script_failure_abort, script_headers, script_request,
+    valid_asset_ref,
 };
 
 pub(super) struct ScriptFactory {
@@ -453,19 +453,13 @@ impl ExchangeInterceptor for ScriptInterceptor {
                 } => RequestHeadAction::Respond(inline(response, event.head.source_version)),
                 ScriptAction::Respond {
                     response: ScriptResponseSource::Asset { asset_ref },
-                } => match self
-                    .assets
-                    .as_ref()
-                    .ok_or_else(|| "No response asset resolver".to_owned())
-                    .and_then(|resolver| resolver.resolve(&asset_ref))
-                {
-                    Ok(ScriptResolvedResponse::Buffered(response)) => {
-                        RequestHeadAction::Respond(response)
-                    }
-                    Ok(ScriptResolvedResponse::Streaming(response)) => {
-                        RequestHeadAction::RespondStreaming(response)
-                    }
-                    Err(error) => RequestHeadAction::Abort(script_abort(&error)),
+                } => match self.assets.clone() {
+                    Some(resolver) => RequestHeadAction::RespondWithAsset {
+                        resolver,
+                        asset_id: asset_ref,
+                        failure: |error| script_abort(&error),
+                    },
+                    None => RequestHeadAction::Abort(script_abort("No response asset resolver")),
                 },
                 ScriptAction::Abort { reason } => {
                     RequestHeadAction::Abort(HookAbort::Policy(reason))

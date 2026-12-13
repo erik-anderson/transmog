@@ -112,13 +112,12 @@ pub(crate) fn write(
     store
         .flush()
         .map_err(|_| error("Body metadata is unavailable"))?;
-    let mut sessions = application
-        .session_service()
-        .catalog()
-        .project_retained(Clone::clone);
-    if let Some(ids) = selected {
-        sessions.retain(|s| ids.contains(&format!("{:032x}", s.exchange_id.0)));
-    }
+    let (_bodies, mut sessions) = crate::trace_save::export_sessions(
+        application,
+        store,
+        selected,
+        &crate::trace_save::SaveScope::Traffic,
+    );
     if selected.is_some_and(|ids| ids.len() != sessions.len()) {
         return Err(error("Export evidence changed; review the selection again"));
     }

@@ -86,7 +86,7 @@ def main():
         return function
     pointer, size = ctypes.c_void_p, ctypes.c_size_t
     version = bind("abi_version", [], ctypes.c_uint32)
-    require(version() == 4, "Expected application SDK ABI 4")
+    require(version() == 5, "Expected application SDK ABI 5")
     create = bind("application_create", [], pointer)
     create_with_bodies = bind("application_create_with_body_store", [pointer, size], pointer)
     valid = bind("application_valid", [pointer], ctypes.c_int32)
@@ -265,6 +265,10 @@ def main():
         state = call(app, "product_state")
         state["preferences"]["decryptHttps"] = False
         state["preferences"]["configureSystemProxy"] = False
+        require(state["privacy"]["bufferLimit"] == {"kind": "Automatic"} and
+                state["privacy"]["requestBodyLimit"] is None, "Unexpected native retention defaults")
+        state["privacy"]["bufferLimit"] = {"kind": "Memory"}
+        require(call(app, "save_product_state", state) == state, "Memory retention did not round-trip")
         state["privacy"]["bufferLimit"] = {"kind": "Custom", "bytes": 64 * 1024 * 1024}
         saved = call(app, "save_product_state", state)
         require(saved == state, "SDK changed the ProductState schema")

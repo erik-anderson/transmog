@@ -20,6 +20,9 @@ def main():
     args = parser.parse_args()
     if sys.platform not in {"win32", "linux"}:
         raise ValueError("The SDK currently builds on Windows and Linux hosts only")
+    # The SDK always builds for the host. Select native tools for that same
+    # host even when the parent application builds for another Cargo target.
+    os.environ.pop("CARGO_BUILD_TARGET", None)
     command([sys.executable, ROOT / "scripts/dev-env.py", "--check"])
     command([sys.executable, ROOT / "scripts/generate-sdk-models.py", "--check"])
     verify_selections()

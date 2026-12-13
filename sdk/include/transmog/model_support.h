@@ -23,3 +23,8 @@ typedef struct transmog_sdk_text_entry {
   transmog_sdk_text key;
   transmog_sdk_text value;
 } transmog_sdk_text_entry;
+
+typedef struct transmog_sdk_bool_entry {
+    transmog_sdk_text key;
+    uint32_t value;
+} transmog_sdk_bool_entry;

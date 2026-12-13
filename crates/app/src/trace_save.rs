@@ -228,6 +228,40 @@ pub(crate) fn notify(progress: &Progress, phase: &str, completed: usize, total: 
     });
 }
 
+pub(crate) fn export_sessions<'a>(
+    application: &Application,
+    store: &'a BodyStore,
+    selected: Option<&HashSet<String>>,
+    scope: &SaveScope,
+) -> (
+    Vec<crate::body_store::ExportBodies<'a>>,
+    Vec<SessionSnapshot>,
+) {
+    let catalog = application.session_service().catalog();
+    let mut ids = catalog.ordered_visible_ids();
+    if let Some(selected) = selected {
+        ids.retain(|id| selected.contains(&format!("{:032x}", id.0)));
+    }
+    let bodies = store.export_bodies(&ids);
+    let sessions = ids
+        .into_iter()
+        .filter_map(|id| {
+            let mut snapshot = catalog.get(id)?;
+            if let SaveScope::LiveWorkspace(responses) = scope
+                && snapshot.imported
+                && !responses.contains_key(&id)
+            {
+                return None;
+            }
+            for body in &mut snapshot.bodies {
+                body.retained_prefix = bytes::Bytes::new();
+            }
+            Some(snapshot)
+        })
+        .collect();
+    (bodies, sessions)
+}
+
 pub(crate) async fn save(
     application: Application,
     destination: PathBuf,
@@ -370,36 +404,8 @@ fn write(
     store
         .flush()
         .map_err(|_| error("Body metadata is temporarily unavailable"))?;
-    let composer_traffic = if let SaveScope::LiveWorkspace(responses) = scope {
-        Some(responses)
-    } else {
-        None
-    };
-    let sessions = application
-        .service
-        .catalog()
-        .project_retained(|session| {
-            if (session.imported
-                && composer_traffic
-                    .as_ref()
-                    .is_some_and(|responses| !responses.contains_key(&session.exchange_id)))
-                || review.as_ref().is_some_and(|review| {
-                    !review
-                        .ids
-                        .contains(&format!("{:032x}", session.exchange_id.0))
-                })
-            {
-                return None;
-            }
-            let mut snapshot = session.clone();
-            for body in &mut snapshot.bodies {
-                body.retained_prefix = bytes::Bytes::new();
-            }
-            Some(snapshot)
-        })
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
+    let (bodies, sessions) =
+        export_sessions(application, store, review.as_ref().map(|r| &r.ids), scope);
     if review.as_ref().is_some_and(|review| {
         sessions.len() != review.ids.len() || original_sources.len() != review.sources.len()
     }) {
@@ -495,6 +501,7 @@ fn write(
             &application.traces,
         )?,
     )?;
+    drop(bodies);
     let (placeholder_entries, connection_entries) = if let Some(native) = native {
         write_saz(
             native,

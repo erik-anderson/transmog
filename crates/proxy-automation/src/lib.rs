@@ -6,20 +6,18 @@
 //! compiled rule phase receives a stable interceptor ID so the core audit trail
 //! attributes its effects without giving automation special privileges.
 
-use std::{
-    collections::BTreeSet,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::{collections::BTreeSet, sync::Arc};
+#[cfg(test)]
+use transmog_core::CanonicalResponse;
 
 use bytes::Bytes;
 use regex::bytes::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use transmog_core::{
-    CanonicalResponse, HeaderError, HeaderField, LocalStreamingResponse, RequestHead, ResponseHead,
+    HeaderError, HeaderField, RequestHead, ResponseHead,
     intercept::{
         BodyPlan, BoxHookFuture, BufferedBody, ExchangeInterceptor, ExchangeMetadata,
         HookInitError, InterceptorFactory, InterceptorRegistration, InterceptorRequirement,
@@ -400,36 +398,7 @@ pub struct CompiledAutomation {
     registrations: Vec<InterceptorRegistration>,
 }
 
-/// Resolved local response returned by a product-owned asset store.
-#[derive(Debug)]
-pub enum AutomationResponse {
-    /// Small response represented by bounded in-memory frames.
-    Buffered(CanonicalResponse),
-    /// Large response represented by a backpressured stream.
-    Streaming {
-        /// Backpressured local response.
-        response: LocalStreamingResponse,
-        /// Exact selected entity, when the resolver froze mutable input.
-        snapshot: Option<transmog_core::intercept::LocalResponseSnapshot>,
-    },
-}
-
-/// Product-owned response asset resolver used by native automation.
-pub trait ResponseAssetResolver: Send + Sync {
-    /// Validates a saved response revision or linked-file configuration.
-    /// Linked-file availability is checked when resolving each request so an
-    /// unavailable external file does not erase rules during application startup.
-    ///
-    /// # Errors
-    /// Returns a bounded reason when the reference cannot be activated.
-    fn validate(&self, asset_id: &str) -> Result<(), String>;
-
-    /// Opens a fresh response instance for one matching exchange.
-    ///
-    /// # Errors
-    /// Returns a bounded, operator-safe reason when an active asset cannot be served.
-    fn resolve(&self, asset_id: &str, canceled: &AtomicBool) -> Result<AutomationResponse, String>;
-}
+pub use transmog_core::intercept::{ResolvedResponse as AutomationResponse, ResponseAssetResolver};
 
 impl CompiledAutomation {
     /// Hook registrations to compose with application-owned registrations.
@@ -919,13 +888,6 @@ struct RuleInterceptor {
 
 struct UserAgentSelected;
 
-struct CancelAssetPreparation(Arc<AtomicBool>);
-impl Drop for CancelAssetPreparation {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
 impl ExchangeInterceptor for RuleInterceptor {
     fn on_request_head(&self, event: RequestHeadEvent) -> BoxHookFuture<'_, RequestHeadAction> {
         if self.direction != RuleDirection::Request
@@ -944,33 +906,16 @@ impl ExchangeInterceptor for RuleInterceptor {
             });
         }
         if let Some(asset_id) = &self.rule.request.response_asset {
-            let resolver = self.resolver.clone();
-            let asset_id = asset_id.clone();
             return Box::pin(async move {
-                let canceled = Arc::new(AtomicBool::new(false));
-                let _cancel = CancelAssetPreparation(canceled.clone());
-                // File acquisition and compression must not block the runtime or
-                // prevent its hook timeout/cancellation from being polled.
-                let response = tokio::task::spawn_blocking(move || {
-                    resolver
-                        .ok_or_else(|| "response asset resolver is unavailable".to_owned())
-                        .and_then(|resolver| resolver.resolve(&asset_id, &canceled))
-                })
-                .await
-                .unwrap_or_else(|_| Err("Response file preparation failed. Try again.".into()));
-                match response {
-                    Ok(AutomationResponse::Buffered(response)) => {
-                        RequestHeadAction::Respond(response)
-                    }
-                    Ok(AutomationResponse::Streaming { response, snapshot }) => {
-                        if let Some(snapshot) = snapshot {
-                            event.context.extensions().insert(snapshot);
-                        }
-                        RequestHeadAction::RespondStreaming(response)
-                    }
-                    Err(reason) => RequestHeadAction::Abort(
-                        transmog_core::intercept::HookAbort::Policy(reason),
-                    ),
+                match self.resolver.clone() {
+                    Some(resolver) => RequestHeadAction::RespondWithAsset {
+                        resolver,
+                        asset_id: asset_id.clone(),
+                        failure: transmog_core::intercept::HookAbort::Policy,
+                    },
+                    None => RequestHeadAction::Abort(transmog_core::intercept::HookAbort::Policy(
+                        "response asset resolver is unavailable".into(),
+                    )),
                 }
             });
         }
@@ -1555,6 +1500,74 @@ mod tests {
             chain.hook_effects()[0].interceptor.id.as_str(),
             "automation/conditional-ua@42/request"
         );
+    }
+
+    struct QueuedAsset(Arc<tokio::sync::Semaphore>);
+    impl ResponseAssetResolver for QueuedAsset {
+        fn preparation_queue(&self, _: &str) -> Option<Arc<tokio::sync::Semaphore>> {
+            Some(self.0.clone())
+        }
+        fn validate(&self, id: &str) -> Result<(), String> {
+            StaticAssetResolver.validate(id)
+        }
+        fn resolve(&self, id: &str, canceled: &AtomicBool) -> Result<AutomationResponse, String> {
+            StaticAssetResolver.resolve(id, canceled)
+        }
+    }
+
+    #[tokio::test]
+    async fn native_preparation_queue_outlives_callback_budget_and_remains_cancelable() {
+        use std::time::Duration;
+        let asset_rule = Rule {
+            id: "auto-response".to_owned(),
+            display_name: Some("Saved response".to_owned()),
+            enabled: true,
+            revision: 9,
+            priority: 0,
+            matcher: RuleMatcher::default(),
+            request: RequestActions {
+                response_asset: Some("saved@3".to_owned()),
+                ..RequestActions::default()
+            },
+            response: ResponseActions::default(),
+        };
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let compiled = compile_with_assets(
+            vec![asset_rule],
+            AutomationLimits::default(),
+            Some(Arc::new(QueuedAsset(gate.clone()))),
+        )
+        .unwrap();
+        let factory = InterceptorChainFactory::new(
+            compiled.registrations(),
+            HookLimits {
+                callback_timeout: Duration::from_millis(5),
+                ..HookLimits::default()
+            },
+        );
+        for cancel in [true, false] {
+            let mut chain = factory.create_exchange(metadata()).unwrap();
+            let cancellation = chain.context().cancellation().clone();
+            let mut pending = Box::pin(chain.request_head(request("GET")));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut pending)
+                    .await
+                    .is_err()
+            );
+            if cancel {
+                cancellation.cancel();
+            } else {
+                gate.add_permits(1);
+            }
+            let result = tokio::time::timeout(Duration::from_secs(5), pending)
+                .await
+                .unwrap();
+            if cancel {
+                assert!(result.is_err());
+            } else {
+                assert!(matches!(result, Ok(RequestHeadOutcome::Respond { .. })));
+            }
+        }
     }
 
     #[tokio::test]

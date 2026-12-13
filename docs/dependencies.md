@@ -126,7 +126,7 @@ claim which patches are applied.
 | Script validation and TypeScript emission | Direct SWC crates | Explicit traffic-script authoring builds transpile TypeScript with separate source maps or validate JavaScript without rewriting it. Execution validates and loads saved JavaScript without TypeScript transpilation. |
 | Protocol visualizers | `v8` and direct SWC crates | Executes JavaScript ES2022 in an isolated read-only worker; validates static modules without runtime transpilation. Bundled MAPI is authored in TypeScript and compiled at build time. |
 | Browser-side code | TypeScript and `esbuild` | Typed UI components, browser interactions and projections. Generated bundles are reproducibly verified from the npm lockfile. |
-| Windows integration | `windows-sys` | Current-user proxy settings, process attribution, AppContainer and Job Object sandboxing, console suppression, and related host APIs. |
+| Windows integration | `windows-sys`, `windows`, `windows-core` | Read-only COM streams for captured-page responses, current-user proxy settings, process attribution, AppContainer and Job Object sandboxing, console suppression, and related host APIs. |
 
 `transmog-js-runtime` owns V8 platform and isolate lifetime, in-memory module
 linking, explicit microtask checkpoints and bounded diagnostics/output. It is

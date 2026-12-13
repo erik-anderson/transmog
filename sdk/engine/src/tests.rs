@@ -22,6 +22,10 @@ fn text(value: Text) -> String {
 #[test]
 fn generated_inputs_preserve_nested_models_and_exact_values() {
     use transmog_core::client_authentication::*;
+    roundtrip(std::collections::BTreeMap::from([
+        ("client".to_owned(), true),
+        ("server".to_owned(), false),
+    ]));
     let mut product = ProductState::default();
     product.preferences.proxy_port = Some(65535);
     product.privacy.buffer_limit = transmog_app::BufferLimit::Custom { bytes: u64::MAX };
@@ -49,6 +53,7 @@ fn generated_inputs_preserve_nested_models_and_exact_values() {
     for limit in [
         transmog_app::BufferLimit::Automatic,
         transmog_app::BufferLimit::Unlimited,
+        transmog_app::BufferLimit::Memory,
     ] {
         product.privacy.buffer_limit = limit;
         roundtrip(product.clone());

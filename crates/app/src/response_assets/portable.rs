@@ -1,10 +1,12 @@
 //! Imported metadata is owned by the automation commit, not the separate asset index.
 use super::{
-    MAX_ASSET_BYTES, ResponseAsset, ResponseAssetProvenance, ResponseAssetStore,
-    encode_file_temporary, invalid, repair_headers, set_content_encoding, snapshot, store_body,
-    unavailable,
+    ResponseAsset, ResponseAssetProvenance, ResponseAssetStore, invalid, repair_headers,
+    set_content_encoding, snapshot, store_body, unavailable,
 };
 use crate::AppError;
+
+// Matches the portable response-object format. This does not govern live serving.
+const MAX_ASSET_BYTES: u64 = 1024 * 1024 * 1024;
 use sha2::Digest as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -171,7 +173,7 @@ impl ResponseAssetStore {
         } else {
             self.open_body(&asset)?
         };
-        let mut frozen = snapshot::acquire(file, root, MAX_ASSET_BYTES, || {
+        let mut frozen = snapshot::stage_export(file, root, MAX_ASSET_BYTES, || {
             canceled.load(Ordering::Acquire)
         })?;
         if let Some(link) = &asset.linked_body {
@@ -181,16 +183,7 @@ impl ResponseAssetStore {
                 &[]
             };
             if !codings.is_empty() {
-                let encoded = encode_file_temporary(
-                    frozen
-                        .file
-                        .reopen()
-                        .map_err(|_| unavailable("Snapshot unavailable"))?,
-                    frozen.bytes,
-                    codings,
-                    root,
-                )?;
-                frozen = snapshot::owned(encoded, MAX_ASSET_BYTES)?;
+                frozen = frozen.encode(root, codings, MAX_ASSET_BYTES, canceled)?;
             }
             set_content_encoding(&mut asset.headers, codings)?;
             asset.headers =
