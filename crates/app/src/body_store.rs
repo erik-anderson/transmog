@@ -12,7 +12,7 @@ use std::{
     },
 };
 
-mod pressure;
+pub(crate) mod pressure;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -700,6 +700,7 @@ struct StoreState {
     // Only live stores need to reconcile independent catalog and body observers.
     finished: Option<HashSet<ExchangeId>>,
     exports: Vec<Arc<HashSet<ExchangeId>>>,
+    pending_replays: HashMap<ExchangeId, transmog_session::SessionCatalog>,
     discarded: HashSet<ExchangeId>,
     // The internal retained-byte field counts disk storage. Memory is charged
     // by allocation lifetime and combined when publishing counters.
@@ -802,12 +803,14 @@ struct BodyStoreInner {
     retain_responses: AtomicBool,
     config: BodyStoreConfig,
     state: Mutex<StoreState>,
-    sender: mpsc::SyncSender<WorkerCommand>,
+    sender: Option<mpsc::SyncSender<WorkerCommand>>,
 }
 
 impl Drop for BodyStoreInner {
     fn drop(&mut self) {
-        let _ = self.sender.try_send(WorkerCommand::Shutdown);
+        if let Some(sender) = &self.sender {
+            let _ = sender.try_send(WorkerCommand::Shutdown);
+        }
         let state = self
             .state
             .get_mut()
@@ -835,6 +838,22 @@ impl Drop for ExportBodies<'_> {
         let mut state = self.store.lock_state();
         state.exports.retain(|ids| !Arc::ptr_eq(ids, &self.ids));
         enforce_quota(&self.store.inner, &mut state);
+        // A replay can leave history while several saves still own its Traffic row.
+        // Never enter the catalog with the body store locked.
+        let StoreState {
+            exports,
+            pending_replays,
+            ..
+        } = &mut *state;
+        let ready: Vec<_> = pending_replays
+            .extract_if(|id, _| {
+                self.ids.contains(id) && !exports.iter().any(|other| other.contains(id))
+            })
+            .collect();
+        drop(state);
+        for (id, catalog) in ready {
+            self.store.expire_composer(&catalog, id);
+        }
     }
 }
 
@@ -982,8 +1001,22 @@ impl BodyStore {
         }
     }
 
-    /// Releases synchronous Composer projections without waiting on live capture.
-    pub(crate) fn forget_composer_bodies(&self, id: ExchangeId) {
+    /// Coordinate with publication and export selection in catalog-to-store lock order.
+    pub(crate) fn expire_composer(
+        &self,
+        catalog: &transmog_session::SessionCatalog,
+        id: ExchangeId,
+    ) {
+        if !catalog.expire_local_session_if(id, || {
+            let mut state = self.lock_state();
+            if state.exporting(id) {
+                state.pending_replays.insert(id, catalog.clone());
+                return false;
+            }
+            true
+        }) {
+            return;
+        }
         let mut state = self.lock_state();
         for boundary in [BoundaryKey::ClientRequest, BoundaryKey::ClientResponse] {
             state.records.remove(&BodyKey {
@@ -999,6 +1032,16 @@ impl BodyStore {
     ///
     /// Returns a typed limit or directory error before starting a worker.
     pub fn new(config: BodyStoreConfig) -> Result<Self, BodyStoreError> {
+        Self::create(config, true)
+    }
+
+    // Replay evidence is registered synchronously from immutable byte sources.
+    // Keeping one worker and channel per replay would exhaust OS resources.
+    pub(crate) fn replay() -> Result<Self, BodyStoreError> {
+        Self::create(BodyStoreConfig::product_default(PathBuf::new()), false)
+    }
+
+    fn create(config: BodyStoreConfig, live: bool) -> Result<Self, BodyStoreError> {
         if config.max_bytes == 0
             || config.max_body_bytes == 0
             || config.max_read_bytes == 0
@@ -1012,7 +1055,12 @@ impl BodyStore {
         if config.root.exists() {
             cleanup_owned_files(&config.root)?;
         }
-        let (sender, receiver) = mpsc::sync_channel(config.queue_capacity.get());
+        let (sender, receiver) = if live {
+            let (tx, rx) = mpsc::sync_channel(config.queue_capacity.get());
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let inner = Arc::new(BodyStoreInner {
             search_evictions: crate::search::BodyEvictions::default(),
             redact_sensitive: AtomicBool::new(false),
@@ -1023,7 +1071,7 @@ impl BodyStore {
                 memory_bytes: Arc::default(),
                 mode: config.mode,
                 buffer: BufferStatus {
-                    installed_ram: installed_ram(),
+                    installed_ram: live.then(installed_ram).flatten(),
                     eviction_threshold: None,
                     max_bytes: (config.max_bytes != u64::MAX).then_some(config.max_bytes),
                     storage: config.storage,
@@ -1038,17 +1086,20 @@ impl BodyStore {
                 last_sequences: HashMap::new(),
                 finished: None,
                 exports: Vec::new(),
+                pending_replays: HashMap::new(),
                 discarded: HashSet::new(),
                 counters: BodyStoreCounters::default(),
             }),
             config,
             sender,
         });
-        let worker = Arc::downgrade(&inner);
-        std::thread::Builder::new()
-            .name("transmog-body-store".to_owned())
-            .spawn(move || worker_loop(&worker, &receiver))
-            .map_err(|_| BodyStoreError::WorkerUnavailable)?;
+        if let Some(receiver) = receiver {
+            let worker = Arc::downgrade(&inner);
+            std::thread::Builder::new()
+                .name("transmog-body-store".to_owned())
+                .spawn(move || worker_loop(&worker, &receiver))
+                .map_err(|_| BodyStoreError::WorkerUnavailable)?;
+        }
         Ok(Self {
             inner,
             fallback: None,
@@ -1092,6 +1143,8 @@ impl BodyStore {
     ) -> Result<(), BodyStoreError> {
         self.inner
             .sender
+            .as_ref()
+            .ok_or(BodyStoreError::WorkerUnavailable)?
             .send(WorkerCommand::Track(pressure::LiveHistory::new(
                 catalog,
                 &self.inner,
@@ -1541,9 +1594,11 @@ impl BodyStore {
         if let Some(fallback) = &self.fallback {
             fallback.source.flush()?;
         }
+        let Some(worker) = &self.inner.sender else {
+            return Ok(());
+        };
         let (sender, receiver) = mpsc::channel();
-        self.inner
-            .sender
+        worker
             .send(WorkerCommand::Flush(sender))
             .map_err(|_| BodyStoreError::WorkerUnavailable)?;
         receiver
@@ -1628,6 +1683,8 @@ impl BodyStore {
         if let Err(mpsc::SendError(WorkerCommand::Event(event))) = self
             .inner
             .sender
+            .as_ref()
+            .unwrap()
             .send(WorkerCommand::Event(Box::new(self.prepare_event(event))))
         {
             mark_dropped_event(&self.inner, &event);
@@ -1646,10 +1703,15 @@ impl Observer for BodyStore {
     fn on_event(&self, event: ObserverEvent) -> BoxObserverFuture<'_> {
         Box::pin(async move {
             let command = WorkerCommand::Event(Box::new(self.prepare_event(event)));
-            let result = match self.inner.sender.try_send(command) {
+            let worker = self
+                .inner
+                .sender
+                .as_ref()
+                .ok_or_else(|| ObserverError::new("Replay evidence is read-only"))?;
+            let result = match worker.try_send(command) {
                 Ok(()) => return Ok(()),
                 Err(mpsc::TrySendError::Full(command)) => {
-                    let sender = self.inner.sender.clone();
+                    let sender = worker.clone();
                     // Only saturated sends need a blocking-pool task. The
                     // dedicated storage thread drains the finite queue while
                     // the async observer and its producers wait for capacity.
@@ -3686,7 +3748,13 @@ mod tests {
             store.metadata(ExchangeId(1)),
             [] as [crate::StoredBodyMetadata; 0]
         );
-        store.inner.sender.send(WorkerCommand::Shutdown).unwrap();
+        store
+            .inner
+            .sender
+            .as_ref()
+            .unwrap()
+            .send(WorkerCommand::Shutdown)
+            .unwrap();
         assert!(store.flush().is_err());
         assert!(store.forget_entries(&[ExchangeId(1)]).is_err());
         assert_eq!(

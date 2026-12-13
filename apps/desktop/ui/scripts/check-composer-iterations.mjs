@@ -304,7 +304,7 @@ export async function checkComposerIterations(page, root) {
   await enabled.check();
   assert.equal(await form.locator('[name="credentials"]').isChecked(), false);
 
-  // Structured input cannot evade the URL limit or truncate the draft.
+  // Structured input and keyboard submission preserve a long URL.
   await load({
     headers: [
       { name: "Content-Length", value: "999" },
@@ -319,13 +319,17 @@ export async function checkComposerIterations(page, root) {
     await query.locator("summary").click();
   const queryValue = query.getByLabel("Query parameter value 2", { exact: true });
   await queryValue.fill("x".repeat(9000));
-  const tooLong = await url.inputValue();
-  assert.ok(tooLong.length > 8192);
+  const longUrl = await url.inputValue();
+  assert.ok(longUrl.length > 8192);
+  for (const name of ["method", "url", "body"]) {
+    assert.equal(await form.locator('[name="' + name + '"]').getAttribute("maxlength"), null);
+  }
   before = await calls();
   await queryValue.press("Control+Enter");
-  assert.equal(await calls(), before);
-  assert.equal(await url.inputValue(), tooLong);
-  assert.match(await url.evaluate((input) => input.validationMessage), /8,192 character limit/);
+  await settled();
+  assert.equal(await calls(), before + 1);
+  assert.equal(await url.inputValue(), longUrl);
+  before = await calls();
   await queryValue.fill("changed / value");
   assert.equal(await url.evaluate((input) => input.checkValidity()), true);
   const sentUrl = await url.inputValue();

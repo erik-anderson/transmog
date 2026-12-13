@@ -662,7 +662,10 @@ already encoded bytes when that header is retained.
 
 **Send request** or **Ctrl+Enter** sends after the applicable method-risk and
 credential acknowledgements. **Cancel** stops an in-progress send; it cannot undo
-work already performed by the server.
+work already performed by the server. Desktop Composer has no fixed request or
+response size cap and no overall transfer deadline. Connection failures, protocol
+limits and transport idle timeouts can still interrupt a send. Automated agent
+replays have separate limits.
 The send controls remain visible while the draft scrolls. Compact windows use
 **Draft** and **Result** tabs; wide windows show both together.
 **Source** shows the original request association and its link back to Traffic.
@@ -670,9 +673,8 @@ The send controls remain visible while the draft scrolls. Compact windows use
 history row's **Actions** menu. It clears active Traffic filters so the entry is
 visible. The exchange stays in the sending window and follows Composer history
 retention. Traffic applies **Keep request bodies**, **Keep response bodies**, and
-the per-request body limit. Available bytes for these rows use the Composer
-history budget. Composer history keeps the send's original evidence. Traffic
-labels the reconstructed request as prepared evidence, which TMCap, extended SAZ,
+the per-request body limit. Composer history keeps the send's original evidence.
+Traffic labels the reconstructed request as prepared evidence, which TMCap, extended SAZ,
 Transmog HAR, and Portable Case exports preserve.
 
 Replay uses the verifying Rust HTTP/TLS stack with the proxy either running or
@@ -688,9 +690,18 @@ Select a row in **History** to view its result without replacing the draft.
 the retained request and requires fresh acknowledgements; replacing an edited
 draft asks first. Body snapshots preserve the bytes used by that send, including
 replacement files. Redacted credential headers are omitted with a notice.
-History is bounded and local to the window; expired evidence
-is unavailable rather than replaced by current source data. Source links and
-comparison require the original Traffic entry to remain available.
+
+Desktop history stays in memory in the sending window with no fixed entry or
+byte cap. With **Automatic** buffering, when the native process uses more than
+half of physical RAM, each window removes older sends first. The newest desktop
+send in each window stays available even if it alone exceeds the threshold.
+Removing a send also retires its published Traffic row once any ongoing save
+has released it. Expired sends cannot be reconstructed from the current source.
+Source links and comparison require the original Traffic entry to remain available.
+
+Other buffer modes disable automatic Composer cleanup. Custom and disk storage
+settings apply to Traffic. Composer history stays in memory in every mode.
+Large sends can exhaust available memory.
 
 For latency interpretation see [request timings](request-timings.md). To share or
 inspect saved evidence see [trace saving](trace-saving.md).

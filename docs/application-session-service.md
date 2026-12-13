@@ -172,19 +172,20 @@ makes sense.
 
 ## Replay/composer
 
-`ReplayRequest` owns its method, normalized target, ordered headers, and bounded
+`ReplayRequest` owns its method, normalized target, ordered headers, and
 body. Validation rejects malformed or inconsistent targets, invalid methods,
-oversized headers or bodies, non-idempotent methods without explicit risk
-acknowledgement, and credential-bearing headers without explicit confirmation.
-The service never copies ambient credentials into a replay.
+non-idempotent methods without explicit risk acknowledgement, and credential-bearing
+headers without explicit confirmation. The service never copies ambient credentials
+into a replay.
 
 Execution goes through a caller-supplied `ReplayExecutor`, which explicitly
 implements both owned-body and file-stream dispatch or reports that streaming
-is unavailable. Product file bodies stay outside the bounded in-memory request
-editor. Implement this over the same route policy and upstream stack used for
-normal traffic. The service does not create a second network stack. Execution
-is contained by cancellation, timeout, panic/task failure, and finite response
-header/body validation.
+is unavailable. Implement this over the same route policy and upstream stack used
+for normal traffic. The service does not create a second network stack. The caller
+selects header and body budgets and an execution timeout through `ReplayLimits`.
+Desktop Composer removes application size and overall duration caps. Agent replay
+keeps its size and time budgets. Both paths support cancellation and handle executor
+failures.
 
 ## Host integration
 

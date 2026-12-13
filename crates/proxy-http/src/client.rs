@@ -1041,10 +1041,11 @@ async fn collect_incoming(
 
 fn append_headers(map: &mut HeaderMap, block: &HeaderBlock) -> Result<(), HyperOriginError> {
     for field in block.iter() {
-        map.append(
+        map.try_append(
             HeaderName::from_bytes(field.name())?,
             HeaderValue::from_bytes(field.value())?,
-        );
+        )
+        .map_err(http::Error::from)?;
     }
     Ok(())
 }
@@ -1136,6 +1137,17 @@ mod tests {
     use std::time::{Instant, SystemTime};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use transmog_tls::{SystemTrustSource, TrustSnapshot, UpstreamTlsPolicy};
+
+    #[test]
+    fn excess_transport_headers_return_an_error_without_panicking() {
+        let fields = (0..40_000)
+            .map(|i| HeaderField::try_new(format!("x-field-{i}"), "yes").unwrap())
+            .collect();
+        assert!(matches!(
+            map_from_block(&HeaderBlock::from_fields(fields)),
+            Err(HyperOriginError::Http(_))
+        ));
+    }
 
     #[test]
     fn auto_http1_host_omits_default_ports_and_preserves_ipv6_brackets() {

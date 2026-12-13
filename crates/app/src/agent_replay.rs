@@ -91,7 +91,7 @@ impl Application {
         request: &ComposerRequest,
         live_rules: bool,
     ) -> Result<(), AppError> {
-        let (built, _) = composer::build_request(request)?;
+        let (built, _) = composer::build_request(request, composer::ReplayScope::Agent)?;
         let built = built
             .validate(ReplayLimits::default())
             .map_err(|error| invalid(&error.to_string()))?;
@@ -214,13 +214,15 @@ impl Application {
         live_rules: bool,
     ) -> Result<ComposerResult, AppError> {
         if !live_rules {
-            return self.execute_composer(request).await;
+            return self
+                .execute_scoped_replay(request, None, composer::ReplayScope::Agent)
+                .await;
         }
         let began = std::time::Instant::now();
         self.validate_agent_request(&request, true)?;
         let engine = self.live_parent.as_deref().unwrap_or(self);
         let address = engine.agent_proxy_address()?;
-        let (validated, _) = composer::build_request(&request)?;
+        let (validated, _) = composer::build_request(&request, composer::ReplayScope::Agent)?;
         let body = self
             .agent_request_body(&request, validated.body.clone())
             .await?;
@@ -316,16 +318,19 @@ impl Application {
         elapsed_ms: u64,
         response_body_bytes: u64,
     ) -> Result<ComposerResult, AppError> {
-        let mut detail = retained.detail()?;
+        let detail = retained.detail()?;
         let sent_request = retained.sent_request();
-        let id = self
-            .composer
-            .record(request.method, request.url, Some(status), source.clone());
-        self.composer
-            .complete_record(id, &detail.id, elapsed_ms, response_body_bytes);
-        if !self.composer.retain_response(retained) {
-            composer::mark_unretained(&mut detail);
-        }
+        let attribution = retained.attribution();
+        let id = self.composer.record(
+            composer::ReplayScope::Agent,
+            retained,
+            request.method,
+            request.url,
+            status,
+            source.clone(),
+            elapsed_ms,
+            response_body_bytes,
+        );
         Ok(ComposerResult {
             detail,
             traffic_entry_id: None,
@@ -336,7 +341,7 @@ impl Application {
             body: String::new(),
             body_is_hex: false,
             truncated: false,
-            attribution: "transmog.app.live-rules-replay",
+            attribution,
             source,
             elapsed_ms,
             response_body_bytes,
@@ -672,6 +677,14 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(response.status, 200);
+        assert_eq!(response.attribution, "transmog.app.live-rules-replay");
+        assert_eq!(app.composer_history()[0].attribution, response.attribution);
+        assert_eq!(
+            app.composer_history_result(response.id)
+                .unwrap()
+                .attribution,
+            response.attribution
+        );
         origin_task.await.unwrap();
         let mut saved = app.product_state();
         let baseline = saved.preferences.process_inspection.clone();

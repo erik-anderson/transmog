@@ -79,9 +79,15 @@ pub struct ValidatedReplayRequest {
     target: Target,
     headers: HeaderBlock,
     body: Bytes,
+    max_response_body_bytes: usize,
 }
 
 impl ValidatedReplayRequest {
+    /// Response budget chosen by the caller, including for streaming transports.
+    pub fn max_response_body_bytes(&self) -> usize {
+        self.max_response_body_bytes
+    }
+
     /// Validated HTTP method token.
     pub fn method(&self) -> &str {
         &self.method
@@ -103,7 +109,7 @@ impl ValidatedReplayRequest {
     }
 }
 
-/// Owned bounded replay response returned by an injected executor.
+/// Owned replay response checked against the caller's limits.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReplayResponse {
     /// Protocol actually used by the origin response.
@@ -320,7 +326,30 @@ impl ReplayRequest {
             target: self.target,
             headers: self.headers,
             body: self.body,
+            max_response_body_bytes: limits.max_response_body_bytes,
         })
+    }
+}
+
+// Dropping a plain JoinHandle detaches the executor. A desktop send can have
+// no deadline, so its lifetime must also be tied to the calling future.
+struct ReplayTask {
+    handle: tokio::task::JoinHandle<Result<ReplayResponse, ReplayError>>,
+    cancellation: ExchangeCancellation,
+}
+
+impl ReplayTask {
+    fn abort(&self) {
+        self.cancellation.cancel();
+        self.handle.abort();
+    }
+}
+
+impl Drop for ReplayTask {
+    fn drop(&mut self) {
+        if !self.handle.is_finished() {
+            self.abort();
+        }
     }
 }
 
@@ -340,20 +369,32 @@ pub async fn execute_replay(
     let request = request.validate(limits)?;
     let attempt_cancellation = ExchangeCancellation::new();
     let executor_cancellation = attempt_cancellation.clone();
-    let mut task =
-        tokio::spawn(async move { executor.execute(request, executor_cancellation).await });
+    let caller = cancellation.clone();
+    let mut task = ReplayTask {
+        handle: tokio::spawn(async move {
+            // The caller can cancel during validation or while this task is queued.
+            // Check here before even constructing an executor future with side effects.
+            if caller.is_cancelled() || executor_cancellation.is_cancelled() {
+                return Err(ReplayError::Cancelled);
+            }
+            executor
+                .execute(request, executor_cancellation)
+                .await
+                .map_err(ReplayError::Executor)
+        }),
+        cancellation: attempt_cancellation,
+    };
     let result = tokio::select! {
-        joined = timeout(limits.timeout, &mut task) => match joined {
-            Ok(Ok(result)) => result.map_err(ReplayError::Executor),
+        joined = timeout(limits.timeout, &mut task.handle) => match joined {
+            Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(ReplayError::ExecutorTaskFailed),
             Err(_) => Err(ReplayError::TimedOut),
         },
         () = cancellation.cancelled() => Err(ReplayError::Cancelled),
     };
-    if result.is_err() && !task.is_finished() {
-        attempt_cancellation.cancel();
+    if result.is_err() && !task.handle.is_finished() {
         task.abort();
-        let _ = task.await;
+        let _ = (&mut task.handle).await;
     }
     let response = result?;
     StatusCode::from_u16(response.status).map_err(|_| ReplayError::InvalidResponseStatus)?;
@@ -454,7 +495,8 @@ mod tests {
         }
     }
 
-    struct Wait;
+    #[derive(Default)]
+    struct Wait(std::sync::OnceLock<ExchangeCancellation>);
 
     impl ReplayExecutor for Wait {
         fn execute_file(
@@ -473,8 +515,9 @@ mod tests {
         fn execute(
             &self,
             _request: ValidatedReplayRequest,
-            _cancellation: ExchangeCancellation,
+            cancellation: ExchangeCancellation,
         ) -> BoxReplayFuture<'_> {
+            self.0.set(cancellation).unwrap();
             Box::pin(pending())
         }
     }
@@ -555,6 +598,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancellation_before_dispatch_never_calls_the_executor() {
+        let executor = Arc::new(Wait::default());
+        let cancellation = ExchangeCancellation::new();
+        let mut replay = Box::pin(execute_replay(
+            executor.clone(),
+            request("PUT"),
+            ReplayLimits::default(),
+            &cancellation,
+        ));
+        // Queue the task, then cancel before the single-thread runtime can start it.
+        tokio::select! {
+            biased;
+            result = &mut replay => panic!("replay ended early: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        cancellation.cancel();
+        // Give the queued task a chance to run before polling the caller again.
+        timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&executor) > 1 && executor.0.get().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            executor.0.get().is_none(),
+            "a canceled send reached its executor"
+        );
+        assert_eq!(replay.await.unwrap_err(), ReplayError::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unlimited_replay_cancels_and_releases_the_executor() {
+        let executor = Arc::new(Wait::default());
+        let cancellation = ExchangeCancellation::new();
+        let mut replay = Box::pin(execute_replay(
+            executor.clone(),
+            request("GET"),
+            ReplayLimits {
+                timeout: Duration::MAX,
+                ..ReplayLimits::default()
+            },
+            &cancellation,
+        ));
+        timeout(Duration::from_secs(5), async {
+            while executor.0.get().is_none() {
+                tokio::select! {
+                    result = &mut replay => panic!("replay ended early: {result:?}"),
+                    () = tokio::task::yield_now() => {}
+                }
+            }
+            drop(replay);
+            assert!(executor.0.get().unwrap().is_cancelled());
+            while Arc::strong_count(&executor) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn timeout_and_cancellation_abort_executor_task() {
         let timeout_limits = ReplayLimits {
             timeout: Duration::from_millis(1),
@@ -562,7 +667,7 @@ mod tests {
         };
         assert_eq!(
             execute_replay(
-                Arc::new(Wait),
+                Arc::new(Wait::default()),
                 request("GET"),
                 timeout_limits,
                 &ExchangeCancellation::new(),
@@ -575,7 +680,7 @@ mod tests {
         cancellation.cancel();
         assert_eq!(
             execute_replay(
-                Arc::new(Wait),
+                Arc::new(Wait::default()),
                 request("GET"),
                 ReplayLimits::default(),
                 &cancellation,

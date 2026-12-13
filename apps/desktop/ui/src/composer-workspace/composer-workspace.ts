@@ -26,6 +26,17 @@ import type { ComparisonOpen } from "../comparison-models.js";
 import { MeasuredMenu, menuAnchor, navigateMenu } from "../context-menu.js";
 import { renderPresentation } from "../rendering.js";
 
+function draftBodyView(bytes: number[], encoding: string | null, hex = false) {
+  if (!hex) {
+    try {
+      return { hex: false, value: renderBodyBytes(bytes, "text", encoding, Infinity) };
+    } catch {
+      // The body can only be shown losslessly in Hex.
+    }
+  }
+  return { hex: true, value: bytesToHex(bytes) };
+}
+
 interface ComposerHistoryRow {
   id: number;
   label: string;
@@ -69,7 +80,6 @@ export class ComposerWorkspace extends WorkspaceElement {
   @observable bodyHexMode = false;
   @observable composerBodyError = "";
   @observable composerBodyByteStatus = "0 bytes";
-  @observable composerBodyMaxLength = 8 * 1024 * 1024;
   @observable composerBodyMissing = false;
   @observable composerBodyMode = "inline";
   @observable composerBodyFile = "";
@@ -161,7 +171,6 @@ export class ComposerWorkspace extends WorkspaceElement {
     this.markDirty();
     if (name === "url") {
       this.composerUrl = this.input("url").value;
-      this.validateUrlLength();
     }
     if (name === "bodyMode") {
       this.composerBodyMode = this.input("bodyMode").value;
@@ -183,16 +192,7 @@ export class ComposerWorkspace extends WorkspaceElement {
     event.stopPropagation();
     this.composerUrl = event.detail.value;
     this.input("url").value = event.detail.value;
-    this.validateUrlLength();
     this.markDirty();
-  }
-  private validateUrlLength(): void {
-    const input = this.input("url");
-    input.setCustomValidity(
-      input.value.length > input.maxLength
-        ? `URL exceeds the ${input.maxLength.toLocaleString()} character limit. Shorten it before sending.`
-        : "",
-    );
   }
   composerKeydown(event: KeyboardEvent): void {
     if (
@@ -497,18 +497,13 @@ export class ComposerWorkspace extends WorkspaceElement {
     const value = this.input("body").value;
     return this.bodyViewBytes && value === this.bodyViewValue
       ? this.bodyViewBytes
-      : encodeBody(value, this.bodyHexMode ? "hex" : "text", this.bodyTextEncoding);
+      : encodeBody(value, this.bodyHexMode ? "hex" : "text", this.bodyTextEncoding, Infinity);
   }
   private setBodyBytes(bytes: number[], hex = false): void {
-    let value: string;
-    try {
-      value = renderBodyBytes(bytes, hex ? "hex" : "text", this.bodyTextEncoding);
-    } catch {
-      hex = true;
-      value = bytesToHex(bytes);
-    }
+    this.applyBodyView(bytes, draftBodyView(bytes, this.bodyTextEncoding, hex));
+  }
+  private applyBodyView(bytes: number[], { hex, value }: { hex: boolean; value: string }): void {
     this.bodyHexMode = hex;
-    this.composerBodyMaxLength = (hex ? 12 : 8) * 1024 * 1024;
     this.input("bodyView").value = hex ? "hex" : "text";
     this.input("body").value = value;
     // Textareas normalize newlines. Keep the original bytes until the user edits.
@@ -557,8 +552,8 @@ export class ComposerWorkspace extends WorkspaceElement {
     try {
       const bytes = this.currentBodyBytes();
       // A failed conversion keeps both the original representation and input.
-      renderBodyBytes(bytes, hex ? "hex" : "text", this.bodyTextEncoding);
-      this.setBodyBytes(bytes, hex);
+      const value = renderBodyBytes(bytes, hex ? "hex" : "text", this.bodyTextEncoding, Infinity);
+      this.applyBodyView(bytes, { hex, value });
       this.bodyRevision++;
     } catch (error: unknown) {
       this.input("bodyView").value = this.bodyHexMode ? "hex" : "text";
@@ -608,6 +603,7 @@ export class ComposerWorkspace extends WorkspaceElement {
         textEncoding: this.bodyTextEncoding,
         ...(bytes ? { bytes } : {}),
         title: "Edit request body",
+        byteLimit: Infinity,
         subject: "Request",
         contentTypeLocation: "request headers",
         saveUnavailableReason: "",
@@ -629,7 +625,7 @@ export class ComposerWorkspace extends WorkspaceElement {
     }
     const bytes =
       event.detail.bytes ??
-      encodeBody(event.detail.value, event.detail.mode, this.bodyTextEncoding);
+      encodeBody(event.detail.value, event.detail.mode, this.bodyTextEncoding, Infinity);
     this.setBodyBytes(bytes, event.detail.mode === "hex");
     this.inlineBodyAvailable = true;
     this.updateBodyAvailability();
@@ -821,14 +817,13 @@ export class ComposerWorkspace extends WorkspaceElement {
             method: request.method,
             url: request.url,
             headers: request.headers,
-            body: request.bodyIsHex
-              ? request.body
-              : bytesToHex(encodeBody(request.body, "text", "utf-8")),
+            body: request.body,
             bodyAvailable: true,
             bodyStreamed: bodySource?.kind === "captured",
             bodyBytes: saved.bodyBytes,
             notices: saved.notices,
           },
+          bodyIsHex: request.bodyIsHex,
           origin: saved.source,
           capturedId: bodySource?.kind === "captured" ? bodySource.entryId : "",
           file: bodySource?.kind === "file" ? bodySource.path : "",
@@ -968,6 +963,7 @@ export class ComposerWorkspace extends WorkspaceElement {
   private async populateDraft(
     load: () => Promise<{
       source: ComposerSource;
+      bodyIsHex?: boolean;
       origin: ComposerOrigin | null;
       capturedId: string;
       file: string;
@@ -1003,7 +999,15 @@ export class ComposerWorkspace extends WorkspaceElement {
     const root = this.getRootNode(),
       focusAtStart = root instanceof ShadowRoot ? root.activeElement : document.activeElement;
     try {
-      const { source, origin, capturedId, file, sourceLabel, blank } = await load();
+      const {
+        source,
+        bodyIsHex = true,
+        origin,
+        capturedId,
+        file,
+        sourceLabel,
+        blank,
+      } = await load();
       if (
         generation !== this.draftGeneration ||
         revision !== this.bodyRevision ||
@@ -1019,13 +1023,17 @@ export class ComposerWorkspace extends WorkspaceElement {
         focusOwned &&
         paneRevision === this.paneRevision &&
         (root instanceof ShadowRoot ? root.activeElement : document.activeElement) === focusAtStart;
+      // History stores submitted text as UTF-8. Captured bodies arrive as hex.
+      // Finish conversion before replacing any part of the previous draft.
+      const encoding = this.encodingForHeaders(source.headers),
+        bytes = encodeBody(source.body, bodyIsHex ? "hex" : "text", "utf-8", Infinity),
+        view = draftBodyView(bytes, encoding);
       this.draftIdentity++;
       this.input("method").value = source.method;
       this.input("url").value = source.url;
       this.composerUrl = source.url;
       // Apply the complete draft before yielding to the editors' focus restoration.
       const queryRendered = this.queryEditor.replaceValue(source.url);
-      this.validateUrlLength();
       const headersRendered = this.headerEditor.replaceValue(
         source.headers.map((header) => header.name + ": " + header.value).join("\n"),
       );
@@ -1040,11 +1048,8 @@ export class ComposerWorkspace extends WorkspaceElement {
       this.input("bodyMode").value = this.composerBodyMode;
       this.inlineBodyAvailable = source.bodyAvailable && !source.bodyStreamed;
       this.composerBodyMissing = !source.bodyAvailable;
-      this.bodyTextEncoding = this.encodingForHeaders(source.headers);
-      this.bodyViewBytes = null;
-      this.input("body").value = source.body;
-      this.bodyHexMode = true;
-      this.setBodyBytes(encodeBody(source.body, "hex", this.bodyTextEncoding));
+      this.bodyTextEncoding = encoding;
+      this.applyBodyView(bytes, view);
       this.input("nonIdempotent").checked = false;
       this.input("credentials").checked = false;
       this.composerSourceId = origin?.entryId ?? "";
@@ -1124,15 +1129,10 @@ export class ComposerWorkspace extends WorkspaceElement {
       if (this.composerBodyMode === "inline") {
         const bytes = this.currentBodyBytes(),
           value = this.input("body").value;
-        // Keep UTF-8 text within the existing text input budget. Other encodings,
-        // normalized captured newlines and binary content use exact compact hex.
-        bodyIsHex = this.bodyHexMode || !equalBodyBytes(encodeBody(value, "text", "utf-8"), bytes);
-        body = bodyIsHex ? bytesToHex(bytes).replace(/\s/g, "") : value;
-        if (body.length > 8 * 1024 * 1024) {
-          throw new Error(
-            "Body exceeds the inline request limit. Choose a replacement file instead.",
-          );
-        }
+        // Use compact hex when a text round trip would change the submitted bytes.
+        bodyIsHex =
+          this.bodyHexMode || !equalBodyBytes(encodeBody(value, "text", "utf-8", Infinity), bytes);
+        body = bodyIsHex ? bytesToHex(bytes, "compact") : value;
       }
     } catch (error: unknown) {
       this.composerBodyError = describeError(error);

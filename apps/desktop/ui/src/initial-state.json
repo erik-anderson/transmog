@@ -1692,7 +1692,6 @@
   "composerDirty": false,
   "composerBodyError": "",
   "composerBodyByteStatus": "0 bytes",
-  "composerBodyMaxLength": 8388608,
   "resultMatchesDraft": false,
   "resultFromHistory": false,
   "resultMessage": "response",

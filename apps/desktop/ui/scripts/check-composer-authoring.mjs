@@ -143,6 +143,12 @@ export async function checkComposerAuthoring(page, root) {
   await load({ body: hex(captured) });
   assert.equal(await bodyView.inputValue(), "text");
   assert.equal(await body.inputValue(), captured.replace(/\r\n/g, "\n"));
+  // A failed load must leave the complete previous draft usable.
+  await load({ url: "https://example.test/invalid", method: "POST", body: "0" });
+  assert.match(await workspace.evaluate((w) => w.composerError), /hexadecimal/i);
+  assert.equal(await form.locator('[name="url"]').inputValue(), "https://example.test/authored");
+  assert.equal(await form.locator('[name="method"]').inputValue(), "GET");
+  assert.equal(await body.inputValue(), captured.replace(/\r\n/g, "\n"));
   await bodyView.selectOption("hex");
   await bodyView.selectOption("text");
   await send();
@@ -171,8 +177,8 @@ export async function checkComposerAuthoring(page, root) {
   await send();
   assert.deepEqual(await sentBytes(), [0, 255, 128]);
 
-  // Spaced hex for a supported captured body must remain natively editable.
-  await load({ body: "ab".repeat(3 * 1024 * 1024) });
+  // Spaced hex beyond the former textarea limit must remain natively editable.
+  await load({ body: "ab".repeat(4 * 1024 * 1024 + 1) });
   assert.equal(await bodyView.inputValue(), "hex");
   await body.focus();
   await body.evaluate((input) => input.setSelectionRange(0, 2));

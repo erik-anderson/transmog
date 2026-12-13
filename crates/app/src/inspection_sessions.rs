@@ -77,9 +77,10 @@ impl Application {
             extensions: Some(self.extensions()),
             ..AppConfig::default()
         })?;
-        session.composer = self.composer.fork();
         session.traces.retain_group_sources();
         session.save_product_state(self.product_state())?;
+        // Applying a window's settings snapshot must never reconfigure shared replay state.
+        session.composer = self.composer.fork();
         session.previews = self.previews.clone();
         if let (Some(store), Some(source)) = (session.body_store.take(), self.body_store.clone()) {
             session.body_store =

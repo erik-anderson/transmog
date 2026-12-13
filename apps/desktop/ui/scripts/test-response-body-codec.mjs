@@ -30,6 +30,8 @@ test("binary bodies roundtrip all bytes through editable hex without offsets", (
     hex = bytesToHex(bytes);
   assert.deepEqual(parseHexBody(hex), bytes);
   assert.equal(hex.split("\n").length, 16);
+  const large = Uint8Array.from({ length: 8193 }, (_, index) => index % 256);
+  assert.equal(bytesToHex(large, "compact"), Buffer.from(large).toString("hex"));
   assert.deepEqual(parseHexBody("00 7F\n80ff"), [0, 127, 128, 255]);
   for (const value of ["0", "00 af f", "00 0x1f", "00000000: ff", "ff |ÿ|"])
     assert.throws(() => parseHexBody(value));

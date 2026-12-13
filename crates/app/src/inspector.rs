@@ -1836,14 +1836,14 @@ fn body(body: &BodySnapshot) -> BodyView {
     }
 }
 
-fn printable(bytes: &[u8]) -> Option<&str> {
+pub(crate) fn printable(bytes: &[u8]) -> Option<&str> {
     std::str::from_utf8(bytes).ok().filter(|text| {
         text.chars()
             .all(|character| !character.is_control() || matches!(character, '\r' | '\n' | '\t'))
     })
 }
 
-fn hex_text(bytes: &[u8]) -> String {
+pub(crate) fn hex_text(bytes: &[u8]) -> String {
     let mut output = String::with_capacity(bytes.len().saturating_mul(3));
     for (index, byte) in bytes.iter().enumerate() {
         if index > 0 {

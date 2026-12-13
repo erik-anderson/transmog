@@ -56,9 +56,34 @@ pub enum ComposerBodySource {
     },
 }
 
-const MAX_HISTORY: usize = 100;
-const MAX_RETAINED_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_BODY_INPUT_CHARS: usize = 8 * 1024 * 1024;
+const RECENT_CANCELLATIONS: usize = 100;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplayScope {
+    Desktop,
+    Agent,
+}
+
+impl ReplayScope {
+    pub(crate) fn limits(self) -> ReplayLimits {
+        match self {
+            Self::Agent => ReplayLimits {
+                // Preserve the system executor's previous direct-send deadline.
+                timeout: Duration::from_secs(10),
+                ..ReplayLimits::default()
+            },
+            Self::Desktop => ReplayLimits {
+                max_header_fields: NonZeroUsize::MAX,
+                max_header_bytes: NonZeroUsize::MAX,
+                max_request_body_bytes: usize::MAX,
+                max_response_body_bytes: usize::MAX,
+                // The interactive operation has explicit cancellation. A moving
+                // transfer can outlive the ordinary agent execution deadline.
+                timeout: Duration::MAX,
+            },
+        }
+    }
+}
 
 /// One duplicate-preserving composer header.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -156,7 +181,7 @@ pub struct ComposerHistoryRequest {
     pub notices: Vec<String>,
 }
 
-/// Bounded composer response.
+/// Composer response with a bounded inline preview and retained inspection evidence.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComposerResult {
@@ -204,30 +229,22 @@ enum ActiveReplayId {
     Operation(String),
 }
 
-struct History {
-    next_id: u64,
-    items: VecDeque<ComposerSnapshot>,
-}
+mod history;
 
 #[derive(Clone)]
 pub(crate) struct ComposerManager {
     active: Arc<Mutex<ActiveReplays>>,
     executor: Option<Arc<dyn ReplayExecutor>>,
-    history: Arc<Mutex<History>>,
-    response: Arc<Mutex<VecDeque<Arc<crate::composer_response::ComposerResponse>>>>,
-    response_pool: Arc<Mutex<VecDeque<RetainedResponse>>>,
-}
-
-struct RetainedResponse {
-    owner: std::sync::Weak<Mutex<VecDeque<Arc<crate::composer_response::ComposerResponse>>>>,
-    id: transmog_core::intercept::ExchangeId,
-    bytes: u64,
+    history: Arc<Mutex<history::History>>,
+    agent_pool: history::AgentPool,
+    threshold: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl ComposerManager {
     pub(crate) fn fork(&self) -> Self {
         let mut fork = Self::new(self.executor.clone());
-        fork.response_pool = self.response_pool.clone();
+        fork.agent_pool = self.agent_pool.clone();
+        fork.threshold = self.threshold.clone();
         fork
     }
     pub(crate) fn has_executor(&self) -> bool {
@@ -273,12 +290,9 @@ impl ComposerManager {
         Self {
             active: Arc::default(),
             executor,
-            response: Arc::new(Mutex::new(VecDeque::new())),
-            response_pool: Arc::default(),
-            history: Arc::new(Mutex::new(History {
-                next_id: 0,
-                items: VecDeque::new(),
-            })),
+            history: Arc::default(),
+            agent_pool: Arc::default(),
+            threshold: Arc::default(),
         }
     }
     pub(crate) fn admit(&self) -> ActiveReplay {
@@ -336,19 +350,22 @@ impl ComposerManager {
         }
         if !active.canceled.iter().any(|item| item == id) {
             active.canceled.push_front(id.to_owned());
-            active.canceled.truncate(MAX_HISTORY);
+            active.canceled.truncate(RECENT_CANCELLATIONS);
         }
         Ok(())
     }
     pub(crate) fn cancel_all(&self) {
-        let active = std::mem::take(
-            &mut self
-                .active
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .requests,
-        );
-        for (_, cancellation) in active {
+        // Only the admission guard can release its ID. An older guard must not
+        // unregister a replacement while the canceled send is still unwinding.
+        let cancellations = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .requests
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for cancellation in cancellations {
             cancellation.cancel();
         }
     }
@@ -370,11 +387,12 @@ impl ComposerManager {
             source,
             redact,
             &admission.cancellation,
+            ReplayScope::Desktop,
         )
         .await
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub(crate) async fn execute_admitted(
         &self,
         service: &ApplicationSessionService,
@@ -383,6 +401,7 @@ impl ComposerManager {
         source: Option<ComposerOrigin>,
         redact: bool,
         cancellation: &ExchangeCancellation,
+        scope: ReplayScope,
     ) -> Result<ComposerResult, AppError> {
         check_canceled(cancellation)?;
         let began = std::time::Instant::now();
@@ -407,7 +426,7 @@ impl ComposerManager {
         let executor = executor
             .with_performance(performance.clone())
             .unwrap_or(executor);
-        let (mut request, target) = build_request(&input)?;
+        let (mut request, target) = build_request(&input, scope)?;
         let mut request_source: Arc<dyn crate::body_store::SavedBodySource> = Arc::new(
             crate::composer_response::ResponseBytes(request.body.clone()),
         );
@@ -446,7 +465,7 @@ impl ComposerManager {
         };
         let started_at = std::time::SystemTime::now();
         let response = service
-            .replay(executor, request, ReplayLimits::default(), cancellation)
+            .replay(executor, request, scope.limits(), cancellation)
             .await
             .map_err(|error| {
                 use std::fmt::Write as _;
@@ -469,11 +488,10 @@ impl ComposerManager {
             })?;
         check_canceled(cancellation)?;
         let elapsed_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let id = self.record(method, target, Some(response.status), source.clone());
         let mut submitted = input;
         submitted.acknowledge_non_idempotent = false;
         submitted.acknowledge_credentials = false;
-        let (retained, mut detail) = crate::composer_response::ComposerResponse::retain(
+        let (retained, detail) = crate::composer_response::ComposerResponse::retain(
             prepared,
             head,
             &response,
@@ -484,226 +502,33 @@ impl ComposerManager {
             request_source,
             Some(submitted),
         )?;
-        self.complete_record(id, &detail.id, elapsed_ms, response.body.len() as u64);
-        if !self.retain_response(retained.clone()) {
-            mark_unretained(&mut detail);
-        }
-        let headers = retained.snapshot.response_heads[0]
-            .head
-            .headers
-            .iter()
-            .take(128)
-            .map(|field| ComposerHeader {
-                name: safe_bytes(field.name()).0,
-                value: if field.is_redacted() {
-                    "[redacted]".into()
-                } else {
-                    safe_bytes(field.value()).0
-                },
-            })
-            .collect();
-        let (body, body_is_hex) = safe_bytes(&response.body);
+        let id = self.record(
+            scope,
+            retained.clone(),
+            method,
+            target,
+            response.status,
+            source.clone(),
+            elapsed_ms,
+            response.body.len() as u64,
+        );
+        let (body, body_is_hex, truncated) = body_preview(&response.body);
         Ok(ComposerResult {
             detail,
             traffic_entry_id: None,
             traffic_error: None,
             id,
             status: response.status,
-            headers,
+            headers: retained.direct_headers(),
             body,
             body_is_hex,
-            truncated: if body_is_hex {
-                response.body.len() > 64 * 1024
-            } else {
-                std::str::from_utf8(&response.body)
-                    .is_ok_and(|text| text.chars().count() > 64 * 1024)
-            },
-            attribution: "transmog.app.composer-replay",
+            truncated,
+            attribution: retained.attribution(),
             source,
             elapsed_ms,
             response_body_bytes: response.body.len() as u64,
             sent_request: retained.sent_request(),
         })
-    }
-
-    pub(crate) fn history(&self) -> Vec<ComposerSnapshot> {
-        let mut items: Vec<_> = self
-            .history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .items
-            .iter()
-            .cloned()
-            .collect();
-        for item in &mut items {
-            let response = item.entry_id.as_ref().and_then(|id| self.response(id));
-            item.traffic_entry_id = response
-                .as_ref()
-                .and_then(|response| response.traffic_entry_id());
-            item.retained = response.is_some();
-        }
-        items
-    }
-    pub(crate) fn complete_record(&self, id: u64, entry_id: &str, elapsed_ms: u64, bytes: u64) {
-        if let Some(item) = self
-            .history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .items
-            .iter_mut()
-            .find(|item| item.id == id)
-        {
-            item.entry_id = Some(entry_id.into());
-            item.elapsed_ms = Some(elapsed_ms);
-            item.response_body_bytes = Some(bytes);
-        }
-    }
-    pub(crate) fn history_result(&self, id: u64) -> Result<ComposerResult, AppError> {
-        let item = self
-            .history()
-            .into_iter()
-            .find(|item| item.id == id)
-            .ok_or_else(history_expired)?;
-        let retained = item
-            .entry_id
-            .as_ref()
-            .and_then(|id| self.response(id))
-            .ok_or_else(history_expired)?;
-        Ok(ComposerResult {
-            detail: retained.detail()?,
-            traffic_entry_id: retained.traffic_entry_id(),
-            traffic_error: None,
-            id,
-            status: item.status.ok_or_else(history_expired)?,
-            headers: Vec::new(),
-            body: String::new(),
-            body_is_hex: false,
-            truncated: false,
-            attribution: item.attribution,
-            source: item.source,
-            elapsed_ms: item.elapsed_ms.unwrap_or(0),
-            response_body_bytes: item.response_body_bytes.unwrap_or(0),
-            sent_request: retained.sent_request(),
-        })
-    }
-    pub(crate) fn history_request(&self, id: u64) -> Result<ComposerHistoryRequest, AppError> {
-        let item = self
-            .history()
-            .into_iter()
-            .find(|item| item.id == id)
-            .ok_or_else(history_expired)?;
-        let retained = item
-            .entry_id
-            .as_ref()
-            .and_then(|id| self.response(id))
-            .ok_or_else(history_expired)?;
-        retained.history_request()
-    }
-    pub(crate) fn response(
-        &self,
-        id: &str,
-    ) -> Option<Arc<crate::composer_response::ComposerResponse>> {
-        self.response
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .find(|response| {
-                id.eq_ignore_ascii_case(&format!("{:032x}", response.snapshot.exchange_id.0))
-            })
-            .cloned()
-    }
-
-    pub(crate) fn published_responses(
-        &self,
-    ) -> Vec<Arc<crate::composer_response::ComposerResponse>> {
-        self.response
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .filter(|response| response.traffic_exchange().is_some())
-            .cloned()
-            .collect()
-    }
-
-    pub(crate) fn retain_response(
-        &self,
-        response: Arc<crate::composer_response::ComposerResponse>,
-    ) -> bool {
-        let bytes = response.retained_bytes();
-        if bytes > MAX_RETAINED_BYTES {
-            return false;
-        }
-        let mut pool = self
-            .response_pool
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pool.retain(|entry| entry.owner.strong_count() > 0);
-        pool.push_front(RetainedResponse {
-            owner: Arc::downgrade(&self.response),
-            id: response.snapshot.exchange_id,
-            bytes,
-        });
-        let mut retained = self
-            .response
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        retained.push_front(response);
-        drop(retained);
-        let mut expired = Vec::new();
-        while pool.len() > MAX_HISTORY
-            || pool
-                .iter()
-                .fold(0_u64, |total, entry| total.saturating_add(entry.bytes))
-                > MAX_RETAINED_BYTES
-        {
-            if let Some(entry) = pool.pop_back()
-                && let Some(owner) = entry.owner.upgrade()
-            {
-                let mut responses = owner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(index) = responses
-                    .iter()
-                    .position(|response| response.snapshot.exchange_id == entry.id)
-                {
-                    expired.extend(responses.remove(index));
-                }
-            }
-        }
-        drop(pool);
-        // Expiring a published response also retires its Traffic row and body references.
-        drop(expired);
-        true
-    }
-
-    pub(crate) fn record(
-        &self,
-        method: String,
-        target: String,
-        status: Option<u16>,
-        source: Option<ComposerOrigin>,
-    ) -> u64 {
-        let mut history = self
-            .history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        history.next_id = history.next_id.saturating_add(1);
-        let id = history.next_id;
-        history.items.push_front(ComposerSnapshot {
-            id,
-            method,
-            target,
-            status,
-            source,
-            attribution: "transmog.app.composer-replay",
-            entry_id: None,
-            traffic_entry_id: None,
-            elapsed_ms: None,
-            response_body_bytes: None,
-            retained: false,
-        });
-        history.items.truncate(MAX_HISTORY);
-        id
     }
 }
 
@@ -724,7 +549,7 @@ impl Drop for ActiveReplay {
             && !registry.canceled.contains(id)
         {
             registry.canceled.push_front(id.clone());
-            registry.canceled.truncate(MAX_HISTORY);
+            registry.canceled.truncate(RECENT_CANCELLATIONS);
         }
     }
 }
@@ -762,16 +587,6 @@ fn history_expired() -> AppError {
         "This replay is no longer retained. Send the current draft again to inspect a new result",
         false,
     )
-}
-
-pub(crate) fn mark_unretained(detail: &mut crate::SessionDetail) {
-    let reason = "This replay exceeded the 256 MiB request/response history budget. Its bodies and editable draft were not retained; earlier history is unchanged.";
-    detail.diagnostics.push(reason.into());
-    for body in &mut detail.stored_bodies {
-        body.availability = crate::BodyAvailability::QuotaOmitted;
-        body.retained_bytes = 0;
-        body.reason = Some(reason.into());
-    }
 }
 
 fn replay_error(error: &transmog_session::ReplayError) -> AppError {
@@ -1118,9 +933,10 @@ impl ReplayExecutor for SystemReplayExecutor {
         length: u64,
         cancellation: ExchangeCancellation,
     ) -> BoxReplayFuture<'_> {
+        let max_response_bytes = request.max_response_body_bytes();
         let transports = self.request_transports();
         let mode = self.mode;
-        bounded_replay(cancellation.clone(), async move {
+        cancelable_replay(cancellation.clone(), async move {
             let (client, h3) = transports?;
             if cancellation.is_cancelled() {
                 return Err(ReplayExecutionError::new("replay cancelled"));
@@ -1166,7 +982,7 @@ impl ReplayExecutor for SystemReplayExecutor {
                 h3.execute_duplex_streaming(
                     request,
                     peer_port,
-                    ReplayLimits::default().max_response_body_bytes,
+                    max_response_bytes,
                     NonZeroUsize::new(2).expect("nonzero"),
                 )
                 .await
@@ -1179,7 +995,7 @@ impl ReplayExecutor for SystemReplayExecutor {
                     .execute_streaming(
                         request,
                         mode,
-                        ReplayLimits::default().max_response_body_bytes,
+                        max_response_bytes,
                         NonZeroUsize::new(2).expect("nonzero"),
                         Duration::from_secs(10),
                     )
@@ -1210,9 +1026,10 @@ impl ReplayExecutor for SystemReplayExecutor {
         request: ValidatedReplayRequest,
         cancellation: ExchangeCancellation,
     ) -> BoxReplayFuture<'_> {
+        let max_response_bytes = request.max_response_body_bytes();
         let transports = self.request_transports();
         let mode = self.mode;
-        bounded_replay(cancellation.clone(), async move {
+        cancelable_replay(cancellation.clone(), async move {
             let (client, h3) = transports?;
             if cancellation.is_cancelled() {
                 return Err(ReplayExecutionError::new("replay cancelled"));
@@ -1233,22 +1050,13 @@ impl ReplayExecutor for SystemReplayExecutor {
             };
             let response = if let Some(h3) = h3 {
                 let peer_port = request.head.target.port;
-                h3.execute(
-                    request,
-                    peer_port,
-                    ReplayLimits::default().max_response_body_bytes,
-                )
-                .await
-                .map_err(|_| ReplayExecutionError::new("canonical upstream replay failed"))?
-                .response
+                h3.execute(request, peer_port, max_response_bytes)
+                    .await
+                    .map_err(|_| ReplayExecutionError::new("canonical upstream replay failed"))?
+                    .response
             } else {
                 client
-                    .execute(
-                        request,
-                        mode,
-                        ReplayLimits::default().max_response_body_bytes,
-                        Duration::from_secs(10),
-                    )
+                    .execute(request, mode, max_response_bytes, Duration::from_secs(10))
                     .await
                     .map_err(|_| ReplayExecutionError::new("canonical upstream replay failed"))?
             };
@@ -1268,7 +1076,7 @@ impl ReplayExecutor for SystemReplayExecutor {
     }
 }
 
-fn bounded_replay<'a>(
+fn cancelable_replay<'a>(
     cancellation: ExchangeCancellation,
     execution: impl std::future::Future<Output = Result<ReplayResponse, ReplayExecutionError>>
     + Send
@@ -1278,31 +1086,39 @@ fn bounded_replay<'a>(
         tokio::select! {
             biased;
             () = cancellation.cancelled() => Err(ReplayExecutionError::new("replay cancelled")),
-            result = tokio::time::timeout(Duration::from_secs(10), execution) => result.unwrap_or_else(|_| Err(ReplayExecutionError::new("replay timed out"))),
+            result = execution => result,
         }
     })
 }
 
-pub(crate) fn validate_stream_input(input: &ComposerRequest) -> Result<(), AppError> {
-    build_request(input)?
+pub(crate) fn validate_stream_input(
+    input: &ComposerRequest,
+    scope: ReplayScope,
+) -> Result<(), AppError> {
+    build_request(input, scope)?
         .0
-        .validate(ReplayLimits::default())
+        .validate(scope.limits())
         .map(|_| ())
         .map_err(|error| AppError::new(ErrorCategory::InvalidInput, error.to_string(), false))
 }
 
-pub(crate) fn build_request(input: &ComposerRequest) -> Result<(ReplayRequest, String), AppError> {
+pub(crate) fn build_request(
+    input: &ComposerRequest,
+    scope: ReplayScope,
+) -> Result<(ReplayRequest, String), AppError> {
+    if scope == ReplayScope::Agent
+        && (input.url.chars().count() > 8 * 1024 || input.body.chars().count() > 8 * 1024 * 1024)
+    {
+        return Err(AppError::new(
+            ErrorCategory::Limit,
+            "The URL or body exceeds the agent replay input limit",
+            false,
+        ));
+    }
     if input.body_source.is_some() && !input.body.is_empty() {
         return Err(AppError::new(
             ErrorCategory::InvalidInput,
             "Choose either a streamed body or an inline body",
-            false,
-        ));
-    }
-    if input.url.chars().count() > 8 * 1024 || input.body.chars().count() > MAX_BODY_INPUT_CHARS {
-        return Err(AppError::new(
-            ErrorCategory::Limit,
-            "composer URL or body exceeds its input limit",
             false,
         ));
     }
@@ -1467,24 +1283,19 @@ fn parse_hex(value: &str) -> Result<Vec<u8>, AppError> {
         .collect()
 }
 
-fn safe_bytes(bytes: &[u8]) -> (String, bool) {
-    match std::str::from_utf8(bytes) {
-        Ok(text)
-            if text.chars().all(|character| {
-                !character.is_control() || matches!(character, '\r' | '\n' | '\t')
-            }) =>
-        {
-            (text.chars().take(64 * 1024).collect(), false)
-        }
-        _ => (
-            bytes
-                .iter()
-                .take(64 * 1024)
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<Vec<_>>()
-                .join(" "),
+fn body_preview(bytes: &[u8]) -> (String, bool, bool) {
+    const PREVIEW_LIMIT: usize = 64 * 1024;
+    if let Some(text) = crate::inspector::printable(bytes) {
+        let preview: String = text.chars().take(PREVIEW_LIMIT).collect();
+        let truncated = preview.len() < bytes.len();
+        (preview, false, truncated)
+    } else {
+        let preview = &bytes[..bytes.len().min(PREVIEW_LIMIT)];
+        (
+            crate::inspector::hex_text(preview),
             true,
-        ),
+            preview.len() < bytes.len(),
+        )
     }
 }
 
@@ -1549,6 +1360,18 @@ mod tests {
     }
 
     #[test]
+    fn cancel_all_keeps_operation_ids_reserved_until_the_send_exits() {
+        let owner = ComposerManager::new(None);
+        let send = owner.admit_operation("in-flight".into()).unwrap();
+        owner.cancel_all();
+        assert!(send.cancellation.is_cancelled());
+        assert!(owner.admit_operation("in-flight".into()).is_err());
+        drop(send);
+        let retry = owner.admit_operation("in-flight".into()).unwrap();
+        assert!(retry.cancellation.is_cancelled());
+    }
+
+    #[test]
     fn cancellation_before_admission_is_bounded_and_window_scoped() {
         let owner = ComposerManager::new(None);
         let other = owner.fork();
@@ -1567,10 +1390,13 @@ mod tests {
         owner.cancel("active-send").unwrap();
         assert!(active.cancellation.is_cancelled());
         assert!(!unrelated.cancellation.is_cancelled());
-        for index in 0..MAX_HISTORY * 2 {
+        for index in 0..RECENT_CANCELLATIONS * 2 {
             owner.cancel(&format!("unused-{index}")).unwrap();
         }
-        assert_eq!(owner.active.lock().unwrap().canceled.len(), MAX_HISTORY);
+        assert_eq!(
+            owner.active.lock().unwrap().canceled.len(),
+            RECENT_CANCELLATIONS
+        );
     }
 
     #[tokio::test]
@@ -1796,7 +1622,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversized_retained_body_cannot_escape_shared_history_budget() {
+    async fn oversized_replay_keeps_complete_evidence_without_replacing_earlier_results() {
         #[derive(Debug)]
         struct LargeSource;
         impl crate::body_store::SavedBodySource for LargeSource {
@@ -1813,8 +1639,8 @@ mod tests {
         })
         .unwrap();
         let sent = app.execute_composer(draft()).await.unwrap();
-        let request = build_request(&draft()).unwrap().0;
-        let (retained, mut detail) = crate::composer_response::ComposerResponse::retain(
+        let request = build_request(&draft(), ReplayScope::Desktop).unwrap().0;
+        let (retained, detail) = crate::composer_response::ComposerResponse::retain(
             crate::composer_response::ComposerResponse::prepare(&app.service).unwrap(),
             RequestHead {
                 method: request.method,
@@ -1840,15 +1666,64 @@ mod tests {
             None,
         )
         .unwrap();
-        let manager = app.composer.fork();
-        assert!(!manager.retain_response(retained));
-        assert!(manager.response(&sent.detail.id).is_none());
-        assert_eq!(manager.response_pool.lock().unwrap().len(), 1);
-        assert!(app.composer_history()[0].retained);
-        mark_unretained(&mut detail);
-        assert!(detail.stored_bodies.iter().all(|body| body.availability
-            == crate::BodyAvailability::QuotaOmitted
-            && body.retained_bytes == 0));
+        let id = app.composer.record(
+            ReplayScope::Desktop,
+            retained,
+            "GET".into(),
+            draft().url,
+            200,
+            None,
+            0,
+            0,
+        );
+        assert!(app.composer.response(&sent.detail.id).is_some());
+        assert_eq!(app.composer_history().len(), 2);
+        assert_eq!(
+            app.composer_history_result(id).unwrap().detail.id,
+            detail.id
+        );
+        assert!(
+            detail
+                .stored_bodies
+                .iter()
+                .any(|body| body.retained_bytes > 256 * 1024 * 1024)
+        );
+    }
+
+    #[tokio::test]
+    async fn desktop_accepts_large_inline_requests_responses_and_headers_while_agents_stay_bounded()
+    {
+        let app = crate::Application::new(crate::AppConfig {
+            replay_executor: Some(Arc::new(EchoExecutor)),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut request = draft();
+        request.body = "x".repeat(16 * 1024 * 1024 + 1);
+        request.body_is_hex = false;
+        assert!(
+            app.execute_agent_request(request.clone(), false)
+                .await
+                .is_err()
+        );
+        request.url.push_str(&"x".repeat(9000));
+        let long_url = ComposerRequest {
+            url: request.url.clone(),
+            ..draft()
+        };
+        assert!(app.validate_agent_request(&long_url, false).is_err());
+        for _ in 0..130 {
+            request.headers.push(ComposerHeader {
+                name: "X-Test".into(),
+                value: "v".repeat(600),
+            });
+        }
+        let sent = app.execute_composer(request.clone()).await.unwrap();
+        assert_eq!(sent.response_body_bytes, request.body.len() as u64);
+        assert_eq!(
+            app.composer_history_request(sent.id).unwrap().request.body,
+            request.body
+        );
     }
 
     #[tokio::test]
@@ -1949,7 +1824,153 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shared_retention_eviction_disables_history_without_using_later_source() {
+    async fn save_holds_published_replays_through_history_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let app = crate::Application::new(crate::AppConfig {
+            body_store: Some(crate::BodyStoreConfig::product_default(
+                root.path().join("bodies"),
+            )),
+            replay_executor: Some(Arc::new(EchoExecutor)),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut request = draft();
+        request.body = "616263".into();
+        request.body_is_hex = true;
+        let first = app
+            .execute_composer_in_traffic(request.clone(), None)
+            .await
+            .unwrap();
+        let id = first.traffic_entry_id.unwrap();
+        app.execute_composer_in_traffic(request, None)
+            .await
+            .unwrap();
+        let writer = app.clone();
+        let held = id.clone();
+        let result = app
+            .save_traffic_trace_with_progress(
+                root.path().join("history.tmcap"),
+                crate::TraceSaveOptions::default(),
+                Arc::new(move |progress| {
+                    if progress.phase == "writing" && progress.completed == 0 {
+                        assert!(writer.composer.sample_history(u64::MAX, 10));
+                        assert!(writer.session_detail(&held).is_ok());
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.entries, 2);
+        assert_eq!(result.incomplete_bodies, 0);
+        assert!(app.session_detail(&id).is_err());
+    }
+
+    #[tokio::test]
+    async fn overlapping_exports_keep_a_replay_until_the_last_writer_finishes() {
+        let root = tempfile::tempdir().unwrap();
+        let app = crate::Application::new(crate::AppConfig {
+            body_store: Some(crate::BodyStoreConfig::product_default(
+                root.path().join("bodies"),
+            )),
+            replay_executor: Some(Arc::new(EchoExecutor)),
+            ..Default::default()
+        })
+        .unwrap();
+        let first = app
+            .execute_composer_in_traffic(draft(), None)
+            .await
+            .unwrap();
+        let id = first.traffic_entry_id.unwrap();
+        app.execute_composer_in_traffic(draft(), None)
+            .await
+            .unwrap();
+        let store = app.body_store().unwrap();
+        let export = || {
+            crate::trace_save::export_sessions(
+                &app,
+                store,
+                None,
+                &crate::trace_save::SaveScope::Workspace,
+            )
+        };
+        let (first_save, _) = export();
+        assert!(app.composer.sample_history(u64::MAX, 1));
+        assert!(app.composer_history_request(first.id).is_err());
+        let (second_save, sessions) = export();
+        assert_eq!(sessions.len(), 2);
+        drop(first_save);
+        assert!(app.prepare_response_file(&id, "client-response").is_ok());
+        drop(second_save);
+        assert!(app.session_detail(&id).is_err());
+        assert_eq!(
+            store.metadata(sessions[0].exchange_id),
+            [] as [crate::StoredBodyMetadata; 0]
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_agent_sends_keep_the_newest_history_ids() {
+        let app = crate::Application::new(crate::AppConfig {
+            replay_executor: Some(Arc::new(EchoExecutor)),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let owner = app.clone();
+            workers.push(tokio::task::spawn_blocking(move || {
+                let runtime = tokio::runtime::Handle::current();
+                for _ in 0..40 {
+                    runtime
+                        .block_on(owner.execute_agent_request(draft(), false))
+                        .unwrap();
+                }
+            }));
+        }
+        for worker in workers {
+            worker.await.unwrap();
+        }
+        let ids = app
+            .composer_history()
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, (61..=160).rev().collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn agent_retention_and_desktop_pressure_are_independent() {
+        let app = crate::Application::new(crate::AppConfig {
+            replay_executor: Some(Arc::new(EchoExecutor)),
+            ..Default::default()
+        })
+        .unwrap();
+        let first = app.execute_composer(draft()).await.unwrap();
+        let agent = app.execute_agent_request(draft(), false).await.unwrap();
+        for _ in 0..100 {
+            app.execute_agent_request(draft(), false).await.unwrap();
+        }
+        assert!(app.composer_history_result(agent.id).is_err());
+        assert!(app.composer_history_result(first.id).is_ok());
+        assert_eq!(app.composer_history().len(), 101);
+
+        app.composer
+            .threshold
+            .store(1, std::sync::atomic::Ordering::Release);
+        let newest = app.execute_composer(draft()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while app.composer_history_result(first.id).is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(app.composer_history_result(newest.id).is_ok());
+        assert_eq!(app.composer_history().len(), 101);
+    }
+
+    #[tokio::test]
+    async fn pressure_retires_only_older_window_history_and_honors_close_capture() {
         let root = tempfile::tempdir().unwrap();
         let app = crate::Application::new(crate::AppConfig {
             body_store: Some(crate::BodyStoreConfig::product_default(
@@ -1972,18 +1993,30 @@ mod tests {
         let other = app
             .create_inspection_session(root.path().join("viewer"))
             .unwrap();
-        for _ in 0..MAX_HISTORY {
+        for _ in 0..101 {
             other.execute_composer(draft()).await.unwrap();
         }
         let owner = &app.composer;
-        assert_eq!(other.composer.history().len(), MAX_HISTORY);
-        assert!(!owner.history()[0].retained);
+        assert_eq!(other.composer.history().len(), 101);
+        assert!(!owner.sample_history(u64::MAX, 10));
+        assert!(owner.history_request(first.id).is_ok());
+        let latest = app
+            .execute_composer_in_traffic(draft(), None)
+            .await
+            .unwrap();
+        let mut preferences = app.product_state();
+        preferences.privacy.buffer_limit = crate::BufferLimit::Memory;
+        app.save_product_state(preferences.clone()).unwrap();
+        assert!(!owner.sample_history(u64::MAX, 10));
+        assert!(!other.composer.sample_history(u64::MAX, 10));
+        preferences.privacy.buffer_limit = crate::BufferLimit::Automatic;
+        app.save_product_state(preferences).unwrap();
+        assert!(owner.sample_history(u64::MAX, 10));
+        assert_eq!(owner.history().len(), 1);
+        assert!(owner.history_request(latest.id).is_ok());
         assert!(owner.history_request(first.id).is_err());
         assert!(owner.history_result(first.id).is_err());
         assert!(owner.response(&first.detail.id).is_none());
-        app.execute_composer_in_traffic(draft(), None)
-            .await
-            .unwrap();
         let accepted_capture = close_capture.with_current_composer_responses();
         drop(close_capture);
         let capture = accepted_capture
@@ -1998,7 +2031,7 @@ mod tests {
             app.body_store().unwrap().metadata(exchange),
             [] as [crate::StoredBodyMetadata; 0]
         );
-        assert_eq!(owner.response_pool.lock().unwrap().len(), MAX_HISTORY);
+        assert_eq!(other.composer.history().len(), 101);
     }
 
     impl ReplayExecutor for EchoExecutor {
@@ -2229,52 +2262,61 @@ mod tests {
         assert_eq!(manager.history().len(), 1);
     }
 
+    async fn serve_binary_replay(
+        listener: tokio::net::TcpListener,
+        length: usize,
+        response_length: usize,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(socket.read_u8().await.unwrap());
+        }
+        let head = String::from_utf8(head).unwrap();
+        assert!(head.starts_with("POST /edited HTTP/1.1"));
+        let declared = head
+            .lines()
+            .find_map(|line| {
+                line.split_once(':')
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .map(|(_, value)| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap();
+        assert_eq!(declared, length);
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("authorization: bearer explicit")
+        );
+        let mut read = 0;
+        let mut chunk = vec![0; 32768];
+        while read < length {
+            let count = socket.read(&mut chunk).await.unwrap();
+            assert!(count > 0);
+            for (index, byte) in chunk[..count].iter().enumerate() {
+                assert_eq!(*byte, u8::try_from((read + index) % 251).unwrap());
+            }
+            read += count;
+        }
+        socket
+                .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {response_length}\r\nConnection: close\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+        socket
+            .write_all(&vec![b'x'; response_length])
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn file_replay_streams_large_binary_body_and_preserves_source_after_edits() {
         use std::io::{Seek, Write};
-        use tokio::{
-            io::{AsyncReadExt, AsyncWriteExt},
-            net::TcpListener,
-        };
+        use tokio::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let length = 8 * 1024 * 1024 + 193;
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut head = Vec::new();
-            while !head.ends_with(b"\r\n\r\n") {
-                head.push(socket.read_u8().await.unwrap());
-            }
-            let head = String::from_utf8(head).unwrap();
-            assert!(head.starts_with("POST /edited HTTP/1.1"));
-            let declared = head
-                .lines()
-                .find_map(|line| {
-                    line.split_once(':')
-                        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                        .map(|(_, value)| value.trim().parse::<usize>().unwrap())
-                })
-                .unwrap();
-            assert_eq!(declared, length);
-            assert!(
-                head.to_ascii_lowercase()
-                    .contains("authorization: bearer explicit")
-            );
-            let mut read = 0;
-            let mut chunk = vec![0; 32768];
-            while read < length {
-                let count = socket.read(&mut chunk).await.unwrap();
-                assert!(count > 0);
-                for (index, byte) in chunk[..count].iter().enumerate() {
-                    assert_eq!(*byte, u8::try_from((read + index) % 251).unwrap());
-                }
-                read += count;
-            }
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                .await
-                .unwrap();
-        });
+        let response_length = 16 * 1024 * 1024 + 1;
+        let server = tokio::spawn(serve_binary_replay(listener, length, response_length));
         let mut file = tempfile::tempfile().unwrap();
         let chunk = (0..65536)
             .map(|index| u8::try_from(index % 251).unwrap())
@@ -2324,7 +2366,15 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(result.body, "ok");
+        assert_eq!(result.response_body_bytes, response_length as u64);
+        assert!(result.truncated);
+        assert_eq!(
+            manager
+                .history_result(result.id)
+                .unwrap()
+                .response_body_bytes,
+            response_length as u64
+        );
         assert_eq!(result.source, Some(origin.clone()));
         assert_eq!(manager.history()[0].source, Some(origin));
         assert!(manager.history()[0].target.ends_with("/edited"));
@@ -2526,7 +2576,7 @@ mod tests {
             acknowledge_non_idempotent: false,
             acknowledge_credentials: false,
         };
-        assert!(build_request(&input).is_err());
+        assert!(build_request(&input, ReplayScope::Desktop).is_err());
     }
 
     #[test]
@@ -2555,7 +2605,7 @@ mod tests {
             acknowledge_non_idempotent: true,
             acknowledge_credentials: false,
         };
-        let (request, _) = build_request(&input).unwrap();
+        let (request, _) = build_request(&input, ReplayScope::Desktop).unwrap();
         assert_eq!(request.body.as_ref(), [0, 255, 60]);
         assert_eq!(
             request.headers.values("content-length").collect::<Vec<_>>(),

@@ -522,7 +522,7 @@ struct CatalogState {
     retain_stream_content: [bool; 2],
     max_live_entries: Option<NonZeroUsize>,
     imported_count: usize,
-    unbounded_import_count: usize,
+    bounded_import_count: usize,
     dismissed: HashSet<ExchangeId>,
     dismissal_versions: HashMap<ExchangeId, u64>,
     next_dismissal: u64,
@@ -1020,7 +1020,7 @@ impl SessionCatalog {
     /// The body preparation callback runs under the catalog lock and must not re-enter it.
     ///
     /// # Errors
-    /// Returns a bound or collision error before invoking the callback.
+    /// Returns an identifier collision or request number exhaustion before invoking the callback.
     pub fn publish_local_session_with(
         &self,
         session: SessionSnapshot,
@@ -1040,12 +1040,9 @@ impl SessionCatalog {
     ) -> Result<(), CatalogError> {
         let mut state = self.lock_state();
         let mut ids = HashSet::new();
-        let bounded_imports = state
-            .imported_count
-            .saturating_sub(state.unbounded_import_count);
-        let unbounded_import = origin == SessionOrigin::UnboundedImport;
-        if (!unbounded_import
-            && bounded_imports.saturating_add(sessions.len()) > MAX_IMPORTED_ENTRIES)
+        let bounded_import = origin == SessionOrigin::Imported;
+        if (bounded_import
+            && state.bounded_import_count.saturating_add(sessions.len()) > MAX_IMPORTED_ENTRIES)
             || sessions.iter().any(|session| {
                 state.by_id.contains_key(&session.exchange_id)
                     || state.borrowed.contains_key(&session.exchange_id)
@@ -1067,7 +1064,7 @@ impl SessionCatalog {
             let id = snapshot.exchange_id;
             state.order.insert(admission, id);
             state.imported_count += 1;
-            state.unbounded_import_count += usize::from(unbounded_import);
+            state.bounded_import_count += usize::from(bounded_import);
             let bodies = snapshot
                 .bodies
                 .into_iter()
@@ -1262,9 +1259,10 @@ impl SessionCatalog {
         forget_dismissed(&mut state, ids)
     }
 
-    /// Expires one local exchange whose evidence has a separate retention budget.
+    /// Expires a local exchange once its owner permits removal. The readiness
+    /// check runs under the catalog lock and must not re-enter the catalog.
     /// Returns whether the caller can release the associated bodies immediately.
-    pub fn expire_local_session(&self, id: ExchangeId) -> bool {
+    pub fn expire_local_session_if(&self, id: ExchangeId, ready: impl FnOnce() -> bool) -> bool {
         let mut state = self.lock_state();
         let Some(entry) = state
             .by_id
@@ -1273,6 +1271,9 @@ impl SessionCatalog {
         else {
             return false;
         };
+        if !ready() {
+            return false;
+        }
         let number = entry.request_number;
         let visible = !state.dismissed.contains(&id);
         let removed = !state.pins.contains_key(&id);
@@ -1390,10 +1391,10 @@ impl SessionCatalog {
             .values()
             .filter(|session| session.is_imported())
             .count();
-        state.unbounded_import_count = state
+        state.bounded_import_count = state
             .by_id
             .values()
-            .filter(|session| session.origin == SessionOrigin::UnboundedImport)
+            .filter(|session| session.origin == SessionOrigin::Imported)
             .count();
         ids
     }
@@ -2138,9 +2139,9 @@ fn forget_dismissed(state: &mut CatalogState, ids: &[ExchangeId]) -> Vec<Exchang
             state.imported_count = state
                 .imported_count
                 .saturating_sub(usize::from(session.is_imported()));
-            state.unbounded_import_count = state.unbounded_import_count.saturating_sub(
-                usize::from(session.origin == SessionOrigin::UnboundedImport),
-            );
+            state.bounded_import_count = state
+                .bounded_import_count
+                .saturating_sub(usize::from(session.origin == SessionOrigin::Imported));
         }
         state.dismissed.remove(id);
         state.dismissal_versions.remove(id);
@@ -2424,34 +2425,43 @@ mod tests {
     }
 
     #[test]
-    fn unbounded_import_preserves_capacity_for_regular_entries() {
-        let source = SessionCatalog::new(limits(4));
+    fn desktop_imports_and_local_evidence_are_independent_of_regular_capacity() {
+        let source = SessionCatalog::new(limits(5));
         start(&source, 20, "one.test");
         start(&source, 21, "two.test");
         start(&source, 22, "local.test");
         start(&source, 23, "regular.test");
-        let [first, second, local, regular]: [_; 4] =
+        start(&source, 24, "another.test");
+        let [first, second, local, regular, another]: [_; 5] =
             source.project_retained(Clone::clone).try_into().unwrap();
         let catalog = SessionCatalog::new(limits(1));
-        catalog.lock_state().imported_count = MAX_IMPORTED_ENTRIES - 1;
+        {
+            let mut state = catalog.lock_state();
+            state.imported_count = MAX_IMPORTED_ENTRIES - 1;
+            state.bounded_import_count = MAX_IMPORTED_ENTRIES - 1;
+        }
         catalog
             .try_import_unbounded_sessions_with(vec![first, second], || Ok(()))
             .unwrap();
         assert_eq!(catalog.get(ExchangeId(20)).unwrap().request_number, 1);
+        catalog.import_sessions(vec![regular]).unwrap();
         catalog.publish_local_session_with(local, || {}).unwrap();
         assert_eq!(
-            catalog.import_sessions(vec![regular.clone()]),
+            catalog.import_sessions(vec![another.clone()]),
             Err(CatalogError::ImportLimit)
         );
         let ids = [ExchangeId(20)];
         catalog.dismiss(&ids, &[]);
         assert_eq!(catalog.forget_dismissed(&ids), ids);
+        assert!(catalog.expire_local_session_if(ExchangeId(22), || true));
         assert_eq!(
-            catalog.import_sessions(vec![regular.clone()]),
+            catalog.import_sessions(vec![another.clone()]),
             Err(CatalogError::ImportLimit)
         );
-        assert!(catalog.expire_local_session(ExchangeId(22)));
-        catalog.import_sessions(vec![regular]).unwrap();
+        let ids = [ExchangeId(23)];
+        catalog.dismiss(&ids, &[]);
+        assert_eq!(catalog.forget_dismissed(&ids), ids);
+        catalog.import_sessions(vec![another]).unwrap();
     }
 
     #[test]
@@ -2472,14 +2482,14 @@ mod tests {
             let state = catalog.lock_state();
             assert_eq!(state.dismissed, HashSet::from([ExchangeId(21)]));
             assert_eq!(state.imported_count, 1);
-            assert_eq!(state.unbounded_import_count, 1);
+            assert_eq!(state.bounded_import_count, 0);
         }
         assert!(view.get(ExchangeId(21)).is_some());
         view.discard_all();
         let state = catalog.lock_state();
         assert!(state.dismissed.is_empty());
         assert_eq!(state.imported_count, 0);
-        assert_eq!(state.unbounded_import_count, 0);
+        assert_eq!(state.bounded_import_count, 0);
     }
 
     #[test]

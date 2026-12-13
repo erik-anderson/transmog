@@ -725,10 +725,19 @@ mod replay_tests {
         };
         let held = response();
         let id = held.snapshot.exchange_id;
-        app.composer.retain_response(held.clone());
-        for _ in 0..100 {
-            app.composer.retain_response(response());
+        for item in [held.clone(), response()] {
+            app.composer.record(
+                crate::composer::ReplayScope::Desktop,
+                item,
+                "GET".into(),
+                "http://test/".into(),
+                200,
+                None,
+                0,
+                0,
+            );
         }
+        assert!(app.composer.sample_history(u64::MAX, 1));
         assert!(app.composer.response(&format!("{:032x}", id.0)).is_none());
         let operation = app.comparisons.begin("pinned-replay-body").unwrap();
         let acquired = body(

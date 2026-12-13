@@ -662,6 +662,12 @@ impl Application {
         if let Some(manager) = &config.client_certificates {
             manager.replace_policy(initial_state.preferences.client_certificate_policy.clone())?;
         }
+        let composer = composer::ComposerManager::with_protocols(
+            config.replay_executor,
+            initial_state.preferences.allowed_outbound_protocols,
+            initial_state.preferences.reuse_server_connections,
+        );
+        composer.set_buffer_limit(initial_state.privacy.buffer_limit);
         let apply_buffer_preferences = config
             .body_store
             .as_ref()
@@ -806,11 +812,7 @@ impl Application {
             cursors: Arc::new(std::sync::Mutex::new(sessions::CursorRegistry::default())),
             breakpoints: breakpoints::BreakpointManager::new(service, build_id),
             breakpoint_rules,
-            composer: composer::ComposerManager::with_protocols(
-                config.replay_executor,
-                initial_state.preferences.allowed_outbound_protocols,
-                initial_state.preferences.reuse_server_connections,
-            ),
+            composer,
             product_state,
             product_settings_operation: Arc::new(std::sync::Mutex::new(())),
             product_settings_starting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1268,6 +1270,12 @@ impl Application {
                     .max_live_entries
                     .and_then(std::num::NonZeroUsize::new),
             );
+        }
+        if let Ok(state) = &result
+            && updates_privacy
+            && self.live_parent.is_none()
+        {
+            self.composer.set_buffer_limit(state.privacy.buffer_limit);
         }
         if let (Ok(state), Some(store)) = (&result, &self.body_store)
             && updates_privacy
@@ -3659,6 +3667,16 @@ impl Application {
         request: ComposerRequest,
         operation_id: Option<String>,
     ) -> Result<ComposerResult, AppError> {
+        self.execute_scoped_replay(request, operation_id, composer::ReplayScope::Desktop)
+            .await
+    }
+
+    async fn execute_scoped_replay(
+        &self,
+        request: ComposerRequest,
+        operation_id: Option<String>,
+        scope: composer::ReplayScope,
+    ) -> Result<ComposerResult, AppError> {
         // Admission precedes body/file preparation, so closing the owning
         // window also cancels a request which has not reached its executor yet.
         let admission = match operation_id {
@@ -3667,7 +3685,7 @@ impl Application {
         };
         composer::check_canceled(&admission.cancellation)?;
         if request.body_source.is_some() {
-            composer::validate_stream_input(&request)?;
+            composer::validate_stream_input(&request, scope)?;
         }
         if let Some(id) = &request.source_entry_id {
             inspector::parse_session_id(id)?;
@@ -3736,6 +3754,7 @@ impl Application {
                 source,
                 self.product_state().privacy.redact_sensitive_headers,
                 &admission.cancellation,
+                scope,
             )
             .await;
         if result.is_err() {
@@ -3752,7 +3771,7 @@ impl Application {
         self.composer.cancel(operation_id)
     }
 
-    /// Returns a bounded newest-first replay history without credential values.
+    /// Returns this window's retained replays, newest first, without request header values.
     pub fn composer_history(&self) -> Vec<ComposerSnapshot> {
         self.composer.history()
     }

@@ -4,19 +4,24 @@ export type BodyMode = "text" | "hex";
 export const MAX_RESPONSE_BODY_BYTES = 16 * 1024 * 1024;
 
 /** Hex contains bytes only: offsets and ASCII columns are deliberately not editable. */
-export function bytesToHex(bytes: Uint8Array | readonly number[]): string {
-  const rows: string[] = [];
-  for (let offset = 0; offset < bytes.length; offset += 16) {
+export function bytesToHex(
+  bytes: Uint8Array | readonly number[],
+  format: "spaced" | "compact" = "spaced",
+): string {
+  const compact = format === "compact",
+    width = compact ? 8192 : 16,
+    rows: string[] = [];
+  for (let offset = 0; offset < bytes.length; offset += width) {
     rows.push(
-      Array.from(bytes.slice(offset, offset + 16), (byte) =>
+      Array.from(bytes.slice(offset, offset + width), (byte) =>
         byte.toString(16).padStart(2, "0"),
-      ).join(" "),
+      ).join(compact ? "" : " "),
     );
   }
-  return rows.join("\n");
+  return rows.join(compact ? "" : "\n");
 }
 
-export function parseHexBody(value: string): number[] {
+export function parseHexBody(value: string, limit = MAX_RESPONSE_BODY_BYTES): number[] {
   if (!/^[\da-f\s]*$/i.test(value)) {
     throw new Error("Enter hexadecimal byte pairs (00–FF), separated by spaces or new lines.");
   }
@@ -26,7 +31,7 @@ export function parseHexBody(value: string): number[] {
       "Each hexadecimal byte needs two digits. Complete the final byte before applying.",
     );
   }
-  if (compact.length / 2 > MAX_RESPONSE_BODY_BYTES) {
+  if (compact.length / 2 > limit) {
     throw new Error("Body exceeds the 16 MiB editor limit. Serve it from a file instead.");
   }
   const bytes: number[] = [];
@@ -36,7 +41,12 @@ export function parseHexBody(value: string): number[] {
   return bytes;
 }
 
-export function encodeBody(value: string, mode: BodyMode, encoding: string | null): number[] {
+export function encodeBody(
+  value: string,
+  mode: BodyMode,
+  encoding: string | null,
+  limit = MAX_RESPONSE_BODY_BYTES,
+): number[] {
   if (mode === "text" && encoding === null) {
     throw new Error("This body has an unsupported text encoding. Continue editing in Hex.");
   }
@@ -44,15 +54,20 @@ export function encodeBody(value: string, mode: BodyMode, encoding: string | nul
   if (mode === "text" && !value.isWellFormed()) {
     throw new Error("The body contains an unpaired Unicode surrogate.");
   }
-  const bytes = mode === "hex" ? parseHexBody(value) : encodeEditedText(value, encoding!);
-  if (bytes.length > MAX_RESPONSE_BODY_BYTES) {
+  const bytes = mode === "hex" ? parseHexBody(value, limit) : encodeEditedText(value, encoding!);
+  if (bytes.length > limit) {
     throw new Error("Body exceeds the 16 MiB editor limit. Serve it from a file instead.");
   }
   return bytes;
 }
 
-export function bodyByteLength(value: string, mode: BodyMode, encoding: string | null): number {
-  return encodeBody(value, mode, encoding).length;
+export function bodyByteLength(
+  value: string,
+  mode: BodyMode,
+  encoding: string | null,
+  limit = MAX_RESPONSE_BODY_BYTES,
+): number {
+  return encodeBody(value, mode, encoding, limit).length;
 }
 
 export function equalBodyBytes(left: readonly number[], right: readonly number[]): boolean {
@@ -68,6 +83,7 @@ export function renderBodyBytes(
   bytes: readonly number[],
   mode: BodyMode,
   encoding: string | null,
+  limit = MAX_RESPONSE_BODY_BYTES,
 ): string {
   if (mode === "hex") {
     return bytesToHex(bytes);
@@ -103,7 +119,7 @@ export function renderBodyBytes(
     if (
       // eslint-disable-next-line no-control-regex -- Keep non-text bytes in the lossless hex editor.
       /[\u0000-\u0008\u000b\u000e-\u001f\u007f-\u009f]/u.test(text) ||
-      !equalBodyBytes(encodeBody(text, "text", codec), bytes)
+      !equalBodyBytes(encodeBody(text, "text", codec, limit), bytes)
     ) {
       throw new Error();
     }

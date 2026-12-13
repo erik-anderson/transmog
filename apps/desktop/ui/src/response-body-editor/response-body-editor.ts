@@ -22,6 +22,7 @@ export interface BodyEditorOptions {
   contentTypeLocation?: string;
   mode?: BodyMode;
   textEncoding?: string | null;
+  byteLimit?: number;
   bytes?: number[];
   saveUnavailableReason?: string;
   saveLabel?: string;
@@ -99,6 +100,7 @@ export class ResponseBodyEditor extends WebUIElement {
   private monaco: typeof Monaco | null = null;
   private generation = 0;
   private opener: HTMLElement | null = null;
+  private byteLimit: number | undefined;
   private textEncoding: string | null = "utf-8";
   private bodySubject = "Response";
   private contentTypeLocation = "Response";
@@ -146,6 +148,7 @@ export class ResponseBodyEditor extends WebUIElement {
     this.bodyDialogTitle = options.title ?? "Edit response body";
     this.bodySubject = options.subject ?? "Response";
     this.contentTypeLocation = options.contentTypeLocation ?? "Response";
+    this.byteLimit = options.byteLimit;
     this.textEncoding = options.textEncoding === undefined ? "utf-8" : options.textEncoding;
     this.bodySaveLabel = options.saveLabel ?? "Save rule";
     this.bodySaveDescription =
@@ -173,7 +176,7 @@ export class ResponseBodyEditor extends WebUIElement {
     this.viewBytes = options.bytes ?? null;
     if (!this.viewBytes) {
       try {
-        this.viewBytes = encodeBody(value, this.bodyMode, this.textEncoding);
+        this.viewBytes = encodeBody(value, this.bodyMode, this.textEncoding, this.byteLimit);
       } catch {
         /* Invalid drafts remain editable. */
       }
@@ -283,7 +286,7 @@ export class ResponseBodyEditor extends WebUIElement {
     }
     try {
       const bytes = this.currentBytes(),
-        value = renderBodyBytes(bytes, mode, this.textEncoding);
+        value = renderBodyBytes(bytes, mode, this.textEncoding, this.byteLimit);
       this.bodyMode = mode;
       this.bodyValueLabel = this.valueLabel();
       this.bodyError = "";
@@ -332,7 +335,7 @@ export class ResponseBodyEditor extends WebUIElement {
         count =
           this.viewBytes && value === this.viewValue
             ? this.viewBytes.length
-            : bodyByteLength(value, this.bodyMode, this.textEncoding);
+            : bodyByteLength(value, this.bodyMode, this.textEncoding, this.byteLimit);
       this.bodyByteStatus = `${count.toLocaleString()} ${count === 1 ? "byte" : "bytes"}`;
     } catch {
       this.bodyByteStatus =
@@ -345,7 +348,7 @@ export class ResponseBodyEditor extends WebUIElement {
     const value = this.model?.getValue() ?? this.fallbackInput.value;
     return this.viewBytes && value === this.viewValue
       ? this.viewBytes
-      : encodeBody(value, this.bodyMode, this.textEncoding);
+      : encodeBody(value, this.bodyMode, this.textEncoding, this.byteLimit);
   }
   async format(): Promise<void> {
     if (

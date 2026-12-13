@@ -1,7 +1,7 @@
 //! Shared immutable request and response bytes for replay evidence.
 use crate::{
-    AppError, BodyStore, BodyStoreConfig, ErrorCategory, body_buffer::BodyBuffer,
-    body_store::SavedBodySource, composer_response::ComposerResponse, inspector,
+    AppError, BodyStore, ErrorCategory, body_buffer::BodyBuffer, body_store::SavedBodySource,
+    composer_response::ComposerResponse, inspector,
 };
 use std::{
     io::{self, Read, Seek as _, Write as _},
@@ -95,9 +95,7 @@ pub(crate) fn freeze_exchange(
     mut submitted: crate::ComposerRequest,
     redact: bool,
 ) -> Result<Arc<ComposerResponse>, AppError> {
-    let mut config = BodyStoreConfig::product_default(std::path::PathBuf::new());
-    config.use_product_preferences = false;
-    let store = BodyStore::new(config).map_err(|_| failed())?;
+    let store = BodyStore::replay().map_err(|_| failed())?;
     source.flush().map_err(|_| failed())?;
     for metadata in source.metadata(snapshot.exchange_id) {
         let boundary = inspector::parse_boundary(metadata.boundary)?;

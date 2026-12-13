@@ -1,7 +1,6 @@
 //! Replay evidence owns its bytes independently of Traffic retention and later sends.
 use crate::{
-    AppError, BodyStore, BodyStoreConfig, ErrorCategory, SessionDetail,
-    body_store::SavedBodySource, inspector,
+    AppError, BodyStore, ErrorCategory, SessionDetail, body_store::SavedBodySource, inspector,
 };
 use bytes::Bytes;
 use std::{
@@ -55,9 +54,7 @@ struct TrafficPublication {
 
 impl Drop for TrafficPublication {
     fn drop(&mut self) {
-        if self.catalog.expire_local_session(self.id) {
-            self.store.forget_composer_bodies(self.id);
-        }
+        self.store.expire_composer(&self.catalog, self.id);
     }
 }
 
@@ -90,21 +87,10 @@ impl ComposerResponse {
         service: &transmog_session::ApplicationSessionService,
     ) -> Result<PreparedComposerResponse, AppError> {
         let exchange_id = response_id(service)?;
-        // Memory-only storage never creates or cleans a cache directory. The
-        // replay service has already bounded the complete owned response.
-        let mut config = BodyStoreConfig::product_default(std::path::PathBuf::new());
-        config.use_product_preferences = false;
-        let store = BodyStore::new(config).map_err(|_| {
+        let store = BodyStore::replay().map_err(|_| {
             AppError::new(
                 ErrorCategory::Unavailable,
                 "Response bytes could not be retained for inspection",
-                true,
-            )
-        })?;
-        store.flush().map_err(|_| {
-            AppError::new(
-                ErrorCategory::Unavailable,
-                "Response inspection could not be initialized",
                 true,
             )
         })?;
@@ -293,8 +279,6 @@ impl ComposerResponse {
     }
 
     pub(crate) fn detail(&self) -> Result<SessionDetail, AppError> {
-        // This store is filled synchronously once, so its immutable metadata
-        // does not need to wait on an observer worker after the send completed.
         let mut detail = inspector::detail_from_snapshot(&self.snapshot, None)?;
         detail.stored_bodies = self.store.metadata(self.snapshot.exchange_id);
         self.append_origin(&mut detail.composer_origin, &mut detail.diagnostics);
@@ -326,6 +310,34 @@ impl ComposerResponse {
                         .sum::<u64>()
             }))
     }
+    pub(crate) fn attribution(&self) -> &'static str {
+        if self.direct {
+            "transmog.app.composer-replay"
+        } else {
+            "transmog.app.live-rules-replay"
+        }
+    }
+
+    pub(crate) fn direct_headers(&self) -> Vec<crate::ComposerHeader> {
+        if !self.direct {
+            return Vec::new();
+        }
+        self.snapshot.response_heads[0]
+            .head
+            .headers
+            .iter()
+            .map(|field| crate::ComposerHeader {
+                name: String::from_utf8_lossy(field.name()).into_owned(),
+                value: if field.is_redacted() {
+                    "[redacted]".into()
+                } else {
+                    inspector::printable(field.value())
+                        .map_or_else(|| inspector::hex_text(field.value()), str::to_owned)
+                },
+            })
+            .collect()
+    }
+
     pub(crate) fn sent_request(&self) -> crate::ComposerSentRequest {
         if self.direct {
             crate::ComposerSentRequest {
@@ -527,7 +539,9 @@ mod tests {
     fn observed_replay_request_evidence_selects_a_retained_boundary_after_local_response() {
         let app = Application::new(AppConfig::default()).unwrap();
         let submitted = input();
-        let (request, _) = crate::composer::build_request(&submitted).unwrap();
+        let (request, _) =
+            crate::composer::build_request(&submitted, crate::composer::ReplayScope::Desktop)
+                .unwrap();
         let (response, _) = ComposerResponse::retain(
             ComposerResponse::prepare(&app.service).unwrap(),
             RequestHead {
@@ -606,6 +620,38 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("/rewritten")
+        );
+    }
+
+    #[tokio::test]
+    async fn large_response_headers_survive_send_and_history_with_redaction() {
+        let text = "a".repeat(65536) + "end";
+        let binary = vec![0xff; 65537];
+        let executor = FixtureExecutor(Mutex::new(ReplayResponse {
+            source_version: HttpLegVersion::Http2,
+            status: 200,
+            body: Bytes::new(),
+            headers: HeaderBlock::from_fields(vec![
+                HeaderField::try_new("X-Test", text.clone()).unwrap(),
+                HeaderField::try_new("X-Test", binary.clone()).unwrap(),
+                HeaderField::try_new("Set-Cookie", "secret=value").unwrap(),
+            ]),
+        }));
+        let app = Application::new(AppConfig {
+            replay_executor: Some(Arc::new(executor)),
+            ..AppConfig::default()
+        })
+        .unwrap();
+        let mut preferences = app.product_state();
+        preferences.privacy.redact_sensitive_headers = true;
+        app.save_product_state(preferences).unwrap();
+        let sent = app.execute_composer(input()).await.unwrap();
+        assert_eq!(sent.headers[0].value, text);
+        assert_eq!(sent.headers[1].value, "ff ".repeat(binary.len()).trim_end());
+        assert_eq!(sent.headers[2].value, "[redacted]");
+        assert_eq!(
+            app.composer_history_result(sent.id).unwrap().headers,
+            sent.headers
         );
     }
 
@@ -696,7 +742,9 @@ mod tests {
             headers: HeaderBlock::default(),
         })));
         let app = Application::new(AppConfig {
-            body_store: Some(BodyStoreConfig::product_default(root.path().join("main"))),
+            body_store: Some(crate::BodyStoreConfig::product_default(
+                root.path().join("main"),
+            )),
             replay_executor: Some(executor.clone()),
             ..AppConfig::default()
         })
@@ -790,7 +838,9 @@ mod tests {
     async fn desktop_composer_traffic_obeys_body_retention_without_changing_history() {
         let root = tempfile::tempdir().unwrap();
         let app = Application::new(AppConfig {
-            body_store: Some(BodyStoreConfig::product_default(root.path().join("bodies"))),
+            body_store: Some(crate::BodyStoreConfig::product_default(
+                root.path().join("bodies"),
+            )),
             replay_executor: Some(Arc::new(FixtureExecutor(Mutex::new(ReplayResponse {
                 source_version: HttpLegVersion::Http2,
                 status: 201,

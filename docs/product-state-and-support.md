@@ -191,7 +191,11 @@ native Transmog process uses more than half of physical RAM, it removes the
 oldest completed live entries and their bodies in batches, checking memory
 again between batches. This includes memory used by other work in the process.
 Active transfers, the newest live request, pinned evidence and imported traces
-stay available. A single large exchange can exceed the threshold. If RAM or
+stay available. Each window also removes older desktop Composer sends under the
+same pressure, keeping its newest send. Composer history stays in memory and has
+no automatic cleanup in other buffer modes.
+
+A single large exchange can exceed the threshold. If RAM or
 process usage is unavailable, cleanup waits for a valid reading. The system can
 still run out of memory.
 
