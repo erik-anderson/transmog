@@ -1199,11 +1199,10 @@ impl UpstreamTlsContextFactory {
         } else {
             crate::algorithms::configure_authentication(builder)?;
         }
-        builder.set_grease_enabled(match settings.grease {
-            transmog_core::network_profile::TlsGrease::Chromium => !quic,
-            transmog_core::network_profile::TlsGrease::NoSignature => true,
-            transmog_core::network_profile::TlsGrease::Disabled => false,
-        });
+        // BoringSSL now controls signature and ordinary GREASE together.
+        builder.set_grease_enabled(
+            !quic && settings.grease == transmog_core::network_profile::TlsGrease::Chromium,
+        );
         builder.set_permute_extensions(settings.randomize_extensions);
         if !quic {
             builder.enable_ocsp_stapling();
@@ -1214,10 +1213,6 @@ impl UpstreamTlsContextFactory {
                 crate::certificate_compression::BrotliCertificateDecoder,
             )?;
         }
-        transmog_tls_native::set_signature_algorithm_grease(
-            builder,
-            !quic && settings.grease == transmog_core::network_profile::TlsGrease::Chromium,
-        );
         builder.set_cipher_list(&self.policy.cipher_list)?;
         if let Some(authentication) = &self.client_authentication {
             let chain = std::iter::once(authentication.certificate.clone())

@@ -18,7 +18,7 @@ OVERRIDES = ("PATH", "INCLUDE_PATH", "SOURCE_PATH", "ASSUME_PATCHED")
 # apply from filenames. A roll that changes this function needs a fresh review;
 # this is qualification metadata, not a second source revision pin.
 REVIEWED_PATCH_PROFILES = {
-    "efc15101c200c961176f848ea8ab409520467a49f52cd9b04ab6ca5043c98cdf": ["boring-pq.patch"],
+    "12eb60e40f5bb9205474638f583078f577538bf398a5b059c3aadfcb78f548ac": ["boring-pq.patch"],
 }
 
 

@@ -78,8 +78,8 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "boring"
-version = "5.3.0"
-source = "git+https://github.com/cloudflare/boring?rev=2bea8245d9b21776bc9f767b4e82dc2a78a5a262#2bea8245d9b21776bc9f767b4e82dc2a78a5a262"
+version = "5.6.1"
+source = "git+https://github.com/cloudflare/boring?rev=bc01bd8249003637bbe5d7745fcb8502467f3a0b#bc01bd8249003637bbe5d7745fcb8502467f3a0b"
 dependencies = [
  "bitflags",
  "boring-sys",
@@ -90,8 +90,8 @@ dependencies = [
 
 [[package]]
 name = "boring-sys"
-version = "5.3.0"
-source = "git+https://github.com/cloudflare/boring?rev=2bea8245d9b21776bc9f767b4e82dc2a78a5a262#2bea8245d9b21776bc9f767b4e82dc2a78a5a262"
+version = "5.6.1"
+source = "git+https://github.com/cloudflare/boring?rev=bc01bd8249003637bbe5d7745fcb8502467f3a0b#bc01bd8249003637bbe5d7745fcb8502467f3a0b"
 dependencies = [
  "bindgen",
  "cmake",
@@ -1845,10 +1845,10 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[patch.unused]]
 name = "hyper-boring"
-version = "5.3.0"
-source = "git+https://github.com/cloudflare/boring?rev=2bea8245d9b21776bc9f767b4e82dc2a78a5a262#2bea8245d9b21776bc9f767b4e82dc2a78a5a262"
+version = "5.6.1"
+source = "git+https://github.com/cloudflare/boring?rev=bc01bd8249003637bbe5d7745fcb8502467f3a0b#bc01bd8249003637bbe5d7745fcb8502467f3a0b"
 
 [[patch.unused]]
 name = "tokio-boring"
-version = "5.3.0"
-source = "git+https://github.com/cloudflare/boring?rev=2bea8245d9b21776bc9f767b4e82dc2a78a5a262#2bea8245d9b21776bc9f767b4e82dc2a78a5a262"
+version = "5.6.1"
+source = "git+https://github.com/cloudflare/boring?rev=bc01bd8249003637bbe5d7745fcb8502467f3a0b#bc01bd8249003637bbe5d7745fcb8502467f3a0b"

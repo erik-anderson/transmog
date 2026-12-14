@@ -86,7 +86,7 @@ def main():
         return function
     pointer, size = ctypes.c_void_p, ctypes.c_size_t
     version = bind("abi_version", [], ctypes.c_uint32)
-    require(version() == 5, "Expected application SDK ABI 5")
+    require(version() == 6, "Expected application SDK ABI 6")
     create = bind("application_create", [], pointer)
     create_with_bodies = bind("application_create_with_body_store", [pointer, size], pointer)
     valid = bind("application_valid", [pointer], ctypes.c_int32)

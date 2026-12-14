@@ -119,16 +119,6 @@ pub fn restore_client_session(
     unsafe { ssl.set_session(session) }
 }
 
-/// Configures a reserved GREASE entry in outgoing `ClientHello` signature algorithms.
-///
-/// This is independent of ordinary GREASE and does not change the real signature
-/// preferences or add GREASE to server `CertificateRequest` messages.
-pub fn set_signature_algorithm_grease(context: &mut SslContextBuilder, enabled: bool) {
-    // SAFETY: the exclusively borrowed context is live. The setter stores one
-    // boolean synchronously and neither retains a borrowed pointer nor fails.
-    unsafe { boring_sys::SSL_CTX_set_grease_sigalgs_enabled(context.as_ptr(), i32::from(enabled)) };
-}
-
 /// Owned constraints from the current server's actual certificate request.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CertificateRequest {

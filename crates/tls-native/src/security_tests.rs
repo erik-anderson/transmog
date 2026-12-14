@@ -496,7 +496,7 @@ fn crlset_serial_subject_root_keys_expiry_and_interception() {
     assert!(check(&p, &bytes, START * 1000, &[], &[]).accepted);
 }
 
-fn ocsp(issuer: &X509, key: &PKey<Private>, revoked: bool) -> Vec<u8> {
+fn ocsp(issuer: &X509, key: &PKey<Private>, revoked: bool, digest: MessageDigest) -> Vec<u8> {
     let generalized = der(0x18, b"20260315000000Z");
     let name = issuer.subject_name().to_der().unwrap();
     let spki = key.public_key_to_der().unwrap();
@@ -535,14 +535,19 @@ fn ocsp(issuer: &X509, key: &PKey<Private>, revoked: bool) -> Vec<u8> {
         0x30,
         &[der(0xa1, &name), generalized, der(0x30, &single)].concat(),
     );
-    let mut signer = Signer::new(MessageDigest::sha256(), key).unwrap();
+    let algorithm: &[u8] = if digest.type_() == Nid::SHA1 {
+        &[0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 1]
+    } else {
+        &[0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2]
+    };
+    let mut signer = Signer::new(digest, key).unwrap();
     signer.update(&response).unwrap();
     let signature = signer.sign_to_vec().unwrap();
     let basic = der(
         0x30,
         &[
             response,
-            der(0x30, &der(6, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2])),
+            der(0x30, &der(6, algorithm)),
             der(3, &[vec![0], signature].concat()),
         ]
         .concat(),
@@ -575,19 +580,22 @@ fn staple_revocation_is_enforced_even_when_online_checks_are_disabled() {
         &leaf,
         (START + 30) * 1000,
         &[],
-        &ocsp(&root, &issuer, false),
+        &ocsp(&root, &issuer, false, MessageDigest::sha256()),
     );
     assert!(good.accepted, "{}", good.diagnostic);
     assert_eq!(good.security.ocsp, "Good");
-    let bad = check(
-        &p,
-        &leaf,
-        (START + 30) * 1000,
-        &[],
-        &ocsp(&root, &issuer, true),
-    );
-    assert!(!bad.accepted);
-    assert_eq!(bad.security.ocsp, "Revoked");
+    for digest in [MessageDigest::sha256(), MessageDigest::sha1()] {
+        let mut staple = ocsp(&root, &issuer, true, digest);
+        let revoked = check(&p, &leaf, (START + 30) * 1000, &[], &staple);
+        assert!(!revoked.accepted);
+        assert_eq!(revoked.security.ocsp, "Revoked");
+
+        // The signature is the last field in this issuer-signed response.
+        *staple.last_mut().unwrap() ^= 1;
+        let tampered = check(&p, &leaf, (START + 30) * 1000, &[], &staple);
+        assert!(tampered.accepted, "{}", tampered.diagnostic);
+        assert_eq!(tampered.security.ocsp, "Invalid or unknown (soft fail)");
+    }
     let unknown = check(&p, &leaf, (START + 30) * 1000, &[], b"invalid response");
     assert!(unknown.accepted);
     assert_eq!(unknown.security.ocsp, "Invalid or unknown (soft fail)");
@@ -596,7 +604,7 @@ fn staple_revocation_is_enforced_even_when_online_checks_are_disabled() {
         &leaf,
         (START + 86400 - 1) * 1000,
         &[],
-        &ocsp(&root, &issuer, false),
+        &ocsp(&root, &issuer, false, MessageDigest::sha256()),
     );
     assert!(stale.accepted);
 }

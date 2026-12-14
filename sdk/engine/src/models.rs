@@ -167,8 +167,7 @@ impl FromAbi for transmog_app::TlsVersions {
 pub fn tls_grease_number(value: &transmog_app::TlsGrease) -> u32 {
     match value {
         transmog_app::TlsGrease::Chromium => 0,
-        transmog_app::TlsGrease::NoSignature => 1,
-        transmog_app::TlsGrease::Disabled => 2,
+        transmog_app::TlsGrease::Disabled => 1,
     }
 }
 impl Project for transmog_app::TlsGrease {
@@ -183,8 +182,7 @@ impl FromAbi for transmog_app::TlsGrease {
         let _ = &budget;
         Ok(match *value {
             0 => Self::Chromium,
-            1 => Self::NoSignature,
-            2 => Self::Disabled,
+            1 => Self::Disabled,
             _ => return Err(invalid("Invalid TlsGrease discriminant")),
         })
     }

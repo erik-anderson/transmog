@@ -501,8 +501,8 @@ dependencies = [
 
 [[package]]
 name = "boring"
-version = "5.3.0"
-source = "git+https://github.com/cloudflare/boring?rev=2bea8245d9b21776bc9f767b4e82dc2a78a5a262#2bea8245d9b21776bc9f767b4e82dc2a78a5a262"
+version = "5.6.1"
+source = "git+https://github.com/cloudflare/boring?rev=bc01bd8249003637bbe5d7745fcb8502467f3a0b#bc01bd8249003637bbe5d7745fcb8502467f3a0b"
 dependencies = [
  "bitflags",
  "boring-sys",
@@ -513,8 +513,8 @@ dependencies = [
 
 [[package]]
 name = "boring-sys"
-version = "5.3.0"
-source = "git+https://github.com/cloudflare/boring?rev=2bea8245d9b21776bc9f767b4e82dc2a78a5a262#2bea8245d9b21776bc9f767b4e82dc2a78a5a262"
+version = "5.6.1"
+source = "git+https://github.com/cloudflare/boring?rev=bc01bd8249003637bbe5d7745fcb8502467f3a0b#bc01bd8249003637bbe5d7745fcb8502467f3a0b"
 dependencies = [
  "bindgen",
  "cmake",
@@ -2310,15 +2310,13 @@ dependencies = [
 
 [[package]]
 name = "hyper-boring"
-version = "5.3.0"
-source = "git+https://github.com/cloudflare/boring?rev=2bea8245d9b21776bc9f767b4e82dc2a78a5a262#2bea8245d9b21776bc9f767b4e82dc2a78a5a262"
+version = "5.6.1"
+source = "git+https://github.com/cloudflare/boring?rev=bc01bd8249003637bbe5d7745fcb8502467f3a0b#bc01bd8249003637bbe5d7745fcb8502467f3a0b"
 dependencies = [
- "antidote",
  "boring",
  "http",
  "hyper",
  "hyper-util",
- "linked_hash_set",
  "tokio",
  "tokio-boring",
  "tower-layer",
@@ -6581,11 +6579,13 @@ dependencies = [
 
 [[package]]
 name = "tokio-boring"
-version = "5.3.0"
-source = "git+https://github.com/cloudflare/boring?rev=2bea8245d9b21776bc9f767b4e82dc2a78a5a262#2bea8245d9b21776bc9f767b4e82dc2a78a5a262"
+version = "5.6.1"
+source = "git+https://github.com/cloudflare/boring?rev=bc01bd8249003637bbe5d7745fcb8502467f3a0b#bc01bd8249003637bbe5d7745fcb8502467f3a0b"
 dependencies = [
+ "antidote",
  "boring",
  "boring-sys",
+ "linked_hash_set",
  "tokio",
 ]
 

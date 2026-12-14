@@ -655,7 +655,7 @@ export interface NetworkProfileSettings {
   tlsVersions: "tls12-and13" | "tls12-only" | "tls13-only";
   compatibilityCiphers: boolean;
   hybridKeyExchange: boolean;
-  grease: "chromium" | "no-signature" | "disabled";
+  grease: "chromium" | "disabled";
   randomizeExtensions: boolean;
   echGrease: boolean;
   encryptedClientHello: boolean;

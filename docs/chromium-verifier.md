@@ -7,25 +7,23 @@ different verifier. Future relaxations belong in explicit settings on this
 same implementation, rather than in alternate verification paths.
 
 The unmodified PKI target is pinned to BoringSSL
-`427ec40cc8edc545253289232e885708c409e5ea`, matching our boring-sys submodule.
+`d3bf4795ad5b79d646cddf2fec687da5b9b502db`, matching our boring-sys submodule.
 The thin [native bridge](../crates/tls-native/native/verifier.cc) links it to the
 existing crypto instance. Its snapshot, licenses and source hashes are in
 `third_party/boringssl-pki`; `scripts/vendor-boringssl-pki.py --check` verifies
 them. Update the PKI snapshot together with the pinned Rust boring family.
 
 The comparison release is Chromium **154.0.8037.99**, whose BoringSSL revision
-is `ac39ea6853833c1f18fd23614091d11855e71752`. Comparing the two revisions found
-no traditional X.509 path-building/verification changes: the relevant later
-changes concern MTC error handling and OCSP parsing. Transmog does not enable
-MTC anchors. This is shared PKI behavior, not a claim of complete Chrome browser
-certificate-verification parity.
+is `ac39ea6853833c1f18fd23614091d11855e71752`. The newer PKI snapshot checks
+eight blocked intermediate keys during path verification. All eight are also
+on Transmog's Chromium SPKI blocklist. Transmog does not enable MTC anchors.
 
 The shared pin is stricter than Chromium 154's OCSP parser about the required
 empty payload of GOOD/UNKNOWN status NULLs. Transmog retains the unmodified
-upstream parser: malformed status encodings soft-fail as invalid/unknown under
-the default policy. Valid stapled responses use the same signature, issuer and
-freshness checks. This malformed-input difference is not full byte-for-byte
-browser parity.
+upstream parser. Malformed status encodings soft-fail as invalid or unknown.
+PKI now verifies delegated OCSP responder certificates with its chain verifier.
+Staples use BoringSSL's public OCSP signature policy so a SHA-1 signed revocation
+still rejects the path. The server certificate chain retains its strong digest policy.
 
 ## Trust and verification contexts
 

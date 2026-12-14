@@ -65,8 +65,8 @@ sysinfo = { version = "=0.39.6", default-features = false, features = ["system"]
 async-compression = { version = "=0.4.54", default-features = false, features = ["brotli", "deflate", "gzip", "tokio", "zlib", "zstd"] }
 base64 = "0.22.1"
 dirs = "=7.0.0"
-boring = { version = "=5.3.0", features = ["credential"] }
-boring-sys = "=5.3.0"
+boring = { version = "=5.6.1", features = ["credential"] }
+boring-sys = "=5.6.1"
 foreign-types = "=0.5.0"
 brotli = "=9.1.5"
 bytes = { version = "1.11.1", features = ["serde"] }
@@ -95,7 +95,7 @@ percent-encoding = "2.3.2"
 prost = "=0.14.6"
 hyper = { version = "=1.12.0", features = ["client", "http1", "http2", "server"] }
 h2 = "=0.4.20"
-hyper-boring = "=5.3.0"
+hyper-boring = "=5.6.1"
 hickory-resolver = { version = "=0.26.4", default-features = false, features = ["tokio", "system-config"] }
 hyper-util = { version = "0.1.21", features = ["client", "client-legacy", "http1", "http2", "server", "service", "tokio"] }
 quiche = { version = "=0.30.0", default-features = false, features = ["boringssl-boring-crate", "custom-client-dcid"] }
@@ -114,7 +114,7 @@ toml = "=1.1.6"
 tempfile = "=3.27.0"
 time = { version = "=0.3.55", features = ["parsing", "formatting"] }
 tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-boring = "=5.3.0"
+tokio-boring = "=5.6.1"
 tower-service = "0.3.3"
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt", "json"] }
@@ -129,12 +129,12 @@ swc_ecma_parser = { path = "third_party/swc-ecma-parser" }
 h2 = { path = "third_party/rust-transport/vendor/h2" }
 hyper = { path = "third_party/rust-transport/vendor/hyper" }
 quiche = { path = "third_party/rust-transport/vendor/quiche" }
-# Keep the Boring 5.3.0 release on one immutable revision so native source
+# Keep the Boring release on one immutable revision so native source
 # verification and quiche use the same qualified TLS provider.
-boring = { git = "https://github.com/cloudflare/boring", rev = "2bea8245d9b21776bc9f767b4e82dc2a78a5a262" }
-boring-sys = { git = "https://github.com/cloudflare/boring", rev = "2bea8245d9b21776bc9f767b4e82dc2a78a5a262" }
-hyper-boring = { git = "https://github.com/cloudflare/boring", rev = "2bea8245d9b21776bc9f767b4e82dc2a78a5a262" }
-tokio-boring = { git = "https://github.com/cloudflare/boring", rev = "2bea8245d9b21776bc9f767b4e82dc2a78a5a262" }
+boring = { git = "https://github.com/cloudflare/boring", rev = "bc01bd8249003637bbe5d7745fcb8502467f3a0b" }
+boring-sys = { git = "https://github.com/cloudflare/boring", rev = "bc01bd8249003637bbe5d7745fcb8502467f3a0b" }
+hyper-boring = { git = "https://github.com/cloudflare/boring", rev = "bc01bd8249003637bbe5d7745fcb8502467f3a0b" }
+tokio-boring = { git = "https://github.com/cloudflare/boring", rev = "bc01bd8249003637bbe5d7745fcb8502467f3a0b" }
 
 [workspace.lints.cargo]
 unused_dependencies = "deny"

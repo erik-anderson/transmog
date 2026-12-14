@@ -42,8 +42,8 @@ patches described below, with paths resolving to the reviewed source trees.
 The repository's Rust and .NET examples already use the patched root workspace.
 
 `transmog-tls-native` contains the narrow native boundary for client certificate
-requests, alternate server credentials and signature-algorithm GREASE omitted by
-the safe wrapper. It owns native references and selected public-chain evidence
+requests and alternate server credentials omitted by the safe wrapper.
+It owns native references and selected public-chain evidence
 using that same BoringSSL instance. Algorithm and trust policy remain in
 `transmog-tls`; see the
 [negotiation policy](chromium-negotiation.md#algorithms-and-clienthello) and

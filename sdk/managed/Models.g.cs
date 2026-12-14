@@ -97,12 +97,11 @@ public enum TlsVersions : uint
     Tls12Only = 1,
     Tls13Only = 2,
 }
-// Reserved algorithm and extension offers, including independent signature GREASE.
+// Reserved algorithm and extension offers.
 public enum TlsGrease : uint
 {
     Chromium = 0,
-    NoSignature = 1,
-    Disabled = 2,
+    Disabled = 1,
 }
 // Certificate trust and PKI metadata source for origin connections.
 public enum RootStore : uint

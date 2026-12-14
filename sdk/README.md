@@ -5,9 +5,10 @@ the desktop. C++ hosts use `transmog::Application`; .NET calls C exports that
 delegate to that public C++ implementation. Crubit and Rust adapters are private
 build inputs. The opt-in SDK workspace adds no app or CLI dependency.
 
-This is a **same-build evaluation interface, ABI revision 5**. Build the SDK
-from this repository; native consumers need only the staged headers/library and a
-compatible platform runtime. Rebuild the consumer and library together.
+This is a **same-build evaluation interface, ABI revision 6**. Revision 6
+assigns `TlsGrease::Disabled` the value `1`. Rebuild the consumer and library
+together. Native consumers need only the staged headers and library from this
+repository and a compatible platform runtime.
 Release packaging and compatibility across SDK builds remain deferred.
 
 ## Build and consume
@@ -272,9 +273,7 @@ page is destroyed or replaced. Optional metadata distinguishes absence from an
 empty string. `error()` projects the original AppError without serialization.
 The C API uses an opaque `transmog_sdk_body_page`, fixed-layout view/error
 structs, explicit 32-bit enum/boolean values, and `body_page_free`. Every buffer
-belongs to that page; callers never free a borrowed pointer. ABI revision 5
-updates the generated structures for settings, queries and traffic results.
-Rebuild consumers and the library together before exchanging typed views.
+belongs to that page. Callers never free a borrowed pointer.
 Bytes preserve content encoding; HTTP transfer framing and TLS are excluded.
 `max_bytes` is a per-call budget (1 byte through 16 MiB); the store may impose a lower limit.
 Advance by the returned byte count. This transport does not buffer a whole body

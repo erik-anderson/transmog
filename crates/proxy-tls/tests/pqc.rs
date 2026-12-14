@@ -321,10 +321,13 @@ fn custom_profile_controls_actual_tcp_offers_and_capture_provenance() {
                 .all(|(kind, _)| !is_grease(*kind) && ![27, 0xfe0d].contains(kind))
         );
         let extensions: BTreeMap<_, _> = hello.extensions.into_iter().collect();
-        assert_eq!(
-            signature_algorithms(&extensions[&13]),
-            CHROMIUM_SIGNATURE_ALGORITHMS
-        );
+        // The PQ patch omits ML-DSA only when the client cannot offer TLS 1.3.
+        let signatures = if versions == TlsVersions::Tls12Only {
+            &CHROMIUM_SIGNATURE_ALGORITHMS[ML_DSA.len()..]
+        } else {
+            CHROMIUM_SIGNATURE_ALGORITHMS.as_slice()
+        };
+        assert_eq!(signature_algorithms(&extensions[&13]), signatures);
         assert_eq!(signature_algorithms(&extensions[&10]), [29, 23, 24]);
         let tls12: Vec<_> = hello
             .ciphers
@@ -406,7 +409,7 @@ fn custom_profile_controls_quic_context_before_capture_callback_reinstallation()
     });
     let mut profile = NetworkProfileSnapshot::default();
     profile.settings.root_store = transmog_core::network_profile::RootStore::Os;
-    profile.settings.grease = TlsGrease::NoSignature;
+    profile.settings.grease = TlsGrease::Disabled;
     profile.settings.hybrid_key_exchange = false;
     profile.settings.ech_grease = false;
     profile.settings.certificate_compression = false;
@@ -426,8 +429,7 @@ fn custom_profile_controls_quic_context_before_capture_callback_reinstallation()
         CHROMIUM_QUIC_SIGNATURE_ALGORITHMS
     );
     let groups = signature_algorithms(observed[0][1].as_ref().unwrap());
-    assert!(is_grease(groups[0]));
-    assert_eq!(&groups[1..], [29, 23, 24]);
+    assert_eq!(groups, [29, 23, 24]);
     assert_eq!(&observed[0][2..], [None, None]);
     assert_eq!(capture.snapshot().network_profile, Some(profile));
 }
@@ -546,15 +548,20 @@ fn production_tcp_general_grease_preserves_real_preferences() {
 
 #[test]
 fn production_tcp_signature_grease_preserves_real_algorithms_and_handshakes() {
+    use transmog_core::network_profile::{NetworkProfileSnapshot, RootStore, TlsGrease};
     let ca = ProxyCa::generate("Signature GREASE TCP root", 2).unwrap();
     let leaf = ca
         .issue(EndpointIdentity::parse("localhost").unwrap(), 1)
         .unwrap();
     for version in [SslVersion::TLS1_2, SslVersion::TLS1_3] {
-        let mut baseline = factory(&ca)
-            .synchronous_connector_builder(b"\x02h2\x08http/1.1")
+        let mut profile = NetworkProfileSnapshot::default();
+        profile.settings.root_store = RootStore::Os;
+        profile.settings.grease = TlsGrease::Disabled;
+        let baseline = factory(&ca)
+            .with_network_profile(profile)
+            .unwrap()
+            .synchronous_connector()
             .unwrap();
-        transmog_tls_native::set_signature_algorithm_grease(&mut baseline, false);
         let acceptor = || {
             DownstreamTlsContextFactory::new(DownstreamTlsPolicy {
                 minimum_version: version,
@@ -563,7 +570,9 @@ fn production_tcp_signature_grease_preserves_real_algorithms_and_handshakes() {
             .acceptor(&leaf)
             .unwrap()
         };
-        let (tls, _) = handshake(acceptor(), &baseline.build());
+        let (tls, _) = handshake(acceptor(), &baseline);
+        let hello = recorded_hello(&tls.get_ref().written);
+        assert!(hello.ciphers.iter().all(|&cipher| !is_grease(cipher)));
         let expected = signature_algorithms(&hello_extensions(&tls.get_ref().written)[&13]);
         assert_eq!(expected, CHROMIUM_SIGNATURE_ALGORITHMS);
         assert!(expected.iter().all(|&value| !is_grease(value)));
@@ -1075,7 +1084,7 @@ fn chromium_quic_offer_reaches_the_peer_and_preserves_handshakes() {
     let leaf = ca
         .issue(EndpointIdentity::parse("localhost").unwrap(), 1)
         .unwrap();
-    for ordinary_grease in [false, true] {
+    for grease in [false, true] {
         let observed = Arc::new(Mutex::new(Vec::new()));
         let recorder = observed.clone();
         let mut server = SslContext::builder(SslMethod::tls()).unwrap();
@@ -1102,8 +1111,8 @@ fn chromium_quic_offer_reaches_the_peer_and_preserves_handshakes() {
         let mut client = factory(&ca).quiche_context_builder().unwrap();
         let capture = factory(&ca).capture(Some("localhost".into()), vec!["h3".into()]);
         capture.attach_context(&mut client).unwrap();
-        // Explicit NoSignature custom mode can still request ordinary GREASE.
-        if ordinary_grease {
+        // Exercise BoringSSL's combined switch alongside the production QUIC default.
+        if grease {
             client.set_grease_enabled(true);
         }
         let (mut client, _) = quic_handshake(quic_config(client), quic_config(server));
@@ -1115,20 +1124,21 @@ fn chromium_quic_offer_reaches_the_peer_and_preserves_handshakes() {
         assert_eq!(observed.len(), 1);
         let advertised = signature_algorithms(observed[0][0].as_ref().unwrap());
         let groups = signature_algorithms(observed[0][1].as_ref().unwrap());
-        let offset = usize::from(ordinary_grease);
-        assert_eq!(is_grease(groups[0]), ordinary_grease);
+        let offset = usize::from(grease);
+        assert_eq!(is_grease(groups[0]), grease);
         assert_eq!(&groups[offset..], [HYBRID_GROUP, 29, 23, 24]);
         let versions = observed[0][2].as_ref().unwrap();
-        assert_eq!(is_grease(u16_be(&versions[1..])), ordinary_grease);
+        assert_eq!(is_grease(u16_be(&versions[1..])), grease);
         assert_eq!(&versions[1 + offset * 2..], [3, 4]);
         let shares = observed[0][3].as_ref().unwrap();
-        assert_eq!(is_grease(u16_be(&shares[2..])), ordinary_grease);
+        assert_eq!(is_grease(u16_be(&shares[2..])), grease);
         assert_eq!(observed[0][4], None);
         assert_eq!(observed[0][5], None);
         assert_eq!(observed[0][6].as_deref(), Some([2, 0, 2].as_slice()));
         assert_ech_grease(observed[0][7].as_ref().unwrap());
         assert!(capture.snapshot().valid());
-        assert_eq!(advertised, CHROMIUM_QUIC_SIGNATURE_ALGORITHMS);
+        assert_eq!(is_grease(advertised[0]), grease);
+        assert_eq!(&advertised[offset..], CHROMIUM_QUIC_SIGNATURE_ALGORITHMS);
     }
 }
 
@@ -1604,20 +1614,31 @@ fn every_downstream_credential_sends_its_intermediate_chain() {
     {
         // Only the root is trusted; success requires the server to send the intermediate.
         for single in [false, true] {
-            let acceptor = if single {
-                factory.acceptor(&leaves[index]).unwrap()
+            let capture = TlsCapture::new(transmog_core::TlsEvidence::default());
+            let offered = if single {
+                std::slice::from_ref(&leaves[index])
             } else {
-                factory
-                    .acceptor_credentials_captured(&leaves, None)
-                    .unwrap()
+                &leaves
             };
+            let acceptor = factory
+                .acceptor_credentials_captured(offered, Some(&capture))
+                .unwrap();
             let mut client = connector(&root);
             client.set_verify_algorithm_prefs(&[scheme]).unwrap();
             let (tls, _) = handshake(acceptor, &client.build());
             assert_eq!(tls.ssl().peer_signature_algorithm(), Some(scheme));
-            assert!(tls.ssl().peer_cert_chain().unwrap().iter().any(|cert| {
-                cert.to_der().unwrap() == intermediate.certificate().to_der().unwrap()
-            }));
+            capture.server_credential_issuers(offered);
+            let evidence = capture.snapshot();
+            let peer = tls.ssl().peer_cert_chain().unwrap();
+            assert_eq!(peer.len(), 2);
+            assert_eq!(
+                peer[1].to_der().unwrap(),
+                intermediate.certificate().to_der().unwrap()
+            );
+            assert_eq!(evidence.server_chain.len(), peer.len());
+            for (captured, received) in evidence.server_chain.iter().zip(peer) {
+                assert_eq!(captured.der.as_ref(), received.to_der().unwrap());
+            }
         }
     }
 }

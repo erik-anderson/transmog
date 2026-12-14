@@ -18,7 +18,7 @@ static bool check(const transmog::Result &result) {
 }
 
 static int self_test(Application &app) {
-  if (transmog::abi_version() != 5 || transmog_c_header_version() != 5)
+  if (transmog::abi_version() != 6 || transmog_c_header_version() != 6)
     return 1;
   auto query = Application::default_session_query_input();
   auto start = Application::default_proxy_start_request();

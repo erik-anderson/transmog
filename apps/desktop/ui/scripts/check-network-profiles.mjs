@@ -217,14 +217,21 @@ export async function checkNetworkProfiles(page, root) {
     assert.equal(await localTrust.isEnabled(), choice !== "os");
     assert.equal(await localTrust.isChecked(), true, "Root switching lost the local trust choice");
   }
-  await dialog.getByLabel("Profile GREASE").selectOption("no-signature");
+  const grease = dialog.getByLabel("Profile GREASE");
+  assert.deepEqual(
+    await grease.locator("option").evaluateAll((options) => options.map((o) => o.value)),
+    ["chromium", "disabled"],
+  );
+  await grease.focus();
+  await grease.press("End");
+  assert.equal(await grease.inputValue(), "disabled");
   await dialog.getByLabel("Send a dummy ECH extension", { exact: true }).uncheck();
   assert.match(await dialog.locator(".profile-differences").textContent(), /2 changes/);
   // Closing keeps a draft; reopening never replaces it with refreshed settings.
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "hidden" });
   await panel.getByRole("button", { name: "Resume draft…", exact: true }).click();
-  assert.equal(await dialog.getByLabel("Profile GREASE").inputValue(), "no-signature");
+  assert.equal(await grease.inputValue(), "disabled");
   // Slow saving disables duplicate submits and cannot be cancelled halfway through activation.
   await page.evaluate(() => {
     globalThis.__workspaceFixture.delayNetworkSave = true;

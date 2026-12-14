@@ -54,8 +54,8 @@ Transmog includes the following third-party software.
 | block-padding | 0.3.3 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils |
 | block2 | 0.6.2 | MIT | https://github.com/madsmtm/objc2 |
 | blocking | 1.7.0 | Apache-2.0 OR MIT | https://github.com/smol-rs/blocking |
-| boring | 5.3.0 | Apache-2.0 | https://github.com/cloudflare/boring/tree/2bea8245d9b21776bc9f767b4e82dc2a78a5a262 |
-| boring-sys | 5.3.0 | MIT | https://github.com/cloudflare/boring/tree/2bea8245d9b21776bc9f767b4e82dc2a78a5a262 |
+| boring | 5.6.1 | Apache-2.0 | https://github.com/cloudflare/boring/tree/bc01bd8249003637bbe5d7745fcb8502467f3a0b |
+| boring-sys | 5.6.1 | MIT | https://github.com/cloudflare/boring/tree/bc01bd8249003637bbe5d7745fcb8502467f3a0b |
 | brotli | 9.1.5 | BSD-3-Clause AND MIT | https://github.com/dropbox/rust-brotli |
 | brotli-decompressor | 6.4.2 | BSD-3-Clause/MIT | https://github.com/dropbox/rust-brotli-decompressor |
 | bs58 | 0.5.1 | MIT/Apache-2.0 | https://github.com/Nullus157/bs58-rs |
@@ -233,7 +233,7 @@ Transmog includes the following third-party software.
 | httpdate | 1.0.3 | MIT OR Apache-2.0 | https://github.com/pyfisch/httpdate |
 | hybrid-array | 0.4.16 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hybrid-array |
 | hyper | 1.12.0 | MIT | https://static.crates.io/crates/hyper/hyper-1.12.0.crate |
-| hyper-boring | 5.3.0 | MIT OR Apache-2.0 | https://github.com/cloudflare/boring/tree/2bea8245d9b21776bc9f767b4e82dc2a78a5a262 |
+| hyper-boring | 5.6.1 | MIT OR Apache-2.0 | https://github.com/cloudflare/boring/tree/bc01bd8249003637bbe5d7745fcb8502467f3a0b |
 | hyper-rustls | 0.27.10 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/hyper-rustls |
 | hyper-util | 0.1.22 | MIT | https://github.com/hyperium/hyper-util |
 | iana-time-zone | 0.1.65 | MIT OR Apache-2.0 | https://github.com/strawlab/iana-time-zone |
@@ -606,7 +606,7 @@ Transmog includes the following third-party software.
 | tinystr | 0.8.5 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | tinyvec | 1.13.3 | Zlib OR Apache-2.0 OR MIT | https://github.com/Lokathor/tinyvec |
 | tokio | 1.54.1 | MIT | https://github.com/tokio-rs/tokio |
-| tokio-boring | 5.3.0 | MIT OR Apache-2.0 | https://github.com/cloudflare/boring/tree/2bea8245d9b21776bc9f767b4e82dc2a78a5a262 |
+| tokio-boring | 5.6.1 | MIT OR Apache-2.0 | https://github.com/cloudflare/boring/tree/bc01bd8249003637bbe5d7745fcb8502467f3a0b |
 | tokio-macros | 2.7.2 | MIT | https://github.com/tokio-rs/tokio |
 | tokio-rustls | 0.26.6 | MIT OR Apache-2.0 | https://github.com/rustls/tokio-rustls |
 | tokio-stream | 0.1.19 | MIT | https://github.com/tokio-rs/tokio |
@@ -2372,7 +2372,7 @@ SOFTWARE.
 
 ## BoringSSL PKI
 
-The unmodified PKI target from BoringSSL 427ec40cc8edc545253289232e885708c409e5ea is compiled against the same boring-sys crypto instance. Source hashes and licenses: `third_party/boringssl-pki`.
+The unmodified PKI target from BoringSSL d3bf4795ad5b79d646cddf2fec687da5b9b502db is compiled against the same boring-sys crypto instance. Source hashes and licenses: `third_party/boringssl-pki`.
 
 
                                  Apache License
@@ -3085,14 +3085,14 @@ SOFTWARE.
 
 ## Qualified BoringSSL native source and patches
 
-SSL/crypto source: https://boringssl.googlesource.com/boringssl/+/427ec40cc8edc545253289232e885708c409e5ea. Rust bindings: https://github.com/cloudflare/boring/tree/2bea8245d9b21776bc9f767b4e82dc2a78a5a262.
+SSL/crypto source: https://boringssl.googlesource.com/boringssl/+/d3bf4795ad5b79d646cddf2fec687da5b9b502db. Rust bindings: https://github.com/cloudflare/boring/tree/bc01bd8249003637bbe5d7745fcb8502467f3a0b.
 
 Only the patches marked applied below are included in this qualified native build.
 
 | Upstream patch | Applied | SHA-256 |
 |---|---|---|
-| [bad-cert-verification.patch](https://github.com/cloudflare/boring/blob/2bea8245d9b21776bc9f767b4e82dc2a78a5a262/boring-sys/patches/bad-cert-verification.patch) | No | 1e5c0e034f8ba5bc6699fcfb7cf1768fa8ad162be513061d09285b5285fc8113 |
-| [boring-pq.patch](https://github.com/cloudflare/boring/blob/2bea8245d9b21776bc9f767b4e82dc2a78a5a262/boring-sys/patches/boring-pq.patch) | Yes | 25bb5efaba76f5d0d3abcc335f081b258d408bbab416feca21e343cf89ebf2b3 |
-| [relax-cert-validation.patch](https://github.com/cloudflare/boring/blob/2bea8245d9b21776bc9f767b4e82dc2a78a5a262/boring-sys/patches/relax-cert-validation.patch) | No | ae2b951654f6b79590af47ee9e3c263f5fe4d36f57428c4aeb7307e8d580ebe0 |
-| [rpk.patch](https://github.com/cloudflare/boring/blob/2bea8245d9b21776bc9f767b4e82dc2a78a5a262/boring-sys/patches/rpk.patch) | No | 6051949fe7cb5cbb290b41830b1d8b0714d4eeb2d25a306f76716087a9caba0a |
-| [underscore-wildcards.patch](https://github.com/cloudflare/boring/blob/2bea8245d9b21776bc9f767b4e82dc2a78a5a262/boring-sys/patches/underscore-wildcards.patch) | No | 6a410a73a6d5eb83f0d10305217089444a7ead52f386b6c8b9611347796a7385 |
+| [bad-cert-verification.patch](https://github.com/cloudflare/boring/blob/bc01bd8249003637bbe5d7745fcb8502467f3a0b/boring-sys/patches/bad-cert-verification.patch) | No | 1e5c0e034f8ba5bc6699fcfb7cf1768fa8ad162be513061d09285b5285fc8113 |
+| [boring-pq.patch](https://github.com/cloudflare/boring/blob/bc01bd8249003637bbe5d7745fcb8502467f3a0b/boring-sys/patches/boring-pq.patch) | Yes | 929a05fa68073cacc39ffdd91895b7f3bb33ef4928301a2d649be680efa098fa |
+| [relax-cert-validation.patch](https://github.com/cloudflare/boring/blob/bc01bd8249003637bbe5d7745fcb8502467f3a0b/boring-sys/patches/relax-cert-validation.patch) | No | ae2b951654f6b79590af47ee9e3c263f5fe4d36f57428c4aeb7307e8d580ebe0 |
+| [rpk.patch](https://github.com/cloudflare/boring/blob/bc01bd8249003637bbe5d7745fcb8502467f3a0b/boring-sys/patches/rpk.patch) | No | 6051949fe7cb5cbb290b41830b1d8b0714d4eeb2d25a306f76716087a9caba0a |
+| [underscore-wildcards.patch](https://github.com/cloudflare/boring/blob/bc01bd8249003637bbe5d7745fcb8502467f3a0b/boring-sys/patches/underscore-wildcards.patch) | No | 6a410a73a6d5eb83f0d10305217089444a7ead52f386b6c8b9611347796a7385 |

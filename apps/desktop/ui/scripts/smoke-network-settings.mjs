@@ -81,7 +81,7 @@ export async function smokeNetworkSettings(call, evaluate, screenshotPath) {
     profileForm.elements.namedItem('name').value='Native diagnostic profile';
     for(const name of ['http2','http3','reuseConnections'])profileForm.elements.namedItem(name).checked=false;
     profiles.edit(new Event('change',{bubbles:true}));
-    profileForm.elements.namedItem('grease').value='no-signature';profiles.edit(new Event('change'));
+    profileForm.elements.namedItem('grease').value='disabled';profiles.edit(new Event('change'));
     await profiles.saveEditor(new Event('submit',{cancelable:true}),false);
     if((await window.__TAURI_INTERNALS__.invoke('product_state')).preferences.networkProfiles.activeProfile.id!=='webview2-chromium-154')throw new Error('Save only activated the native profile');
     await profiles.useProfile();

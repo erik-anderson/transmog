@@ -37,11 +37,15 @@ HTTP/3 requires TLS 1.3. Disabling all HTTP protocols intentionally blocks new
 outbound work. Server reuse defaults on; disabling it gives subsequent requests
 dedicated H1/H2/H3 connections, including viewer Composer.
 
-**More handshake options** contains ordinary and signature GREASE, extension
+**More handshake options** contains GREASE, extension
 order, real ECH, ECH GREASE, certificate compression, separate H2/H3 ALPS choices,
 Trust Anchor IDs and an optional full path to `crs.pb`. ECH GREASE sends a dummy
 extension and does not encrypt the server name. Trust Anchor IDs are independent
 of PQC algorithm choices.
+
+**GREASE** controls ordinary and signature GREASE together. Chromium enables
+both on TCP and neither on QUIC. Disabled turns both off.
+ECH GREASE remains independent.
 
 **Profile details** explains the Client Hints limitation: Transmog applies ALPS
 transport settings and records server preferences, but leaves hint values and

@@ -15,6 +15,7 @@ and [TCP signature preferences](https://github.com/chromium/chromium/blob/154.0.
 | Purpose | Offer and behavior |
 | --- | --- |
 | TLS 1.3 key exchange | `X25519MLKEM768` (`0x11ec`), followed by X25519, P-256 and P-384. Initial shares cover the hybrid group and X25519. |
+| TCP TLS 1.2 only | The BoringSSL PQ patch omits all three ML-DSA schemes when the maximum offered version is TLS 1.2. |
 | TCP TLS 1.3 authentication | ML-DSA-44/65/87 (`0x0904`–`0x0906`) precede the non-PQC signature preferences; RSA/SHA-1 is excluded. |
 | QUIC TLS authentication | Chromium's nine BoringSSL signature preferences, without ML-DSA. TLS 1.3 cannot select the advertised RSA PKCS#1 schemes. |
 
@@ -27,8 +28,8 @@ TLS 1.2 uses non-PQC algorithms. Each TLS leg negotiates independently; see
 downstream selection and trust-chain limits.
 
 TCP ClientHellos enable ordinary GREASE and prepend a reserved GREASE signature
-scheme. QUIC omits those offers under the built-in recipe. Signature GREASE is
-independent of ordinary GREASE and does not change CertificateRequest algorithms.
+scheme. QUIC omits those offers under the built-in recipe. BoringSSL controls both forms
+with one switch. This does not change CertificateRequest algorithms.
 Both transports randomize extension order while preserving TLS ordering rules.
 Custom profiles expose GREASE choices separately from real algorithm preferences.
 

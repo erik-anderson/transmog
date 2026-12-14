@@ -122,19 +122,17 @@ enum {
   TRANSMOG_TLS_VERSIONS_TLS13_ONLY = 2,
 };
 #endif
-// Reserved algorithm and extension offers, including independent signature GREASE.
+// Reserved algorithm and extension offers.
 #ifdef __cplusplus
 enum class transmog_sdk_tls_grease : uint32_t {
   Chromium = 0,
-  NoSignature = 1,
-  Disabled = 2,
+  Disabled = 1,
 };
 #else
 typedef uint32_t transmog_sdk_tls_grease;
 enum {
   TRANSMOG_TLS_GREASE_CHROMIUM = 0,
-  TRANSMOG_TLS_GREASE_NO_SIGNATURE = 1,
-  TRANSMOG_TLS_GREASE_DISABLED = 2,
+  TRANSMOG_TLS_GREASE_DISABLED = 1,
 };
 #endif
 // Certificate trust and PKI metadata source for origin connections.

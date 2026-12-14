@@ -85,6 +85,17 @@ fn generated_inputs_preserve_nested_models_and_exact_values() {
 }
 
 #[test]
+fn abi_6_grease_values_roundtrip() {
+    use transmog_app::TlsGrease;
+    for (setting, value) in [(TlsGrease::Chromium, 0), (TlsGrease::Disabled, 1)] {
+        assert_eq!(Projected::new(setting).unwrap().view, value);
+        roundtrip(setting);
+    }
+    let invalid = unsafe { TlsGrease::read(&2, &mut InputBudget::default()) };
+    assert_eq!(invalid.unwrap_err().category, ErrorCategory::InvalidInput);
+}
+
+#[test]
 fn invalid_abi_values_fail_before_calling_the_application() {
     let mut request = Projected::new(SessionQueryInput::default()).unwrap().view;
     let read = |value: &models::ViewSessionQueryInput| unsafe {

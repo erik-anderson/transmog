@@ -1,8 +1,8 @@
 # BoringSSL PKI
 
 The unmodified PKI target from BoringSSL commit
-`427ec40cc8edc545253289232e885708c409e5ea`, the submodule used by our
-`cloudflare/boring` revision `2bea8245d9b21776bc9f767b4e82dc2a78a5a262`.
+`d3bf4795ad5b79d646cddf2fec687da5b9b502db`, the submodule used by our
+`cloudflare/boring` revision `bc01bd8249003637bbe5d7745fcb8502467f3a0b`.
 Chromium uses this PKI implementation for certificate path building and RFC 5280
 verification. The Rust binding currently builds SSL and crypto but does not
 expose this separate target. We compile PKI only and link it to that same crypto
@@ -16,5 +16,5 @@ previous directory if publication fails. Checks reject unlisted files and links.
 `manifest.json` records the upstream source list and exact file hashes. Update
 this snapshot together with the pinned boring family, never independently.
 
-Upstream: https://boringssl.googlesource.com/boringssl/+/427ec40cc8edc545253289232e885708c409e5ea/pki/
+Upstream: https://boringssl.googlesource.com/boringssl/+/d3bf4795ad5b79d646cddf2fec687da5b9b502db/pki/
 Licenses are in `LICENSE` and each original source header.

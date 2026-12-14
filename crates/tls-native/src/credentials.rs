@@ -3,7 +3,7 @@ use boring::{
     error::ErrorStack,
     ex_data::Index,
     pkey::{HasPublic, Id, PKey, PKeyRef, Private},
-    ssl::{SslContextBuilder, SslCredential, SslCredentialRef, SslRef, SslSignatureAlgorithm},
+    ssl::{SslContextBuilder, SslCredential, SslRef, SslSignatureAlgorithm},
     x509::X509,
 };
 use foreign_types::{ForeignType, ForeignTypeRef};
@@ -19,15 +19,9 @@ fn chain_index() -> Result<Index<SslCredential, Vec<X509>>, ErrorStack> {
 /// Copies the selected credential's public chain while handshake callbacks run.
 /// The legacy certificate getter describes the configured fallback instead.
 pub fn selected_credential_chain(ssl: &SslRef) -> Option<Vec<X509>> {
-    let index = chain_index().ok()?;
-    // SAFETY: the getter's borrowed credential remains alive throughout this
-    // synchronous SSL borrow. Only independently owned public references escape.
-    let pointer = unsafe { boring_sys::SSL_get0_selected_credential(ssl.as_ptr()) };
-    if pointer.is_null() {
-        return None;
-    }
-    let credential = unsafe { SslCredentialRef::from_ptr(pointer.cast_mut()) };
-    credential.ex_data(index).cloned()
+    ssl.selected_credential()?
+        .ex_data(chain_index().ok()?)
+        .cloned()
 }
 
 /// ML-DSA parameter sets advertised by Chromium for TLS authentication.
@@ -288,8 +282,8 @@ fn add_credential(
         .collect::<Result<Vec<_>, ErrorStack>>()?;
     let pointers: Vec<_> = buffers.iter().map(|buffer| buffer.0.as_ptr()).collect();
     // SAFETY: all arrays and objects are owned and live throughout these
-    // synchronous calls. The set1/add1 APIs retain references. The context is
-    // exclusively borrowed, and this credential is never mutated after add1.
+    // synchronous calls. The set1 APIs retain references. The credential is
+    // exclusively owned until it is added to the context.
     let accepted = unsafe {
         let id_set = if let Some(id) = id {
             boring_sys::SSL_CREDENTIAL_set_must_match_issuer(credential.as_ptr(), 1);
@@ -308,13 +302,11 @@ fn add_credential(
                 pointers.len(),
             ) == 1
             && boring_sys::SSL_CREDENTIAL_set1_private_key(credential.as_ptr(), key.as_ptr()) == 1
-            && boring_sys::SSL_CTX_add1_credential(context.as_ptr(), credential.as_ptr()) == 1
     };
-    if accepted {
-        Ok(())
-    } else {
-        Err(ErrorStack::get())
+    if !accepted {
+        return Err(ErrorStack::get());
     }
+    context.add_credential(&credential)
 }
 
 #[cfg(test)]

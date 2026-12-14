@@ -4,6 +4,7 @@
 #pragma once
 #include "pki/ocsp.h"
 #include "pki/parsed_certificate.h"
+#include "pki/simple_path_builder_delegate.h"
 #include <algorithm>
 #include <limits>
 #include <map>
@@ -449,9 +450,13 @@ inline void Revocation(const Policy &policy, CertPathBuilderResultPath *path,
   evidence->ocsp = 1;
   if (!staple.empty() && path->certs.size() > 1) {
     OCSPVerifyResult::ResponseStatus details;
+    // Match BoringSSL's public CheckOCSP policy. Using the stricter server
+    // certificate policy here would soft-fail SHA-1 signed revocations.
+    SimplePathBuilderDelegate ocsp_delegate(
+        1024, SimplePathBuilderDelegate::DigestPolicy::kWeakAllowSha1);
     const auto status =
-        CheckOCSP(staple, path->certs[0].get(), path->certs[1].get(),
-                  now / 1000, std::nullopt, &details);
+        CheckOCSP(staple, path->certs[0], path->certs[1], now / 1000,
+                  std::nullopt, &ocsp_delegate, &details);
     evidence->ocsp = status == OCSPRevocationStatus::GOOD      ? 2
                      : status == OCSPRevocationStatus::REVOKED ? 3
                                                                : 4;

@@ -25,15 +25,14 @@ pub enum TlsVersions {
     Tls13Only,
 }
 
-/// Reserved algorithm and extension offers, including independent signature GREASE.
+/// Reserved algorithm and extension offers.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TlsGrease {
-    /// Chromium's transport policy: ordinary/signature GREASE on TCP, neither on QUIC.
+    /// Enable ordinary and signature GREASE on TCP, neither on QUIC.
     #[default]
+    #[serde(alias = "no-signature")]
     Chromium,
-    /// Ordinary GREASE without a reserved signature algorithm, on either transport.
-    NoSignature,
     /// Disable both forms of GREASE.
     Disabled,
 }
@@ -239,6 +238,13 @@ impl NetworkProfileSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_grease_setting_loads_as_chromium() {
+        let setting: TlsGrease = serde_json::from_str(r#""no-signature""#).unwrap();
+        assert_eq!(setting, TlsGrease::Chromium);
+        assert_eq!(serde_json::to_value(setting).unwrap(), "chromium");
+    }
 
     #[test]
     fn historical_snapshots_keep_trust_anchor_ids_disabled() {
