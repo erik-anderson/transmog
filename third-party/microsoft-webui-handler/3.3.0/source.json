@@ -1,0 +1,8 @@
+{
+  "package": "microsoft-webui-handler",
+  "version": "3.3.0",
+  "commit": "5e8c7471d24c1386f08ab6669ae8a5a521db0133",
+  "sources": [
+    "https://raw.githubusercontent.com/microsoft/webui/5e8c7471d24c1386f08ab6669ae8a5a521db0133/LICENSE"
+  ]
+}

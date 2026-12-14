@@ -446,7 +446,7 @@ async fn stacked_transfer_codings_are_inspectable_and_unsupported_framing_keeps_
             "Session 2: Response body uses unsupported transfer framing",
             "Session 5: Request body uses unsupported transfer framing",
             "Session 5: Response body uses unsupported transfer framing",
-            "Session 7: chunked body or checksum unavailable"
+            "Session 7: body framing or checksum unavailable"
         ]
     );
     let rows = all_sessions(&source);
@@ -558,7 +558,9 @@ async fn assert_stacked_round_trips(source: &Application, root: &Path) {
     let reopened = app(&root.join("transfer-workspace-cache"));
     import(&reopened, &workspace).await;
     let rows = all_sessions(&reopened);
-    for path in ["/unsupported", "/truncated-chunks"] {
+    // Unsupported framing preserves the wire length. A truncated chunk stream
+    // has no verified payload length, so its framing bytes must not count.
+    for (path, observed) in [("/unsupported", 13), ("/truncated-chunks", 0)] {
         let row = rows.iter().find(|row| row.path == path).unwrap();
         let detail = reopened.session_detail(&row.id).unwrap();
         let lost = detail
@@ -566,7 +568,7 @@ async fn assert_stacked_round_trips(source: &Application, root: &Path) {
             .iter()
             .find(|body| body.boundary == "client-response")
             .unwrap();
-        assert!(lost.observed_bytes > 0);
+        assert_eq!(lost.observed_bytes, observed, "{path}");
         assert_eq!(lost.retained_bytes, 0);
         assert_ne!(lost.availability, transmog_app::BodyAvailability::Complete);
     }

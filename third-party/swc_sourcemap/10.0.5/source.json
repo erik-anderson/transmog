@@ -1,0 +1,10 @@
+{
+  "package": "swc_sourcemap",
+  "version": "10.0.5",
+  "commit": "a46137c65a9584203e031c5245add208ad8f6927",
+  "license": "BSD-3-Clause",
+  "sources": [
+    "https://raw.githubusercontent.com/swc-project/swc-sourcemap/64fcb47c16547d40fb37bbe4d8790b520716c741/LICENSE"
+  ],
+  "note": "The published crate omits its BSD license and declares the SWC monorepo URL. This notice is pinned separately from the fork homepage and retains the original Armin Ronacher copyright."
+}

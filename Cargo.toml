@@ -56,19 +56,19 @@ license = "MIT"
 repository = "https://github.com/erik-anderson/transmog"
 
 [workspace.dependencies]
-rpassword = "=7.5.4"
+rpassword = "=7.5.5"
 # Callers supply keys/nonces and derive raw key bytes; omit RNG and PHC helpers.
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc"] }
 argon2 = { version = "=0.6.0", default-features = false, features = ["alloc"] }
-zeroize = "=1.9.1"
+zeroize = "=1.9.2"
 sysinfo = { version = "=0.39.6", default-features = false, features = ["system"] }
-async-compression = { version = "=0.4.51", default-features = false, features = ["brotli", "deflate", "gzip", "tokio", "zlib", "zstd"] }
+async-compression = { version = "=0.4.54", default-features = false, features = ["brotli", "deflate", "gzip", "tokio", "zlib", "zstd"] }
 base64 = "0.22.1"
 dirs = "=7.0.0"
 boring = { version = "=5.3.0", features = ["credential"] }
 boring-sys = "=5.3.0"
 foreign-types = "=0.5.0"
-brotli = "=9.1.1"
+brotli = "=9.1.5"
 bytes = { version = "1.11.1", features = ["serde"] }
 stacker = "=0.1.25"
 swc_common = { version = "=26.0.0", features = ["sourcemap"] }
@@ -92,11 +92,11 @@ httparse = "=1.10.1"
 image = { version = "=0.25.10", default-features = false, features = ["gif", "ico", "jpeg", "png", "webp"] }
 libc = "=0.2.191"
 percent-encoding = "2.3.2"
-prost = "=0.14.4"
+prost = "=0.14.6"
 hyper = { version = "=1.12.0", features = ["client", "http1", "http2", "server"] }
 h2 = "=0.4.20"
 hyper-boring = "=5.3.0"
-hickory-resolver = { version = "=0.26.3", default-features = false, features = ["tokio", "system-config"] }
+hickory-resolver = { version = "=0.26.4", default-features = false, features = ["tokio", "system-config"] }
 hyper-util = { version = "0.1.21", features = ["client", "client-legacy", "http1", "http2", "server", "service", "tokio"] }
 quiche = { version = "=0.30.0", default-features = false, features = ["boringssl-boring-crate", "custom-client-dcid"] }
 rustls-native-certs = "0.8.5"
@@ -120,8 +120,8 @@ tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt", "json"] }
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Isolation", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_IO", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 # Standalone ZIP tests need a backend even without the WebSocket crate enabling it.
-zip = { version = "=9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs", "aes-crypto"] }
-zstd = { version = "=0.14.3", default-features = false }
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs", "aes-crypto"] }
+zstd = { version = "=0.14.5", default-features = false }
 
 [patch.crates-io]
 v8 = { path = "third_party/rusty-v8" }

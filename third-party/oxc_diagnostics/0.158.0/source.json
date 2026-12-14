@@ -1,0 +1,8 @@
+{
+  "package": "oxc_diagnostics",
+  "version": "0.158.0",
+  "commit": "74e5e665ab8227c3d43abf3ce0e4383830e80c12",
+  "sources": [
+    "https://raw.githubusercontent.com/oxc-project/oxc/74e5e665ab8227c3d43abf3ce0e4383830e80c12/LICENSE"
+  ]
+}

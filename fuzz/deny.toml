@@ -19,6 +19,10 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
+# zstd-sys 2.2.0 bundles both BSD license texts. The shipping policy allows both.
+exceptions = [
+    { name = "zstd-sys", version = "=2.2.0", allow = ["BSD-2-Clause"] },
+]
 
 [bans]
 multiple-versions = "warn"

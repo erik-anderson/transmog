@@ -9,11 +9,6 @@ targets = [
 
 [advisories]
 yanked = "deny"
-# Tauri's metadata includes GTK 0.18 target dependencies even though the
-# desktop crate selects Tauri only on Windows. No configured Transmog target
-# can reach proc-macro-error (verified with target-specific cargo tree checks).
-# Remove this exception before enabling the Linux desktop target.
-#
 # `paste` is an unmaintained proc-macro used only while building the pinned V8
 # runtime. This advisory reports no security vulnerability and the pinned V8
 # stack has no compatible upgrade that removes it. Keep this exact exception
@@ -23,17 +18,11 @@ yanked = "deny"
 # These maintenance advisories describe their merge into zbus 6. Neither Windows
 # target reaches them. Remove the exceptions after the plugin migrates to zbus 6;
 # re-review before enabling Linux desktop.
-# The MCP SDK still requires chrono (including schemars/chrono04). Its latest
-# release has no replacement yet. This maintenance-only advisory reports no
-# vulnerability and has no patched chrono version. Keep this exact exception
-# until the SDK removes chrono; new vulnerability advisories remain denied.
 ignore = [
-    "RUSTSEC-2024-0370",
     "RUSTSEC-2024-0436",
     "RUSTSEC-2026-0370",
     "RUSTSEC-2026-0371",
     "RUSTSEC-2026-0372",
-    "RUSTSEC-2026-0543",
 ]
 
 [licenses]
