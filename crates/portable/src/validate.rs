@@ -25,7 +25,7 @@ fn features(values: &[String]) -> Result<(), Error> {
     }
     Ok(())
 }
-pub(crate) fn collection(value: &Collection) -> Result<(), Error> {
+pub(crate) fn collection(value: &Collection) -> Result<Arc<DeclaredAssets>, Error> {
     if value.format != "transmog-investigation"
         || value.schema_version != 0
         || value.kind != "rules"
@@ -48,22 +48,22 @@ pub(crate) fn collection(value: &Collection) -> Result<(), Error> {
     {
         return Err(invalid("Extension keys require bounded ASCII namespaces"));
     }
-    if value.title.trim().is_empty()
-        || value.title.len() > 512
-        || value.assets.len() > 16384
-        || value.objects.len() > 16384
-        || value.experiments.len() > 32
-    {
-        return Err(invalid("Collection metadata limits exceeded"));
+    if value.title.trim().is_empty() {
+        return Err(invalid("Collection title is required"));
     }
-    groups(value, &assets(value)?)
+    let resolver = assets(value)?;
+    groups(value, &resolver)?;
+    Ok(resolver)
 }
 fn assets(value: &Collection) -> Result<Arc<DeclaredAssets>, Error> {
     let mut objects = BTreeMap::new();
+    let mut total = 0_u64;
     for object in &value.objects {
+        total = total
+            .checked_add(decimal(&object.bytes, true)?)
+            .ok_or_else(|| invalid("Response object lengths overflow"))?;
         if !valid_digest(&object.sha256)
             || object.role != "response-body"
-            || decimal(&object.bytes, true)? > 1024 * 1024 * 1024
             || objects.insert(&object.sha256, &object.bytes).is_some()
         {
             return Err(invalid("Invalid or duplicate response object"));
@@ -106,7 +106,7 @@ fn assets(value: &Collection) -> Result<Arc<DeclaredAssets>, Error> {
     }
     Ok(Arc::new(DeclaredAssets(references)))
 }
-fn groups(value: &Collection, resolver: &Arc<DeclaredAssets>) -> Result<(), Error> {
+pub(crate) fn groups(value: &Collection, resolver: &Arc<DeclaredAssets>) -> Result<(), Error> {
     let mut definitions = BTreeMap::new();
     rules(&value.rules, resolver, &mut definitions)?;
     let mut owners = BTreeMap::new();
@@ -118,20 +118,14 @@ fn groups(value: &Collection, resolver: &Arc<DeclaredAssets>) -> Result<(), Erro
         if experiment.kind != "response-variants" {
             return Err(Error::Unsupported(experiment.kind.clone()));
         }
-        if !experiments.insert(&experiment.id)
-            || experiment.variants.len() > 16
-            || experiment.variants.is_empty()
-        {
-            return Err(invalid("Duplicate response set or variant bound exceeded"));
+        if !experiments.insert(&experiment.id) || experiment.variants.is_empty() {
+            return Err(invalid("Duplicate response set or missing variants"));
         }
         let mut variants = BTreeSet::new();
         for variant in &experiment.variants {
             identity(&variant.id, "1")?;
             name(&variant.label)?;
-            if !variants.insert(&variant.id)
-                || variant.revisions.is_empty()
-                || variant.revisions.len() > 32
-            {
+            if !variants.insert(&variant.id) || variant.revisions.is_empty() {
                 return Err(invalid("Invalid variant revisions"));
             }
             let mut previous = 0;
@@ -196,8 +190,6 @@ fn provenance(value: &crate::Provenance) -> Result<(), Error> {
     if let Some(source) = &value.captured_source {
         if !valid_digest(&source.artifact_sha256)
             || source.source_key.is_empty()
-            || source.source_key.len() > 512
-            || source.exchange_id.as_ref().is_some_and(|id| id.len() > 512)
             || source.boundary != "client-response"
         {
             return Err(invalid("Invalid portable evidence reference"));
@@ -230,9 +222,6 @@ fn rules<'a>(
             value,
             i32::try_from(position).map_err(|_| invalid("Too many rules"))?,
         )?;
-        if value.matcher.examples.len() > 64 {
-            return Err(invalid("Too many matcher examples"));
-        }
         for example in &rule.matcher.examples {
             let headers = example
                 .headers
@@ -257,7 +246,7 @@ fn rules<'a>(
         .map_err(|error| invalid(error.to_string()))?;
     Ok(())
 }
-struct DeclaredAssets(BTreeSet<String>);
+pub(crate) struct DeclaredAssets(BTreeSet<String>);
 impl ResponseAssetResolver for DeclaredAssets {
     fn validate(&self, reference: &str) -> Result<(), String> {
         if self.0.contains(reference) {

@@ -99,13 +99,10 @@ fn rule(id: &str, path: &str) -> Rule {
 fn samples(request: RequestHead, response: Option<ResponseHead>) -> Samples {
     Samples {
         heads: vec![(Some(request), response)],
-        complete: true,
-        remaining: 1_000_000,
-        deadline: Instant::now() + Duration::from_secs(10),
     }
 }
 #[test]
-fn assessment_distinguishes_response_predicates_redaction_missing_heads_and_budget() {
+fn assessment_distinguishes_response_predicates_redaction_and_missing_heads() {
     let mut rule = rule("response", "/");
     rule.matcher.response_status = Some(201);
     rule.matcher.response_headers = vec![HeaderPredicate {
@@ -143,12 +140,10 @@ fn assessment_distinguishes_response_predicates_redaction_missing_heads_and_budg
         samples(request.clone(), Some(hidden)).relevance(&[rule.clone()]),
         "unknown"
     );
-    let mut budget = samples(request, None);
-    budget.remaining = 0;
-    assert_eq!(budget.relevance(&[rule]), "unknown");
-    budget.heads = vec![(None, None)];
-    budget.remaining = 100;
-    assert_eq!(budget.relevance(&[self::rule("missing", "/")]), "unknown");
+    let missing = Samples {
+        heads: vec![(None, None)],
+    };
+    assert_eq!(missing.relevance(&[rule]), "unknown");
 }
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // One integration scenario qualifies full scopes, activation and review lifetimes together.

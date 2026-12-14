@@ -14,16 +14,8 @@ pub(crate) fn bytes(value: &str) -> Result<Vec<u8>, Error> {
 }
 pub(crate) fn headers(values: &[wire::Header]) -> Result<HeaderBlock, Error> {
     let mut result = HeaderBlock::new();
-    if values.len() > 256 {
-        return Err(invalid("Too many response headers"));
-    }
-    let mut count = 0;
     for value in values {
         let decoded = bytes(&value.value_base64)?;
-        count += value.name.len() + decoded.len();
-        if count > 64 * 1024 {
-            return Err(invalid("Response headers exceed 64 KiB"));
-        }
         result.push(
             HeaderField::try_new(value.name.as_bytes(), decoded)
                 .map_err(|_| invalid("Invalid HTTP field"))?,

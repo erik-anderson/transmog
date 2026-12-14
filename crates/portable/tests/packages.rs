@@ -28,6 +28,47 @@ fn prepared(stage: &Path) -> PreparedCase {
     .unwrap()
 }
 #[test]
+fn large_manifest_and_context_survive_transfer_and_working_copy() {
+    let root = tempfile::tempdir().unwrap();
+    let flag = AtomicBool::new(false);
+    let mut manifest = prepared(root.path()).manifest().clone();
+    manifest.title = "Large case".repeat(64);
+    manifest.notes[0].text = "n".repeat(8 * 1024 * 1024);
+    let json = format!(r#"{{"text":"{}"}}"#, "x".repeat(8 * 1024 * 1024)).into_bytes();
+    let digest = transmog_portable::sha256(&json);
+    let object = manifest
+        .objects
+        .iter_mut()
+        .find(|o| o.role == "context")
+        .unwrap();
+    object.sha256.clone_from(&digest);
+    object.bytes = json.len().to_string();
+    manifest.contexts[0].content.sha256 = Some(digest.clone());
+    manifest.contexts[0].content.bytes = Some(object.bytes.clone());
+    let prepared = PreparedCase::prepare(
+        &manifest.encode().unwrap(),
+        root.path(),
+        |sha| {
+            if sha == digest {
+                return Ok(Box::new(std::io::Cursor::new(json.clone())));
+            }
+            Ok(Box::new(File::open(
+                corpus().join("objects/sha256").join(sha),
+            )?))
+        },
+        &flag,
+    )
+    .unwrap();
+    let path = root.path().join("large.tmcase");
+    write_case_package(&prepared, &path, None, false, &flag).unwrap();
+    let package = Package::open(&path, None, &flag).unwrap();
+    let work = package
+        .save_working_copy(&root.path().join("work"), root.path(), &flag)
+        .unwrap();
+    assert_eq!(work.prepared().manifest(), &manifest);
+}
+
+#[test]
 fn native_transfers_preserve_bytes_working_copy_and_pinned_lifetime() {
     let root = tempfile::tempdir().unwrap();
     let value = prepared(root.path());

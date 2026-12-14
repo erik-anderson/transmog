@@ -30,7 +30,7 @@ mod investigation_tests;
 pub struct CaseNoteInput {
     /// New case-local note identity.
     pub id: String,
-    /// Inert authored text, at most 64 KiB.
+    /// Inert authored text.
     pub text: String,
     /// Workspace exchange to rebind to the new derived evidence artifact.
     pub exchange_id: Option<String>,

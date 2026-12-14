@@ -6,29 +6,27 @@ use serde_json::{Map, Value};
 use std::fmt;
 
 pub(crate) fn read(bytes: &[u8]) -> Result<Value, crate::Error> {
-    if bytes.len() > 8 * 1024 * 1024 || bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
-        return Err(crate::invalid("Manifest exceeds eight MiB or has a BOM"));
+    if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        return Err(crate::invalid("Unexpected JSON byte order mark"));
     }
     let mut input = serde_json::Deserializer::from_slice(bytes);
-    let result = Depth(0).deserialize(&mut input)?;
+    let result = Strict.deserialize(&mut input)?;
     input.end()?;
     Ok(result)
 }
 
-struct Depth(usize);
-impl<'de> DeserializeSeed<'de> for Depth {
+// Keep serde_json’s recursion protection for materialized, untrusted values.
+struct Strict;
+impl<'de> DeserializeSeed<'de> for Strict {
     type Value = Value;
     fn deserialize<D: Deserializer<'de>>(self, input: D) -> Result<Value, D::Error> {
-        if self.0 > 32 {
-            return Err(D::Error::custom("JSON nesting exceeds 32"));
-        }
         input.deserialize_any(self)
     }
 }
-impl<'de> Visitor<'de> for Depth {
+impl<'de> Visitor<'de> for Strict {
     type Value = Value;
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("bounded strict JSON")
+        formatter.write_str("strict JSON")
     }
     fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Value, E> {
         Ok(Value::Bool(value))
@@ -60,7 +58,7 @@ impl<'de> Visitor<'de> for Depth {
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut input: A) -> Result<Value, A::Error> {
         let mut values = Vec::new();
-        while let Some(value) = input.next_element_seed(Depth(self.0 + 1))? {
+        while let Some(value) = input.next_element_seed(Strict)? {
             values.push(value);
         }
         Ok(Value::Array(values))
@@ -71,7 +69,7 @@ impl<'de> Visitor<'de> for Depth {
             if values.contains_key(&key) {
                 return Err(A::Error::custom("Duplicate JSON key"));
             }
-            values.insert(key, input.next_value_seed(Depth(self.0 + 1))?);
+            values.insert(key, input.next_value_seed(Strict)?);
         }
         Ok(Value::Object(values))
     }

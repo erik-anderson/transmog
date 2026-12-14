@@ -1,8 +1,8 @@
-use crate::{Error, invalid};
+use crate::{Error, case_prepare::check_cancel, invalid};
 use std::{
     fs::{File, OpenOptions},
-    io::Read,
     path::Path,
+    sync::atomic::AtomicBool,
 };
 
 pub(super) fn plain(path: &Path, directory: bool) -> Result<(), Error> {
@@ -61,17 +61,9 @@ fn nofollow(options: &mut OpenOptions) {
         );
     }
 }
-pub(super) fn bytes(path: &Path) -> Result<Vec<u8>, Error> {
-    let file = open(path)?;
-    if file.metadata()?.len() > 8 * 1024 * 1024 {
-        return Err(invalid("Case manifest exceeds eight MiB"));
-    }
-    let mut result = Vec::new();
-    file.take(8 * 1024 * 1024 + 1).read_to_end(&mut result)?;
-    if result.len() > 8 * 1024 * 1024 {
-        return Err(invalid("Case manifest grew beyond its bound"));
-    }
-    Ok(result)
+pub(super) fn bytes(path: &Path, canceled: &AtomicBool) -> Result<Vec<u8>, Error> {
+    check_cancel(canceled)?;
+    crate::case_prepare::read_metadata(open(path)?, canceled)
 }
 pub(super) fn lock(path: &Path) -> Result<File, Error> {
     let target = path.join(".case.lock");
@@ -94,15 +86,13 @@ pub(super) fn lock(path: &Path) -> Result<File, Error> {
         .map_err(std::io::Error::from)?;
     Ok(file)
 }
-pub(super) fn layout(path: &Path) -> Result<usize, Error> {
+pub(super) fn layout(path: &Path, canceled: &AtomicBool) -> Result<usize, Error> {
     plain(&path.join("objects"), true)?;
     plain(&path.join("objects/sha256"), true)?;
     plain(&path.join("history"), true)?;
     let mut recovery = 0;
-    for (count, entry) in std::fs::read_dir(path)?.enumerate() {
-        if count >= 64 {
-            return Err(invalid("Excessive working-case staging members"));
-        }
+    for entry in std::fs::read_dir(path)? {
+        check_cancel(canceled)?;
         let entry = entry?;
         let name = entry.file_name();
         let name = name
@@ -118,12 +108,13 @@ pub(super) fn layout(path: &Path) -> Result<usize, Error> {
         }
     }
     for entry in std::fs::read_dir(path.join("objects"))? {
+        check_cancel(canceled)?;
         if entry?.file_name() != "sha256" {
             return Err(invalid("Unexpected object-store directory"));
         }
     }
-    let mut count = 0;
     for entry in std::fs::read_dir(path.join("objects/sha256"))? {
+        check_cancel(canceled)?;
         let entry = entry?;
         plain(&entry.path(), false)?;
         let name = entry.file_name();
@@ -135,20 +126,17 @@ pub(super) fn layout(path: &Path) -> Result<usize, Error> {
         } else if !crate::valid_digest(name) {
             return Err(invalid("Unexpected object-store member"));
         }
-        count += 1;
-        if count > 16384 * 32 {
-            return Err(invalid("Working object-store count exceeded"));
-        }
     }
     Ok(recovery)
 }
 
-pub(super) fn children(path: &Path) -> Result<Vec<std::fs::DirEntry>, Error> {
+pub(super) fn children(
+    path: &Path,
+    canceled: &AtomicBool,
+) -> Result<Vec<std::fs::DirEntry>, Error> {
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(path)? {
-        if entries.len() >= 64 {
-            return Err(invalid("Excessive historical staging members"));
-        }
+        check_cancel(canceled)?;
         entries.push(entry?);
     }
     Ok(entries)

@@ -235,8 +235,12 @@ export async function smokeCaseIntegration({ page, output, chromium, processId, 
   await page.waitForFunction(
     () => document.querySelector("app-shell").traffic.portableCase.caseStage === "export",
   );
-  const selected = await dialog.locator("pre").first().textContent();
-  const selectedManifest = JSON.parse(selected);
+  const technical = dialog.locator("details").filter({ hasText: "Technical manifest (JSON)" });
+  const manifestText = technical.locator("pre");
+  assert.equal(await manifestText.textContent(), "");
+  await technical.locator("summary").click();
+  await manifestText.filter({ hasText: '"experiments"' }).waitFor();
+  const selectedManifest = JSON.parse(await manifestText.textContent());
   assert.equal(
     selectedManifest.experiments[0].variants.find((v) => v.id === "current").revisions[0].rules
       .length,

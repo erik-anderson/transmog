@@ -645,7 +645,7 @@ export class ResponseSetWorkspace extends WorkspaceElement {
     }
     const name = this.createName.value.trim(),
       notes = this.createNotes.value;
-    if (!this.validate(name, notes)) {
+    if (!this.validate(name)) {
       this.createError = this.error;
       this.error = "";
       return;
@@ -686,15 +686,13 @@ export class ResponseSetWorkspace extends WorkspaceElement {
       this.createPending = false;
     }
   }
-  validate(name = this.setName.trim(), notes = this.setNotes): boolean {
+  validate(name = this.setName.trim()): boolean {
     const bytes = new TextEncoder();
     this.error = !name
       ? "Enter a response set name."
       : bytes.encode(name).length > 128
         ? "The response set name must be at most 128 UTF-8 bytes."
-        : bytes.encode(notes).length > 16384
-          ? "Notes must be at most 16,384 UTF-8 bytes."
-          : "";
+        : "";
     return !this.error;
   }
   saved(status: AutomationStatus): void {

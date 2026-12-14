@@ -288,9 +288,9 @@ participation or activation Undo.
 
 Definitions, current content, named versions, applied snapshots and saved demos
 survive restart. Editor drafts stay in the mounted workspace for the current
-session. Limits are 32 sets, 1,000 responses in a collection or named version, 64
-named versions per set, and the existing 4 MiB automation workspace limit.
-Reaching a limit rejects the save and preserves the draft. Display names remain
+session. The workspace retains all saved sets, named versions and notes.
+Each collection or named version supports up to 1,000 responses. A failed
+save preserves the draft. Display names remain
 separate from stable identities.
 
 ## General rule ordering

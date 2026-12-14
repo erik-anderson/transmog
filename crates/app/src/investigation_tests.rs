@@ -491,7 +491,12 @@ async fn selected_native_export_moves_context_to_objects_and_preserves_streams_l
         artifact_sha256: value.sources[0].artifact_sha256.clone(),
         source_key: "root".into(),
     };
-    let context = serde_json::json!({"context":{"networkContext":{"collector":"Synthetic","purpose":"capture","platform":"windows","collectedAt":1_800_000_000_000_u64,"command":"inert fixture","output":"Café\r\nroute output","notes":[]},"incidentMarkers":[{"version":1,"id":"11111111111111111111111111111111","runId":"22222222222222222222222222222222","unixMillis":1_800_000_000_000_u64,"offsetMillis":null,"origin":"cli","creationKind":"user-mark","note":"Synthetic incident"}]},"notes":["Original machine context"],"format":"native"});
+    value.sources[0].label = format!("{} / original", "source".repeat(175));
+    let mut notes = (0..130)
+        .map(|i| format!("Original machine context {i}"))
+        .collect::<Vec<_>>();
+    notes[0] = format!("{} end", "é".repeat(5000));
+    let context = serde_json::json!({"context":{"networkContext":{"collector":"Synthetic","purpose":"capture","platform":"windows","collectedAt":1_800_000_000_000_u64,"command":"inert fixture","output":"Café\r\nroute output","notes":[]},"incidentMarkers":[{"version":1,"id":"11111111111111111111111111111111","runId":"22222222222222222222222222222222","unixMillis":1_800_000_000_000_u64,"offsetMillis":null,"origin":"cli","creationKind":"user-mark","note":"Synthetic incident"}]},"notes":notes,"format":"native"});
     let bytes = serde_json::to_vec(&context).unwrap();
     let sha = wire::sha256(&bytes);
     value.objects.push(wire::Object {
@@ -543,6 +548,8 @@ async fn selected_native_export_moves_context_to_objects_and_preserves_streams_l
         .open_investigation_evidence(&case, "source-a", None, Arc::new(AtomicBool::new(false)))
         .await
         .unwrap();
+    assert_eq!(opened.imported.trace.name, value.sources[0].label);
+    assert!(opened.imported.trace.notes.ends_with(&notes));
     let review = app.review_traffic_export(None).unwrap();
     let mut options = request();
     options.evidence_review_id = Some(review.id);
@@ -629,6 +636,33 @@ async fn selected_native_export_moves_context_to_objects_and_preserves_streams_l
         1
     );
     assert_eq!(viewer.automation_status().generation, 0);
+    assert_eq!(metadata.name, value.sources[0].label);
+    assert!(metadata.notes.ends_with(&notes));
+    let path = stage.path().join("retained-source.tmcap");
+    viewer
+        .save_traffic_trace(path.clone(), crate::TraceSaveOptions::default())
+        .await
+        .unwrap();
+    let restored_root = tempfile::tempdir().unwrap();
+    let restored = application(restored_root.path());
+    restored
+        .import_trace(
+            crate::TraceImportRequest {
+                path,
+                password: None,
+                operation_id: "case-metadata".into(),
+                max_file_bytes: u64::MAX,
+            },
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        restored
+            .trace_metadata_list()
+            .iter()
+            .any(|source| source.name == metadata.name && source.notes == metadata.notes)
+    );
     let mut without_context = saved.clone();
     without_context.contexts.clear();
     without_context

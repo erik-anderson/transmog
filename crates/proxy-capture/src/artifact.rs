@@ -7,7 +7,6 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 
 const BLOCK: usize = 16 * 1024;
 const PHYSICAL: u64 = (BLOCK + 16) as u64;
-const MAX_INDEX: usize = 16 * 1024 * 1024;
 const ENTRY: usize = 32;
 const FOOTER: &[u8; 8] = b"TMARCH01";
 
@@ -123,36 +122,33 @@ impl<W: Write> ArtifactWriter<W> {
         if self.chunk.is_empty() {
             return Ok(());
         }
-        if self.chunks.len() >= (MAX_INDEX - 4096) / ENTRY {
-            return Err(CaptureError::QuotaExceeded);
-        }
-        let plain = std::mem::replace(&mut self.chunk, Vec::with_capacity(BODY_CHUNK_BYTES));
-        let encoded = if self.compress {
-            self.compressor.body(&plain, &mut self.compression)?
-        } else {
-            crate::compression::CompressedChunk {
-                codec: 0,
-                expanded: plain.len(),
-                bytes: plain.clone(),
-            }
-        };
-        self.data(&encoded.bytes)?;
+        let mut plain = std::mem::take(&mut self.chunk);
+        let compressed = self
+            .compress
+            .then(|| self.compressor.body(&plain, &mut self.compression))
+            .transpose()?;
+        let (bytes, codec) = compressed
+            .as_ref()
+            .map_or((plain.as_slice(), 0), |c| (c.bytes.as_slice(), c.codec));
+        self.data(bytes)?;
         self.chunks.push(Chunk {
             logical: self.logical - plain.len() as u64,
             offset: self.encoded,
             plain: u32::try_from(plain.len()).map_err(|_| invalid())?,
-            stored: u32::try_from(encoded.bytes.len()).map_err(|_| invalid())?,
-            codec: encoded.codec,
+            stored: u32::try_from(bytes.len()).map_err(|_| invalid())?,
+            codec,
         });
         self.encoded = self
             .encoded
-            .checked_add(encoded.bytes.len() as u64)
+            .checked_add(bytes.len() as u64)
             .ok_or_else(invalid)?;
+        plain.clear();
+        self.chunk = plain;
         Ok(())
     }
     /// Ends a ZIP member's compression scope. Does not pad a physical block.
     /// # Errors
-    /// Returns output, codec or finite-index failures.
+    /// Returns output, codec or length failures.
     pub fn member_boundary(&mut self) -> Result<(), CaptureError> {
         if self.failed {
             return Err(invalid());
@@ -167,7 +163,16 @@ impl<W: Write> ArtifactWriter<W> {
     /// Writes the protected descriptor/index and authenticated completion block.
     /// # Errors
     /// A failed stream cannot be sealed; output is incomplete until this succeeds.
-    pub fn finish(mut self) -> Result<(W, ArtifactDescriptor), CaptureError> {
+    pub fn finish(self) -> Result<(W, ArtifactDescriptor), CaptureError> {
+        self.finish_with_cancel(|| false)
+    }
+    /// Seals a portable artifact, checking cancellation while writing the chunk index.
+    /// # Errors
+    /// Returns the same errors as [`Self::finish`] or an interrupted write on cancellation.
+    pub fn finish_with_cancel(
+        mut self,
+        mut canceled: impl FnMut() -> bool,
+    ) -> Result<(W, ArtifactDescriptor), CaptureError> {
         if self.failed {
             return Err(invalid());
         }
@@ -179,29 +184,38 @@ impl<W: Write> ArtifactWriter<W> {
             sha256: hex::encode(self.hash.clone().finalize()),
         };
         let json = serde_json::to_vec(&descriptor)?;
-        let mut index = Vec::with_capacity(4 + json.len() + ENTRY * self.chunks.len());
-        index.extend_from_slice(
+        // Write records directly through the block codec, without duplicating
+        // the full in-memory chunk table at seal time.
+        let index_len = (self.chunks.len() as u64)
+            .checked_mul(ENTRY as u64)
+            .and_then(|length| length.checked_add(4 + json.len() as u64))
+            .ok_or_else(invalid)?;
+        self.data(
             &u32::try_from(json.len())
                 .map_err(|_| invalid())?
                 .to_le_bytes(),
-        );
-        index.extend_from_slice(&json);
-        for entry in &self.chunks {
-            index.extend_from_slice(&entry.logical.to_le_bytes());
-            index.extend_from_slice(&entry.offset.to_le_bytes());
-            index.extend_from_slice(&entry.plain.to_le_bytes());
-            index.extend_from_slice(&entry.stored.to_le_bytes());
-            index.push(entry.codec);
-            index.extend_from_slice(&[0; 7]);
+        )?;
+        self.data(&json)?;
+        for entry in std::mem::take(&mut self.chunks) {
+            if canceled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Artifact sealing canceled",
+                )
+                .into());
+            }
+            let mut record = [0; ENTRY];
+            record[..8].copy_from_slice(&entry.logical.to_le_bytes());
+            record[8..16].copy_from_slice(&entry.offset.to_le_bytes());
+            record[16..20].copy_from_slice(&entry.plain.to_le_bytes());
+            record[20..24].copy_from_slice(&entry.stored.to_le_bytes());
+            record[24] = entry.codec;
+            self.data(&record)?;
         }
-        if index.len() > MAX_INDEX {
-            return Err(CaptureError::QuotaExceeded);
-        }
-        self.data(&index)?;
         self.flush_data()?;
         let mut footer = vec![0; BLOCK];
         footer[..8].copy_from_slice(FOOTER);
-        footer[8..16].copy_from_slice(&(index.len() as u64).to_le_bytes());
+        footer[8..16].copy_from_slice(&index_len.to_le_bytes());
         footer[16..24].copy_from_slice(&self.encoded.to_le_bytes());
         self.block(&footer)?;
         self.output.flush()?;
@@ -250,12 +264,24 @@ pub struct ArtifactReader<R> {
     chunks: Vec<Chunk>,
     position: u64,
     cache: Option<(usize, Vec<u8>)>,
+    // Adjacent small members usually share a physical block.
+    block_cache: Option<(u64, Vec<u8>)>,
 }
 impl<R: Read + Seek> ArtifactReader<R> {
-    /// Opens only a sealed portable artifact; validates bounded indexes before allocation.
+    /// Opens only a sealed portable artifact; validates the index against the physical stream.
     /// # Errors
     /// Rejects capture documents, unknown KDFs, wrong passwords and incomplete/tampered data.
-    pub fn new(mut input: R, password: Option<&CapturePassword>) -> Result<Self, CaptureError> {
+    pub fn new(input: R, password: Option<&CapturePassword>) -> Result<Self, CaptureError> {
+        Self::open_with_cancel(input, password, || false)
+    }
+    /// Opens a sealed artifact, checking for cancellation between index batches.
+    /// # Errors
+    /// Returns the same errors as [`Self::new`] or an interrupted read on cancellation.
+    pub fn open_with_cancel(
+        mut input: R,
+        password: Option<&CapturePassword>,
+        mut canceled: impl FnMut() -> bool,
+    ) -> Result<Self, CaptureError> {
         input.seek(SeekFrom::Start(0))?;
         let mut magic = [0; 9];
         input.read_exact(&mut magic)?;
@@ -275,7 +301,7 @@ impl<R: Read + Seek> ArtifactReader<R> {
         }
         let index_len = u64::from_le_bytes(footer[8..16].try_into().map_err(|_| invalid())?);
         let encoded = u64::from_le_bytes(footer[16..24].try_into().map_err(|_| invalid())?);
-        if !(4..=MAX_INDEX as u64).contains(&index_len) {
+        if index_len < 4 {
             return Err(invalid());
         }
         let data_blocks = encoded.div_ceil(BLOCK as u64);
@@ -286,21 +312,20 @@ impl<R: Read + Seek> ArtifactReader<R> {
         {
             return Err(invalid());
         }
-        let index = range(
-            &mut input,
-            &codec,
-            start,
-            data_blocks * BLOCK as u64,
-            usize::try_from(index_len).map_err(|_| invalid())?,
-        )?;
-        let json_len = u32::from_le_bytes(index[..4].try_into().map_err(|_| invalid())?) as usize;
+        // The small typed descriptor fits in the first block. Read the rest
+        // in batches so a forged footer cannot dictate the allocation size.
+        let first = block(&mut input, &codec, start, data_blocks)?;
+        let json_len = u32::from_le_bytes(first[..4].try_into().map_err(|_| invalid())?) as usize;
+        let entries = index_len
+            .checked_sub(4 + json_len as u64)
+            .ok_or_else(invalid)?;
         if json_len > 4096
-            || json_len + 4 > index.len()
-            || !(index.len() - 4 - json_len).is_multiple_of(ENTRY)
+            || !entries.is_multiple_of(ENTRY as u64)
+            || entries / ENTRY as u64 > encoded
         {
             return Err(invalid());
         }
-        let descriptor: ArtifactDescriptor = serde_json::from_slice(&index[4..4 + json_len])?;
+        let descriptor: ArtifactDescriptor = serde_json::from_slice(&first[4..4 + json_len])?;
         if !media(&descriptor.media_type)
             || descriptor.sha256.len() != 64
             || !descriptor
@@ -313,33 +338,38 @@ impl<R: Read + Seek> ArtifactReader<R> {
         let mut chunks = vec![];
         let mut logical = 0_u64;
         let mut offset = 0_u64;
-        for entry in index[4 + json_len..].as_chunks::<ENTRY>().0 {
-            let chunk = Chunk {
-                logical: u64::from_le_bytes(entry[..8].try_into().map_err(|_| invalid())?),
-                offset: u64::from_le_bytes(entry[8..16].try_into().map_err(|_| invalid())?),
-                plain: u32::from_le_bytes(entry[16..20].try_into().map_err(|_| invalid())?),
-                stored: u32::from_le_bytes(entry[20..24].try_into().map_err(|_| invalid())?),
-                codec: entry[24],
-            };
-            if chunk.logical != logical
-                || chunk.offset != offset
-                || chunk.plain == 0
-                || chunk.plain as usize > BODY_CHUNK_BYTES
-                || chunk.stored == 0
-                || chunk.stored as usize > BODY_CHUNK_BYTES
-                || chunk.codec > 1
-                || (chunk.codec == 0 && chunk.stored != chunk.plain)
-                || entry[25..].iter().any(|b| *b != 0)
-            {
-                return Err(invalid());
+        let mut block_cache = Some((data_blocks, first));
+        let mut remaining = entries;
+        let mut cursor = data_blocks * BLOCK as u64 + 4 + json_len as u64;
+        while remaining != 0 {
+            if canceled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Artifact opening canceled",
+                )
+                .into());
             }
-            logical = logical
-                .checked_add(u64::from(chunk.plain))
-                .ok_or_else(invalid)?;
-            offset = offset
-                .checked_add(u64::from(chunk.stored))
-                .ok_or_else(invalid)?;
-            chunks.push(chunk);
+            let count = remaining.min(128 * 1024);
+            let batch = range(
+                &mut input,
+                &codec,
+                start,
+                &mut block_cache,
+                cursor,
+                usize::try_from(count).map_err(|_| invalid())?,
+            )?;
+            for entry in batch.as_chunks::<ENTRY>().0 {
+                let chunk = decode_entry(entry, logical, offset)?;
+                logical = logical
+                    .checked_add(u64::from(chunk.plain))
+                    .ok_or_else(invalid)?;
+                offset = offset
+                    .checked_add(u64::from(chunk.stored))
+                    .ok_or_else(invalid)?;
+                chunks.push(chunk);
+            }
+            cursor += count;
+            remaining -= count;
         }
         if logical != descriptor.bytes || offset != encoded {
             return Err(invalid());
@@ -352,6 +382,7 @@ impl<R: Read + Seek> ArtifactReader<R> {
             chunks,
             position: 0,
             cache: None,
+            block_cache: None,
         })
     }
     /// Exact protected payload identity, without any plaintext descriptive sidecar.
@@ -390,6 +421,28 @@ impl<R: Read + Seek> ArtifactReader<R> {
         Ok(())
     }
 }
+fn decode_entry(entry: &[u8; ENTRY], logical: u64, offset: u64) -> Result<Chunk, CaptureError> {
+    let chunk = Chunk {
+        logical: u64::from_le_bytes(entry[..8].try_into().map_err(|_| invalid())?),
+        offset: u64::from_le_bytes(entry[8..16].try_into().map_err(|_| invalid())?),
+        plain: u32::from_le_bytes(entry[16..20].try_into().map_err(|_| invalid())?),
+        stored: u32::from_le_bytes(entry[20..24].try_into().map_err(|_| invalid())?),
+        codec: entry[24],
+    };
+    if chunk.logical != logical
+        || chunk.offset != offset
+        || chunk.plain == 0
+        || chunk.plain as usize > BODY_CHUNK_BYTES
+        || chunk.stored == 0
+        || chunk.stored as usize > BODY_CHUNK_BYTES
+        || chunk.codec > 1
+        || (chunk.codec == 0 && chunk.stored != chunk.plain)
+        || entry[25..].iter().any(|b| *b != 0)
+    {
+        return Err(invalid());
+    }
+    Ok(chunk)
+}
 fn block(
     input: &mut (impl Read + Seek),
     codec: &FrameCodec,
@@ -409,13 +462,18 @@ fn range(
     input: &mut (impl Read + Seek),
     codec: &FrameCodec,
     start: u64,
+    cache: &mut Option<(u64, Vec<u8>)>,
     offset: u64,
     length: usize,
 ) -> Result<Vec<u8>, CaptureError> {
     let mut result = Vec::with_capacity(length);
     let mut at = offset;
     while result.len() < length {
-        let plain = block(input, codec, start, at / BLOCK as u64)?;
+        let index = at / BLOCK as u64;
+        if cache.as_ref().is_none_or(|(n, _)| *n != index) {
+            *cache = Some((index, block(input, codec, start, index)?));
+        }
+        let (_, plain) = cache.as_ref().ok_or_else(invalid)?;
         let skip = usize::try_from(at % BLOCK as u64).map_err(|_| invalid())?;
         let count = (length - result.len()).min(BLOCK - skip);
         result.extend_from_slice(&plain[skip..skip + count]);
@@ -435,6 +493,7 @@ impl<R: Read + Seek> Read for ArtifactReader<R> {
                 &mut self.input,
                 &self.codec,
                 self.start,
+                &mut self.block_cache,
                 chunk.offset,
                 chunk.stored as usize,
             )
@@ -505,6 +564,63 @@ mod tests {
         assert!(writer.write_all(b"retry").is_err());
         assert!(writer.member_boundary().is_err());
         assert!(writer.finish().is_err());
+    }
+    #[test]
+    fn canceled_index_write_does_not_seal_the_artifact() {
+        let mut bytes = Vec::new();
+        let mut writer = ArtifactWriter::new(
+            &mut bytes,
+            "application/vnd.transmog.case+zip",
+            &CaptureEncoding::default(),
+            false,
+        )
+        .unwrap();
+        writer.write_all(b"first").unwrap();
+        writer.member_boundary().unwrap();
+        writer.write_all(b"second").unwrap();
+        let mut checks = 0;
+        assert!(
+            writer
+                .finish_with_cancel(|| {
+                    checks += 1;
+                    checks == 2
+                })
+                .is_err()
+        );
+        assert_eq!(checks, 2);
+        assert!(ArtifactReader::new(Cursor::new(bytes), None).is_err());
+    }
+    #[test]
+    fn index_can_span_more_than_sixteen_mib() {
+        let mut writer = ArtifactWriter::new(
+            Vec::new(),
+            "application/vnd.transmog.case+zip",
+            &CaptureEncoding::default(),
+            false,
+        )
+        .unwrap();
+        let count = (16 * 1024 * 1024 / ENTRY) + 1;
+        for _ in 0..count {
+            writer.write_all(&[42]).unwrap();
+            writer.member_boundary().unwrap();
+        }
+        let (bytes, descriptor) = writer.finish().unwrap();
+        assert_eq!(descriptor.bytes, count as u64);
+        let mut checks = 0;
+        assert!(
+            ArtifactReader::open_with_cancel(Cursor::new(&bytes), None, || {
+                checks += 1;
+                checks == 2
+            })
+            .is_err()
+        );
+        assert_eq!(checks, 2);
+        let mut reader = ArtifactReader::new(Cursor::new(bytes), None).unwrap();
+        reader.verify(|| false).unwrap();
+        reader.seek(SeekFrom::End(-1)).unwrap();
+        let mut last = [0];
+        reader.read_exact(&mut last).unwrap();
+        assert_eq!(last, [42]);
     }
     #[test]
     fn sealed_artifact_is_seekable_and_binds_every_chunk_and_completion() {

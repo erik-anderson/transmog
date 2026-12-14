@@ -715,11 +715,9 @@ await page.addInitScript(
         throw new Error("The destination changed. Refresh the collection review.");
       if (
         input.destination.kind === "new" &&
-        (!input.destination.name ||
-          new TextEncoder().encode(input.destination.name).length > 128 ||
-          new TextEncoder().encode(input.destination.notes).length > 16384)
+        (!input.destination.name || new TextEncoder().encode(input.destination.name).length > 128)
       )
-        throw new Error("Enter a bounded response set name and notes.");
+        throw new Error("Enter a response set name of at most 128 UTF-8 bytes.");
       if ((owner?.rules.length ?? 0) + ids.length > 1000)
         throw new Error("A response set can contain at most 1,000 responses.");
       const owned = new Set(

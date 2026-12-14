@@ -3,7 +3,12 @@ use crate::{
     AppError, Application, AutomationStatus, ErrorCategory, ExperimentSelection, ResponseAsset,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io::Read, path::Path, sync::atomic::AtomicBool};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read,
+    path::Path,
+    sync::atomic::AtomicBool,
+};
 use transmog_portable::{Collection, PreparedCollection};
 
 /// Portable identity of the editable current collection, independent of selection order.
@@ -14,6 +19,7 @@ pub(crate) const CURRENT_RESPONSE_SET_ID: &str = "current";
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportedCollection {
     /// Exact imported definitions; authored intent never enables live automation.
+    #[serde(deserialize_with = "read_import_source")]
     pub source: Collection,
     /// Imported assets; their metadata is owned by this automation commit.
     pub assets: Vec<ResponseAsset>,
@@ -23,6 +29,12 @@ pub struct ImportedCollection {
     pub rule_ids: BTreeMap<String, String>,
     /// Original experiment identity to local identity.
     pub experiment_ids: BTreeMap<String, String>,
+}
+// The private workspace adds several levels around the original collection.
+// Parse it independently so a valid import still fits the parser on restart.
+fn read_import_source<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Collection, D::Error> {
+    let raw = Box::<serde_json::value::RawValue>::deserialize(input)?;
+    Collection::parse(raw.get().as_bytes()).map_err(serde::de::Error::custom)
 }
 /// One reviewed identity; all entries receive fresh local identities by default.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -107,10 +119,21 @@ pub(crate) fn imported_assets(document: &crate::AutomationRuleSet) -> Vec<Respon
         .flat_map(|c| c.assets.clone())
         .collect()
 }
+pub(crate) fn collection_rules(
+    source: &Collection,
+) -> impl Iterator<Item = &transmog_portable::Rule> {
+    source
+        .rules
+        .iter()
+        .chain(source.experiments.iter().flat_map(|e| {
+            e.variants
+                .iter()
+                .flat_map(|v| v.revisions.iter().flat_map(|r| &r.rules))
+        }))
+}
 pub(crate) fn validate_imported(document: &crate::AutomationRuleSet) -> Result<(), AppError> {
-    if document.portable_imports.len() > 64 {
-        return Err(invalid("Too many imported rule collections"));
-    }
+    let mut local_rules = BTreeSet::new();
+    let mut local_experiments = BTreeSet::new();
     for imported in &document.portable_imports {
         imported.source.encode().map_err(portable_error)?;
         if imported.assets.len() != imported.source.assets.len()
@@ -118,6 +141,12 @@ pub(crate) fn validate_imported(document: &crate::AutomationRuleSet) -> Result<(
         {
             return Err(invalid("Incomplete imported asset catalog"));
         }
+        // Consume each local reference once, even when source assets have identical contents.
+        let mut remaining = imported
+            .assets
+            .iter()
+            .map(|asset| (asset.asset_ref(), asset))
+            .collect::<BTreeMap<_, _>>();
         for source in &imported.source.assets {
             let reference = imported
                 .asset_refs
@@ -131,38 +160,30 @@ pub(crate) fn validate_imported(document: &crate::AutomationRuleSet) -> Result<(
             }
             let expected =
                 crate::response_assets::ResponseAssetStore::portable_metadata(source, id.into())?;
-            if !imported.assets.contains(&expected) {
+            if remaining.remove(reference) != Some(&expected) {
                 return Err(invalid("Imported asset metadata does not match its source"));
             }
         }
-        let rules =
-            imported
-                .source
-                .rules
-                .iter()
-                .chain(imported.source.experiments.iter().flat_map(|e| {
-                    e.variants
-                        .iter()
-                        .flat_map(|v| v.revisions.iter().flat_map(|r| &r.rules))
-                }));
-        validate_mapping(rules.map(|r| r.id.clone()), &imported.rule_ids)?;
+        let rules = collection_rules(&imported.source);
+        validate_mapping(rules.map(|r| &r.id), &imported.rule_ids, &mut local_rules)?;
         validate_mapping(
-            imported.source.experiments.iter().map(|e| e.id.clone()),
+            imported.source.experiments.iter().map(|e| &e.id),
             &imported.experiment_ids,
+            &mut local_experiments,
         )?;
     }
     Ok(())
 }
-fn validate_mapping(
-    keys: impl Iterator<Item = String>,
-    mapping: &BTreeMap<String, String>,
+fn validate_mapping<'a>(
+    keys: impl Iterator<Item = &'a String>,
+    mapping: &'a BTreeMap<String, String>,
+    seen: &mut BTreeSet<&'a String>,
 ) -> Result<(), AppError> {
-    use std::collections::BTreeSet;
-    if keys.collect::<BTreeSet<_>>() != mapping.keys().cloned().collect() {
+    if keys.collect::<BTreeSet<_>>().into_iter().ne(mapping.keys()) {
         return Err(invalid("Incomplete imported identity mapping"));
     }
     for id in mapping.values() {
-        if !transmog_portable::valid_id(id) {
+        if !transmog_portable::valid_id(id) || !seen.insert(id) {
             return Err(invalid("Invalid imported local identity"));
         }
     }
@@ -205,7 +226,7 @@ impl Application {
     ) -> Result<PreparedRuleImport, AppError> {
         let prepared = PreparedCollection::prepare(manifest, staging_parent, open, canceled)
             .map_err(portable_error)?;
-        self.automation.review_portable(prepared)
+        self.automation.review_portable(prepared, canceled)
     }
     /// Publishes exactly the reviewed collection as disabled authoring content.
     /// # Errors

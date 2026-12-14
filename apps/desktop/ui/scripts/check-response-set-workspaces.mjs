@@ -344,19 +344,9 @@ export async function checkResponseSetWorkspaces(page, root) {
     .getByLabel("Notes", { exact: true })
     .fill("😀".repeat(4097));
   await sets.getByRole("button", { name: "Save changes", exact: true }).click();
-  assert.match(
-    await sets.locator('.set-current-header > p[role="alert"]').first().textContent(),
-    /16,384/,
+  await page.waitForFunction(
+    () => globalThis.__workspaceFixture.automation.responseSets[0].notes === "😀".repeat(4097),
   );
-  await sets
-    .locator(".response-set-current")
-    .getByLabel("Notes", { exact: true })
-    .fill("Repaired bounded notes");
-  assert.equal(
-    await sets.locator('.set-current-header > p[role="alert"]').first().isVisible(),
-    false,
-  );
-  await sets.getByRole("button", { name: "Discard changes", exact: true }).click();
   const evidence = resolve(root, "../../../target/response-set-workspaces/phase2");
   await mkdir(evidence, { recursive: true });
   for (const [width, height] of [

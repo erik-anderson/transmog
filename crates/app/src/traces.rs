@@ -1368,7 +1368,7 @@ impl TraceRegistry {
         request: &TraceImportRequest,
         application: &crate::Application,
         contexts: BTreeMap<String, Box<dyn std::io::Read + Send>>,
-        keys: &[String],
+        keys: &HashSet<String>,
         canceled: &Arc<AtomicBool>,
     ) -> Result<TraceImportResult, AppError> {
         {
@@ -1406,9 +1406,11 @@ impl TraceRegistry {
             canceled,
             &|_| {},
         )?;
+        // Case labels are descriptive text and may contain path separators.
+        trace.name = request.path.to_string_lossy().into_owned();
         if keys.iter().any(|key| {
-            !(imported.source_keys.values().any(|known| known == key)
-                || key == "root" && imported.sources.is_empty())
+            !(key == "root" && imported.sources.is_empty())
+                && imported.source_keys.get(&source_namespace(&trace.id, key)) != Some(key)
         }) {
             return Err(invalid(
                 "Case source key is absent from its native evidence object",
@@ -1422,28 +1424,43 @@ impl TraceRegistry {
         self.publish_import(imported, &application.service, store, trace, canceled)
     }
 
-    pub(crate) fn case_entries(
+    pub(crate) fn case_links(
         &self,
         parent: &str,
-        keys: &[String],
-    ) -> Vec<(String, String, TraceEntry)> {
+        keys: &HashSet<String>,
+        digest: &str,
+    ) -> Vec<crate::CaseEvidenceLink> {
+        // Publication already indexed source keys and original occurrences.
+        // Reuse them without cloning full trace entries or hashing each key per row.
         let state = self.lock();
-        let prefix = parent.strip_prefix("trace-").unwrap_or("invalid");
-        let mut result = state
-            .entries
+        let Some((ids, _)) = state.groups.get(parent) else {
+            return Vec::new();
+        };
+        let mut links = ids
             .iter()
-            .filter(|(id, _)| id.starts_with(prefix))
-            .filter_map(|(id, entry)| {
-                keys.iter()
-                    .find(|key| {
-                        (key.as_str() == "root" && entry.trace_id == parent)
-                            || source_namespace(parent, key) == entry.trace_id
-                    })
-                    .map(|key| (key.clone(), id.clone(), entry.clone()))
+            .filter_map(|id| {
+                let id = format!("{:032x}", id.0);
+                let entry = state.entries.get(&id)?;
+                let key = &state.artifacts.get(&entry.trace_id)?.key;
+                if !keys.contains(key) {
+                    return None;
+                }
+                Some(crate::CaseEvidenceLink {
+                    reference: transmog_portable::EvidenceReference {
+                        artifact_sha256: digest.to_owned(),
+                        source_key: key.clone(),
+                        exchange_id: Some(entry.original_id.clone()),
+                        occurrence: state.occurrences.get(&id)?.to_string(),
+                        boundary: "client-response".into(),
+                    },
+                    exchange_id: id,
+                })
             })
             .collect::<Vec<_>>();
-        result.sort_by(|a, b| a.1.cmp(&b.1)); // Native import allocates runtime IDs in original appearance order.
-        result
+        drop(state);
+        // Native import allocates runtime IDs in original appearance order.
+        links.sort_unstable_by(|a, b| a.exchange_id.cmp(&b.exchange_id));
+        links
     }
 
     #[allow(
@@ -1605,23 +1622,29 @@ fn restore_case_context(
     canceled: &AtomicBool,
 ) -> Result<(), AppError> {
     use std::io::Read as _;
-    for (key, body) in contexts {
-        if canceled.load(Ordering::Acquire) {
-            return Err(unavailable("Case evidence opening canceled"));
-        }
+    let mut buffer = vec![0; 128 * 1024];
+    for (key, mut body) in contexts {
         let mut bytes = Vec::new();
-        body.take(8 * 1024 * 1024 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| invalid("Case context is unavailable"))?;
-        if bytes.len() > 8 * 1024 * 1024 {
-            return Err(invalid("Case context exceeds its object limit"));
+        loop {
+            if canceled.load(Ordering::Acquire) {
+                return Err(unavailable("Case evidence opening canceled"));
+            }
+            let count = body
+                .read(&mut buffer)
+                .map_err(|_| invalid("Case context is unavailable"))?;
+            if count == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buffer[..count]);
         }
-        let payload: Value =
+        let mut payload: Value =
             serde_json::from_slice(&bytes).map_err(|_| invalid("Invalid source context JSON"))?;
+        drop(bytes);
         let context = payload
-            .get("context")
+            .get_mut("context")
+            .map(Value::take)
             .ok_or_else(|| invalid("Invalid capture-metadata context object"))?;
-        transmog_capture::support::validate_context(context)
+        transmog_capture::support::validate_context(&context)
             .map_err(|_| invalid("Invalid case source context"))?;
         let target = if key == "root" && imported.sources.is_empty() {
             &mut *trace
@@ -1632,7 +1655,7 @@ fn restore_case_context(
                 .ok_or_else(|| invalid("Case context references an absent internal source"))?
         };
         let loss = target.context.get("globalLoss").cloned();
-        target.context = context.clone();
+        target.context = context;
         if let Some(summary) = target
             .context
             .get_mut("netlog")
@@ -1650,14 +1673,13 @@ fn restore_case_context(
                 .ok_or_else(|| invalid("Case source context must be an object"))?
                 .insert("globalLoss".into(), loss);
         }
-        let notes: Vec<String> = serde_json::from_value(
-            payload
-                .get("notes")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!([])),
-        )
-        .map_err(|_| invalid("Invalid case source notes"))?;
-        target.notes = bounded_source_notes(target.notes.iter().cloned().chain(notes));
+        // Preserve original notes separately from the summary of generated warnings.
+        if let Some(notes) = payload.get_mut("notes") {
+            target.notes.extend(
+                serde_json::from_value::<Vec<String>>(notes.take())
+                    .map_err(|_| invalid("Invalid case source notes"))?,
+            );
+        }
     }
     Ok(())
 }
@@ -5140,11 +5162,12 @@ fn saved_source(
     let source: SavedSource =
         serde_json::from_value(value).map_err(|_| invalid("Invalid saved trace source"))?;
     if source.id.len() > 256
-        || source.name.len() > 1024
         || source.path.as_os_str().len() > 32768
         || (source.format != "netlog" && source.sessions > max_sessions)
-        || source.notes.len() > 128
-        || source.notes.iter().any(|note| note.len() > 8192)
+        || (max_sessions != ImportLimits::Local.sessions()
+            && (source.name.len() > 1024
+                || source.notes.len() > 128
+                || source.notes.iter().any(|note| note.len() > 8192)))
     {
         return Err(invalid("Saved source metadata exceeds its limits"));
     }
@@ -5177,6 +5200,28 @@ mod tests {
     use crate::{AppConfig, Application, BodyStoreConfig, RequestCommandFormat, SessionQueryInput};
     use std::io::{Cursor, Write};
     use transmog_capture::{CaptureRecord, CaptureWriter};
+
+    #[test]
+    fn saved_source_note_limits_are_specific_to_restricted_imports() {
+        let mut payload = serde_json::json!({
+            "id":"key", "name":"Source", "format":"native", "path":"",
+            "sessions":1, "importedAt":0, "context":null, "notes":[]
+        });
+        for notes in [vec!["a".to_owned(); 129], vec!["a".repeat(8193)]] {
+            payload["notes"] = serde_json::json!(notes);
+            assert!(
+                saved_source(
+                    payload.clone(),
+                    "trace",
+                    ImportLimits::Restricted.sessions()
+                )
+                .is_err()
+            );
+            let local =
+                saved_source(payload.clone(), "trace", ImportLimits::Local.sessions()).unwrap();
+            assert_eq!(local.notes, notes);
+        }
+    }
 
     #[test]
     fn netlog_metadata_preview_accounts_for_indentation() {

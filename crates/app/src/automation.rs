@@ -98,7 +98,6 @@ pub struct AutoResponseTestResult {
 }
 
 const AUTOMATION_SCHEMA_VERSION: u32 = 2;
-const MAX_AUTOMATION_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CANDIDATES: usize = 16;
 const MAX_HISTORY: usize = 32;
 
@@ -421,13 +420,6 @@ impl AutomationRegistry {
                 false,
             )
         })?;
-        if encoded.len() as u64 > MAX_AUTOMATION_FILE_BYTES {
-            return Err(AppError::new(
-                ErrorCategory::Limit,
-                "automation workspace exceeds its four MiB limit",
-                false,
-            ));
-        }
         let id = hex_sha256(&encoded);
         let result = AutomationCandidate {
             candidate_id: id.clone(),
@@ -512,7 +504,6 @@ impl AutomationRegistry {
                 }
             }
         }
-        persistence_bytes(&candidate.document)?;
         if let Some(path) = self.path.as_deref() {
             persist(path, &candidate.document)?;
         }
@@ -758,12 +749,6 @@ fn load_latest(
     let mut candidates = Vec::new();
     for slot in 0..=1 {
         let candidate = slot_path(path, slot);
-        let Ok(metadata) = std::fs::metadata(&candidate) else {
-            continue;
-        };
-        if metadata.len() > MAX_AUTOMATION_FILE_BYTES {
-            continue;
-        }
         let Ok(bytes) = std::fs::read(candidate) else {
             continue;
         };
@@ -787,25 +772,26 @@ fn load_latest(
 }
 
 fn persistence_bytes(document: &AutomationRuleSet) -> Result<Vec<u8>, AppError> {
-    let bytes = serde_json::to_vec_pretty(document).map_err(|_| {
+    serde_json::to_vec_pretty(document).map_err(|_| {
         AppError::new(
             ErrorCategory::Internal,
             "automation persistence serialization failed",
             false,
         )
-    })?;
-    if bytes.len() as u64 > MAX_AUTOMATION_FILE_BYTES {
-        return Err(AppError::new(
-            ErrorCategory::Limit,
-            "automation workspace exceeds its four MiB limit",
-            false,
-        ));
-    }
-    Ok(bytes)
+    })
 }
 
 fn persist(path: &Path, document: &AutomationRuleSet) -> Result<(), AppError> {
+    persist_checked(path, document, || Ok(()))
+}
+
+fn persist_checked(
+    path: &Path,
+    document: &AutomationRuleSet,
+    check: impl Fn() -> Result<(), AppError>,
+) -> Result<(), AppError> {
     let bytes = persistence_bytes(document)?;
+    check()?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -837,6 +823,7 @@ fn persist(path: &Path, document: &AutomationRuleSet) -> Result<(), AppError> {
                 true,
             )
         })?;
+    check()?;
     // Only a complete flushed document can replace an older recovery slot.
     file.persist(destination).map(|_| ()).map_err(|_| {
         AppError::new(
@@ -900,6 +887,24 @@ mod tests {
         assert_eq!(active.generation, 1);
         assert_eq!(active.rules[0].revision, 7);
         assert_eq!(active.history_count, 1);
+    }
+
+    #[test]
+    fn cancellation_after_writing_keeps_the_previous_recovery_slot() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rules");
+        persist(&path, &document("one")).unwrap();
+        let previous = std::fs::read(slot_path(&path, 0)).unwrap();
+        let result = persist_checked(&path, &document("two"), || {
+            // Cancel once the replacement file has been staged alongside the original.
+            if std::fs::read_dir(root.path()).unwrap().count() > 1 {
+                return Err(AppError::new(ErrorCategory::Canceled, "Canceled", false));
+            }
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().category, ErrorCategory::Canceled);
+        assert_eq!(std::fs::read(slot_path(&path, 0)).unwrap(), previous);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
     }
 
     #[test]

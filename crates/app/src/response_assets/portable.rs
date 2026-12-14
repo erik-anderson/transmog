@@ -5,8 +5,6 @@ use super::{
 };
 use crate::AppError;
 
-// Matches the portable response-object format. This does not govern live serving.
-const MAX_ASSET_BYTES: u64 = 1024 * 1024 * 1024;
 use sha2::Digest as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -173,9 +171,8 @@ impl ResponseAssetStore {
         } else {
             self.open_body(&asset)?
         };
-        let mut frozen = snapshot::stage_export(file, root, MAX_ASSET_BYTES, || {
-            canceled.load(Ordering::Acquire)
-        })?;
+        let mut frozen =
+            snapshot::stage_export(file, root, u64::MAX, || canceled.load(Ordering::Acquire))?;
         if let Some(link) = &asset.linked_body {
             let codings = if link.apply_original_compression {
                 link.original_content_codings.as_slice()
@@ -183,7 +180,7 @@ impl ResponseAssetStore {
                 &[]
             };
             if !codings.is_empty() {
-                frozen = frozen.encode(root, codings, MAX_ASSET_BYTES, canceled)?;
+                frozen = frozen.encode(root, codings, u64::MAX, canceled)?;
             }
             set_content_encoding(&mut asset.headers, codings)?;
             asset.headers =
@@ -200,6 +197,12 @@ impl ResponseAssetStore {
         asset.sha256 = frozen.sha256;
         Ok((asset, frozen.file))
     }
+    pub(crate) fn has_local_asset(&self, reference: &str) -> bool {
+        self.assets
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(reference)
+    }
     pub(crate) fn import_catalog_valid(&self, assets: &[ResponseAsset]) -> bool {
         let own = self
             .assets
@@ -210,7 +213,6 @@ impl ResponseAssetStore {
             a.linked_body.is_none()
                 && a.copied_from.is_none()
                 && transmog_portable::valid_digest(&a.sha256)
-                && a.body_bytes <= MAX_ASSET_BYTES
                 && !own.contains_key(&a.asset_ref())
                 && seen.insert(a.asset_ref())
         })

@@ -32,6 +32,16 @@ impl Application {
     /// # Errors
     /// Returns invalid/removed source or unavailable body metadata.
     pub fn captured_page_choices(&self, source_id: &str) -> Result<CapturedPageChoices, AppError> {
+        let mut pages = self.case_page_choices(source_id)?;
+        let more = pages.len() > 100;
+        pages.truncate(100);
+        Ok(CapturedPageChoices { pages, more })
+    }
+
+    /// Returns every candidate so the case viewer can filter by opened evidence.
+    /// # Errors
+    /// Returns an invalid or removed source or unavailable body metadata.
+    pub fn case_page_choices(&self, source_id: &str) -> Result<Vec<CapturedPageChoice>, AppError> {
         let original = self.service.catalog().get(ExchangeId(parse_session_id(source_id)?))
             .ok_or_else(|| error("The response set's source request is no longer retained. Select an HTML response in Traffic."))?;
         let source = self.traces.source_id(source_id);
@@ -93,9 +103,7 @@ impl Application {
                 p.id.clone(),
             )
         });
-        let more = pages.len() > 100;
-        pages.truncate(100);
-        Ok(CapturedPageChoices { pages, more })
+        Ok(pages)
     }
 }
 fn error(message: &str) -> AppError {

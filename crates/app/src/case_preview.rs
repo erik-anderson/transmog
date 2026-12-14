@@ -261,10 +261,35 @@ fn selected_collection(
         .retain(|v| v.id == selection.variant_id || v.id == "baseline");
     experiment.active_intent = None;
     let mut narrowed = manifest.clone();
+    // Runs describe the original case and can refer to other frozen revisions.
+    // They are not dependencies of the selected preview.
+    narrowed.runs.clear();
     narrowed.experiments = vec![
         serde_json::to_value(experiment).map_err(|_| invalid("Frozen response set is invalid"))?,
     ];
     narrowed
         .rules_for_import(std::slice::from_ref(&selection.experiment_id), false)
         .map_err(crate::rule_interchange::portable_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_for_another_variant_does_not_block_preview() {
+        let manifest = wire::CaseManifest::parse(include_bytes!(
+            "../../../verification/fixtures/portable/manifests/linked-file-changed.json"
+        ))
+        .unwrap();
+        assert_eq!(manifest.runs[0].variant_id, "edited");
+        let choice = wire::FrozenExperiment {
+            experiment_id: manifest.runs[0].experiment_id.clone(),
+            variant_id: "baseline".into(),
+            revision: "1".into(),
+        };
+        let selected = selected_collection(&manifest, Some(&choice), false).unwrap();
+        assert_eq!(selected.experiments[0].variants.len(), 1);
+        assert_eq!(selected.assets, [] as [wire::Asset; 0]);
+    }
 }

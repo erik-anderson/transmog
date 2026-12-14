@@ -89,7 +89,12 @@ type Review = {
   inventory: {
     missingDependencies: number;
     incompleteSources: number;
-    experiments: Array<{ id: string; state: string; reason: string | null }>;
+    experiments: Array<{
+      id: string;
+      state: string;
+      knownVariants: boolean;
+      reason: string | null;
+    }>;
   };
   excluded: string[];
   activation: string;
@@ -165,6 +170,7 @@ export class PortableCase extends WorkspaceElement {
   @observable caseFacts: Array<{ label: string; value: string }> = [];
   @observable caseCaptureFacts: Array<{ label: string; value: string }> = [];
   @observable caseManifestText = "";
+  @observable caseManifestOpen = false;
   @observable caseImportItems: Array<
     RuleReview["items"][number] & { label: string; description: string }
   > = [];
@@ -487,11 +493,12 @@ export class PortableCase extends WorkspaceElement {
               ? "Some captured content was redacted."
               : "Some content was not fully captured or retained.",
     }));
+    const byId = new Map(review.inventory.experiments.map((entry) => [entry.id, entry]));
     this.caseExperiments = experiments.map((e) => {
-      const availability = review.inventory.experiments.find((v) => v.id === e.id);
+      const availability = byId.get(e.id);
       return {
         id: e.id,
-        label: e.label ?? e.id,
+        label: typeof e.label === "string" ? e.label : e.id,
         state:
           availability?.state === "ready-for-explicit-import"
             ? "Ready to import"
@@ -500,16 +507,18 @@ export class PortableCase extends WorkspaceElement {
         available: availability?.state === "ready-for-explicit-import",
       };
     });
+    const textObjects = new Set(
+      objects
+        .filter(
+          (o) =>
+            o.sha256 && (o.mediaType === "application/json" || o.mediaType?.startsWith("text/")),
+        )
+        .map((o) => o.sha256),
+    );
     this.caseContexts = (m.contexts ?? []).map((c) => ({
       ...c,
       kind: c.kind === "capture-metadata" ? "Capture information" : c.kind,
-      available:
-        c.content.state === "present" &&
-        objects.some(
-          (o) =>
-            o.sha256 === c.content.sha256 &&
-            (o.mediaType === "application/json" || o.mediaType?.startsWith("text/")),
-        ),
+      available: c.content.state === "present" && textObjects.has(c.content.sha256),
     }));
     this.caseContextText = "";
     this.caseContextLabel = "";
@@ -581,6 +590,10 @@ export class PortableCase extends WorkspaceElement {
       });
     }
     for (const e of experiments) {
+      // Future optional sets are opaque JSON, including their variant fields.
+      if (!byId.get(e.id)?.knownVariants) {
+        continue;
+      }
       for (const v of e.variants ?? []) {
         for (const r of v.revisions) {
           this.casePreviewVariants.push({
@@ -599,8 +612,31 @@ export class PortableCase extends WorkspaceElement {
     this.casePreviewVariant = "";
     this.caseImportAvailable =
       this.caseOrdinaryRules || this.caseExperiments.some((e) => e.available);
-    this.caseManifestText = JSON.stringify(m, null, 2);
+    this.caseManifestOpen = false;
+    this.caseManifestText = "";
     this.caseImportItems = [];
+  }
+  toggleManifest(event: Event): void {
+    const details = event.currentTarget as HTMLDetailsElement;
+    if (!this.caseScroll.contains(details)) {
+      return;
+    }
+    this.caseManifestOpen = details.open;
+    if (!details.open || !this.displayedReview) {
+      this.caseManifestText = "";
+      return;
+    }
+    const manifest = this.displayedReview.manifest;
+    try {
+      this.caseManifestText = JSON.stringify(manifest, null, 2);
+    } catch {
+      try {
+        this.caseManifestText = JSON.stringify(manifest);
+      } catch {
+        this.caseManifestText =
+          "The full manifest is too large to display as text. You can still inspect the case contents.";
+      }
+    }
   }
   async save(event: SubmitEvent): Promise<void> {
     event.preventDefault();
@@ -754,7 +790,7 @@ export class PortableCase extends WorkspaceElement {
       return;
     }
     await this.run("Finding complete HTML responses in opened case evidence…", async () => {
-      const choices = await invoke<{ pages: Array<{ id: string; url: string }>; more?: boolean }>(
+      const choices = await invoke<{ pages: Array<{ id: string; url: string }> }>(
         "case_preview_choices",
         { sourceId },
       );
@@ -766,9 +802,7 @@ export class PortableCase extends WorkspaceElement {
       this.casePreviewVariant = "";
       this.caseStage = "preview";
       this.caseStatus = choices.pages.length
-        ? choices.more
-          ? "Showing 100 HTML documents. Export a narrower case to choose another document."
-          : "Choose a page and saved responses."
+        ? "Choose a page and saved responses."
         : "No complete retained HTML response is available in this source.";
       const focus = captureFocus(this),
         current = captureRenderScope(this, () => [
@@ -927,21 +961,30 @@ export class PortableCase extends WorkspaceElement {
         experimentIds: data.getAll("experiment").map(String),
         ordinary: data.get("ordinary") === "on",
       });
+      const ruleNames = new Map((review.source.rules ?? []).map((r) => [r.id, r.label]));
+      const setNames = new Map<string, string>();
+      for (const set of review.source.experiments) {
+        setNames.set(set.id, set.label);
+        for (const variant of set.variants) {
+          for (const revision of variant.revisions) {
+            for (const rule of revision.rules) {
+              if (!ruleNames.has(rule.id)) {
+                ruleNames.set(rule.id, rule.label);
+              }
+            }
+          }
+        }
+      }
       this.caseImportItems = review.items.map((item) => ({
         ...item,
         label:
-          (item.kind === "rule"
-            ? [
-                ...(review.source.rules ?? []),
-                ...review.source.experiments.flatMap((e) =>
-                  e.variants.flatMap((v) => v.revisions.flatMap((r) => r.rules)),
-                ),
-              ]
+          item.kind === "rule"
+            ? (ruleNames.get(item.portableId) ?? item.kind)
             : item.kind === "experiment"
-              ? review.source.experiments
-              : []
-          ).find((row) => row.id === item.portableId)?.label ??
-          (item.kind === "asset" ? "Response file" : item.kind),
+              ? (setNames.get(item.portableId) ?? item.kind)
+              : item.kind === "asset"
+                ? "Response file"
+                : item.kind,
         description:
           item.state === "conflicting"
             ? "Adds a separate copy; keeps the existing definition."
@@ -1019,6 +1062,8 @@ export class PortableCase extends WorkspaceElement {
       void invoke("cancel_captured_page", { operationId: this.previewOperation });
     }
     this.closeMore();
+    this.caseManifestOpen = false;
+    this.caseManifestText = "";
     this.caseDialog.close();
     this.returnFocus?.focus({ preventScroll: true });
     this.$emit("case-review-closed");
@@ -1032,13 +1077,21 @@ export class PortableCase extends WorkspaceElement {
       await invoke("close_case");
       this.$emit("case-open-change", false);
       this.openedReview = null;
+      this.displayedReview = null;
       this.links.clear();
       this.caseStage = "author";
       this.caseInspection = false;
       this.caseSources = [];
       this.caseContexts = [];
       this.caseContextText = "";
-      this.caseManifestText = "";
+      this.caseContextLabel = "";
+      this.caseTitle = "";
+      this.caseNotes = [];
+      this.caseExperiments = [];
+      this.caseSavedComparisons = [];
+      this.casePreviewVariants = [];
+      this.casePreviewPages = [];
+      this.caseImportItems = [];
       this.close();
     });
   }

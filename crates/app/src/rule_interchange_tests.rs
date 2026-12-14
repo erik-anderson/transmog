@@ -469,6 +469,15 @@ fn identical_and_conflicting_source_definitions_get_reviewed_fresh_mappings() {
     app.import_rule_collection(identical, &AtomicBool::new(false))
         .unwrap();
     assert_eq!(app.response_assets().len(), 2);
+    let original = app.automation.active.read().unwrap().document.clone();
+    crate::rule_interchange::validate_imported(&original).unwrap();
+    let mut damaged = original.clone();
+    damaged.portable_imports[1].rule_ids = original.portable_imports[0].rule_ids.clone();
+    assert!(crate::rule_interchange::validate_imported(&damaged).is_err());
+    damaged = original.clone();
+    damaged.portable_imports[1].experiment_ids =
+        original.portable_imports[0].experiment_ids.clone();
+    assert!(crate::rule_interchange::validate_imported(&damaged).is_err());
     let mut changed = source();
     changed.assets[0].headers.push(transmog_portable::Header {
         name: "X-Changed".into(),
@@ -488,6 +497,15 @@ fn identical_and_conflicting_source_definitions_get_reviewed_fresh_mappings() {
     app.import_rule_collection(review, &AtomicBool::new(false))
         .unwrap();
     assert_eq!(app.response_assets().len(), 3);
+    // A later conflicting import must not hide an earlier exact definition.
+    let original = prepare(&app, &source(), stage.path());
+    assert!(
+        original
+            .review()
+            .items
+            .iter()
+            .all(|item| item.state == "identical-source-definition")
+    );
     assert_eq!(bytes(&app, &old), b"h1 { color: blue; }\n");
     assert!(
         app.automation_status()
@@ -945,40 +963,246 @@ fn unsupported_and_canceled_empty_imports_have_distinct_categories_and_no_stagin
 }
 
 #[test]
-fn in_memory_workspaces_enforce_the_same_import_capacity_before_publication() {
+fn implicit_rule_order_can_change_between_saved_revisions() {
     let root = tempfile::tempdir().unwrap();
     let stage = tempfile::tempdir().unwrap();
-    let mut options = config(root.path());
-    options.automation_path = None;
-    let app = Application::new(options).unwrap();
+    let app = Application::new(config(root.path())).unwrap();
+    let mut value = source();
+    let variant = &mut value.experiments[0].variants[1];
+    variant.id = "current".into();
+    let first = &mut variant.revisions[0];
+    first.rules[0].revision = u64::MAX.to_string();
+    let mut other = first.rules[0].clone();
+    assert!(other.priority.is_none());
+    other.id = "other-rule".into();
+    other.label = "Other response".into();
+    first.rules.push(other);
+    let mut second = first.clone();
+    second.revision = "2".into();
+    second.rules.reverse();
+    let mut third = second.clone();
+    third.revision = "3".into();
+    third.rules[0].revision = "1".into();
+    variant.revisions.extend([second, third]);
+    let reviewed = prepare(&app, &value, stage.path());
+    let status = app
+        .import_rule_collection(reviewed, &AtomicBool::new(false))
+        .unwrap();
+    let set = &status.response_sets[0];
+    let named = &set.versions[0];
+    let repeated = &set.versions[1].rules;
+    assert_eq!(set.rules[1], repeated[1]);
+    assert_ne!(set.rules[0].revision, repeated[0].revision);
+    assert_ne!(named.rules[1].revision, repeated[0].revision);
+    for (current, old) in set.rules.iter().zip(named.rules.iter().rev()) {
+        assert_eq!(current.id, old.id);
+        assert_ne!(current.revision, old.revision);
+    }
+    assert_eq!(set.rules[0].display_name.as_deref(), Some("Other response"));
+    assert_eq!(
+        named.rules[0].display_name.as_deref(),
+        Some("CSS hypothesis")
+    );
+    drop(app);
+    let app = Application::new(config(root.path())).unwrap();
+    assert_eq!(app.automation_status().response_sets, status.response_sets);
+    assert_eq!(
+        app.automation
+            .active
+            .read()
+            .unwrap()
+            .document
+            .portable_imports[0]
+            .source,
+        value
+    );
+    let exported = app
+        .export_rule_collection(
+            &RuleExportRequest {
+                id: "reordered".into(),
+                revision: "1".into(),
+                title: "Reordered rules".into(),
+                rule_ids: vec![],
+                selections: vec![
+                    set.current_selection(),
+                    ExperimentSelection {
+                        experiment_id: set.id.clone(),
+                        incarnation: set.incarnation.clone(),
+                        variant_id: named.id.clone(),
+                        revision: named.revision,
+                    },
+                ],
+            },
+            stage.path(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    let variants = &exported.manifest().experiments[0].variants;
+    assert_eq!(variants[1].revisions[0].rules[0].label, "Other response");
+    assert_eq!(variants[2].revisions[0].rules[0].label, "CSS hypothesis");
+}
+
+#[test]
+fn current_history_keeps_latest_editable_and_earlier_revisions_named() {
+    let root = tempfile::tempdir().unwrap();
+    let stage = tempfile::tempdir().unwrap();
+    let app = Application::new(config(root.path())).unwrap();
+    let mut value = source();
+    let variant = &mut value.experiments[0].variants[1];
+    variant.id = "current".into();
+    for revision in 2..=66 {
+        let mut next = variant.revisions[0].clone();
+        next.revision = revision.to_string();
+        if revision == 66 {
+            next.rules.clear();
+        }
+        variant.revisions.push(next);
+    }
+    let review = prepare(&app, &value, stage.path());
+    let status = app
+        .import_rule_collection(review, &AtomicBool::new(false))
+        .unwrap();
+    let set = &status.response_sets[0];
+    assert!(set.paused && set.applied.is_none() && set.rules.is_empty());
+    assert_eq!(set.versions.len(), 65);
+    assert!(set.versions.iter().all(|version| version.rules.len() == 1));
+    drop(app);
+    let app = Application::new(config(root.path())).unwrap();
+    assert_eq!(app.automation_status().response_sets, status.response_sets);
+    let mut request = RuleExportRequest {
+        id: "history".into(),
+        revision: "1".into(),
+        title: "Selected current and history".into(),
+        rule_ids: vec![],
+        selections: set
+            .versions
+            .iter()
+            .rev()
+            .map(|version| ExperimentSelection {
+                experiment_id: set.id.clone(),
+                incarnation: set.incarnation.clone(),
+                variant_id: version.id.clone(),
+                revision: version.revision,
+            })
+            .chain([set.current_selection()])
+            .collect(),
+    };
+    let export = app
+        .export_rule_collection(&request, stage.path(), &AtomicBool::new(false))
+        .unwrap();
+    let variants = &export.manifest().experiments[0].variants;
+    assert_eq!(variants.len(), 67);
+    assert_eq!(
+        variants[1].revisions[0].revision,
+        set.versions.last().unwrap().revision.to_string()
+    );
+    assert_eq!(variants.last().unwrap().id, "current");
+    assert_eq!(export.manifest().objects.len(), 1);
+    request.selections[0].incarnation = "stale".into();
+    assert!(
+        app.export_rule_collection(&request, stage.path(), &AtomicBool::new(false))
+            .is_err()
+    );
+    request.selections[0]
+        .incarnation
+        .clone_from(&set.incarnation);
+    request.selections[0].revision -= 1;
+    assert!(
+        app.export_rule_collection(&request, stage.path(), &AtomicBool::new(false))
+            .is_err()
+    );
+}
+
+#[test]
+fn imported_sets_versions_and_notes_survive_workspace_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let stage = tempfile::tempdir().unwrap();
+    let app = Application::new(config(root.path())).unwrap();
+    let mut value = source();
+    let mut template = value.experiments[0].clone();
+    template.variants.truncate(1);
+    for i in 1..33 {
+        template.id = format!("extra-{i}");
+        value.experiments.push(template.clone());
+    }
+    let experiment = &mut value.experiments[0];
+    let mut named = experiment.variants[1].clone();
+    for i in 0..65 {
+        named.id = format!("named-{i}");
+        experiment.variants.push(named.clone());
+    }
+    let notes = "n".repeat(16 * 1024 + 1);
+    value.extensions.insert(
+        "transmog.response-set-notes".into(),
+        serde_json::json!({(experiment.id.clone()):notes}),
+    );
+    let review = prepare(&app, &value, stage.path());
+    app.import_rule_collection(review, &AtomicBool::new(false))
+        .unwrap();
+    drop(app);
+    let reopened = Application::new(config(root.path())).unwrap();
+    let sets = reopened.automation_status().response_sets;
+    assert_eq!(sets.len(), 33);
+    assert!(sets[0].versions.len() >= 65);
+    assert_eq!(sets[0].notes, notes);
+}
+
+#[test]
+fn large_imports_publish_in_memory_and_reopen_from_the_workspace() {
     let mut value = source();
     value
         .extensions
         .insert("test.large".into(), "x".repeat(4 * 1024 * 1024).into());
-    let review = prepare(&app, &value, stage.path());
-    assert_eq!(
+    let nested = format!("{}0{}", "[".repeat(125), "]".repeat(125));
+    value
+        .extensions
+        .insert("test.nested".into(), serde_json::from_str(&nested).unwrap());
+    for persist in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let mut options = config(root.path());
+        if !persist {
+            options.automation_path = None;
+        }
+        let app = Application::new(options).unwrap();
+        let review = prepare(&app, &value, stage.path());
         app.import_rule_collection(review, &AtomicBool::new(false))
-            .unwrap_err()
-            .category,
-        ErrorCategory::Limit
-    );
-    assert_eq!(app.automation_status().generation, 0);
-    assert_eq!(app.response_assets(), [] as [crate::ResponseAsset; 0]);
-    assert_eq!(
-        app.automation_status().response_sets,
-        [] as [crate::ResponseSet; 0]
-    );
-    assert_eq!(std::fs::read_dir(stage.path()).unwrap().count(), 0);
+            .unwrap();
+        assert_eq!(app.automation_status().generation, 1);
+        drop(app);
+        if persist {
+            let reopened = Application::new(config(root.path())).unwrap();
+            assert_eq!(reopened.automation_status().generation, 1);
+        }
+        assert_eq!(std::fs::read_dir(stage.path()).unwrap().count(), 0);
+    }
 }
 
 #[test]
 fn corrupted_import_catalog_falls_back_as_a_whole_to_the_previous_commit() {
+    check_catalog_recovery(|import| import["assets"][0]["status"] = 503.into());
+}
+
+#[test]
+fn aliased_asset_references_reject_the_entire_saved_import() {
+    check_catalog_recovery(|import| {
+        let refs = &mut import["assetRefs"];
+        assert_ne!(refs["asset-css@1"], refs["second@1"]);
+        refs["second@1"] = refs["asset-css@1"].clone();
+    });
+}
+
+fn check_catalog_recovery(corrupt: impl FnOnce(&mut serde_json::Value)) {
     let root = tempfile::tempdir().unwrap();
     let stage = tempfile::tempdir().unwrap();
     let app = Application::new(config(root.path())).unwrap();
     install_existing(&app);
+    let mut collection = source();
+    let mut duplicate = collection.assets[0].clone();
+    duplicate.id = "second".into();
+    collection.assets.push(duplicate);
     app.import_rule_collection(
-        prepare(&app, &source(), stage.path()),
+        prepare(&app, &collection, stage.path()),
         &AtomicBool::new(false),
     )
     .unwrap();
@@ -989,7 +1213,10 @@ fn corrupted_import_catalog_falls_back_as_a_whole_to_the_previous_commit() {
     drop(app);
     let mut stored: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&latest).unwrap()).unwrap();
-    stored["portableImports"][0]["assets"][0]["status"] = 503.into();
+    let intact = Application::new(config(root.path())).unwrap();
+    assert_eq!(intact.automation_status().generation, generation);
+    drop(intact);
+    corrupt(&mut stored["portableImports"][0]);
     std::fs::write(latest, serde_json::to_vec(&stored).unwrap()).unwrap();
     let reopened = Application::new(config(root.path())).unwrap();
     assert_eq!(reopened.automation_status().generation, generation - 1);

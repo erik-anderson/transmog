@@ -55,7 +55,7 @@ pub struct ResponseSet {
     pub incarnation: String,
     /// Set name.
     pub name: String,
-    /// Investigation notes, at most 16 KiB UTF-8.
+    /// Investigation notes.
     pub notes: String,
     /// Monotonic compare-and-set token for current content and notes.
     pub revision: u64,
@@ -63,7 +63,7 @@ pub struct ResponseSet {
     pub modified_at: u64,
     /// Current ordered response definitions; may be empty.
     pub rules: Vec<Rule>,
-    /// Explicit milestones and alternatives, at most 64.
+    /// Explicit milestones and alternatives.
     pub versions: Vec<ResponseSetVersion>,
     /// Independently frozen live configuration.
     pub applied: Option<ResponseSetSnapshot>,
@@ -292,9 +292,6 @@ pub(super) fn views(document: &AutomationRuleSet) -> Vec<ResponseSet> {
 }
 
 pub(super) fn validate(document: &AutomationRuleSet) -> Result<(), AppError> {
-    if document.response_sets.len() > 32 {
-        return Err(invalid("At most 32 response sets can be retained."));
-    }
     let mut ids = HashSet::new();
     let mut owners = HashMap::new();
     let mut definitions = HashMap::new();
@@ -304,13 +301,9 @@ pub(super) fn validate(document: &AutomationRuleSet) -> Result<(), AppError> {
             || !valid_name(&set.name)
             || !ids.insert(&set.id)
             || set.revision == 0
-            || set.notes.len() > 16 * 1024
-            || set.versions.len() > 64
             || set.preview_page.as_ref().is_some_and(|page| !page.valid())
         {
-            return Err(invalid(
-                "Response set identity, metadata or limit is invalid.",
-            ));
+            return Err(invalid("Response set identity or metadata is invalid."));
         }
         let mut versions = HashSet::new();
         for version in &set.versions {

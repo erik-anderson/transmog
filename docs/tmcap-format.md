@@ -86,7 +86,8 @@ compression chunk and resets adaptive sampling; it does not pad a physical block
 Only the final data block's unused capacity is outside the encoded byte stream.
 
 Data blocks are followed by index blocks, then one completion block. The protected
-index is at most 16 MiB. It starts with `LE32(json_length)`, then at most 4096 bytes
+index grows with the number of chunks and is read in batches.
+It starts with `LE32(json_length)`, then at most 4096 bytes
 of descriptor JSON (`mediaType`, numeric unsigned-64-bit `bytes`, lowercase
 SHA-256 `sha256`), then fixed 32-byte chunk entries:
 

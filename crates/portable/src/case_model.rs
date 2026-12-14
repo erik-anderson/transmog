@@ -119,6 +119,8 @@ pub struct CaseInventory {
 #[serde(rename_all = "camelCase")]
 pub struct ExperimentAvailability {
     pub id: String,
+    /// The variant schema was validated, even if an asset is unavailable.
+    pub known_variants: bool,
     pub state: String,
     pub reason: Option<String>,
 }

@@ -279,21 +279,14 @@ fn destination_rules<'a>(
             }
             set.rules.as_slice()
         }
-        ResponseSetIntakeDestination::New { id, name, notes } => {
+        ResponseSetIntakeDestination::New { id, name, .. } => {
             if document.response_sets.iter().any(|set| &set.id == id) {
                 return Err(conflict("This response set identity is already in use."));
             }
-            if name.trim().is_empty()
-                || name.len() > 128
-                || name.chars().any(char::is_control)
-                || notes.len() > 16 * 1024
-            {
+            if name.trim().is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
                 return Err(invalid(
-                    "Enter a response set name of at most 128 UTF-8 bytes and notes of at most 16,384 UTF-8 bytes.",
+                    "Enter a response set name of at most 128 UTF-8 bytes.",
                 ));
-            }
-            if document.response_sets.len() >= 32 {
-                return Err(invalid("At most 32 response sets can be retained."));
             }
             &[]
         }

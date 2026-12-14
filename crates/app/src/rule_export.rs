@@ -18,19 +18,30 @@ impl AutomationRegistry {
         staging_parent: &Path,
         canceled: &AtomicBool,
     ) -> Result<wire::PreparedCollection, AppError> {
-        let document = self
+        let snapshot = self
             .active
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .document
             .clone();
+        let document = &snapshot.document;
+        let mut owned = BTreeSet::new();
+        if !request.rule_ids.is_empty() {
+            owned.extend(
+                document
+                    .response_sets
+                    .iter()
+                    .flat_map(crate::ResponseSet::snapshots)
+                    .flatten()
+                    .map(|rule| &rule.id),
+            );
+        }
         let mut selected = Vec::new();
         let mut seen = BTreeSet::new();
         for id in &request.rule_ids {
             if !seen.insert(id) {
                 return Err(invalid("Duplicate selected rule"));
             }
-            if document.response_sets.iter().any(|e| e.owns(id)) {
+            if owned.contains(id) {
                 return Err(invalid(
                     "Select the exact named variant instead of its projected live rule",
                 ));
@@ -47,7 +58,20 @@ impl AutomationRegistry {
         selected.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
         let mut experiments = BTreeMap::<String, wire::Experiment>::new();
         let mut revisions = BTreeSet::new();
+        let mut references = selected
+            .iter()
+            .filter_map(|rule| rule.request.response_asset.as_deref())
+            .collect::<BTreeSet<_>>();
+        let sets = document
+            .response_sets
+            .iter()
+            .map(|set| (&set.id, set))
+            .collect::<BTreeMap<_, _>>();
+        let mut versions = BTreeMap::new();
         for selection in &request.selections {
+            if canceled.load(Ordering::Acquire) {
+                return Err(invalid("Rule export canceled"));
+            }
             if !revisions.insert((
                 &selection.experiment_id,
                 &selection.variant_id,
@@ -55,30 +79,43 @@ impl AutomationRegistry {
             )) {
                 return Err(invalid("Duplicate selected revision"));
             }
-            let experiment = document
-                .response_sets
-                .iter()
-                .find(|e| e.id == selection.experiment_id)
+            let experiment = sets
+                .get(&selection.experiment_id)
+                .copied()
+                .filter(|set| set.incarnation == selection.incarnation)
                 .ok_or_else(|| invalid("Selected response set is unavailable"))?;
-            let rules = experiment
-                .selected_rules(selection)
-                .ok_or_else(|| invalid("Selected saved collection is unavailable"))?;
-            let (variant_id, name) = if selection.variant_id.is_empty() {
+            let (variant_id, name, rules) = if selection.variant_id.is_empty() {
                 (
                     CURRENT_RESPONSE_SET_ID.to_owned(),
                     "Current responses".to_owned(),
+                    experiment
+                        .selected_rules(selection)
+                        .ok_or_else(|| invalid("Selected saved collection is unavailable"))?,
                 )
             } else {
-                let version = experiment
-                    .versions
-                    .iter()
-                    .find(|version| version.id == selection.variant_id)
+                // Index a set's saved versions only when a named version is selected.
+                let by_id = versions.entry(&experiment.id).or_insert_with(|| {
+                    experiment
+                        .versions
+                        .iter()
+                        .map(|version| (&version.id, version))
+                        .collect::<BTreeMap<_, _>>()
+                });
+                let version = by_id
+                    .get(&selection.variant_id)
+                    .filter(|version| version.revision == selection.revision)
                     .ok_or_else(|| invalid("Selected named version is unavailable"))?;
                 (
                     portable_id(&format!("version-{}", version.id)),
                     version.name.clone(),
+                    version.rules.as_slice(),
                 )
             };
+            references.extend(
+                rules
+                    .iter()
+                    .filter_map(|rule| rule.request.response_asset.as_deref()),
+            );
             let target =
                 experiments
                     .entry(experiment.id.clone())
@@ -124,22 +161,6 @@ impl AutomationRegistry {
             .iter()
             .map(export_rule)
             .collect::<Result<Vec<_>, _>>()?;
-        let mut references = BTreeSet::new();
-        for rule in selected
-            .iter()
-            .chain(request.selections.iter().flat_map(|s| {
-                document
-                    .response_sets
-                    .iter()
-                    .find_map(|set| set.selected_rules(s))
-                    .into_iter()
-                    .flatten()
-            }))
-        {
-            if let Some(reference) = &rule.request.response_asset {
-                references.insert(reference.clone());
-            }
-        }
         let mut assets = Vec::new();
         let mut objects = BTreeMap::new();
         let mut snapshots = BTreeMap::new();
@@ -147,7 +168,7 @@ impl AutomationRegistry {
             if canceled.load(Ordering::Acquire) {
                 return Err(invalid("Rule export canceled"));
             }
-            let (asset, body) = self.assets.portable_snapshot(&reference, canceled)?;
+            let (asset, body) = self.assets.portable_snapshot(reference, canceled)?;
             let provenance = match (&asset.provenance, &asset.linked_body) {
                 (_, Some(_)) => "export-snapshot",
                 (ResponseAssetProvenance::Session { .. }, _) => "captured-response",

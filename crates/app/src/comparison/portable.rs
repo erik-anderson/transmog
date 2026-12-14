@@ -62,9 +62,6 @@ impl Application {
         ids: &[String],
         links: &BTreeMap<String, wire::EvidenceReference>,
     ) -> Result<Vec<wire::CaseComparison>, AppError> {
-        if ids.len() > 16 {
-            return Err(error("Select up to 16 saved comparisons"));
-        }
         let mut output = vec![];
         let mut seen = std::collections::HashSet::new();
         for id in ids {

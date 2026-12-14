@@ -28,6 +28,22 @@ use std::{
 /// Maximum central-directory bytes inspected before allocation.
 pub const MAX_DIRECTORY: u64 = 16 * 1024 * 1024;
 const MAX_MEMBERS: u64 = 16_385;
+
+/// Directory policy chosen by the enclosing document format.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum DirectoryPolicy {
+    /// Retain the extension package metadata budget.
+    #[default]
+    Bounded,
+    /// Portable investigations are limited by the archive and platform.
+    Zip64,
+}
+impl DirectoryPolicy {
+    fn exceeds(self, count: u64, bytes: u64) -> bool {
+        matches!(self, Self::Bounded) && (count > MAX_MEMBERS || bytes > MAX_DIRECTORY)
+    }
+}
+
 #[derive(Clone, Debug)]
 /// Validated Stored member location; reading content does not extract files.
 pub struct Member {
@@ -127,7 +143,11 @@ fn extra(bytes: &[u8], need: &[bool]) -> Result<Vec<u64>, Error> {
     }
     Ok(result)
 }
-fn directory(input: &mut (impl Read + Seek + ?Sized)) -> Result<(Vec<u8>, u64, u64), Error> {
+fn directory(
+    input: &mut (impl Read + Seek + ?Sized),
+    policy: DirectoryPolicy,
+    canceled: &std::sync::atomic::AtomicBool,
+) -> Result<(Vec<u8>, u64, u64), Error> {
     let length = input.seek(SeekFrom::End(0))?;
     if length < 22 {
         return Err(invalid("Incomplete ZIP"));
@@ -180,17 +200,32 @@ fn directory(input: &mut (impl Read + Seek + ?Sized)) -> Result<(Vec<u8>, u64, u
         directory_end = record_at;
     }
     if count == 0
-        || count > MAX_MEMBERS
-        || size > MAX_DIRECTORY
+        || policy.exceeds(count, size)
+        || count > size / 46
+        || count > offset / 30
         || offset.checked_add(size) != Some(directory_end)
     {
         return Err(invalid("ZIP directory exceeds bounds or completion"));
     }
-    let directory = at(
-        input,
-        offset,
-        usize::try_from(size).map_err(|_| invalid("ZIP directory length overflow"))?,
-    )?;
+    input.seek(SeekFrom::Start(offset))?;
+    // Never allocate based solely on an unverified ZIP64 length.
+    let mut directory = Vec::new();
+    let mut buffer = vec![0; 128 * 1024];
+    let mut remaining = size;
+    while remaining != 0 {
+        if canceled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::Canceled);
+        }
+        let n = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(buffer.len());
+        input.read_exact(&mut buffer[..n])?;
+        directory
+            .try_reserve(n)
+            .map_err(|_| invalid("ZIP directory does not fit in memory"))?;
+        directory.extend_from_slice(&buffer[..n]);
+        remaining -= n as u64;
+    }
     Ok((directory, offset, count))
 }
 fn check_encoding(head: &[u8]) -> Result<(), Error> {
@@ -216,7 +251,18 @@ pub fn read(
     input: &mut (impl Read + Seek + ?Sized),
     canceled: &std::sync::atomic::AtomicBool,
 ) -> Result<BTreeMap<String, Member>, Error> {
-    let (directory, offset, count) = directory(input)?;
+    read_with_policy(input, canceled, DirectoryPolicy::default())
+}
+
+/// Indexes a Stored ZIP with the caller's directory policy.
+/// # Errors
+/// Rejects malformed or ambiguous archives, cancellation and I/O failures.
+pub fn read_with_policy(
+    input: &mut (impl Read + Seek + ?Sized),
+    canceled: &std::sync::atomic::AtomicBool,
+    policy: DirectoryPolicy,
+) -> Result<BTreeMap<String, Member>, Error> {
+    let (directory, offset, count) = directory(input, policy, canceled)?;
     let mut pos = 0;
     let mut entries = BTreeMap::new();
     let mut ranges = vec![];
@@ -422,12 +468,18 @@ pub struct Writer<W> {
     directory: Vec<u8>,
     count: u64,
     modified: u32,
+    policy: DirectoryPolicy,
 }
 impl<W: Write> Writer<W> {
     /// Starts an empty ZIP64 package.
     pub fn new(output: W) -> Self {
+        Self::with_policy(output, DirectoryPolicy::default())
+    }
+    /// Starts a package with the same policy used when opening it.
+    pub fn with_policy(output: W, policy: DirectoryPolicy) -> Self {
         Self {
             output,
+            policy,
             offset: 0,
             directory: vec![],
             count: 0,
@@ -530,7 +582,7 @@ impl<W: Write> Writer<W> {
         put64(d, count);
         put64(d, start);
         self.count += 1;
-        if self.count > MAX_MEMBERS || d.len() as u64 > MAX_DIRECTORY {
+        if self.policy.exceeds(self.count, d.len() as u64) {
             return Err(invalid("ZIP directory limit"));
         }
         Ok(())
@@ -547,10 +599,27 @@ impl<W: Write> Writer<W> {
     /// Completes the central directory and ZIP64 footer.
     /// # Errors
     /// Returns write/flush failures.
-    pub fn finish(mut self) -> Result<W, Error> {
+    pub fn finish(self) -> Result<W, Error> {
+        self.finish_with_cancel(&std::sync::atomic::AtomicBool::new(false))
+    }
+    /// Writes the directory in batches, allowing cancellation before the ZIP64 footer.
+    /// # Errors
+    /// Returns cancellation or write/flush failures.
+    pub fn finish_with_cancel(
+        mut self,
+        canceled: &std::sync::atomic::AtomicBool,
+    ) -> Result<W, Error> {
         let start = self.offset;
         let directory = std::mem::take(&mut self.directory);
-        self.bytes(&directory)?;
+        for batch in directory.chunks(128 * 1024) {
+            if canceled.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(Error::Canceled);
+            }
+            self.bytes(batch)?;
+        }
+        if canceled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::Canceled);
+        }
         let record = self.offset;
         let mut end = vec![];
         put32(&mut end, 0x0606_4b50);
@@ -603,6 +672,36 @@ fn put64(out: &mut Vec<u8>, n: u64) {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    #[test]
+    fn canceled_directory_write_leaves_no_footer() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let mut bytes = Vec::new();
+        let mut writer = Writer::with_policy(&mut bytes, DirectoryPolicy::Zip64);
+        writer
+            .member("item", &mut std::io::empty(), 0, &flag)
+            .unwrap();
+        flag.store(true, std::sync::atomic::Ordering::Release);
+        assert!(matches!(
+            writer.finish_with_cancel(&flag),
+            Err(Error::Canceled)
+        ));
+        flag.store(false, std::sync::atomic::Ordering::Release);
+        assert!(read(&mut Cursor::new(bytes), &flag).is_err());
+    }
+    #[test]
+    fn portable_directories_can_exceed_the_extension_member_budget() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let mut writer = Writer::with_policy(Vec::new(), DirectoryPolicy::Zip64);
+        for i in 0..16_386 {
+            writer
+                .member(&format!("items/{i}"), &mut std::io::empty(), 0, &flag)
+                .unwrap();
+        }
+        let mut bytes = Cursor::new(writer.finish().unwrap());
+        assert!(read(&mut bytes, &flag).is_err());
+        let index = read_with_policy(&mut bytes, &flag, DirectoryPolicy::Zip64).unwrap();
+        assert_eq!(index.len(), 16_386);
+    }
     #[test]
     fn unsigned_descriptor_crc_may_equal_the_optional_signature() {
         let body = [0xac, 0x0a, 0x7a, 0xd5];

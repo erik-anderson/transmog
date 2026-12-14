@@ -80,7 +80,6 @@ impl AutomationRegistry {
             )
         })?;
         super::validate_document(&document)?;
-        super::persistence_bytes(&document)?;
         if let Some(path) = self.path.as_deref() {
             super::persist(path, &document)?;
         }

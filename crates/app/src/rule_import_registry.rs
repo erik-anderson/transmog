@@ -2,7 +2,7 @@
 use super::{ActiveAutomation, AutomationRegistry};
 use crate::rule_interchange::{
     CURRENT_RESPONSE_SET_ID, ImportedCollection, PreparedRuleImport, RuleImportItem,
-    RuleImportReview, fresh_id, imported_assets, invalid, portable_error,
+    RuleImportReview, collection_rules, fresh_id, imported_assets, invalid, portable_error,
 };
 use crate::{
     AppError, AutomationStatus, ResponseSet, ResponseSetVersion,
@@ -21,13 +21,41 @@ impl AutomationRegistry {
     pub(crate) fn review_portable(
         &self,
         prepared: transmog_portable::PreparedCollection,
+        canceled: &AtomicBool,
     ) -> Result<PreparedRuleImport, AppError> {
-        let current = self
+        let snapshot = self
             .active
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .document
             .clone();
+        let current = &snapshot.document;
+        let mut prior_assets = BTreeMap::new();
+        let mut prior_rules = BTreeMap::new();
+        let mut prior_sets = BTreeMap::new();
+        for import in &current.portable_imports {
+            check_import(canceled)?;
+            for asset in &import.source.assets {
+                prior_assets
+                    .entry((&asset.id, &asset.revision))
+                    .or_insert_with(Vec::new)
+                    .push(asset);
+            }
+            for rule in collection_rules(&import.source) {
+                prior_rules
+                    .entry((&rule.id, &rule.revision))
+                    .or_insert_with(Vec::new)
+                    .push(rule);
+            }
+            for set in &import.source.experiments {
+                prior_sets.entry(&set.id).or_insert_with(Vec::new).push(set);
+            }
+        }
+        let local_rules = current.rules.iter().map(|r| &r.id).collect::<BTreeSet<_>>();
+        let local_sets = current
+            .response_sets
+            .iter()
+            .map(|e| &e.id)
+            .collect::<BTreeSet<_>>();
         let source = prepared.manifest().clone();
         let mut mapping = ImportedCollection {
             source: source.clone(),
@@ -38,81 +66,48 @@ impl AutomationRegistry {
         };
         let mut items = Vec::new();
         for asset in &source.assets {
+            check_import(canceled)?;
             let reference = format!("{}@{}", asset.id, asset.revision);
             let local = format!("{}@{}", fresh_id("asset")?, asset.revision);
-            let prior = current
-                .portable_imports
-                .iter()
-                .flat_map(|c| &c.source.assets)
-                .filter(|a| a.id == asset.id && a.revision == asset.revision)
-                .collect::<Vec<_>>();
+            let prior = prior_assets.get(&(&asset.id, &asset.revision));
             let state = classify(
-                prior.contains(&asset),
-                !prior.is_empty()
-                    || self
-                        .assets
-                        .list()
-                        .iter()
-                        .any(|a| a.asset_ref() == reference),
+                prior.is_some_and(|values| values.contains(&asset)),
+                prior.is_some()
+                    || snapshot.imported_assets.contains_key(&reference)
+                    || self.assets.has_local_asset(&reference),
             );
             items.push(item("asset", &asset.id, &asset.revision, state, &local));
             mapping.asset_refs.insert(reference, local);
         }
         let mut rules = BTreeMap::new();
-        for rule in source
-            .rules
-            .iter()
-            .chain(source.experiments.iter().flat_map(|e| {
-                e.variants
-                    .iter()
-                    .flat_map(|v| v.revisions.iter().flat_map(|r| &r.rules))
-            }))
-        {
+        for rule in collection_rules(&source) {
             rules.insert((&rule.id, &rule.revision), rule);
         }
         for rule in rules.into_values() {
+            check_import(canceled)?;
             let local = match mapping.rule_ids.get(&rule.id) {
                 Some(id) => id.clone(),
                 None => fresh_id("rule")?,
             };
-            let prior = current
-                .portable_imports
-                .iter()
-                .flat_map(|c| {
-                    c.source
-                        .rules
-                        .iter()
-                        .chain(c.source.experiments.iter().flat_map(|e| {
-                            e.variants
-                                .iter()
-                                .flat_map(|v| v.revisions.iter().flat_map(|r| &r.rules))
-                        }))
-                })
-                .filter(|r| r.id == rule.id && r.revision == rule.revision)
-                .collect::<Vec<_>>();
+            let prior = prior_rules.get(&(&rule.id, &rule.revision));
             let state = classify(
-                prior.contains(&rule),
-                !prior.is_empty() || current.rules.iter().any(|r| r.id == rule.id),
+                prior.is_some_and(|values| values.contains(&rule)),
+                prior.is_some() || local_rules.contains(&rule.id),
             );
             items.push(item("rule", &rule.id, &rule.revision, state, &local));
             mapping.rule_ids.insert(rule.id.clone(), local);
         }
         for experiment in &source.experiments {
+            check_import(canceled)?;
             let local = fresh_id("experiment")?;
-            let prior = current
-                .portable_imports
-                .iter()
-                .flat_map(|c| &c.source.experiments)
-                .filter(|e| e.id == experiment.id)
-                .collect::<Vec<_>>();
+            let prior = prior_sets.get(&experiment.id);
             items.push(item(
                 "experiment",
                 &experiment.id,
                 "1",
                 classify(
-                    prior.contains(&experiment),
-                    !prior.is_empty()
-                        || current.response_sets.iter().any(|e| e.id == experiment.id),
+                    prior.is_some_and(|values| values.contains(&experiment)),
+                    prior.is_some() || local_sets.contains(&experiment.id),
                 ),
                 &local,
             ));
@@ -160,9 +155,7 @@ impl AutomationRegistry {
                 true,
             ));
         }
-        if canceled.load(Ordering::Acquire) {
-            return Err(invalid("Rule import canceled"));
-        }
+        check_import(canceled)?;
         let source = prepared.prepared.manifest();
         for object in &source.objects {
             let file = prepared
@@ -172,6 +165,7 @@ impl AutomationRegistry {
             self.assets.stage_portable_body(file, object, canceled)?;
         }
         for asset in &source.assets {
+            check_import(canceled)?;
             let reference =
                 &prepared.mapping.asset_refs[&format!("{}@{}", asset.id, asset.revision)];
             let id = reference
@@ -198,24 +192,10 @@ impl AutomationRegistry {
             document.rules.push(rule);
         }
         for experiment in &source.experiments {
+            check_import(canceled)?;
             document
                 .response_sets
                 .push(import_experiment(experiment, &prepared.mapping)?);
-        }
-        for set in &mut document.response_sets {
-            if let Some((original, _)) = prepared
-                .mapping
-                .experiment_ids
-                .iter()
-                .find(|(_, local)| *local == &set.id)
-                && let Some(notes) = source
-                    .extensions
-                    .get("transmog.response-set-notes")
-                    .and_then(|value| value.get(original))
-                    .and_then(serde_json::Value::as_str)
-            {
-                set.notes = notes.into();
-            }
         }
         document.portable_imports.push(prepared.mapping);
         document.generation = document
@@ -231,6 +211,7 @@ impl AutomationRegistry {
         super::compile_document(&document, self.limits, resolver.clone())?;
         for set in &document.response_sets {
             for rules in set.snapshots() {
+                check_import(canceled)?;
                 transmog_automation::compile_with_assets(
                     rules.to_vec(),
                     self.limits,
@@ -239,13 +220,9 @@ impl AutomationRegistry {
                 .map_err(super::compile_error)?;
             }
         }
-        if canceled.load(Ordering::Acquire) {
-            return Err(invalid("Rule import canceled"));
-        }
+        check_import(canceled)?;
         if let Some(path) = self.path.as_deref() {
-            super::persist(path, &document)?;
-        } else {
-            super::persistence_bytes(&document)?;
+            super::persist_checked(path, &document, || check_import(canceled))?;
         }
         self.assets.publish_imports(&assets);
         let imported_assets = crate::rule_interchange::asset_index(&document);
@@ -260,6 +237,16 @@ impl AutomationRegistry {
         });
         Ok(self.status())
     }
+}
+fn check_import(canceled: &AtomicBool) -> Result<(), AppError> {
+    if canceled.load(Ordering::Acquire) {
+        return Err(AppError::new(
+            crate::ErrorCategory::Canceled,
+            "Rule import canceled",
+            false,
+        ));
+    }
+    Ok(())
 }
 fn classify(identical: bool, exists: bool) -> &'static str {
     if identical {
@@ -307,62 +294,87 @@ fn import_experiment(
 ) -> Result<ResponseSet, AppError> {
     // The established interchange envelope represents selected current/named snapshots.
     // Import creates a fresh inactive workspace, never an alternative runtime model.
-    let current = source
-        .variants
-        .iter()
-        .find(|variant| variant.id == CURRENT_RESPONSE_SET_ID);
-    let rules = current
-        .map(|variant| {
-            let [snapshot] = variant.revisions.as_slice() else {
-                return Err(invalid(
-                    "Current response collection must have one revision",
-                ));
-            };
-            snapshot
-                .rules
-                .iter()
-                .enumerate()
-                .map(|(position, rule)| mapped_rule(rule, position, mapping))
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .transpose()?
-        .unwrap_or_default();
     let mut set = ResponseSet::new(
         mapping.experiment_ids[&source.id].clone(),
         source.label.clone(),
-        String::new(),
-        rules,
+        mapping
+            .source
+            .extensions
+            .get("transmog.response-set-notes")
+            .and_then(|notes| notes.get(&source.id))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        Vec::new(),
     )?;
     set.paused = true;
-    // A named-only export keeps its named content and starts with an empty current collection.
-    let named = source
-        .variants
-        .iter()
-        .filter(|variant| variant.id != "baseline" && variant.id != CURRENT_RESPONSE_SET_ID)
-        .flat_map(|variant| {
-            variant
-                .revisions
-                .iter()
-                .map(move |revision| (variant, revision))
-        });
-    for (variant, snapshot) in named {
-        set.revision = set
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| invalid("Response set revision exhausted"))?;
-        set.versions.push(ResponseSetVersion {
-            id: fresh_id("version")?,
-            name: variant.label.clone(),
-            revision: set.revision,
-            rules: snapshot
+    // Revisions are validated in strictly increasing order. Keep earlier current
+    // snapshots alongside the named history. Named-only imports stay empty.
+    for variant in &source.variants {
+        if variant.id == "baseline" {
+            continue;
+        }
+        for (index, snapshot) in variant.revisions.iter().enumerate() {
+            let rules = snapshot
                 .rules
                 .iter()
                 .enumerate()
                 .map(|(position, rule)| mapped_rule(rule, position, mapping))
-                .collect::<Result<_, _>>()?,
-        });
+                .collect::<Result<_, _>>()?;
+            if variant.id == CURRENT_RESPONSE_SET_ID && index + 1 == variant.revisions.len() {
+                set.rules = rules;
+                continue;
+            }
+            set.revision = set
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| invalid("Response set revision exhausted"))?;
+            set.versions.push(ResponseSetVersion {
+                id: fresh_id("version")?,
+                name: variant.label.clone(),
+                revision: set.revision,
+                rules,
+            });
+        }
     }
+    distinguish_reordered_rules(&mut set);
     Ok(set)
+}
+
+// Portable rules without explicit priorities take their position in each snapshot.
+// Native priority belongs to the rule definition, so a single source revision can
+// require several local revisions. The retained source stays unchanged.
+fn distinguish_reordered_rules(set: &mut ResponseSet) {
+    let mut priorities = BTreeMap::new();
+    let mut remapped = BTreeMap::new();
+    for rule in set.snapshots().flatten() {
+        if priorities
+            .insert((&rule.id, rule.revision), rule.priority)
+            .is_some_and(|previous| previous != rule.priority)
+        {
+            remapped
+                .entry(rule.id.clone())
+                .or_insert_with(BTreeMap::new);
+        }
+    }
+    if remapped.is_empty() {
+        return;
+    }
+    // Allocate across the affected rule's entire history to avoid collisions
+    // with other source revisions, even when the source uses u64::MAX.
+    for rule in set
+        .versions
+        .iter_mut()
+        .flat_map(|v| &mut v.rules)
+        .chain(&mut set.rules)
+    {
+        if let Some(revisions) = remapped.get_mut(&rule.id) {
+            let next = revisions.len() as u64 + 1;
+            rule.revision = *revisions
+                .entry((rule.revision, rule.priority))
+                .or_insert(next);
+        }
+    }
 }
 
 #[path = "rule_export.rs"]

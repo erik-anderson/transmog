@@ -8,11 +8,13 @@ use std::{
 };
 
 impl Collection {
-    /// Parses strict bounded JSON and validates all declared rule/asset semantics.
+    /// Parses strict JSON and validates all declared rule/asset semantics.
     /// # Errors
     /// Rejects duplicate/unknown keys, unsupported versions and invalid native rules.
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
-        let value = crate::strict_json::read(bytes)?;
+        Self::from_value(crate::strict_json::read(bytes)?)
+    }
+    pub(crate) fn from_value(value: serde_json::Value) -> Result<Self, Error> {
         if value.get("format").and_then(serde_json::Value::as_str) != Some("transmog-investigation")
             || value
                 .get("schemaVersion")
@@ -30,34 +32,19 @@ impl Collection {
     }
     /// Serializes the independent public DTO after the same schema/semantic checks.
     /// # Errors
-    /// Returns validation or manifest-size failures without writing a destination.
+    /// Returns validation or encoding failures without writing a destination.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
         crate::validate::collection(self)?;
-        let bytes = encode_json(self)?;
+        let bytes = serde_json::to_vec_pretty(self)?;
         Self::parse(&bytes)?;
         Ok(bytes)
     }
 }
 
 pub(crate) fn encode_json(value: &impl serde::Serialize) -> Result<Vec<u8>, Error> {
-    let mut output = BoundedManifest(Vec::new());
-    serde_json::to_writer_pretty(&mut output, value)?;
-    crate::strict_json::read(&output.0)?;
-    Ok(output.0)
-}
-
-struct BoundedManifest(Vec<u8>);
-impl Write for BoundedManifest {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > (8 * 1024 * 1024) - self.0.len() {
-            return Err(std::io::Error::other("Manifest exceeds eight MiB"));
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    let bytes = serde_json::to_vec_pretty(value)?;
+    crate::strict_json::read(&bytes)?;
+    Ok(bytes)
 }
 
 /// An owned verified closure; input readers/paths cannot change it after review.
@@ -65,6 +52,7 @@ impl Write for BoundedManifest {
 pub struct PreparedCollection {
     manifest: Collection,
     staging: tempfile::TempDir,
+    digests: std::collections::BTreeSet<String>,
 }
 impl PreparedCollection {
     /// Snapshots only declared objects using bounded streaming and exact hashes.
@@ -101,7 +89,12 @@ impl PreparedCollection {
         if canceled.load(Ordering::Acquire) {
             return Err(Error::Canceled);
         }
-        Ok(Self { manifest, staging })
+        let digests = manifest.objects.iter().map(|o| o.sha256.clone()).collect();
+        Ok(Self {
+            manifest,
+            staging,
+            digests,
+        })
     }
     /// The validated immutable manifest used for review and publication.
     pub fn manifest(&self) -> &Collection {
@@ -111,7 +104,7 @@ impl PreparedCollection {
     /// # Errors
     /// Rejects undeclared digests or unavailable owned staging.
     pub fn open_object(&self, digest: &str) -> Result<File, Error> {
-        if !self.manifest.objects.iter().any(|o| o.sha256 == digest) {
+        if !self.digests.contains(digest) {
             return Err(invalid("Undeclared response object"));
         }
         Ok(File::open(self.staging.path().join(digest))?)

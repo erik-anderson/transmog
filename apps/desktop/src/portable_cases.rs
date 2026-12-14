@@ -69,11 +69,6 @@ struct Operation {
 impl Operation {
     fn begin(window: &str) -> Result<Self, AppError> {
         let mut all = lock();
-        if all.len() >= 16 && !all.contains_key(window) {
-            return Err(error(
-                "Close a case in another window before opening another",
-            ));
-        }
         let owner = all.entry(window.into()).or_default();
         if owner.operation.is_some() {
             return Err(error("A case operation is still running in this window"));
@@ -182,23 +177,23 @@ fn main_window(window: &WebviewWindow) -> Result<(), AppError> {
     }
     Ok(())
 }
-fn review(manifest: PackageManifest) -> Result<Value, AppError> {
-    let (value, inventory) = match manifest {
-        PackageManifest::Case(m) => {
-            let inventory = m.inventory().map_err(portable)?;
-            (serde_json::to_value(&m), serde_json::to_value(inventory))
-        }
-        PackageManifest::Rules(m) => (
-            serde_json::to_value(&m),
-            Ok(
-                json!({"sources":0,"contexts":0,"notes":0,"runs":0,"missingDependencies":0,"incompleteSources":0,"experiments":m.experiments.iter().map(|e|json!({"id":e.id,"state":"ready-for-explicit-import","reason":null})).collect::<Vec<_>>()}),
-            ),
-        ),
-    };
-    Ok(
-        json!({"manifest":value.map_err(|_| error("Case inventory failed"))?,"inventory":inventory.map_err(|_|error("Case inventory failed"))?,
-        "excluded":["Only declared objects are present. Earlier export omissions are unknown unless recorded in provenance."],"activation":"Opening and importing do not activate rules or scripts."}),
-    )
+fn review(
+    manifest: &impl serde::Serialize,
+    inventory: impl serde::Serialize,
+) -> Result<Value, AppError> {
+    let mut result = json!({
+        "excluded":["Only declared objects are present. Earlier export omissions are unknown unless recorded in provenance."],
+        "activation":"Opening and importing do not activate rules or scripts."
+    });
+    result["manifest"] =
+        serde_json::to_value(manifest).map_err(|_| error("Case inventory failed"))?;
+    result["inventory"] =
+        serde_json::to_value(inventory).map_err(|_| error("Case inventory failed"))?;
+    Ok(result)
+}
+
+fn review_case(manifest: &transmog_portable::CaseManifest) -> Result<Value, AppError> {
+    review(manifest, manifest.inventory().map_err(portable)?)
 }
 
 #[tauri::command]
@@ -249,7 +244,7 @@ pub(super) async fn prepare_case_export(
     getrandom::fill(&mut identity).map_err(|_| error("Cannot create a portable case identity"))?;
     let id = format!("case-{:032x}", u128::from_le_bytes(identity));
     let include_context = input.include_context;
-    let (prepared, traffic) = tokio::task::spawn_blocking(move || {
+    let (prepared, mut result) = tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(&staging).map_err(|e| portable(e.into()))?;
         let evidence = app
             .case_export_scope(input.scope, &input.comparison_ids)?
@@ -277,26 +272,27 @@ pub(super) async fn prepare_case_export(
             comparison_ids: input.comparison_ids,
         };
         let prepared = app.prepare_investigation(&request, &staging, &flag)?;
-        if input.include_context {
-            return Ok((prepared, evidence));
-        }
-        let mut manifest = prepared.manifest().clone();
-        manifest.contexts.clear();
-        manifest.objects.retain(|o| o.role != "context");
-        PreparedCase::prepare(
-            &manifest.encode().map_err(portable)?,
-            &staging,
-            |sha| Ok(Box::new(prepared.open_object(sha)?)),
-            &flag,
-        )
-        .map(|prepared| (prepared, evidence))
-        .map_err(portable)
+        let prepared = if input.include_context {
+            prepared
+        } else {
+            let mut manifest = prepared.manifest().clone();
+            manifest.contexts.clear();
+            manifest.objects.retain(|o| o.role != "context");
+            PreparedCase::prepare(
+                &manifest.encode().map_err(portable)?,
+                &staging,
+                |sha| Ok(Box::new(prepared.open_object(sha)?)),
+                &flag,
+            )
+            .map_err(portable)?
+        };
+        let mut result = review_case(prepared.manifest())?;
+        result["traffic"] =
+            serde_json::to_value(evidence).map_err(|_| error("Traffic inventory failed"))?;
+        Ok::<_, AppError>((prepared, result))
     })
     .await
     .map_err(|_| error("Case preparation failed"))??;
-    let mut result = review(PackageManifest::Case(prepared.manifest().clone()))?;
-    result["traffic"] =
-        serde_json::to_value(traffic).map_err(|_| error("Traffic inventory failed"))?;
     result["excluded"] = json!([
         "Working manifest history and recovery files",
         "Unselected traffic, rules and response set revisions",
@@ -394,13 +390,20 @@ pub(super) async fn open_case(
         .or(operation.update(|o| o.chosen.clone())?)
         .ok_or_else(|| error("Choose a package first"))?;
     let flag = operation.flag.clone();
-    let package = tokio::task::spawn_blocking(move || {
-        Package::open(&path, password.as_ref(), &flag).map_err(portable)
+    let (package, result) = tokio::task::spawn_blocking(move || {
+        let package = Package::open(&path, password.as_ref(), &flag).map_err(portable)?;
+        let mut result = match package.manifest() {
+            PackageManifest::Case(m) => review_case(m)?,
+            PackageManifest::Rules(m) => review(m, json!({
+                "sources":0,"contexts":0,"notes":0,"runs":0,"missingDependencies":0,"incompleteSources":0,
+                "experiments":m.experiments.iter().map(|e|json!({"id":e.id,"state":"ready-for-explicit-import","knownVariants":true,"reason":null})).collect::<Vec<_>>()
+            }))?,
+        };
+        result["encrypted"] = json!(package.encrypted());
+        Ok::<_, AppError>((package, result))
     })
     .await
     .map_err(|_| error("Case opening failed"))??;
-    let mut result = review(package.manifest().clone())?;
-    result["encrypted"] = json!(package.encrypted());
     drop(operation.update(|o| {
         o.opened.clear();
         (o.package.replace(Arc::new(package)), o.import.take())
@@ -495,17 +498,16 @@ pub(super) async fn case_preview_choices(
         let link = links
             .first()
             .ok_or_else(|| error("Inspect this case source before choosing a document"))?;
-        let choices = app.captured_page_choices(&link.exchange_id)?;
+        let choices = app.case_page_choices(&link.exchange_id)?;
         let ids = links
             .iter()
             .map(|l| &l.exchange_id)
             .collect::<std::collections::HashSet<_>>();
         let pages = choices
-            .pages
             .into_iter()
             .filter(|p| ids.contains(&p.id))
             .collect::<Vec<_>>();
-        Ok(json!({"pages":pages,"more":choices.more}))
+        Ok(json!({"pages":pages}))
     })
     .await
     .map_err(|_| error("Case document choices unavailable"))?
@@ -582,9 +584,6 @@ pub(super) async fn read_case_context(
                 .map_err(|_| error("Context read failed"))?;
             if count == 0 {
                 break;
-            }
-            if bytes.len() + count > 8 * 1024 * 1024 {
-                return Err(error("Context exceeds eight MiB"));
             }
             bytes.extend_from_slice(&buffer[..count]);
         }

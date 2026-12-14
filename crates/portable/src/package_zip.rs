@@ -1,4 +1,4 @@
-//! Case-specific namespace over the shared bounded Stored ZIP64 implementation.
+//! Case-specific namespace over the shared Stored ZIP64 implementation.
 use crate::{Error, invalid};
 use std::{
     collections::BTreeMap,
@@ -20,7 +20,11 @@ pub(super) fn read(
     input: &mut (impl Read + Seek + ?Sized),
     canceled: &AtomicBool,
 ) -> Result<BTreeMap<String, Member>, Error> {
-    let members = transmog_package_zip::read(input, canceled)?;
+    let members = transmog_package_zip::read_with_policy(
+        input,
+        canceled,
+        transmog_package_zip::DirectoryPolicy::Zip64,
+    )?;
     for name in members.keys() {
         check(name)?;
     }
@@ -29,7 +33,10 @@ pub(super) fn read(
 pub(super) struct Writer<W>(transmog_package_zip::Writer<W>);
 impl<W: Write> Writer<W> {
     pub fn new(output: W) -> Self {
-        Self(transmog_package_zip::Writer::new(output))
+        Self(transmog_package_zip::Writer::with_policy(
+            output,
+            transmog_package_zip::DirectoryPolicy::Zip64,
+        ))
     }
     pub fn member(
         &mut self,
@@ -47,8 +54,8 @@ impl<W: Write> Writer<W> {
     ) -> Result<(), Error> {
         self.0.boundary(action)
     }
-    pub fn finish(self) -> Result<W, Error> {
-        Ok(self.0.finish()?)
+    pub fn finish(self, canceled: &AtomicBool) -> Result<W, Error> {
+        Ok(self.0.finish_with_cancel(canceled)?)
     }
 }
 impl From<transmog_package_zip::Error> for Error {

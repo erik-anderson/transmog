@@ -186,11 +186,18 @@ fn strict_json_rejects_duplicate_unknown_future_fields_and_excessive_depth() {
     oversized
         .extensions
         .insert("test.text".into(), "x".repeat(8 * 1024 * 1024).into());
-    assert!(oversized.encode().is_err());
+    let nested = format!("{}0{}", "[".repeat(40), "]".repeat(40));
+    oversized
+        .extensions
+        .insert("test.nested".into(), serde_json::from_str(&nested).unwrap());
+    assert_eq!(
+        wire::Collection::parse(&oversized.encode().unwrap()).unwrap(),
+        oversized
+    );
 }
 
 #[test]
-fn missing_corrupt_oversized_and_canceled_closures_publish_nothing() {
+fn missing_corrupt_mismatched_and_canceled_closures_publish_nothing() {
     let mut value = fixture();
     let stage = tempfile::tempdir().unwrap();
     value.assets[0].body.state = "missing".into();
@@ -219,6 +226,11 @@ fn missing_corrupt_oversized_and_canceled_closures_publish_nothing() {
     let mut oversized = fixture();
     oversized.objects[0].bytes = "1073741825".into();
     assert!(oversized.encode().is_err());
+    oversized.assets[0].body.bytes = Some(oversized.objects[0].bytes.clone());
+    assert_eq!(
+        wire::Collection::parse(&oversized.encode().unwrap()).unwrap(),
+        oversized
+    );
     let mut duplicate = fixture();
     duplicate.objects.push(duplicate.objects[0].clone());
     assert!(duplicate.encode().is_err());

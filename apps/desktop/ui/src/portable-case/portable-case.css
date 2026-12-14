@@ -1,6 +1,6 @@
 portable-case [hidden]{display:none!important}
 portable-case form p{margin:0}
-portable-case .case-scroll h3{margin:0 0 .7rem}
+portable-case .case-scroll h3{margin:0 0 .7rem;overflow-wrap:anywhere}
 portable-case .case-scroll h4{margin:.6rem 0 .3rem}
 portable-case .case-row details{margin:.2rem 0}
 portable-case .case-choice{margin:.5rem 0;font-size:.9rem;color:var(--text)}

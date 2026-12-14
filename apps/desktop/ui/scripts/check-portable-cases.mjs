@@ -65,7 +65,9 @@ export async function checkPortableCases(page, root) {
         ],
         rules: [{ id: "rule-a" }],
         assets: [{}],
-        experiments: [{ id: "future", label: "Unsupported optional experiment" }],
+        experiments: [
+          { id: "future", label: "Unsupported optional experiment", variants: { unknown: true } },
+        ],
         notes: [
           {
             id: "note",
@@ -211,10 +213,16 @@ export async function checkPortableCases(page, root) {
     "filtered",
   );
   assert.equal(await dialog.getByLabel("Saved scope snapshot", { exact: true }).isChecked(), true);
-  await dialog.getByLabel("Notes").fill("Reproduce checkout.");
+  const title = "Investigation".repeat(50);
+  const notes = "Reproduce checkout. ".repeat(4000).trim();
+  await dialog.getByLabel("Title", { exact: true }).fill(title);
+  await dialog.getByLabel("Notes").fill(notes);
 
   await dialog.getByRole("button", { name: "Review selected content", exact: true }).click();
   await dialog.getByText("Ready to save.", { exact: true }).waitFor();
+  const input = await page.evaluate(() => globalThis.__workspaceFixture.caseExportInput);
+  assert.equal(input.title, title);
+  assert.equal(input.notes, notes);
   assert.equal(
     await page.evaluate(() => globalThis.__workspaceFixture.caseExportInput.scope.kind),
     "filtered",
@@ -230,6 +238,18 @@ export async function checkPortableCases(page, root) {
   await dialog.getByRole("heading", { name: /Checkout investigation/ }).waitFor();
   assert.match(await dialog.locator(".case-summary").textContent(), /99 requests/);
   assert.match(await dialog.locator(".case-summary").textContent(), /1 unavailable file$/);
+  const manifestToggle = dialog.getByText("Technical manifest (JSON)", { exact: true });
+  const manifestText = dialog
+    .locator("details")
+    .filter({ hasText: "Technical manifest (JSON)" })
+    .locator("pre");
+  assert.equal(await manifestText.textContent(), "");
+  await manifestToggle.click();
+  await manifestText.filter({ hasText: "portable-test" }).waitFor();
+  await manifestToggle.click();
+  await page.waitForFunction(
+    () => !document.querySelector("app-shell").traffic.portableCase.caseManifestText,
+  );
   await dialog.getByText("Capture observations", { exact: true }).click();
   await dialog.getByText(/these counts alone do not indicate an export failure/).waitFor();
   assert.equal(await dialog.getByLabel("File format", { exact: true }).count(), 0);
@@ -409,6 +429,12 @@ export async function checkPortableCases(page, root) {
         recordedSummary: "Historical metadata only.",
       },
     ];
+    state.caseReview.inventory.experiments.push({
+      id: "frozen",
+      state: "ready-for-explicit-import",
+      knownVariants: true,
+      reason: null,
+    });
     state.caseReview.manifest.experiments.push({
       id: "frozen",
       label: "Frozen CSS",
@@ -553,28 +579,32 @@ export async function checkPortableCases(page, root) {
   );
   await captures.getByRole("button", { name: "Close", exact: true }).click();
   // Production manifests omit empty arrays. A notes-only case remains usable.
-  await page.evaluate(() => {
+  const notesTitle = "Notes-only case " + "x".repeat(600);
+  await page.evaluate((title) => {
     globalThis.__workspaceFixture.caseReview = {
       manifest: {
         id: "notes-only",
         kind: "case",
-        title: "Notes-only case",
+        title,
         notes: [{ id: "note", text: "Standalone reproduction notes" }],
       },
       inventory: { missingDependencies: 0, incompleteSources: 0, experiments: [] },
       excluded: [],
       activation: "Opening and importing do not activate rules or scripts.",
     };
-  });
+  }, notesTitle);
   await traffic.getByRole("button", { name: "Files", exact: true }).click();
   await traffic.getByRole("button", { name: "Save case…", exact: true }).click();
   await dialog.getByRole("button", { name: "Review selected content", exact: true }).waitFor();
   await dialog.getByLabel("Traffic to include", { exact: true }).selectOption("none");
 
   await dialog.getByRole("button", { name: "Review selected content", exact: true }).click();
-  await dialog.getByRole("heading", { name: "Notes-only case", exact: true }).waitFor();
+  await dialog.getByRole("heading", { name: notesTitle, exact: true }).waitFor();
   await dialog.getByText("No captured traffic is included.", { exact: true }).waitFor();
   await dialog.getByText("Standalone reproduction notes", { exact: true }).waitFor();
+  assert.ok(
+    await dialog.locator(".case-scroll h3").evaluate((e) => e.scrollWidth <= e.clientWidth),
+  );
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
   // The ordinary import/drop route recognizes cases; it never admits them as traces.
   const importsBefore = await page.evaluate(
@@ -591,7 +621,7 @@ export async function checkPortableCases(page, root) {
     .allTextContents();
   assert.deepEqual(fileButtons.slice(0, 2), ["Import traffic… Ctrl+O", "Save copy… Ctrl+S"]);
   await traffic.getByRole("button", { name: "Import traffic…", exact: true }).click();
-  await dialog.getByRole("heading", { name: "Notes-only case", exact: true }).waitFor();
+  await dialog.getByRole("heading", { name: notesTitle, exact: true }).waitFor();
   assert.equal(
     await page.evaluate(() => globalThis.__workspaceFixture.calls.import_trace ?? 0),
     importsBefore,
@@ -626,7 +656,7 @@ export async function checkPortableCases(page, root) {
       position: { x: (b.left + 10) * devicePixelRatio, y: (b.top + 10) * devicePixelRatio },
     });
   });
-  await dialog.getByRole("heading", { name: "Notes-only case", exact: true }).waitFor();
+  await dialog.getByRole("heading", { name: notesTitle, exact: true }).waitFor();
   assert.equal(
     await page.evaluate(() => globalThis.__workspaceFixture.calls.import_trace ?? 0),
     importsBefore,

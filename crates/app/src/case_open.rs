@@ -1,7 +1,7 @@
-use super::{AppError, Application, CaseEvidenceLink, OpenedCaseEvidence, check_cancel, invalid};
+use super::{AppError, Application, OpenedCaseEvidence, check_cancel, invalid};
 use crate::trace_body::SourceReader;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     sync::{Arc, atomic::AtomicBool},
 };
 use transmog_portable as wire;
@@ -84,7 +84,7 @@ pub(super) async fn open(
             s.artifact_sha256 == sha && matches!(s.dependency.state.as_str(), "present" | "locked")
         })
         .map(|s| s.source_key.clone())
-        .collect::<Vec<_>>();
+        .collect::<HashSet<_>>();
     let mut contexts = BTreeMap::new();
     for context in &manifest.contexts {
         check_cancel(&canceled)?;
@@ -106,7 +106,6 @@ pub(super) async fn open(
         }
     }
     let worker = app.clone();
-    let expected_keys = keys.clone();
     let flag = canceled.clone();
     let request = crate::TraceImportRequest {
         path: source.label.clone().into(),
@@ -116,13 +115,15 @@ pub(super) async fn open(
     };
     let mut pending = CancelOnDrop(Some(canceled.clone()));
     let result = tokio::task::spawn_blocking(move || {
-        worker
+        let imported = worker
             .traces
-            .import_case_source(reader, &request, &worker, contexts, &expected_keys, &flag)
+            .import_case_source(reader, &request, &worker, contexts, &keys, &flag)?;
+        let links = worker.traces.case_links(&imported.trace.id, &keys, &sha);
+        Ok(OpenedCaseEvidence { imported, links })
     })
     .await;
     pending.0 = None;
-    let imported = result
+    result
         .map_err(|_| invalid("Case evidence worker failed"))?
         .map_err(|error| {
             if canceled.load(std::sync::atomic::Ordering::Acquire) {
@@ -134,26 +135,7 @@ pub(super) async fn open(
             } else {
                 error
             }
-        })?;
-    let mut occurrences = BTreeMap::new();
-    let mut links = Vec::new();
-    for (key, id, entry) in app.traces.case_entries(&imported.trace.id, &keys) {
-        let count = occurrences
-            .entry((key.clone(), entry.original_id.clone()))
-            .or_insert(0_u64);
-        links.push(CaseEvidenceLink {
-            reference: wire::EvidenceReference {
-                artifact_sha256: sha.clone(),
-                source_key: key,
-                exchange_id: Some(entry.original_id),
-                occurrence: count.to_string(),
-                boundary: "client-response".into(),
-            },
-            exchange_id: id,
-        });
-        *count += 1;
-    }
-    Ok(OpenedCaseEvidence { imported, links })
+        })
 }
 
 struct CancelOnDrop(Option<Arc<AtomicBool>>);

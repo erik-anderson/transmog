@@ -78,11 +78,6 @@ pub(super) fn snapshot(
         entry.trace_id.clone_from(&source_keys[&original_source]);
         entries.push(entry);
     }
-    for (source, _) in frozen.values() {
-        if let Some(source) = source {
-            serialize_context(source, &mut std::io::sink())?;
-        }
-    }
     let mut file = tempfile::NamedTempFile::new_in(staging)
         .map_err(|_| invalid("Evidence staging is unavailable"))?;
     let mut writer = CaptureWriter::new(
@@ -125,7 +120,7 @@ pub(super) fn snapshot(
             0,
             CaptureRecordKind::Unknown {
                 kind: "trace-source".into(),
-                payload: serde_json::json!({"id":key,"name":label,"format":format,"path":"","sessions":entries.iter().filter(|e|&e.trace_id==key).count(),"importedAt":0,"context":null,"notes":[]}),
+                payload: serde_json::json!({"id":key,"name":label,"format":format,"path":"","sessions":source_request_counts[original],"importedAt":0,"context":null,"notes":[]}),
             },
         )?;
     }
@@ -232,7 +227,7 @@ pub(super) fn snapshot(
         if let Some(source) = source {
             let mut context = tempfile::NamedTempFile::new_in(staging)
                 .map_err(|_| invalid("Context staging unavailable"))?;
-            serialize_context(source, context.as_file_mut())?;
+            serialize_context(source, context.as_file_mut(), canceled)?;
             context
                 .as_file()
                 .sync_all()
@@ -295,6 +290,11 @@ pub(super) fn snapshot(
             }
         }
     }
+    let mut sources = result
+        .sources
+        .iter_mut()
+        .map(|source| (source.source_key.clone(), source))
+        .collect::<BTreeMap<_, _>>();
     let mut occurrences = BTreeMap::new();
     for (session, entry) in sessions.iter().zip(entries) {
         let occurrence = occurrences
@@ -304,10 +304,8 @@ pub(super) fn snapshot(
         if let Some(original_occurrence) = original_occurrences[&runtime_id]
             && original_occurrence != *occurrence
         {
-            let source = result
-                .sources
-                .iter_mut()
-                .find(|s| s.source_key == entry.trace_id)
+            let source = sources
+                .get_mut(&entry.trace_id)
                 .ok_or_else(|| invalid("Missing derived source mapping"))?;
             if let Some(parent) = source.lineage.parents.first() {
                 source.lineage.entry_mappings.push(wire::CaseEntryLineage {
@@ -385,11 +383,6 @@ fn describe(
         media_type: media.into(),
     })
 }
-struct Limited<'a> {
-    file: &'a mut dyn Write,
-    remaining: usize,
-}
-
 struct CanceledOutput<'a> {
     file: &'a mut File,
     canceled: &'a AtomicBool,
@@ -413,20 +406,26 @@ struct SourceContext<'a> {
 }
 fn serialize_context(
     source: &crate::TraceMetadataView,
-    output: &mut impl Write,
+    file: &mut File,
+    canceled: &AtomicBool,
 ) -> Result<(), AppError> {
-    serde_json::to_writer(
-        Limited {
-            file: output,
-            remaining: 8 * 1024 * 1024,
-        },
+    let mut output = std::io::BufWriter::new(CanceledOutput { file, canceled });
+    let result = serde_json::to_writer(
+        &mut output,
         &SourceContext {
             context: &source.context,
             notes: &source.notes,
             format: source.format,
         },
     )
-    .map_err(|_| invalid("Source context exceeds its object limit or cannot be written"))
+    .map_err(|_| invalid("Source context cannot be written"))
+    .and_then(|()| {
+        output
+            .flush()
+            .map_err(|_| invalid("Source context cannot be flushed"))
+    });
+    check_cancel(canceled)?;
+    result
 }
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -434,17 +433,4 @@ struct GlobalLoss {
     first_missing_sequence: String,
     count: String,
     reason: String,
-}
-impl Write for Limited<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > self.remaining {
-            return Err(std::io::Error::other("Context limit"));
-        }
-        let count = self.file.write(bytes)?;
-        self.remaining -= count;
-        Ok(count)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.file.flush()
-    }
 }

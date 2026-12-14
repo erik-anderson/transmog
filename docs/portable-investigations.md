@@ -87,10 +87,9 @@ movement/deletion either leaves pinned reads valid or produces an explicit
 unavailable source; it never resolves a new file by its old name.
 
 Working copies have one current manifest and immutable objects. Save stages,
-flushes and atomically replaces the manifest; unreferenced staged objects are
-recoverable garbage, not a completed revision. Start with 32 explicit authored
-manifest revisions, reject further history saves at the limit, and offer explicit
-pruning. Do not silently discard evidence. Keep working manifest history under
+flushes and atomically replaces the manifest. Unreferenced staged objects can
+be recovered after an interrupted save. Retain saved revisions until the user
+explicitly prunes them. Keep working manifest history under
 `history/<revision>/manifest.json` and retain objects referenced by any retained
 revision. Transfer includes one selected manifest, its selected response set
 revisions and referenced objects; working manifest history and recovery files
@@ -101,9 +100,9 @@ are excluded.
 UTF-8 JSON, no BOM, duplicate keys, non-finite numbers or unknown top-level fields.
 Required fields and a concrete example live in the [fixture corpus](../verification/fixtures/portable/README.md).
 This contract is separate from private persistence and is not a stable public v1.
-Known nested types also reject unknown semantic fields; bounded namespaced
+Known nested types also reject unknown semantic fields. Namespaced
 `extensions` are the explicit preservation mechanism. An optional unsupported
-response set can be retained opaquely within the manifest bound, but its unknown
+response set can be retained opaquely in the manifest, but its unknown
 fields are never translated into rules or treated as supported configuration.
 
 | Field | Revision-0 meaning |
@@ -123,7 +122,7 @@ fields are never translated into rules or treated as supported configuration.
 | `markers` | Optional source-linked incident markers, with the original marker ID and elapsed time when available. |
 | `runs` | Response set, variant and revision, retained response references and authored outcome. |
 | `comparisons` | Optional saved request or capture comparisons, including evidence references, settings, pairing corrections and recorded summary. |
-| `extensions` | Optional namespaced descriptive JSON; bounded and preserved without executing or using it for matching. |
+| `extensions` | Readers preserve namespaced descriptive JSON without executing it or using it for matching. |
 
 Portable IDs use `[a-z0-9][a-z0-9._-]{0,127}` and are scoped to their owning graph.
 Labels may contain Unicode and duplicates. Revisions, byte lengths, ordinals,
@@ -222,8 +221,8 @@ unsupported versions, features, action kinds and phases, unknown fields and
 duplicate keys. Case evidence uses the separate working-case reader.
 
 `Collection::parse` validates metadata and the declared dependency graph without
-opening objects. `Collection::encode` applies the same validation and an 8 MiB
-output bound. `PreparedCollection::prepare` additionally reads each declared
+opening objects. `Collection::encode` applies the same validation.
+`PreparedCollection::prepare` additionally reads each declared
 digest from an explicit caller-supplied local provider into owned temporary
 files. It checks exact length and SHA-256 with 128 KiB buffers, syncs files and
 removes its staging directory on drop or failure. `manifest()` and
@@ -269,12 +268,16 @@ Review classifies entries as `new`, `identical-source-definition` or
 fresh local identities, including identical definitions; immutable body blobs
 deduplicate by digest. Existing content is never overwritten by label or ID.
 Original definitions, exact revision strings and mappings persist as provenance.
+If one rule revision inherits different priorities from its position in different
+snapshots, import assigns local revisions for that rule by source revision and
+priority. This preserves the response order of every saved snapshot.
 Ordinary imported rules are disabled. Each imported portable response set creates
 a fresh local `ResponseSet` with a new owner identity and incarnation, paused and
-without an applied live snapshot. The portable `current` identity initializes its
-current collection independently of selection order. Other non-Baseline portable
-snapshots become explicit named versions with fresh local identities and revision
-tokens; a named-only import starts with an empty current collection. Exact original
+without an applied live snapshot. The newest revision of the portable `current`
+variant initializes the editable collection independently of selection order.
+Earlier revisions of `current` and all other non-Baseline snapshots become named
+versions with fresh local identities and revision tokens. A named-only import
+starts with an empty current collection. Exact original
 revision strings and enabled/paused/archived/active intent remain in retained source
 metadata. Imported content affects live traffic only after separate explicit
 activation.
@@ -315,42 +318,38 @@ are separate from private Rust rule serialization:
 
 The rule reader recognizes `response-assets/1`, `header-edits/1` and `literal-response/1`.
 Namespaced extension keys use the portable ID alphabet, contain a dot and are at
-most 128 bytes. All nested JSON shares depth 32 and the 8 MiB manifest bound.
-Assets/objects are bounded to 16,384 each, bodies to 1 GiB, headers to 256 fields
-and 64 KiB, examples to 64 per rule, response sets to 32, variants to 16 per
-response set, saved revisions to 32 per variant, and responses to 1,000 per saved revision.
-Ordinary compilation units retain the native 1,024-rule and action/regex limits.
-
-The private application workspace still has its 4 MiB persistence limit and
-allows at most 64 retained imported collections. Combined native workspace
-limits also apply. A valid larger transfer can therefore fail import atomically
-without altering existing content; transfer validity is not a promise of available
-workspace capacity.
+most 128 bytes. The package and private workspace do not cap the number of
+imported collections, response sets, variants or saved revisions. Native
+validation still applies to names and executable content, including 1,000
+responses per saved revision and 1,024 rules per compilation unit. Import is
+atomic if compilation, storage or dependency validation fails.
 
 ## Working-case APIs
 
 [`CaseManifest`](../crates/portable/src/case_model.rs) defines case-only source,
 note, marker, context, lineage and run DTOs. `parse` / `encode` apply strict JSON,
-identity/reference and native rule validation within the existing 8 MiB/depth-32
-bound. The production reader exercises the case corpus, including unavailable
+identity/reference and native rule validation to the full manifest. The
+production reader exercises the case corpus, including unavailable
 assets, locked native sources, duplicate source labels/IDs, optional future
 response sets and different historical/export-time response bytes.
 
 `inventory()` reports selected object bytes, source completeness, missing/locked
-dependencies and each response set's availability. `ready-for-explicit-import`
+dependencies (including unavailable historical response bodies) and each
+response set's availability. `ready-for-explicit-import`
 means supported rules and complete declared asset dependencies; it does not mean
 a browser run has occurred. Unsupported optional response sets remain opaque JSON
 and inspectable as unavailable. Unknown required package features fail early.
 `rules_for_import(ids, ordinary)` selects only supported, complete dependencies
-for review and import as disabled rules. Opening or saving a case does not
+for review and import as disabled rules. The selected collection retains
+response set notes and rule origins only for selected identities. Other
+namespaced extensions are preserved. Opening or saving a case does not
 copy automation into the workbench or activate anything.
 
 `PreparedCase::prepare` snapshots declared objects from an explicit inert local
 provider, verifying exact lengths/hashes with 128 KiB chunks. Desktop case
 evidence uses the same TMCap record lengths and import rules as standalone
-captures. The package still limits
-response bodies to 1 GiB and context objects to 8 MiB.
-JSON context is parsed within the same depth/size limits; text stays UTF-8 data.
+captures. The package streams response bodies and binary attachments.
+JSON context uses the strict JSON reader. Text context must be UTF-8.
 The owned snapshot and its read handles survive source movement/deletion.
 Passwords, compiled script state and active hook registrations are not case data.
 
@@ -365,15 +364,18 @@ Passwords, compiled script state and active hook registrations are not case data
 | `prune_history(revisions)` | Explicit removal of selected old manifests; current evidence and immutable objects remain. Recovery data must be inspected before pruning a directory that contains it. |
 | `recovery_artifacts()` | Report interrupted owned staging without loading it as the current case or silently deleting it. |
 
-At most 32 committed manifest revisions, including current, are retained. Saving
-at the limit fails before publication until the caller explicitly prunes history.
+A save verifies objects referenced by both the incoming revision and the one
+entering history. Missing objects can be restored from the open snapshots.
+A corrupt existing object stops the save and is left untouched. Previous
+manifests remain until explicitly pruned. Pruning checks every selected
+revision for recovery files before the first removal.
 An interrupted save/prune can leave immutable unreferenced objects, temporary
 files or an empty/current-revision history directory. The valid current manifest
 remains authoritative. Conflicting pending history is preserved for inspection
-and explicit repair; retry can reuse an identical completed history snapshot.
+and explicit repair. A retry can reuse an identical completed history snapshot.
 Failures preserve existing current content and destinations. The filesystem
-adapter rejects links/reparse points, unexpected member names and excessive
-metadata/staging counts. No archive extraction is implemented by this adapter.
+adapter rejects links, reparse points and unexpected member names. It does
+not extract archives.
 
 The [Application case APIs](../crates/app/src/investigations.rs) are:
 
@@ -416,7 +418,14 @@ Case notes are authored `{id,text,source?}` observations. Case markers retain
 `experimentId`, `variantId`, decimal `revision`, declared retained
 `responses:[{source,body,provenance}]` and authored `outcome:{origin,text}`. The
 current run layout validates selected saved response variants and exact response
-object references. Stored declarations are not a browser replay or a substitute
+object references. A source's optional dependency length must match its included
+capture, even when that capture is locked. Historical response bodies and
+current assets use the same dependency fields. An included body declares
+its exact digest and length. An omitted body may carry an expected digest
+without claiming a stored object. Missing historical bytes do not prevent
+importing a complete current response set.
+
+Stored declarations are not a browser replay or a substitute
 for inspecting captured boundaries. New workspace exports leave runs empty;
 they never infer a past run's bytes from today's linked file. Existing per-run
 snapshot evidence stays in selected native captures, and the working model can
@@ -464,17 +473,14 @@ Changing **Traffic to include** reassesses the full scope before table paging/wi
 read-only check uses recorded client request and client response heads, including
 raw header bytes, independently of enabled/paused state. It never runs actions,
 loads bodies or assets, activates automation, or consumes an export review slot.
-Matching describes the recorded conditions, not which rules actually ran or
-whether a response body transformation will succeed. Suggestions are a snapshot;
-live traffic can change before the final export freezes its membership.
-Missing heads, redacted predicate values, unknown original targets, invalid
-matchers or exhausted assessment bounds produce **Could not assess**, rather than
-a false no-match. Metadata is bounded to 32 MiB, at most 100,000 scoped requests,
-one million evaluations and a two-second assessment budget. All saved definitions
-remain available even when assessment stops. Late results cannot replace a newer
-scope or reopen a closed dialog; errors retain selections and offer **Retry
-matching**. Selected definitions removed elsewhere remain visible for explicit
-deselection before saving.
+A match describes recorded conditions. It cannot establish which rules ran or
+whether a response body transformation will succeed. Live traffic can change
+between assessment and the final export.
+Missing heads, redacted predicate values, unknown original targets or invalid
+matchers produce **Could not assess** when no match can be confirmed.
+Late results cannot replace a newer scope or reopen a closed dialog.
+Errors retain selections and offer **Retry matching**. If a selected definition
+is removed elsewhere, it stays visible so the user can deselect it before saving.
 
 Review leads with a compact request/capture/content summary and groups requests by capture,
 showing each capture's request count when recorded. Case source `requestCount`
@@ -488,11 +494,12 @@ counts remain under **Content details**. Notes, context files, rules, response f
 response sets and exclusions remain available. **Capture observations** explains
 stream events and body records without full content; ordinary capture settings,
 protocol behavior and unknown completeness are not presented as export failures.
-The raw **Technical manifest (JSON)** contains file inventory and provenance,
-not an individual request list. Missing content remains missing;
-an optional unsupported response set does not prevent unrelated inspection.
-**Ready to import** describes supported rule content, not browser replay
-or proof of an earlier response set's outcome.
+Expand **Technical manifest (JSON)** to format the file inventory and provenance
+on demand. The review remains usable if the browser cannot display the entire
+manifest as one string. Unsupported optional response sets remain visible
+without contributing preview choices. **Ready to import** means the response
+set has supported rules and all its declared assets. It makes no claim about
+previous runs or future browser behavior.
 
 The native format compresses a Stored ZIP64 stream inside TMCap. Optional password
 protection covers the complete ZIP, including notes, context, object names and
@@ -547,17 +554,18 @@ copying or inspecting never imports automation automatically or executes scripts
 
 | API | Boundary |
 | --- | --- |
-| `open(path, source_password, canceled)` | Pinned, fully verified read-only source; bounded ZIP directory and strict manifest validation. |
+| `open(path, source_password, canceled)` | Pins a read-only source and verifies the ZIP directory, manifest and objects. |
 | `open_object(digest)` | Independent seekable cursor over declared bytes; no source-machine path resolution. |
 | `write_transfer(...)` | Stream the exact inner ZIP into native output, optionally changing its password; verify before publication. |
 | `save_working_copy(...)` | Create a new plaintext directory using the working-case save procedure. |
 | `write_case_package` / `write_rules_package` | Stream a frozen dependency closure into Stored ZIP64 inside native TMCap; exclude working history/recovery. |
 | `Application::open_package_evidence` | Existing bounded native importer and body sources, with package/source handles pinned for lazy reads. |
 
-The package reader checks directory limits before building the index. It
-accepts streamed ZIP64 descriptors, including an unsigned descriptor whose CRC
-equals the optional signature. It reads transfer data in 128 KiB chunks and
-limits the outer chunk index to 16 MiB. See [package and working-copy
+The reader checks ZIP64 counts and offsets against the archive extent before
+reading the directory. It accepts streamed ZIP64 descriptors, including an
+unsigned descriptor whose CRC equals the optional signature. It reads transfer
+data and the outer chunk index in batches, checking the index against the
+physical block count and logical payload length. See [package and working-copy
 decisions](#package-and-working-copy-decisions) for archive validation and
 [portable investigation checks](testing.md#portable-investigations) for test coverage.
 
@@ -570,15 +578,17 @@ machine label, dependency state and completeness (`complete`, `partial` or
 `unknown`) with issues. Its `content` references exact bytes by object digest;
 JSON/text media types remain inert data. A successful collection is a snapshot,
 not proof that the same configuration held during every captured request.
-Unknown optional context kinds remain inspectable as unavailable metadata within
-the same bounds; they never acquire execution semantics. Package-wide required
-features still fail early when unsupported.
+Unknown optional context kinds remain inspectable as unavailable metadata.
+They never acquire execution semantics. Package-wide required features still
+fail early when unsupported.
 
-Newly exported workspace sources use `kind="capture-metadata"` with a bounded
+Newly exported workspace sources use `kind="capture-metadata"` with a
 JSON object containing original `context`, `notes` and `format`. That includes
-original network-configuration output, incident metadata and source notes. The
-embedded derived native capture has empty context/path fields; configuration is
-stored only in the context object.
+original network-configuration output, incident metadata and source notes.
+Opening evidence on the desktop preserves the complete source notes, including
+when the traffic is saved again as a native trace. The embedded derived native
+capture has empty context and path fields. Configuration is stored only in the
+context object.
 Opening a case never invokes a recorded command or collects replacement context
 from the receiving computer.
 
@@ -673,30 +683,34 @@ Settings contain `excludedHeaders`, `normalizeNewlines`, `excludedQueryNames`,
 `requestHeaders`, and `requestBodyDigest`; fields inapplicable to the kind must
 be empty/false. Response boundaries belong to each evidence reference. Corrections
 contain optional `left`/`right` references to their declared sides, with no
-repeated member. There are at most 16 saved comparisons, 10,000 members per side,
-20,000 corrections and 8 KiB per summary, within the shared manifest bound.
+repeated member. The package retains all selected comparisons, members,
+corrections and summaries.
 Unknown engine revisions remain inspectable but cannot be recomputed. Payload
 bytes stay in the existing shared objects; summaries never contain copied bodies.
 
 ## Limits, persistence and import
 
-| Resource | Revision-0 limit |
+The desktop imposes no package size, object count or history quota.
+Opening, verifying and saving very large cases can consume substantial memory,
+time and temporary disk space. Manifests, indexes and textual context are
+materialized in memory. Large binary objects stream through bounded buffers.
+
+| Resource | Revision-0 behavior |
 | --- | --- |
-| UTF-8 manifest, including descriptive extensions | 8 MiB; maximum nesting depth 32. |
-| Objects / ZIP file members | 16,384 objects plus one manifest; central directory at most 16 MiB, checked before ZIP index allocation. |
+| UTF-8 manifest and JSON context | Reject duplicate keys and malformed JSON. The JSON parser retains its recursion protection. |
+| Objects / ZIP file members | Exactly the declared objects plus one manifest. ZIP64 lengths, offsets and directory records must agree. |
 | Member names | Exactly `manifest.json` or the derived ASCII digest path; no aliases, case variants, absolute/drive/UNC paths, `..`, backslashes or alternate data streams. |
 | Rules / operations / predicates / regex | 1,024 rules per compilation unit, 256 operations per rule/leg, 64 predicates per rule and 4 KiB per regex, matching current compiler limits. |
-| Response body object / script source | 1 GiB / 1 MiB for portable objects. |
-| Context attachments | At most 256 per case; 8 MiB per JSON/text object and depth 32 for parsed JSON. Existing collector limits still apply (1 MiB stdout per tool, 8 KiB stderr and 10 seconds); report failures without claiming complete output. |
-| Notes / IDs / reference text | 64 KiB UTF-8 per note; IDs as above; original IDs/source keys at most 512 UTF-8 bytes. All still share the manifest bound. |
+| Context attachments | The existing diagnostic collector still bounds external commands (1 MiB stdout per tool, 8 KiB stderr and 10 seconds) and reports incomplete output. |
+| Notes / IDs / reference text | Full text is retained. Portable identities must follow the ID grammar above. |
 | Object transfer | At most 1 MiB buffered chunks; checked unsigned-64-bit lengths/sums, cancellation, disk-space and I/O failure handling. |
 | Captures | No new small byte ceiling; stream exact objects. Existing native/SAZ/HAR metadata, decode and content-processing limits still apply and remain visible. |
-| Working history | 32 explicitly saved manifest revisions; immutable objects, explicit prune. |
+| Working history | Immutable objects and saved manifest revisions with explicit pruning. |
 
 Do not allocate a buffer from declared object size. Validate the manifest and
 names, then stream and hash all selected objects into owned staging before
 publishing. Reject digest/length mismatch, missing mandatory structure, unsupported
-requirements, excessive metadata and duplicate JSON keys. Optional omissions are
+requirements and duplicate JSON keys. Optional omissions are
 explicit; unexpected/unlisted members are errors. Readers never extract names
 directly into a destination. The desktop asks before replacing an existing
 file and publishes the replacement only after the write succeeds.

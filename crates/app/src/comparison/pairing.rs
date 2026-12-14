@@ -888,11 +888,6 @@ pub(super) fn export_case(
         .iter()
         .find(|s| s.id == id)
         .ok_or_else(|| error("Saved comparison expired; reopen it before saving"))?;
-    if s.left.len() > 10_000 || s.right.len() > 10_000 {
-        return Err(error(
-            "Saved case comparisons support 10,000 requests per side. Narrow the scopes and compare again.",
-        ));
-    }
     for e in s.left.iter().chain(&s.right) {
         if app
             .service
@@ -934,10 +929,7 @@ pub(super) fn export_case(
     let result = view(s, 0)?;
     Ok(transmog_portable::CaseComparison {
         id: "comparison".into(),
-        label: format!("{} / {}", s.left_label, s.right_label)
-            .chars()
-            .take(512)
-            .collect(),
+        label: format!("{} / {}", s.left_label, s.right_label),
         kind: "captures".into(),
         engine: ENGINE.into(),
         left,

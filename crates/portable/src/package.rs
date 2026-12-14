@@ -38,7 +38,7 @@ impl PackageManifest {
             Self::Rules(m) => &m.objects,
         }
     }
-    /// Encodes validated metadata within existing strict bounds.
+    /// Encodes strictly validated metadata.
     /// # Errors
     /// Rejects unsupported or invalid semantics.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
@@ -113,16 +113,19 @@ impl Package {
             ));
         }
         let source = input.clone();
-        let mut wrapped = ArtifactReader::new(input, password).map_err(capture_error)?;
+        let opening_error = |e| {
+            if canceled.load(Ordering::Acquire) {
+                Error::Canceled
+            } else {
+                capture_error(e)
+            }
+        };
+        let mut wrapped =
+            ArtifactReader::open_with_cancel(input, password, || canceled.load(Ordering::Acquire))
+                .map_err(opening_error)?;
         wrapped
             .verify(|| canceled.load(Ordering::Acquire))
-            .map_err(|e| {
-                if canceled.load(Ordering::Acquire) {
-                    Error::Canceled
-                } else {
-                    capture_error(e)
-                }
-            })?;
+            .map_err(opening_error)?;
         let protected_media = wrapped.descriptor().media_type.clone();
         let encrypted = wrapped.encrypted();
         let mut input: Box<dyn ReadSeek> = Box::new(wrapped);
@@ -130,23 +133,30 @@ impl Package {
         let member = members
             .get("manifest.json")
             .ok_or_else(|| invalid("Missing package manifest"))?;
-        if member.length > 8 * 1024 * 1024 {
-            return Err(invalid("Manifest exceeds eight MiB"));
-        }
         input.seek(SeekFrom::Start(member.offset))?;
-        let mut bytes = vec![
-            0;
-            usize::try_from(member.length)
-                .map_err(|_| invalid("Manifest length overflow"))?
-        ];
-        input.read_exact(&mut bytes)?;
+        let mut bytes = Vec::new();
+        let mut buffer = vec![0; 128 * 1024];
+        let mut remaining = member.length;
+        while remaining != 0 {
+            check(canceled)?;
+            let n = usize::try_from(remaining)
+                .unwrap_or(usize::MAX)
+                .min(buffer.len());
+            input.read_exact(&mut buffer[..n])?;
+            bytes
+                .try_reserve(n)
+                .map_err(|_| invalid("Manifest does not fit in memory"))?;
+            bytes.extend_from_slice(&buffer[..n]);
+            remaining -= n as u64;
+        }
         if crc32fast::hash(&bytes) != member.crc {
             return Err(invalid("Manifest CRC mismatch"));
         }
         let value = crate::strict_json::read(&bytes)?;
+        drop(bytes);
         let manifest = match value["kind"].as_str() {
-            Some("case") => PackageManifest::Case(CaseManifest::parse(&bytes)?),
-            Some("rules") => PackageManifest::Rules(Collection::parse(&bytes)?),
+            Some("case") => PackageManifest::Case(CaseManifest::from_value(value)?),
+            Some("rules") => PackageManifest::Rules(Collection::from_value(value)?),
             _ => return Err(Error::Unsupported("Unknown package manifest kind".into())),
         };
         if protected_media != manifest.media() {
@@ -163,6 +173,7 @@ impl Package {
             encrypted,
         };
         result.verify_objects(canceled)?;
+        check(canceled)?;
         Ok(result)
     }
     fn verify_objects(&self, canceled: &AtomicBool) -> Result<(), Error> {
@@ -186,10 +197,10 @@ impl Package {
                 }
                 hash.update(&buffer[..count]);
                 crc.update(&buffer[..count]);
-                if object.role == "context" {
-                    if context.len() + count > 8 * 1024 * 1024 {
-                        return Err(invalid("Context exceeds eight MiB"));
-                    }
+                if object.role == "context"
+                    && (object.media_type == "application/json"
+                        || object.media_type.starts_with("text/"))
+                {
                     context.extend_from_slice(&buffer[..count]);
                 }
             }
@@ -286,7 +297,7 @@ impl Package {
             writer.member_boundary().map_err(capture_error)?;
         }
         copy(&mut writer, &mut position, length, &mut input)?;
-        writer.finish().map_err(capture_error)?;
+        seal(writer, canceled)?;
         staged.as_file().sync_all()?;
         let staged = staged.into_temp_path();
         drop(Self::open(&staged, password, canceled)?);
@@ -298,7 +309,8 @@ impl Package {
     /// # Errors
     /// Refuses undeclared identities.
     pub fn open_object(&self, digest: &str) -> Result<PackageMember, Error> {
-        if !self.manifest.objects().iter().any(|o| o.sha256 == digest) {
+        // Opening verifies every declared digest and rejects any extra member.
+        if !crate::valid_digest(digest) {
             return Err(invalid("Object is not declared"));
         }
         let member = self
@@ -428,6 +440,11 @@ fn check(canceled: &AtomicBool) -> Result<(), Error> {
         Ok(())
     }
 }
+fn seal(writer: ArtifactWriter<&mut File>, canceled: &AtomicBool) -> Result<(), Error> {
+    let result = writer.finish_with_cancel(|| canceled.load(Ordering::Acquire));
+    check(canceled)?;
+    result.map(|_| ()).map_err(capture_error)
+}
 fn capture_error(error: transmog_capture::CaptureError) -> Error {
     match error {
         transmog_capture::CaptureError::PasswordRequired => Error::PasswordRequired,
@@ -503,7 +520,7 @@ fn write_zip<W: io::Write>(
         )?;
         writer.boundary(&mut boundary)?;
     }
-    writer.finish()
+    writer.finish(canceled)
 }
 #[allow(clippy::needless_pass_by_value)] // Own the transient password through verification/publication.
 fn write_package(
@@ -534,7 +551,7 @@ fn write_package(
     let writer = write_zip(writer, manifest, open, canceled, |w| {
         w.member_boundary().map_err(capture_error)
     })?;
-    writer.finish().map_err(capture_error)?;
+    seal(writer, canceled)?;
     staged.as_file().sync_all()?;
     let staged = staged.into_temp_path();
     drop(Package::open(&staged, password.as_ref(), canceled)?);
