@@ -7,13 +7,13 @@ use std::{
 use transmog_core::performance::{Milestone, TransportObservation, TransportOutcome};
 
 struct Summary {
-    session: Session,
+    session: Session<'static>,
     started: Option<i128>,
     observed: Option<i128>,
     setup_ended: Option<i128>,
 }
 
-pub(crate) fn summaries(sessions: &BTreeMap<u128, Session>) -> Vec<Session> {
+pub(crate) fn summaries(sessions: &BTreeMap<u128, Session>) -> Vec<Session<'static>> {
     let captured = captured_connects(sessions);
     let mut summaries = BTreeMap::<(String, String), Summary>::new();
     for (id, session) in sessions {
@@ -153,7 +153,7 @@ fn update_summary(
     }
 }
 
-fn finish_summary(mut summary: Summary) -> Session {
+fn finish_summary(mut summary: Summary) -> Session<'static> {
     summary.session.started_unix_nanos = summary
         .started
         .and_then(|micros| micros.checked_mul(1000))
@@ -182,7 +182,7 @@ fn finish_summary(mut summary: Summary) -> Session {
         describe(&mut text, transport);
     }
     text.push_str("The socket close time was not recorded. Byte counts are totals at the last recorded observation.\r\n");
-    summary.session.response_body = text.into_bytes();
+    summary.session.response_body = text.into_bytes().into();
     let mut headers = timing_headers(
         summary.started,
         summary.observed,
@@ -219,7 +219,7 @@ fn at_offset(session: &Session, offset: i64) -> Option<i128> {
     (micros >= 0).then_some(micros)
 }
 
-fn upstream(session: &Session) -> Option<&TransportObservation> {
+fn upstream<'a>(session: &'a Session<'_>) -> Option<&'a TransportObservation> {
     session
         .evidence
         .performance
@@ -329,7 +329,11 @@ fn captured_connects(sessions: &BTreeMap<u128, Session>) -> HashSet<(String, Str
         .collect()
 }
 
-fn new_summary(session: &Session, client: &TransportObservation, authority: &str) -> Session {
+fn new_summary(
+    session: &Session,
+    client: &TransportObservation,
+    authority: &str,
+) -> Session<'static> {
     let mut summary = Session {
         kind: crate::SessionKind::ConnectionContext,
         ordering_unix_nanos: crate::ordering_time(session),
@@ -375,11 +379,11 @@ fn new_summary(session: &Session, client: &TransportObservation, authority: &str
     }
     summary.request_body = format!("[Transmog] Connection context generated for SAZ export.\r\nTarget: {authority}\r\nOriginal CONNECT headers and raw ClientHello bytes were not retained.\r\n{}\r\n",
         if client.tunnel_destination.is_some() { "The CONNECT destination was recorded." }
-        else { "The destination is inferred from the recorded TLS server name and HTTPS request authority." }).into_bytes();
+        else { "The destination is inferred from the recorded TLS server name and HTTPS request authority." }).into_bytes().into();
     summary
 }
 
-pub(crate) fn opaque_transport(session: &Session) -> Option<&TransportObservation> {
+pub(crate) fn opaque_transport<'a>(session: &'a Session<'_>) -> Option<&'a TransportObservation> {
     let recorded_blind = session.evidence.recorded_blind_connect();
     if session
         .request
@@ -489,7 +493,7 @@ pub(crate) fn opaque_response(
     })
 }
 
-fn namespace(session: &Session) -> &str {
+fn namespace<'a>(session: &'a Session<'_>) -> &'a str {
     session
         .evidence
         .provenance
@@ -756,7 +760,7 @@ pub(crate) mod tests {
         }
         let summaries = summaries(&sessions);
         assert_eq!(summaries.len(), 2);
-        let body = String::from_utf8_lossy(&summaries[0].response_body);
+        let body = String::from_utf8_lossy(&summaries[0].response_body.parts[0]);
         assert!(body.contains("Client to capturing proxy (interception TLS)"));
         assert!(body.contains("Capturing proxy to origin"));
         assert!(body.contains("TLS_AES_128_GCM_SHA256"));
@@ -861,7 +865,7 @@ pub(crate) mod tests {
         );
     }
 
-    fn opaque_fixture() -> Session {
+    fn opaque_fixture() -> Session<'static> {
         let mut session = Session {
             request: Some(CapturedRequest {
                 method: "CONNECT".into(),

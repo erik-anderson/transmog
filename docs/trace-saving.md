@@ -34,6 +34,13 @@ Very large captures can exhaust memory or disk space. Individual fields must
 still fit their file format. Review private headers, URLs, bodies and notes
 before sharing. Header redaction alone does not anonymize a trace.
 
+**Save copy…** includes readable HTTP body prefixes in TMCap and both SAZ
+formats. If only part of a request was retained, the copy still marks it
+incomplete. A replay that needs the full body requires the missing data.
+The inventory counts all retained bytes. After a gap, the live inspector may
+show isolated samples that the copy leaves out to preserve byte positions.
+Review retained prefixes for private data before sharing a copy.
+
 For evidence, frozen rules/assets, notes and context in one transfer, use
 **Files → Save case…**. [Portable cases](portable-investigations.md#desktop-transfer-and-package-apis)
 open through **Open case…**, normal file import or drag/drop. Inspection,

@@ -53,10 +53,50 @@ fn wire_records(record: &CaptureRecord) -> (Vec<CaptureRecord>, CaptureRecord) {
     let CaptureRecordKind::Performance(evidence) = &record.kind else {
         panic!()
     };
-    connections::split(record, evidence, CaptureLimits::default()).unwrap()
+    connections::split(
+        record,
+        evidence,
+        CaptureLimits::default(),
+        &connections::WriterContexts::default(),
+    )
+    .unwrap()
 }
 fn definition(record: &CaptureRecord) -> bool {
     matches!(&record.kind, CaptureRecordKind::Unknown {kind,..} if kind == connections::DEFINITION_KIND)
+}
+
+#[test]
+fn repeated_transport_samples_build_only_unseen_definitions() {
+    let limits = CaptureLimits::default();
+    let mut known = connections::WriterContexts::default();
+    let mut sample = evidence();
+    sample.transports.push(sample.transports[0].clone());
+    sample.transports[1].bytes_read = Some(128);
+    let original = record(1, sample.clone());
+    let (definitions, snapshot) = connections::split(&original, &sample, limits, &known).unwrap();
+    assert_eq!(definitions.len(), 1);
+    assert!(known.insert(&definitions[0], limits).unwrap());
+    let (repeated, next) = connections::split(&original, &sample, limits, &known).unwrap();
+    assert_eq!(repeated, Vec::<CaptureRecord>::new());
+    assert_eq!(next, snapshot);
+    sample.transports[1].peer = Some("203.0.113.2:443".into());
+    let (new, _) = connections::split(&original, &sample, limits, &known).unwrap();
+    assert_eq!(new.len(), 1);
+    assert_ne!(new[0], definitions[0]);
+    let mut invalid = definitions[0].clone();
+    if let CaptureRecordKind::Unknown { payload, .. } = &mut invalid.kind {
+        payload["context"]["peer"] = "changed".into();
+    }
+    assert!(known.insert(&invalid, limits).is_err());
+
+    let mut output = Vec::new();
+    crate::JsonLinesExporter::new(&mut output)
+        .export_records([Ok(&original)])
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output).unwrap(),
+        serde_json::to_value(store(&original).unwrap()).unwrap()
+    );
 }
 
 #[test]
@@ -357,19 +397,110 @@ fn canonical_performance_metadata_tampering_fails_both_readers() {
     );
 }
 
-#[test]
-fn certificates_are_shared_across_contexts_and_survive_resaving() {
+fn fixture_certificate() -> transmog_core::PublicCertificate {
     let der = boring::x509::X509::from_pem(include_bytes!(
         "../../app/tests/fixtures/certificates/root.pem"
     ))
     .unwrap()
     .to_der()
     .unwrap();
-    let certificate = transmog_core::PublicCertificate {
+    transmog_core::PublicCertificate {
         sha256: hex::encode(Sha256::digest(&der)),
         der: der.into(),
         ..Default::default()
-    };
+    }
+}
+
+#[test]
+fn writer_charges_only_new_certificate_bytes_against_the_reader_budget() {
+    let limits = CaptureLimits::default();
+    let certificate = fixture_certificate();
+    let mut sample = evidence();
+    sample.transports[0].tls.as_mut().unwrap().server_chain = vec![certificate.clone()];
+    let sample = record(1, sample);
+    let mut writer = CaptureWriter::new(Vec::new(), limits).unwrap();
+    writer.certificate_bytes = limits.dictionary_bytes() - certificate.der.len();
+    writer.append(&sample).unwrap();
+    writer.append(&sample).unwrap();
+    assert_eq!(writer.certificate_bytes, limits.dictionary_bytes());
+
+    let mut writer = CaptureWriter::new(Vec::new(), limits).unwrap();
+    writer.certificate_bytes = limits.dictionary_bytes() - certificate.der.len() + 1;
+    assert!(matches!(
+        writer.append(&sample),
+        Err(CaptureError::QuotaExceeded)
+    ));
+}
+
+#[test]
+fn repeated_certificate_digest_cannot_hide_changed_der() {
+    let certificate = fixture_certificate();
+    let mut changed = certificate.clone();
+    Arc::make_mut(&mut changed.der)[0] ^= 1;
+    let mut sample = evidence();
+    sample.transports[0].tls.as_mut().unwrap().server_chain = vec![certificate, changed];
+    let invalid = record(1, sample);
+    let limits = CaptureLimits::default();
+    let mut writer = CaptureWriter::new(Vec::new(), limits).unwrap();
+    let mut scratch =
+        crate::ScratchWriter::with_encoding(Vec::new(), limits, &CaptureEncoding::default())
+            .unwrap();
+    assert!(matches!(
+        writer.append(&invalid),
+        Err(CaptureError::MalformedRecord(_))
+    ));
+    assert!(matches!(
+        scratch.append(&invalid),
+        Err(CaptureError::MalformedRecord(_))
+    ));
+}
+
+#[test]
+fn random_reads_pin_certificate_bytes_available_at_each_sample() {
+    let certificate = fixture_certificate();
+    let mut reference = certificate.clone();
+    reference.der = Arc::default();
+    let limits = CaptureLimits::default();
+    let mut writer = CaptureWriter::new(Vec::new(), limits).unwrap();
+    for (id, cert) in [(1, reference.clone()), (2, certificate.clone())] {
+        let mut sample = evidence();
+        sample.transports[0].tls.as_mut().unwrap().server_chain = vec![cert];
+        writer.append(&record(id, sample)).unwrap();
+    }
+    writer.seal().unwrap();
+    let bytes = writer.into_inner().unwrap();
+    let mut reader = CaptureReader::new(Cursor::new(&bytes), limits).unwrap();
+    let mut frames = Vec::new();
+    while let Some(frame) = reader.read_next_indexed().unwrap() {
+        if let CaptureRecordKind::Performance(sample) = &frame.record.kind {
+            let expected = if frames.is_empty() {
+                &reference
+            } else {
+                &certificate
+            };
+            assert_eq!(
+                &sample.transports[0].tls.as_ref().unwrap().server_chain[0],
+                expected
+            );
+            frames.push(frame);
+        }
+    }
+    assert_eq!(frames.len(), 2);
+    drop(reader);
+    let mut cursor = IndexedFrameReader::new(Cursor::new(bytes), limits).unwrap();
+    for frame in frames.into_iter().rev() {
+        assert_eq!(
+            cursor
+                .read_at(frame.offset, frame.frame_bytes, &frame.codec, frame.index)
+                .unwrap(),
+            frame.record,
+        );
+    }
+}
+
+#[test]
+fn certificates_are_shared_across_contexts_and_survive_resaving() {
+    let certificate = fixture_certificate();
     let password = CapturePassword::new("shared certificate".into());
     let encoding = CaptureEncoding {
         password: Some(password.clone()),

@@ -1,197 +1,120 @@
-# Native capture encoding
+# Working with TMCap traces
 
-TMCap is Transmog's indexed, compressed native format. The desktop loads metadata
-without decompressing bodies and reads payloads on demand. This guide explains
-storage, scheduling and recovery; the [wire specification](tmcap-format.md) owns
-byte layouts, encryption derivation, record schemas and reader invariants.
+In **Traffic**, choose **Save copy…** and select **TMCap**. To reopen the
+`.tmcap` file, choose **Import traffic…**.
 
-The mandatory document kind is `capture` for append/checkpoint recording or
-`portable-archive` for a sealed, seekable ZIP payload. Capture recovery does not
-repair an incomplete ZIP. The format is experimental, with no reader for earlier
-container layouts; current consumers and fixtures move together.
+TMCap can keep what the proxy received and prepared to send, including
+headers, body bytes, timing, connection details and stream messages. See
+[choosing a format](trace-saving.md#choose-a-format) for SAZ and HAR, or
+the [TMCap specification](tmcap-format.md) to build a reader.
 
-Application saves preserve [request ordering and source numbers](tmcap-format.md#application-stream-records)
-independently of exchange identity. Reopening assigns fresh workspace numbers.
+## What can I trust about a trace?
 
-A rule that supplies a local response can record the identity of the exact
-encoded body it selected. Compare that identity with retained client-response
-bytes to investigate later edits. The snapshot contains no external file path.
-See [recorded rule effects](tmcap-format.md#recorded-rule-effects).
+| Question | What to check |
+| --- | --- |
+| Did the writer finish the file? | A **seal** marks a normal finish or a recovered copy. |
+| Did the exchange finish? | Look for a recorded outcome. A failed exchange can still have a complete request. A WebSocket can stay open after the HTTP handshake finishes. |
+| Can I replay the request? | Check that the request and its entire body are available. A partial body needs the missing bytes. Redacted headers may also need replacement. |
+| Is every exchange present? | Check what was selected for export, any reported gaps and whether circular recording removed older traffic. A seal cannot answer this question. |
 
-WebSocket and SSE summaries are indexed separately from their messages. This
-lets the desktop show stream lifetime without loading payloads. Persistent SSE
-IDs are stored once and referenced by later messages. See the [stream record
-layout](tmcap-format.md#application-stream-records).
+The [sample capture](../verification/fixtures/portable/seeds/source-a.tmcap)
+is sealed. For its second exchange the recorder saw 100 response bytes but
+saved only the first six, `prefix`. Validation succeeds because those six bytes
+match what the file says it contains. The other 94 bytes cannot be recovered
+from the file.
 
-Circular recording also keeps stream payloads outside JSON metadata, including
-in its private memory or disk scratch storage. Export preserves the compressed
-content and shares persistent SSE IDs in the resulting TMCap file. When an
-explicit circular budget requires eviction, finished HTTP exchanges precede
-WebSockets whose handshake has completed but whose stream is still open.
+## Which bytes am I seeing?
 
-## Privacy and physical layout
+Transmog can record a message before and after proxy changes. Compare the
+two rows for the same direction to see what changed. An outgoing record
+alone cannot tell you whether the other end received the whole message.
 
-```text
-public bootstrap | protected geometry | locator A | locator B | fixed-size blocks
-                                                      packed objects / footer
+| Direction | Where recorded | TMCap name |
+| --- | --- | --- |
+| Request | Received from the client | `client-request` |
+| Request | Prepared for the server | `upstream-request` |
+| Response | Received from the server | `upstream-response` |
+| Response | Prepared for the client | `client-response` |
+
+A local response may have no upstream exchange. A missing body differs from
+a recorded empty body. A saved, decoded body can also be larger than the
+compressed bytes observed on the connection.
+
+A request body limit applies separately before and after proxy changes. It counts
+observed bytes, even when fewer bytes were saved. It does not limit responses.
+If bytes are missing in the middle, **Save copy…** keeps only the uninterrupted
+start of the body. Joining later samples would put them at the wrong offsets.
+The live inspector or original recording may still have those samples.
+
+Reopening assigns new workspace numbers. Saved request order, explicit source
+numbers, source links and incident markers help match entries across copies.
+An exchange ID alone does not tell you where a request appeared in the list.
+
+## Check or recover a recording
+
+Transmog can show the traffic list before it reads the bodies. To check
+**every saved record and body**, run the following commands from the
+directory containing the [CLI](cli.md#inspect-validate-and-recover-a-native-capture).
+Replace `trace.tmcap` with your file's path.
+
+```powershell
+.\transmog-cli.exe capture inspect --input .\trace.tmcap
+.\transmog-cli.exe capture validate --input .\trace.tmcap
 ```
 
-With encryption enabled, traffic metadata, payloads, indexes and checkpoint
-references are encrypted. File type, encryption parameters, filename, filesystem
-metadata and total size remain visible; there is no traffic-volume padding.
-Saved-file encryption does not hide runtime memory, live filesystem activity or
-private circular-cache allocation patterns.
+- `inspect` can read an unfinished file if the writer saved a recovery
+  point (checkpoint). `VALID_BYTES` marks the end of that checkpoint.
+  `TRUNCATED_TAIL` tells you whether extra bytes follow it. An unfinished
+  file can end exactly at a checkpoint, so check `SEALED` separately.
+- `validate` also requires a final seal and no trailing data.
+- If inspection succeeds with `SEALED=false`, keep the original and choose an
+  unused output path. `seal` copies records through the selected checkpoint
+  and leaves out any later bytes. Encrypted input produces an encrypted copy
+  with the same password.
 
-Passwords derive keys through Argon2id; AES-256-GCM authenticates encrypted
-blocks and locators. Plain files use checksums that detect corruption, not
-malicious rewriting. Failed writes poison the writer, and password/key buffers
-are redacted and zeroized on final drop. Exact parameters and nonce/key rules
-belong to [encryption and integrity](tmcap-format.md#encryption-and-integrity).
+```powershell
+.\transmog-cli.exe capture seal --input .\trace.tmcap --output .\recovered.tmcap
+.\transmog-cli.exe capture validate --input .\recovered.tmcap
+```
 
-## Metadata index and lazy bodies
+During direct recording, the writer checks about once a second for new data
+to checkpoint. A slow disk can delay it. A checkpoint flushes writes to the
+operating system, which can still lose data on power failure. Stop recording
+explicitly and wait for success before moving the file.
+[Circular recording](cli-support-capture.md)
+keeps a rolling history in temporary storage until export. Older exchanges can
+be evicted while incident markers survive.
 
-The index stores ordered request/response metadata separately from body blobs.
-Opening reads the bootstrap and footer; populating Traffic walks compressed index
-pages in file order without inflating bodies. Application memory still scales
-with the metadata it displays. Writers retain only the current leaf and a
-logarithmic branch frontier.
+## Before sharing
 
-HTTP bodies use chunks of at most 128 KiB. Equal opposite-boundary chunks may
-share a blob; near matches may use an earlier independent chunk as a zstd
-dictionary, with at most one extra chunk read and no dependency chain. Random
-reads verify the selected metadata and body blocks. Full validation checks every
-referenced body. Index ranges, allocations and decompression are bounded without
-a fixed total file-size or record-count limit. See the [index specification](tmcap-format.md#index-objects-and-footer).
+Password protection is optional. It encrypts headers, bodies, timestamps,
+indexes and checkpoint locations. The filename, file size, document type and
+encryption settings remain visible. Anyone with the password can create a
+replacement file. TMCap does not identify who recorded it.
 
-WebSocket/SSE message metadata follows the same index. Message payloads and SSE
-field text occupy independent authenticated blobs, fetched only when inspected.
-Their record-size bound is separate from the 128 KiB HTTP-body chunk size. See
-[stream inspection](stream-inspection.md) for lifetime, retention and format scope.
+Header redaction removes values for `Authorization`, `Proxy-Authorization`,
+`Cookie` and `Set-Cookie`, including in trailers and recorded breakpoint
+responses. Review URLs, other headers, bodies, notes and network details
+before sharing. A partial body can still contain secrets.
 
 ## Compression and scheduling
 
-Reusable zstd level-1 contexts encode independent chunks. A result is retained
-only if it saves at least 2% and 64 bytes; inputs smaller than 256 bytes stay raw.
-Request/response headers, shared connection definitions and other metadata use
-this same zstd policy on batches, exploiting repeated header names and values
-across client/upstream records and exchanges. Metadata never inherits a body's adaptive bypass.
-Large header lists can use Base64 when byte arrays exceed the native metadata
-record budget. The capture retains the original bytes and redaction lengths.
+Keep the source file available while inspecting or saving a trace. The desktop
+reads bodies on demand. Memory use grows with the number of entries, headers
+and stream records. Reading a large stream message can require memory for the
+whole message.
 
-Body sharing is scoped to opposite boundaries of the same exchange and direction,
-at matching captured offsets. A bounded table retains 65,536 exact-match
-descriptors, and a separate 8 MiB cache holds independent dictionary bytes
-(including a per-entry allowance). Near-match encoding is kept only when it
-saves at least 256 bytes and 2% beyond the independent encoding, to cover its
-reference. It is attempted even when ordinary body compression is bypassed.
-Cache eviction or different segmentation can forgo sharing; correctness and
-random access do not depend on a cache hit. The format supports shared blobs
-without retaining a second full response in memory.
+The writer splits retained HTTP data into pieces of up to 128 KiB. At matching
+positions on the two sides of a request or response, it can store identical
+pieces once. Decompressing a similar piece can require one earlier piece.
 
-Each body representation has independent adaptive state, reset on a new head and
-released at completion or eviction. Once at least 64 KiB has been sampled, weak
-aggregate savings or two consecutive misses switch that body to direct raw
-storage. The first probe can encompass a whole chunk, up to 128 KiB. This needs
-no trusted Content-Length or media-type guess and works for unknown-length video.
+The writer keeps independently compressed pieces when zstd saves at least
+64 bytes and 2%. If a body compresses poorly, the writer can skip compression
+and sample it again after at least 8 MiB. A queue lets compression run alongside
+capture. When lossless recording fills the queue, forwarding can slow down.
+Queue limits do not cap total memory.
+See [capture benchmarks](performance.md#tmcap-capture-benchmarks) for the cost
+of recording, opening and copying files.
 
-Bypassed bodies re-probe up to 64 KiB after every 8 MiB, resuming at 4% savings.
-This hysteresis avoids repeated compression attempts while allowing a stream's
-content to change. With queued work, up to eight already admitted chunks may
-still be compressed after the decision changes. No bytes are omitted.
-
-Live CLI and session capture use a dedicated writer thread. On machines with at
-least two available CPUs, a two-worker compression pool starts lazily after a
-body demonstrates useful compression; chunks smaller than 4 KiB, initial probes,
-metadata and bypassed bytes remain on the writer thread. One-CPU machines use a
-single compression context. Up to eight pending records preserve write order and
-bound speculation; checkpoints and seals drain them. Benchmark callers can
-explicitly select 1–4 workers. See [the performance test](performance.md#tmcap-capture-benchmarks).
-
-The observer and live-capture queues each charge up to 32 MiB of retained payload
-and also enforce event-count bounds. One oversized input takes an entire byte
-budget; this is flow control, not a hard process-memory cap. Lossless capture
-waits for capacity and slows forwarding instead of dropping evidence. Encoder,
-index, compression-context and active-exchange memory are additional bounded or
-workload-dependent costs. Circular capture uses the same adaptive policy and
-preserves authenticated independent compressed chunks where possible. It may
-expand a chunk to compare the opposite boundary and try dictionary compression.
-
-## Writes, checkpoints and small traces
-
-The writer packs records into blocks and batches roughly 1 MiB of output per
-normal filesystem write. It reuses compression buffers. The session worker
-publishes a checkpoint about once a second, including during steady traffic and
-idle periods. It writes pending data, index and footer before updating alternating
-locator slots. `Write::flush` is used; TMCap does not call `sync_all`/fsync or claim
-power-failure durability. The intended process-crash window is below five seconds
-while the OS and writer can make progress; an indefinitely blocked filesystem
-cannot meet a wall-clock guarantee.
-
-On an interrupted file, readers prefer authenticated locators and recover the
-latest complete checkpoint without scanning bodies. Generic append-only outputs
-without enabled locators have a bounded backward search of 1024 blocks. A
-recovered prefix is unsealed; the final seal is required to claim completion.
-Trailing uncommitted bytes are reported. A valid seal does not prove all traffic
-was retained, and a saved older checkpoint is not protected against rollback by
-an external attacker. CLI `inspect` and `validate` explicitly check all bodies;
-desktop opening uses the metadata-only path.
-
-Small finalized captures keep exactly the same data/index/footer structure but
-use 1 KiB blocks. A bounded candidate buffer retains up to 256 KiB each of
-encoded records and estimated metadata. Before any OS publication, finalization
-can directly emit this compact representation. For already checkpointed live
-files, stop writes a separate compact file with fresh salt/key material and
-atomically replaces the original only after the replacement is complete. A
-failed optional replacement leaves the sealed original intact. There is no
-in-place ciphertext rewrite. Larger captures discard the candidate buffer.
-
-Roughly 5 KiB overhead is a goal for small traces, not a validity limit. Regression
-fixtures cover empty files and incompressible bodies through 64 KiB in both
-encryption modes. Metadata/index content and per-block tags still consume space;
-large or metadata-heavy captures are not forced to meet a fixed overhead ceiling.
-Small compaction preserves metadata-only opening and lazy body reads.
-
-## Retained evidence
-
-Public X.509 certificates and immutable transport/TLS facts use shared,
-SHA-256-addressed definitions. Records refer to those definitions instead of
-repeating DER or connection metadata per exchange. Changing facts create a new
-connection-context definition; circular finalization emits only definitions
-needed by retained exchanges. Metadata-only opening resolves them without body
-decompression. The Rust API expands references into its performance model.
-See [certificate records](tmcap-format.md#application-stream-records) and
-[shared connection context](tmcap-format.md#shared-connection-context).
-
-No private key or TLS session secret belongs in the capture schema.
-
-Performance records preserve measured timing, transport evidence and actual HTTP
-versions at all four request/response boundaries, including HTTP/1 minor versions.
-Record schema, redaction, body-retention limits and incomplete-evidence semantics
-remain independent of the container layout. Encryption stays opt-in. Independent
-pinned file cursors allow concurrent body readers.
-
-## Runtime body memory
-
-The live memory body store compares a new chunk with the retained range at the
-opposite boundary of the same exchange. Equal bytes reuse immutable allocations;
-modified bytes own new allocations. Matching works while streaming, in either
-direction, across different or interleaved chunk boundaries. There is no lookup
-or deduplication across different exchanges. Request and response pairs are
-separate. Newly owned prefixes are copied at their retained size so a short
-retention limit cannot pin a much larger observer sample.
-
-The aggregate quota charges each allocation once, including while a read lease
-keeps it alive after rows are removed. Per-boundary retained lengths and hashes
-remain independent. Eviction, clearing and leases cannot invalidate the other
-boundary's shared bytes. Disk-cache policy is unchanged. Imported TMCap bodies
-remain file references and are decoded only for an active read; they are not
-loaded into the live memory cache during import.
-
-## Support incident extensions
-
-The artifact-level `incident-marker` extension uses sequence/exchange ID zero and
-a bounded versioned payload, with independent marker/run identity, UTC/monotonic
-time, origin, creation kind and plain note. It shares serialized writer/checkpoint
-ordering, compression and encryption. Circular metadata is retained independently
-of evicted HTTP exchanges. Native import/save/merge preserves original marker
-identities inside source context. See [the incident contract](support-capture-profiles.md#recording-and-incident-durability).
+TMCap is experimental. Earlier layouts may be unreadable even when the version
+number matches. Keep the original files and a compatible reader for long-term use.

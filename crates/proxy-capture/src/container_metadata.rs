@@ -21,7 +21,7 @@ pub(super) struct RawEntry {
     body: Option<BodyRef>,
 }
 impl RawEntry {
-    pub fn decode(self, limits: CaptureLimits) -> Result<Entry, CaptureError> {
+    pub fn decode(&self, limits: CaptureLimits) -> Result<Entry, CaptureError> {
         check_record(self.stored.get().as_bytes(), limits)?;
         let stored: StoredRecord = match serde_json::from_str(self.stored.get()) {
             Ok(record) => record,
@@ -49,7 +49,7 @@ impl RawEntry {
         Ok(Entry {
             index: self.index,
             stored,
-            body: self.body,
+            body: self.body.clone(),
         })
     }
 }

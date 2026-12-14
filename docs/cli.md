@@ -327,8 +327,10 @@ Exports accept sealed files and recoverable unsealed prefixes. They report
 `EXPORTED_BYTES` on stderr. Check source completeness before sharing.
 File exports use a temporary file beside the destination and publish it only
 after conversion succeeds. Existing destinations remain intact, and failed
-conversions leave no partial destination. JSONL sent to stdout cannot provide
-that file-publication guarantee.
+conversions leave no partial destination. JSONL file exports and native
+recovery process one record at a time. JSONL sent to stdout first verifies
+the selected checkpoint, then exports that same checkpoint even if recording
+continues. An interrupted pipe can still receive partial output.
 
 Both SAZ modes preserve exchanges with missing heads using explicitly labeled
 compatibility placeholders, and report `PLACEHOLDER_SESSIONS`. These are not

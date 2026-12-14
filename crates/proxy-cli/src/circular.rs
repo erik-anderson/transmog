@@ -8,7 +8,7 @@ use std::{
 };
 use transmog_capture::{
     CaptureBodyRetention, CaptureEncoding, CaptureLimits, CapturePolicy, CaptureRecordKind,
-    CircularCapture, loss_record, records_from_observer,
+    CircularCapture, loss_record,
 };
 use transmog_core::observe::{
     BodyObservation, BoxObserverFuture, ObservationInterest, Observer, ObserverConfig,
@@ -17,7 +17,7 @@ use transmog_core::observe::{
 
 pub(crate) struct CircularObserver {
     state: Arc<Mutex<State>>,
-    policy: CapturePolicy,
+    policy: Arc<CapturePolicy>,
     redact: bool,
     _directory: Option<tempfile::TempDir>,
 }
@@ -27,6 +27,32 @@ struct State {
     sequences: HashMap<u128, u64>,
     failure: Option<String>,
     published: bool,
+}
+impl State {
+    // A marker, metadata or a gap can evict exchanges just like traffic can.
+    fn append(
+        &mut self,
+        record: &transmog_capture::CaptureRecord,
+    ) -> Result<(), transmog_capture::CaptureError> {
+        self.ring.append_with_evictions(record, |id| {
+            self.sequences.remove(&id);
+            self.retention.remove_exchange(id);
+        })
+    }
+
+    fn update(
+        &mut self,
+        apply: impl FnOnce(&mut Self) -> Result<(), transmog_capture::CaptureError>,
+    ) -> Result<(), transmog_capture::CaptureError> {
+        if self.failure.is_some() || self.published {
+            return Err(transmog_capture::CaptureError::AlreadySealed);
+        }
+        let result = apply(self);
+        if let Err(error) = &result {
+            self.failure = Some(error.to_string());
+        }
+        result
+    }
 }
 impl CircularObserver {
     pub(crate) fn new(
@@ -83,7 +109,7 @@ impl CircularObserver {
                 failure: None,
                 published: false,
             })),
-            policy,
+            policy: Arc::new(policy),
             redact,
             _directory: directory,
         })
@@ -95,14 +121,15 @@ impl CircularObserver {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .ring
-            .append(&transmog_capture::CaptureRecord {
-                exchange_id: 0,
-                sequence: 0,
-                kind: CaptureRecordKind::Unknown {
-                    kind: "trace-metadata".into(),
-                    payload: metadata,
-                },
+            .update(|state| {
+                state.append(&transmog_capture::CaptureRecord {
+                    exchange_id: 0,
+                    sequence: 0,
+                    kind: CaptureRecordKind::Unknown {
+                        kind: "trace-metadata".into(),
+                        payload: metadata,
+                    },
+                })
             })
     }
     pub(crate) async fn mark(
@@ -115,11 +142,9 @@ impl CircularObserver {
             let mut state = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Err(error) = state.ring.append(&record) {
-                state.failure = Some(error.to_string());
-                return Err(io::Error::other(error));
-            }
-            Ok(())
+            state
+                .update(|state| state.append(&record))
+                .map_err(io::Error::other)
         })
         .await
         .map_err(io::Error::other)?
@@ -203,59 +228,51 @@ impl Observer for CircularObserver {
                 let mut state = worker
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.failure.is_some() {
-                    return Ok::<(), transmog_capture::CaptureError>(());
-                }
-                let id = event.exchange_id.0;
-                if !state.ring.retains_exchange(id)
-                    && !matches!(
+                let _ = state.update(|state| {
+                    let id = event.exchange_id.0;
+                    let starting = matches!(
                         event.kind,
                         transmog_core::observe::ObserverEventKind::ExchangeStarted { .. }
-                    )
-                {
-                    return Ok::<(), transmog_capture::CaptureError>(());
-                }
-                let previous = state.sequences.get(&id).copied().unwrap_or(0);
-                if event.sequence <= previous {
-                    return Err(transmog_capture::CaptureError::MalformedRecord(
-                        "Observer sequence moved backward",
-                    ));
-                }
-                if event.sequence > previous.saturating_add(1) {
-                    state.ring.append(&loss_record(
-                        id,
-                        previous + 1,
-                        event.sequence - previous - 1,
-                        "observer-delivery-gap",
-                    ))?;
-                }
-                let evicted = state.ring.evicted_exchanges();
-                for mut record in records_from_observer(&event, &policy) {
-                    state.retention.apply(&mut record, &policy);
-                    state.ring.append(&record)?;
-                }
-                state.sequences.insert(id, event.sequence);
-                if state.ring.evicted_exchanges() != evicted {
-                    let State {
-                        ring,
-                        sequences,
-                        retention,
-                        ..
-                    } = &mut *state;
-                    sequences.retain(|id, _| ring.retains_exchange(*id));
-                    retention.retain_exchanges(|id| ring.retains_exchange(id));
-                }
-                Ok(())
+                    );
+                    if !starting && !state.ring.retains_exchange(id) {
+                        return Ok(());
+                    }
+                    let previous = state.sequences.get(&id).copied().unwrap_or(0);
+                    if event.sequence <= previous {
+                        return Err(transmog_capture::CaptureError::MalformedRecord(
+                            "Observer sequence moved backward",
+                        ));
+                    }
+                    if event.sequence > previous.saturating_add(1) {
+                        let mut loss = loss_record(
+                            id,
+                            previous + 1,
+                            event.sequence - previous - 1,
+                            "observer-delivery-gap",
+                        );
+                        state.retention.apply(&mut loss, &policy);
+                        state.append(&loss)?;
+                        if !starting && !state.ring.retains_exchange(id) {
+                            return Ok(());
+                        }
+                    }
+                    for record in state.retention.records_from_observer(&event, &policy) {
+                        state.append(&record)?;
+                        if !state.ring.retains_exchange(id) {
+                            return Ok(());
+                        }
+                    }
+                    state.sequences.insert(id, event.sequence);
+                    Ok(())
+                });
             })
             .await;
-            if let Err(message) = result
-                .map_err(|_| "Circular capture worker failed".to_owned())
-                .and_then(|result| result.map_err(|error| error.to_string()))
-            {
+            if result.is_err() {
                 state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .failure = Some(message);
+                    .failure
+                    .get_or_insert_with(|| "Circular capture worker failed".to_owned());
             }
             Ok(())
         })
@@ -293,6 +310,109 @@ pub(crate) fn parse_size(value: &str) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use transmog_capture::support::{IncidentMarker, MarkerOrigin, new_id};
+
+    fn marker() -> IncidentMarker {
+        IncidentMarker::new(
+            new_id().unwrap(),
+            Some(0),
+            MarkerOrigin::Cli,
+            "later".into(),
+        )
+        .unwrap()
+    }
+
+    fn started() -> transmog_capture::CaptureRecord {
+        transmog_capture::CaptureRecord {
+            exchange_id: 1,
+            sequence: 1,
+            kind: CaptureRecordKind::ExchangeStarted {
+                client_addr: "127.0.0.1:1".into(),
+                client_identity: transmog_core::ClientIdentity::LocalUnknown,
+                listener_addr: "127.0.0.1:2".into(),
+                authority: "example.test".into(),
+                started_unix_nanos: 1,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn gap_that_evicts_its_own_exchange_cannot_restore_stale_accounting() {
+        let root = tempfile::tempdir().unwrap();
+        let observer = CircularObserver::new(
+            "auto",
+            root.path().into(),
+            CaptureEncoding::default(),
+            CapturePolicy::default(),
+            true,
+        )
+        .unwrap();
+        {
+            let mut state = observer.state.lock().unwrap();
+            state.ring.append(&started()).unwrap();
+            state.ring = CircularCapture::new(
+                Some(state.ring.retained_bytes()),
+                None,
+                CaptureEncoding::default(),
+                CaptureLimits::default(),
+            )
+            .unwrap();
+            state.append(&started()).unwrap();
+            state.sequences.insert(1, 1);
+        }
+        observer
+            .on_event(ObserverEvent {
+                exchange_id: transmog_core::intercept::ExchangeId(1),
+                sequence: 3,
+                kind: transmog_core::observe::ObserverEventKind::StreamMessage(
+                    transmog_core::stream::StreamMessage::new(
+                        "server",
+                        "text",
+                        b"later".to_vec().into(),
+                    ),
+                ),
+            })
+            .await
+            .unwrap();
+        observer.check().unwrap();
+        let state = observer.state.lock().unwrap();
+        assert_eq!(state.ring.evicted_exchanges(), 1);
+        assert!(!state.sequences.contains_key(&1));
+    }
+
+    #[tokio::test]
+    async fn marker_eviction_releases_sequence_accounting() {
+        let directory = tempfile::tempdir().unwrap();
+        let observer = CircularObserver::new(
+            "auto",
+            directory.path().join("cache"),
+            CaptureEncoding::default(),
+            CapturePolicy::default(),
+            true,
+        )
+        .unwrap();
+        let marker = marker();
+        {
+            let mut state = observer.state.lock().unwrap();
+            state.ring.append(&started()).unwrap();
+            state.ring.append(&marker.record().unwrap()).unwrap();
+            let capacity = state.ring.retained_bytes() - 1;
+            state.ring = CircularCapture::new(
+                Some(capacity),
+                None,
+                CaptureEncoding::default(),
+                CaptureLimits::default(),
+            )
+            .unwrap();
+            state.ring.append(&started()).unwrap();
+            assert!(state.ring.retains_exchange(1));
+            state.sequences.insert(1, 1);
+        }
+        observer.mark(&marker).await.unwrap();
+        let state = observer.state.lock().unwrap();
+        assert!(!state.ring.retains_exchange(1));
+        assert!(state.sequences.is_empty());
+    }
 
     #[test]
     fn failed_circular_publish_keeps_encrypted_evidence_and_existing_destination() {
@@ -365,22 +485,11 @@ mod tests {
             .unwrap();
         {
             let mut state = observer.state.lock().unwrap();
-            state
-                .ring
-                .append(&transmog_capture::CaptureRecord {
-                    exchange_id: 1,
-                    sequence: 1,
-                    kind: CaptureRecordKind::ExchangeStarted {
-                        client_addr: "127.0.0.1:1".into(),
-                        client_identity: transmog_core::ClientIdentity::LocalUnknown,
-                        listener_addr: "127.0.0.1:2".into(),
-                        authority: "example.test".into(),
-                        started_unix_nanos: 1,
-                    },
-                })
-                .unwrap();
+            state.ring.append(&started()).unwrap();
             state.failure = Some("fixture worker failure".into());
         }
+        assert!(observer.mark(&marker()).await.is_err());
+        assert!(observer.metadata(serde_json::json!({})).is_err());
         observer
             .on_event(ObserverEvent {
                 exchange_id: transmog_core::intercept::ExchangeId(1),

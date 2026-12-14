@@ -13,7 +13,9 @@ mod header_encoding;
 mod stream_ids;
 pub mod support;
 pub use connections::connection_context_index_bytes;
-pub use container::{CaptureReader, CaptureWriter, read_indexed_frame_with_codec};
+pub use container::{
+    CaptureReader, CaptureWriter, IndexedFrameReader, read_indexed_frame_with_codec,
+};
 pub use header_encoding::SavedHeaderFields;
 mod circular;
 pub use circular::CircularCapture;
@@ -338,18 +340,21 @@ pub struct CapturePolicy {
     response_header_names: BTreeSet<String>,
     /// Whether observer body samples are retained.
     pub retain_body_samples: bool,
-    /// Maximum retained bytes per request boundary; None removes that cap.
+    /// Only sample the first N observed bytes of each request boundary.
+    /// None removes that cap.
     pub request_body_limit: Option<u64>,
 }
 
 impl Default for CapturePolicy {
     fn default() -> Self {
+        let sensitive = transmog_core::SENSITIVE_HEADER_NAMES
+            .iter()
+            .copied()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
         Self {
-            request_header_names: ["authorization", "proxy-authorization", "cookie"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-            response_header_names: ["set-cookie"].into_iter().map(str::to_owned).collect(),
+            request_header_names: sensitive.clone(),
+            response_header_names: sensitive,
             retain_body_samples: false,
             request_body_limit: Some(DEFAULT_REQUEST_BODY_CAPTURE_BYTES),
         }
@@ -384,9 +389,59 @@ pub struct CaptureBodyRetention {
     request_bytes: HashMap<(u128, bool), u64>,
 }
 impl CaptureBodyRetention {
+    /// Returns records for an observer event, applying the request prefix
+    /// before copying any sampled bytes. Do not apply retention a second time.
+    pub fn records_from_observer(
+        &mut self,
+        event: &ObserverEvent,
+        policy: &CapturePolicy,
+    ) -> impl Iterator<Item = CaptureRecord> + use<> {
+        let id = event.exchange_id.0;
+        let limit = match &event.kind {
+            ObserverEventKind::BodyChunk(chunk) if policy.retain_body_samples => {
+                self.allowance(id, chunk.boundary, chunk.byte_count, policy)
+            }
+            ObserverEventKind::Completed(_) | ObserverEventKind::Failed(_) => {
+                self.remove_exchange(id);
+                usize::MAX
+            }
+            _ => usize::MAX,
+        };
+        records_with_limit(event, policy, limit)
+    }
+
+    // The limit is a position in the observed body. An absent or partial
+    // sample must not make later bytes eligible beyond that position.
+    fn allowance(
+        &mut self,
+        id: u128,
+        boundary: ExchangeBoundary,
+        observed: usize,
+        policy: &CapturePolicy,
+    ) -> usize {
+        let Some(limit) = policy.request_body_limit else {
+            return usize::MAX;
+        };
+        let upstream = match boundary {
+            ExchangeBoundary::ClientRequest => false,
+            ExchangeBoundary::UpstreamRequest => true,
+            _ => return usize::MAX,
+        };
+        let used = self.request_bytes.entry((id, upstream)).or_default();
+        let remaining = limit.saturating_sub(*used);
+        *used = used.saturating_add(observed as u64);
+        usize::try_from(remaining).unwrap_or(usize::MAX)
+    }
+
     /// Releases accounting for exchanges evicted before their terminal event.
     pub fn retain_exchanges(&mut self, mut retained: impl FnMut(u128) -> bool) {
         self.request_bytes.retain(|(id, _), _| retained(*id));
+    }
+
+    /// Drops both request boundary counters for a finished or evicted exchange.
+    pub fn remove_exchange(&mut self, id: u128) {
+        self.request_bytes.remove(&(id, false));
+        self.request_bytes.remove(&(id, true));
     }
 
     /// Clips request samples to the configured prefix without altering observed
@@ -398,31 +453,26 @@ impl CaptureBodyRetention {
                 byte_count,
                 bytes,
                 truncated,
-            } if matches!(
-                boundary,
-                ExchangeBoundary::ClientRequest | ExchangeBoundary::UpstreamRequest
-            ) =>
+            } => {
+                let limit = self.allowance(record.exchange_id, *boundary, *byte_count, policy);
+                if let Some(sample) = bytes {
+                    sample.truncate(limit);
+                }
+                *truncated |= bytes.as_ref().map_or(0, Vec::len) < *byte_count;
+            }
+            CaptureRecordKind::Loss { count, .. }
+                if *count != 0
+                    && policy.retain_body_samples
+                    && policy.request_body_limit.is_some() =>
             {
-                if let (Some(limit), Some(sample)) = (policy.request_body_limit, bytes) {
-                    let used = self
-                        .request_bytes
-                        .entry((
-                            record.exchange_id,
-                            *boundary == ExchangeBoundary::UpstreamRequest,
-                        ))
-                        .or_default();
-                    let remaining = limit.saturating_sub(*used);
-                    let take = usize::try_from(remaining)
-                        .unwrap_or(usize::MAX)
-                        .min(sample.len());
-                    sample.truncate(take);
-                    *used = used.saturating_add(take as u64);
-                    *truncated |= take < *byte_count;
+                // The missing event may contain bytes from either request boundary.
+                for upstream in [false, true] {
+                    self.request_bytes
+                        .insert((record.exchange_id, upstream), u64::MAX);
                 }
             }
             CaptureRecordKind::Completed | CaptureRecordKind::Failed { .. } => {
-                self.request_bytes.remove(&(record.exchange_id, false));
-                self.request_bytes.remove(&(record.exchange_id, true));
+                self.remove_exchange(record.exchange_id);
             }
             _ => {}
         }
@@ -590,7 +640,57 @@ pub struct CaptureRecord {
     pub kind: CaptureRecordKind,
 }
 
-fn validate_appended_record(record: &CaptureRecord) -> Result<(), CaptureError> {
+// serde_json accepts up to 127 nested containers. The stored record itself
+// uses one level. Local readers can parse the payload separately, and split
+// trace-source context fields once more (see decode_trace_source).
+fn extension_depth_fits(record: &CaptureRecord, local: bool) -> bool {
+    fn fits(value: &Value, levels: usize) -> bool {
+        match value {
+            Value::Array(items) => levels > 0 && items.iter().all(|item| fits(item, levels - 1)),
+            Value::Object(fields) => {
+                levels > 0 && fields.values().all(|item| fits(item, levels - 1))
+            }
+            _ => true,
+        }
+    }
+    let CaptureRecordKind::Unknown { kind, payload } = &record.kind else {
+        return true;
+    };
+    if local && kind == "trace-source" {
+        if let Some(source) = payload.as_object() {
+            return source.iter().all(|(name, field)| {
+                if name == "context"
+                    && let Some(context) = field.as_object()
+                {
+                    context.values().all(|item| fits(item, 127))
+                } else {
+                    fits(field, 127)
+                }
+            });
+        }
+        return fits(payload, 126);
+    }
+    fits(payload, if local { 127 } else { 126 })
+}
+
+fn validate_appended_record(record: &CaptureRecord, local: bool) -> Result<(), CaptureError> {
+    if !extension_depth_fits(record, local) {
+        return Err(CaptureError::QuotaExceeded);
+    }
+    if let CaptureRecordKind::StreamMessage(message) = &record.kind {
+        check_stream_length(message.payload.len(), message.byte_count)?;
+    }
+    if let CaptureRecordKind::BodySegment {
+        byte_count,
+        bytes: Some(bytes),
+        ..
+    } = &record.kind
+        && bytes.len() > *byte_count
+    {
+        return Err(CaptureError::MalformedRecord(
+            "retained body exceeds observed length",
+        ));
+    }
     if let CaptureRecordKind::Unknown { kind, payload } = &record.kind
         && kind == support::MARKER_KIND
         && (record.exchange_id != 0
@@ -608,9 +708,30 @@ fn validate_appended_record(record: &CaptureRecord) -> Result<(), CaptureError> 
             "seal records are generated by the writer",
         ));
     }
-    if matches!(&record.kind, CaptureRecordKind::Unknown { kind, .. } if kind == "performance") {
+    // Extensions must survive a round trip as extensions. Otherwise load()
+    // could discard the payload or fail after the file was successfully sealed.
+    if let CaptureRecordKind::Unknown { kind, .. } = &record.kind
+        && matches!(
+            kind.as_str(),
+            "performance"
+                | "exchange-started"
+                | "request-head"
+                | "response-head"
+                | "body-segment"
+                | "trailers"
+                | "hook-effect"
+                | "route-selected"
+                | "route-attempt"
+                | "loss"
+                | "completed"
+                | "failed"
+                | "hook-initialization-skipped"
+                | "stream-state"
+                | "stream-message"
+        )
+    {
         return Err(CaptureError::MalformedRecord(
-            "performance snapshots must use typed evidence",
+            "known record kinds require typed evidence",
         ));
     }
     Ok(())
@@ -693,9 +814,25 @@ impl StoredRecord {
             CaptureRecordKind::BodySegment { bytes: Some(_), .. } => {
                 return Err(CaptureError::InvalidMagic);
             }
-            CaptureRecordKind::BodySegment { bytes: None, .. } => {}
-            CaptureRecordKind::StreamMessage(ref message)
-                if message.payload.is_empty() && message.raw.is_none() => {}
+            CaptureRecordKind::BodySegment {
+                bytes: None,
+                byte_count,
+                ..
+            } => {
+                if index.is_some_and(|body| body.bytes > byte_count) {
+                    return Err(CaptureError::MalformedRecord(
+                        "retained body exceeds observed length",
+                    ));
+                }
+            }
+            CaptureRecordKind::StreamMessage(ref message) => {
+                check_stream_length(message.payload.len(), message.byte_count)?;
+                if let Some(body) = index
+                    && (body.bytes < 4 || !message.payload.is_empty() || message.raw.is_some())
+                {
+                    return Err(CaptureError::InvalidMagic);
+                }
+            }
             _ if index.is_some() => return Err(CaptureError::InvalidMagic),
             _ => {}
         }
@@ -704,6 +841,7 @@ impl StoredRecord {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct StoredBodyIndex {
     frame_bytes: u64,
     bytes: usize,
@@ -763,35 +901,32 @@ struct StartedPayload {
 }
 
 #[derive(Deserialize, Serialize)]
-struct RequestHeadPayload {
+struct RequestHeadPayload<H = SavedHeaderFields, S = String> {
     boundary: String,
-    method: String,
-    target: String,
-    #[serde(deserialize_with = "header_encoding::read_native_fields")]
-    headers: Vec<CapturedHeader>,
+    method: S,
+    target: S,
+    headers: H,
 }
 
 #[derive(Deserialize, Serialize)]
-struct ResponseHeadPayload {
+struct ResponseHeadPayload<H = SavedHeaderFields> {
     boundary: String,
     status: u16,
-    #[serde(deserialize_with = "header_encoding::read_native_fields")]
-    headers: Vec<CapturedHeader>,
+    headers: H,
 }
 
 #[derive(Deserialize, Serialize)]
-struct BodyPayload {
+struct BodyPayload<B = Vec<u8>> {
     boundary: String,
     byte_count: usize,
-    bytes: Option<Vec<u8>>,
+    bytes: Option<B>,
     truncated: bool,
 }
 
 #[derive(Deserialize, Serialize)]
-struct TrailersPayload {
+struct TrailersPayload<H = SavedHeaderFields> {
     boundary: String,
-    #[serde(deserialize_with = "header_encoding::read_native_fields")]
-    headers: Vec<CapturedHeader>,
+    headers: H,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -855,6 +990,33 @@ pub struct CertificateDefinition {
     pub der: Vec<u8>,
 }
 impl CertificateDefinition {
+    fn needed(
+        certificate: &transmog_core::PublicCertificate,
+        known: &BTreeSet<String>,
+    ) -> Result<bool, CaptureError> {
+        if certificate.der.is_empty() {
+            return Ok(false);
+        }
+        if !known.contains(&certificate.sha256) {
+            return Ok(true);
+        }
+        // A prior definition validates the certificate, but the caller may
+        // supply different bytes under its digest on a subsequent sample.
+        if hex::encode(Sha256::digest(&certificate.der)) != certificate.sha256 {
+            return Err(CaptureError::MalformedRecord(
+                "mismatched public certificate digest",
+            ));
+        }
+        Ok(false)
+    }
+
+    fn charge(&self, current: usize, limits: CaptureLimits) -> Result<usize, CaptureError> {
+        current
+            .checked_add(self.der.len())
+            .filter(|&bytes| bytes <= limits.dictionary_bytes())
+            .ok_or(CaptureError::QuotaExceeded)
+    }
+
     /// Checks the resource bound and content-addressed identity.
     /// # Errors
     /// Returns a malformed-record error for invalid or mismatched bytes.
@@ -868,13 +1030,7 @@ impl CertificateDefinition {
     /// # Errors
     /// Returns a malformed-record error for invalid or mismatched bytes.
     pub fn validate_for_capture(&self, local: bool) -> Result<(), CaptureError> {
-        let digest = Sha256::digest(&self.der)
-            .iter()
-            .fold(String::new(), |mut output, byte| {
-                use std::fmt::Write as _;
-                let _ = write!(output, "{byte:02x}");
-                output
-            });
+        let digest = hex::encode(Sha256::digest(&self.der));
         if self.der.is_empty() || (!local && self.der.len() > 1024 * 1024) || self.sha256 != digest
         {
             return Err(CaptureError::MalformedRecord(
@@ -956,7 +1112,8 @@ impl<W: Write> ScratchWriter<W> {
         if self.sealed {
             return Err(CaptureError::AlreadySealed);
         }
-        validate_appended_record(record)?;
+        // Scratch frames always decode the envelope and payload together.
+        validate_appended_record(record, false)?;
         match &record.kind {
             CaptureRecordKind::RequestHead { boundary, .. }
             | CaptureRecordKind::ResponseHead { boundary, .. } => {
@@ -972,7 +1129,7 @@ impl<W: Write> ScratchWriter<W> {
                 .filter_map(|transport| transport.tls.as_ref())
                 .flat_map(|tls| tls.server_chain.iter().chain(&tls.client_chain))
             {
-                if !certificate.der.is_empty() && !self.certificates.contains(&certificate.sha256) {
+                if CertificateDefinition::needed(certificate, &self.certificates)? {
                     let definition = CertificateDefinition {
                         sha256: certificate.sha256.clone(),
                         der: certificate.der.to_vec(),
@@ -1102,22 +1259,16 @@ impl<W: Write> ScratchWriter<W> {
                 bytes: bytes.len(),
                 digest: Sha256::digest(bytes).into(),
             });
-            let payload = serde_json::to_vec(&stored)?;
-            if payload.len() > self.limits.max_record_bytes {
-                return Err(CaptureError::RecordTooLarge {
-                    actual: payload.len(),
-                    limit: self.limits.max_record_bytes,
-                });
-            }
+            let payload = container::encode_metadata_record(record, &mut stored, self.limits)?;
             let chunk = self.compressor.metadata(&payload)?;
             let metadata = self
                 .codec
                 .encode_chunk(&chunk, self.records_written, false)?;
             self.write_encoded(&[&metadata, &body])?;
         } else if let CaptureRecordKind::StreamMessage(message) = &record.kind {
-            let mut message = message.clone();
-            let content = stream_content(&mut message)?;
-            let chunk = self.compressor.metadata(&content)?;
+            let (message, content) = split_stream_content(message)?;
+            let digest = Sha256::digest(&content).into();
+            let chunk = self.compressor.message(content)?;
             let body = self
                 .codec
                 .encode_chunk(&chunk, self.records_written, true)?;
@@ -1128,24 +1279,19 @@ impl<W: Write> ScratchWriter<W> {
             })?;
             stored.body_index = Some(StoredBodyIndex {
                 frame_bytes: FRAME_HEADER_BYTES as u64 + body.len() as u64,
-                bytes: content.len(),
-                digest: Sha256::digest(&content).into(),
+                bytes: chunk.expanded,
+                digest,
             });
-            let payload = serde_json::to_vec(&stored)?;
-            if payload.len() > self.limits.max_record_bytes {
-                return Err(CaptureError::RecordTooLarge {
-                    actual: payload.len(),
-                    limit: self.limits.max_record_bytes,
-                });
-            }
+            let payload = container::encode_metadata_record(record, &mut stored, self.limits)?;
             let chunk = self.compressor.metadata(&payload)?;
             let metadata = self
                 .codec
                 .encode_chunk(&chunk, self.records_written, false)?;
             self.write_encoded(&[&metadata, &body])?;
         } else {
-            let stored = store(record)?;
-            let payload = serde_json::to_vec(&stored)?;
+            let mut stored = store(record)?;
+            // Apply the reader's allocation budget before retaining a scratch frame.
+            let payload = container::encode_metadata_record(record, &mut stored, self.limits)?;
             self.write_payload(&payload)?;
         }
         self.records_written = self.records_written.saturating_add(1);
@@ -1265,6 +1411,48 @@ pub struct CaptureSummary {
     pub truncated_tail: bool,
 }
 
+impl<R: Read + Seek> CaptureReader<R> {
+    /// Verifies all remaining frames and their content without retaining payloads.
+    /// Pass false to omit the distinct exchange set and report zero exchanges.
+    /// # Errors
+    /// Propagates the first record, content, or I/O error.
+    pub fn scan(&mut self, count_exchanges: bool) -> Result<CaptureSummary, CaptureError> {
+        let mut exchanges = std::collections::HashSet::new();
+        let mut summary = CaptureSummary {
+            records: 0,
+            exchanges: 0,
+            loss_markers: 0,
+            retained_body_bytes: 0,
+            sealed: self.sealed(),
+            truncated_tail: self.truncated_tail(),
+        };
+        while let Some(frame) = self.read_next_indexed()? {
+            let content = if let CaptureRecordKind::StreamMessage(message) = &frame.record.kind {
+                self.verify_current_stream(&frame, message.byte_count)?;
+                None
+            } else {
+                self.read_current_body(&frame)?
+            };
+            let record = frame.record;
+            summary.records += 1;
+            if count_exchanges && record.exchange_id != 0 {
+                exchanges.insert(record.exchange_id);
+            }
+            match (record.kind, content) {
+                (CaptureRecordKind::Loss { .. }, _) => summary.loss_markers += 1,
+                (CaptureRecordKind::BodySegment { .. }, Some(bytes)) => {
+                    summary.retained_body_bytes = summary
+                        .retained_body_bytes
+                        .saturating_add(bytes.len() as u64);
+                }
+                _ => {}
+            }
+        }
+        summary.exchanges = exchanges.len();
+        Ok(summary)
+    }
+}
+
 impl RecoveredCapture {
     /// Computes a deterministic, bounded summary.
     pub fn summary(&self) -> CaptureSummary {
@@ -1326,21 +1514,155 @@ pub trait CaptureExporter {
 /// Streaming newline-delimited JSON exporter for scripting and diagnostics.
 pub struct JsonLinesExporter<W> {
     output: W,
-    bytes_written: u64,
+}
+
+struct CountOutput<'a, W> {
+    output: &'a mut W,
+    bytes: u64,
+}
+
+impl<W: Write> Write for CountOutput<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = self.output.write(bytes)?;
+        self.bytes += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
+}
+
+fn envelope<T>(record: &CaptureRecord, kind: &str, payload: T) -> StoredRecord<T> {
+    StoredRecord {
+        revision: CAPTURE_FORMAT_REVISION,
+        sequence: record.sequence,
+        exchange_id: record.exchange_id,
+        kind: kind.to_owned(),
+        payload,
+        body_index: None,
+        stream_id: None,
+    }
+}
+
+fn write_json_record(out: &mut impl Write, record: &CaptureRecord) -> Result<(), CaptureError> {
+    // Serialize borrowed headers, bodies and stream payloads directly. Building a Value
+    // for each byte can cost many times the size of the original content.
+    match &record.kind {
+        CaptureRecordKind::RequestHead {
+            boundary: edge,
+            method,
+            target,
+            headers,
+        } => {
+            let payload = RequestHeadPayload {
+                boundary: boundary(*edge).into(),
+                method,
+                target,
+                headers,
+            };
+            serde_json::to_writer(&mut *out, &envelope(record, "request-head", payload))
+        }
+        CaptureRecordKind::ResponseHead {
+            boundary: edge,
+            status,
+            headers,
+        } => {
+            let payload = ResponseHeadPayload {
+                boundary: boundary(*edge).into(),
+                status: *status,
+                headers,
+            };
+            serde_json::to_writer(&mut *out, &envelope(record, "response-head", payload))
+        }
+        CaptureRecordKind::Trailers {
+            boundary: edge,
+            headers,
+        } => {
+            let payload = TrailersPayload {
+                boundary: boundary(*edge).into(),
+                headers,
+            };
+            serde_json::to_writer(&mut *out, &envelope(record, "trailers", payload))
+        }
+        CaptureRecordKind::BodySegment {
+            boundary: edge,
+            byte_count,
+            bytes,
+            truncated,
+        } => {
+            let payload = BodyPayload {
+                boundary: boundary(*edge).into(),
+                byte_count: *byte_count,
+                bytes: bytes.as_deref(),
+                truncated: *truncated,
+            };
+            serde_json::to_writer(&mut *out, &envelope(record, "body-segment", payload))
+        }
+        CaptureRecordKind::StreamMessage(message) => {
+            serde_json::to_writer(&mut *out, &envelope(record, "stream-message", message))
+        }
+        CaptureRecordKind::Performance(evidence) => {
+            serde_json::to_writer(&mut *out, &envelope(record, "performance", evidence))
+        }
+        CaptureRecordKind::Unknown { kind, payload } => {
+            serde_json::to_writer(&mut *out, &envelope(record, kind, payload))
+        }
+        _ => serde_json::to_writer(&mut *out, &store(record)?),
+    }
+    .map_err(|error| {
+        if error.is_io() {
+            CaptureError::Io(error.into())
+        } else {
+            CaptureError::Json(error)
+        }
+    })?;
+    out.write_all(b"\n")?;
+    Ok(())
 }
 
 impl<W: Write> JsonLinesExporter<W> {
     /// Wraps an output without writing a preamble.
     pub fn new(output: W) -> Self {
-        Self {
-            output,
-            bytes_written: 0,
-        }
+        Self { output }
     }
 
     /// Returns the wrapped output.
     pub fn into_inner(self) -> W {
         self.output
+    }
+
+    /// Writes records in order, releasing each payload before fetching the next.
+    /// # Errors
+    /// Stops on a source, serialization or output error and discards pending
+    /// bytes. Use a staged destination to discard bytes already written.
+    pub fn export_records<T: std::borrow::Borrow<CaptureRecord>>(
+        &mut self,
+        records: impl IntoIterator<Item = Result<T, CaptureError>>,
+    ) -> Result<ExportReport, CaptureError> {
+        let mut out = io::BufWriter::with_capacity(
+            64 * 1024,
+            CountOutput {
+                output: &mut self.output,
+                bytes: 0,
+            },
+        );
+        let mut count = 0;
+        let result = records
+            .into_iter()
+            .try_for_each(|record| {
+                write_json_record(&mut out, record?.borrow())?;
+                count += 1;
+                Ok::<_, CaptureError>(())
+            })
+            .and_then(|()| out.flush().map_err(CaptureError::Io));
+        // BufWriter's destructor would retry a failed write, or publish pending
+        // bytes after an input error. Only the explicit flush above may do that.
+        let (destination, _) = out.into_parts();
+        result?;
+        Ok(ExportReport {
+            records: count,
+            bytes: destination.bytes,
+        })
     }
 }
 
@@ -1348,21 +1670,7 @@ impl<W: Write> CaptureExporter for JsonLinesExporter<W> {
     type Error = CaptureError;
 
     fn export(&mut self, capture: &RecoveredCapture) -> Result<ExportReport, Self::Error> {
-        let starting_bytes = self.bytes_written;
-        for record in &capture.records {
-            let payload = serde_json::to_vec(&store(record)?)?;
-            self.output.write_all(&payload)?;
-            self.output.write_all(b"\n")?;
-            self.bytes_written = self
-                .bytes_written
-                .saturating_add(payload.len() as u64)
-                .saturating_add(1);
-        }
-        self.output.flush()?;
-        Ok(ExportReport {
-            records: capture.records.len(),
-            bytes: self.bytes_written.saturating_sub(starting_bytes),
-        })
+        self.export_records(capture.records.iter().map(Ok))
     }
 }
 
@@ -1532,11 +1840,7 @@ impl<R: Read> ScratchReader<R> {
             let definition: CertificateDefinition = serde_json::from_value(payload.clone())?;
             definition.validate_for_capture(self.limits.uses_format_maximum())?;
             if !self.certificates.contains_key(&definition.sha256) {
-                self.certificate_bytes =
-                    self.certificate_bytes.saturating_add(definition.der.len());
-                if self.certificate_bytes > self.limits.dictionary_bytes() {
-                    return Err(CaptureError::QuotaExceeded);
-                }
+                self.certificate_bytes = definition.charge(self.certificate_bytes, self.limits)?;
                 self.certificates
                     .insert(definition.sha256, definition.der.into());
             }
@@ -1759,10 +2063,32 @@ pub fn breakpoint_local_response_record_kind(
 }
 
 /// Converts one redacted event and any accompanying breakpoint evidence into native records.
+/// Use [`CaptureBodyRetention::records_from_observer`] for cumulative request limits.
 pub fn records_from_observer(
     event: &ObserverEvent,
     policy: &CapturePolicy,
 ) -> impl Iterator<Item = CaptureRecord> {
+    records_with_limit(event, policy, initial_limit(event, policy))
+}
+
+fn initial_limit(event: &ObserverEvent, policy: &CapturePolicy) -> usize {
+    if let ObserverEventKind::BodyChunk(chunk) = &event.kind
+        && matches!(
+            chunk.boundary,
+            ExchangeBoundary::ClientRequest | ExchangeBoundary::UpstreamRequest
+        )
+        && let Some(limit) = policy.request_body_limit
+    {
+        return usize::try_from(limit).unwrap_or(usize::MAX);
+    }
+    usize::MAX
+}
+
+fn records_with_limit(
+    event: &ObserverEvent,
+    policy: &CapturePolicy,
+    limit: usize,
+) -> impl Iterator<Item = CaptureRecord> + use<> {
     let evidence = match &event.kind {
         ObserverEventKind::ExchangeStarted { metadata } => {
             message_admission_record_kind(metadata.client_body_length, false)
@@ -1777,7 +2103,7 @@ pub fn records_from_observer(
         }
         _ => None,
     };
-    record_from_observer(event, policy)
+    record_with_limit(event, policy, limit)
         .into_iter()
         .chain(evidence.map(|kind| CaptureRecord {
             exchange_id: event.exchange_id.0,
@@ -1787,10 +2113,19 @@ pub fn records_from_observer(
 }
 
 /// Converts one already-redacted core observer event into its primary durable record.
-#[allow(clippy::too_many_lines)]
+/// Use [`CaptureBodyRetention::records_from_observer`] for cumulative request limits.
 pub fn record_from_observer(
     event: &ObserverEvent,
     policy: &CapturePolicy,
+) -> Option<CaptureRecord> {
+    record_with_limit(event, policy, initial_limit(event, policy))
+}
+
+#[allow(clippy::too_many_lines)]
+fn record_with_limit(
+    event: &ObserverEvent,
+    policy: &CapturePolicy,
+    limit: usize,
 ) -> Option<CaptureRecord> {
     let request_headers =
         |headers: &HeaderBlock| captured_headers(headers, &policy.request_header_names);
@@ -1798,14 +2133,23 @@ pub fn record_from_observer(
         |headers: &HeaderBlock| captured_headers(headers, &policy.response_header_names);
     let kind = match &event.kind {
         ObserverEventKind::StreamMessage(message) => {
-            let mut message = message.clone();
-            if !policy.retain_body_samples {
-                message.truncated |= !message.payload.is_empty() || message.raw.is_some();
-                message.payload.clear();
-                message.raw = None;
-                message.event = None;
-                message.event_id = None;
-            }
+            let message = if policy.retain_body_samples {
+                message.clone()
+            } else {
+                transmog_core::stream::StreamMessage {
+                    sender: message.sender.clone(),
+                    kind: message.kind.clone(),
+                    truncated: message.truncated
+                        || message.byte_count != 0
+                        || message.raw.is_some()
+                        || !message.payload.is_empty(),
+                    payload: Vec::new().into(),
+                    raw: None,
+                    event: None,
+                    event_id: None,
+                    ..*message
+                }
+            };
             CaptureRecordKind::StreamMessage(message)
         }
         ObserverEventKind::StreamState(state) => CaptureRecordKind::StreamState(state.clone()),
@@ -1869,15 +2213,19 @@ pub fn record_from_observer(
                 _ => None,
             },
         },
-        ObserverEventKind::BodyChunk(chunk) => CaptureRecordKind::BodySegment {
-            boundary: chunk.boundary,
-            byte_count: chunk.byte_count,
-            bytes: policy
-                .retain_body_samples
-                .then(|| chunk.sample.as_ref().map(|bytes| bytes.to_vec()))
-                .flatten(),
-            truncated: chunk.truncated || chunk.sample.is_none(),
-        },
+        ObserverEventKind::BodyChunk(chunk) => {
+            let bytes = chunk
+                .sample
+                .as_ref()
+                .filter(|_| policy.retain_body_samples)
+                .map(|sample| sample[..sample.len().min(limit)].to_vec());
+            CaptureRecordKind::BodySegment {
+                boundary: chunk.boundary,
+                byte_count: chunk.byte_count,
+                truncated: chunk.truncated || bytes.as_ref().map_or(0, Vec::len) < chunk.byte_count,
+                bytes,
+            }
+        }
         ObserverEventKind::BodyTrailers(trailers) => CaptureRecordKind::Trailers {
             boundary: trailers.boundary,
             headers: if matches!(
@@ -1952,9 +2300,8 @@ fn captured_headers(headers: &HeaderBlock, redacted: &BTreeSet<String>) -> Vec<C
         .map(|field| CapturedHeader {
             name: field.name().to_vec(),
             original_value_bytes: field.original_value_bytes(),
-            value: (!field.is_redacted()
-                && !redacted.contains(&String::from_utf8_lossy(field.name()).to_ascii_lowercase()))
-            .then(|| field.value().to_vec()),
+            value: (!field.is_redacted() && !redacted.iter().any(|name| field.name_eq(name)))
+                .then(|| field.value().to_vec()),
         })
         .collect()
 }
@@ -2087,9 +2434,9 @@ fn store(record: &CaptureRecord) -> Result<StoredRecord, CaptureError> {
             "request-head",
             json(RequestHeadPayload {
                 boundary: boundary(*edge).to_owned(),
-                method: method.clone(),
-                target: target.clone(),
-                headers: headers.clone(),
+                method,
+                target,
+                headers: header_encoding::native_fields(headers)?,
             })?,
         ),
         CaptureRecordKind::ResponseHead {
@@ -2101,7 +2448,7 @@ fn store(record: &CaptureRecord) -> Result<StoredRecord, CaptureError> {
             json(ResponseHeadPayload {
                 boundary: boundary(*edge).to_owned(),
                 status: *status,
-                headers: headers.clone(),
+                headers: header_encoding::native_fields(headers)?,
             })?,
         ),
         CaptureRecordKind::BodySegment {
@@ -2125,7 +2472,7 @@ fn store(record: &CaptureRecord) -> Result<StoredRecord, CaptureError> {
             "trailers",
             json(TrailersPayload {
                 boundary: boundary(*edge).to_owned(),
-                headers: headers.clone(),
+                headers: header_encoding::native_fields(headers)?,
             })?,
         ),
         CaptureRecordKind::HookEffect {
@@ -2205,15 +2552,7 @@ fn store(record: &CaptureRecord) -> Result<StoredRecord, CaptureError> {
         ),
         CaptureRecordKind::Unknown { kind, payload } => (kind.as_str(), payload.clone()),
     };
-    Ok(StoredRecord {
-        revision: CAPTURE_FORMAT_REVISION,
-        sequence: record.sequence,
-        exchange_id: record.exchange_id,
-        kind: kind.to_owned(),
-        payload,
-        body_index: None,
-        stream_id: None,
-    })
+    Ok(envelope(record, kind, payload))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2254,7 +2593,7 @@ fn load(record: StoredRecord) -> Result<CaptureRecord, CaptureError> {
                 boundary: parse_boundary(&value.boundary)?,
                 method: value.method,
                 target: value.target,
-                headers: value.headers,
+                headers: value.headers.into_decoded(u32::MAX as usize)?,
             }
         }
         "response-head" => {
@@ -2262,7 +2601,7 @@ fn load(record: StoredRecord) -> Result<CaptureRecord, CaptureError> {
             CaptureRecordKind::ResponseHead {
                 boundary: parse_boundary(&value.boundary)?,
                 status: value.status,
-                headers: value.headers,
+                headers: value.headers.into_decoded(u32::MAX as usize)?,
             }
         }
         "body-segment" => {
@@ -2278,7 +2617,7 @@ fn load(record: StoredRecord) -> Result<CaptureRecord, CaptureError> {
             let value: TrailersPayload = decode(record.payload)?;
             CaptureRecordKind::Trailers {
                 boundary: parse_boundary(&value.boundary)?,
-                headers: value.headers,
+                headers: value.headers.into_decoded(u32::MAX as usize)?,
             }
         }
         "hook-effect" => {
@@ -2427,11 +2766,19 @@ pub enum CaptureError {
     Json(#[from] serde_json::Error),
 }
 
-// Stream content shares TMCap's authenticated, separately compressed blob storage.
+fn check_stream_length(retained: usize, observed: u64) -> Result<(), CaptureError> {
+    if retained as u64 > observed {
+        return Err(CaptureError::MalformedRecord(
+            "retained stream payload exceeds observed length",
+        ));
+    }
+    Ok(())
+}
+
 // A four-byte prefix separates decoded payload from the optional original SSE block.
-fn stream_content(
-    message: &mut transmog_core::stream::StreamMessage,
-) -> Result<Vec<u8>, CaptureError> {
+fn split_stream_content(
+    message: &transmog_core::stream::StreamMessage,
+) -> Result<(transmog_core::stream::StreamMessage, Vec<u8>), CaptureError> {
     // Validate the format bound before allocating a second copy of the content.
     let size = message
         .payload
@@ -2441,42 +2788,83 @@ fn stream_content(
         .filter(|len| u32::try_from(*len).is_ok())
         .ok_or(CaptureError::QuotaExceeded)?;
     let mut bytes = Vec::with_capacity(size);
-    bytes.extend_from_slice(
-        &u32::try_from(message.payload.len())
-            .map_err(|_| CaptureError::QuotaExceeded)?
-            .to_le_bytes(),
-    );
+    // The four-byte prefix leaves u32::MAX unavailable as a payload length.
+    // Reserve it to distinguish present, empty SSE field text from absence.
+    let length = if message.raw.as_deref() == Some("") {
+        u32::MAX
+    } else {
+        u32::try_from(message.payload.len()).map_err(|_| CaptureError::QuotaExceeded)?
+    };
+    bytes.extend_from_slice(&length.to_le_bytes());
     bytes.extend_from_slice(&message.payload);
-    if let Some(raw) = message.raw.take() {
+    if let Some(raw) = &message.raw {
         bytes.extend_from_slice(raw.as_bytes());
     }
-    message.payload.clear();
-    Ok(bytes)
+    // Avoid cloning large SSE field text just to remove it from the index.
+    let metadata = transmog_core::stream::StreamMessage {
+        payload: Vec::new().into(),
+        raw: None,
+        sender: message.sender.clone(),
+        kind: message.kind.clone(),
+        event: message.event.clone(),
+        event_id: message.event_id.clone(),
+        ..*message
+    };
+    Ok((metadata, bytes))
 }
-fn restore_content(kind: &mut CaptureRecordKind, bytes: Vec<u8>) -> Result<(), CaptureError> {
+// Return the end of the payload and whether an empty raw field was present.
+fn stream_layout(bytes: &[u8], observed: u64) -> Result<(usize, bool), CaptureError> {
+    let (prefix, remaining) = bytes
+        .split_first_chunk::<4>()
+        .ok_or(CaptureError::InvalidMagic)?;
+    stream_layout_from_prefix(*prefix, remaining.len(), observed)
+}
+
+fn stream_layout_from_prefix(
+    prefix: [u8; 4],
+    remaining: usize,
+    observed: u64,
+) -> Result<(usize, bool), CaptureError> {
+    let length = u32::from_le_bytes(prefix);
+    let empty_raw = length == u32::MAX;
+    let retained = if empty_raw {
+        remaining
+    } else {
+        length as usize
+    };
+    if retained > remaining {
+        return Err(CaptureError::InvalidMagic);
+    }
+    check_stream_length(retained, observed)?;
+    Ok((4 + retained, empty_raw))
+}
+
+fn restore_content(kind: &mut CaptureRecordKind, mut bytes: Vec<u8>) -> Result<(), CaptureError> {
     match kind {
         CaptureRecordKind::BodySegment { bytes: target, .. } => *target = Some(bytes),
         CaptureRecordKind::StreamMessage(message) => {
-            let length = u32::from_le_bytes(
-                bytes
-                    .get(..4)
-                    .ok_or(CaptureError::InvalidMagic)?
-                    .try_into()
-                    .map_err(|_| CaptureError::InvalidMagic)?,
-            ) as usize;
-            let end = 4_usize
-                .checked_add(length)
-                .ok_or(CaptureError::InvalidMagic)?;
-            message.payload = bytes
-                .get(4..end)
-                .ok_or(CaptureError::InvalidMagic)?
-                .to_vec()
-                .into();
-            if bytes.len() > end {
-                message.raw = Some(
-                    String::from_utf8(bytes[end..].to_vec())
-                        .map_err(|_| CaptureError::InvalidMagic)?,
-                );
+            let (end, empty_raw) = stream_layout(&bytes, message.byte_count)?;
+            // Keep the larger field in the decoded allocation. Copy only the smaller
+            // field and release spare capacity before handing the message to a caller.
+            if bytes.len() - end <= end - 4 {
+                message.raw = if end == bytes.len() {
+                    empty_raw.then(String::new)
+                } else {
+                    let raw = std::str::from_utf8(&bytes[end..])
+                        .map_err(|_| CaptureError::InvalidMagic)?
+                        .to_owned();
+                    bytes.truncate(end);
+                    bytes.shrink_to_fit();
+                    Some(raw)
+                };
+                message.payload = bytes.into();
+                message.payload = message.payload.slice(4..);
+            } else {
+                message.payload = bytes[4..end].to_vec().into();
+                bytes.drain(..end);
+                bytes.shrink_to_fit();
+                message.raw =
+                    Some(String::from_utf8(bytes).map_err(|_| CaptureError::InvalidMagic)?);
             }
         }
         _ => return Err(CaptureError::InvalidMagic),
@@ -2945,6 +3333,199 @@ mod tests {
                 .unwrap()
                 .sealed
         );
+    }
+
+    #[test]
+    fn recording_redacts_all_sensitive_fields_on_both_legs() {
+        use transmog_core::observe::ObservedBodyTrailers;
+        let mut headers = HeaderBlock::new();
+        for name in transmog_core::SENSITIVE_HEADER_NAMES {
+            headers
+                .push(HeaderField::try_new(name.to_ascii_uppercase(), b"secret".to_vec()).unwrap());
+        }
+        for boundary in [
+            ExchangeBoundary::ClientRequest,
+            ExchangeBoundary::UpstreamResponse,
+        ] {
+            let event = ObserverEvent {
+                exchange_id: ExchangeId(7),
+                sequence: 1,
+                kind: ObserverEventKind::BodyTrailers(ObservedBodyTrailers {
+                    boundary,
+                    trailers: headers.clone(),
+                }),
+            };
+            for redact in [true, false] {
+                let policy = if redact {
+                    CapturePolicy::default()
+                } else {
+                    CapturePolicy::default().retain_sensitive_headers()
+                };
+                let CaptureRecordKind::Trailers { headers, .. } =
+                    record_from_observer(&event, &policy).unwrap().kind
+                else {
+                    panic!()
+                };
+                assert_eq!(headers.len(), transmog_core::SENSITIVE_HEADER_NAMES.len());
+                for field in headers {
+                    assert_eq!(field.value.is_none(), redact);
+                    assert_eq!(field.original_value_bytes, Some(6));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn headers_only_reports_omitted_bytes_and_preserves_empty_counts() {
+        use transmog_core::observe::ObservedBodyChunk;
+        for size in [7, 0] {
+            let event = ObserverEvent {
+                exchange_id: ExchangeId(7),
+                sequence: 1,
+                kind: ObserverEventKind::BodyChunk(ObservedBodyChunk {
+                    boundary: ExchangeBoundary::ClientResponse,
+                    byte_count: size,
+                    sample: Some(vec![1; size].into()),
+                    truncated: false,
+                }),
+            };
+            let CaptureRecordKind::BodySegment {
+                bytes,
+                truncated,
+                byte_count,
+                ..
+            } = record_from_observer(&event, &CapturePolicy::default())
+                .unwrap()
+                .kind
+            else {
+                panic!()
+            };
+            assert_eq!(byte_count, size);
+            assert!(bytes.is_none());
+            assert_eq!(truncated, size > 0);
+        }
+    }
+
+    #[test]
+    fn headers_only_omits_stream_content_and_retains_observed_size() {
+        let mut message =
+            transmog_core::stream::StreamMessage::new("server", "event", vec![42; 5].into());
+        message.event = Some("sensitive".into());
+        message.event_id = Some("private".into());
+        message.raw = Some("event: sensitive".into());
+        let event = ObserverEvent {
+            exchange_id: ExchangeId(7),
+            sequence: 1,
+            kind: ObserverEventKind::StreamMessage(message),
+        };
+        let CaptureRecordKind::StreamMessage(stored) =
+            record_from_observer(&event, &CapturePolicy::default())
+                .unwrap()
+                .kind
+        else {
+            panic!()
+        };
+        assert!(stored.payload.is_empty());
+        assert!(stored.event.is_none() && stored.event_id.is_none() && stored.raw.is_none());
+        assert_eq!(stored.byte_count, 5);
+        assert!(stored.truncated);
+    }
+
+    #[test]
+    fn observer_clips_before_copy_and_stops_capped_requests_after_loss() {
+        use transmog_core::observe::{
+            ExchangeBoundary::{ClientRequest, ClientResponse, UpstreamRequest},
+            ObservedBodyChunk,
+        };
+        let mut policy = CapturePolicy {
+            retain_body_samples: true,
+            request_body_limit: Some(5),
+            ..CapturePolicy::default()
+        };
+        let mut retention = CaptureBodyRetention::default();
+        let check = |retention: &mut CaptureBodyRetention,
+                     policy: &CapturePolicy,
+                     id,
+                     boundary,
+                     count,
+                     sampled,
+                     expected| {
+            let event = ObserverEvent {
+                exchange_id: ExchangeId(id),
+                sequence: 1,
+                kind: ObserverEventKind::BodyChunk(ObservedBodyChunk {
+                    boundary,
+                    byte_count: count,
+                    sample: Some(vec![1; sampled].into()),
+                    truncated: sampled < count,
+                }),
+            };
+            let stored = retention
+                .records_from_observer(&event, policy)
+                .next()
+                .unwrap();
+            let CaptureRecordKind::BodySegment {
+                bytes: Some(bytes),
+                byte_count,
+                truncated,
+                ..
+            } = stored.kind
+            else {
+                panic!()
+            };
+            assert_eq!(byte_count, count);
+            assert_eq!(truncated, expected < count);
+            assert_eq!(bytes.len(), expected);
+            assert_eq!(bytes.capacity(), expected);
+        };
+        let large = 1024 * 1024;
+        check(&mut retention, &policy, 7, ClientRequest, 4, 2, 2);
+        check(&mut retention, &policy, 7, ClientRequest, large, large, 1);
+        check(&mut retention, &policy, 7, UpstreamRequest, 2, 2, 2);
+        retention.apply(&mut loss_record(7, 4, 1, "gap"), &policy);
+        check(&mut retention, &policy, 7, UpstreamRequest, 9, 9, 0);
+        check(&mut retention, &policy, 7, ClientResponse, 9, 9, 9);
+        check(&mut retention, &policy, 8, ClientRequest, 9, 9, 5);
+        policy.request_body_limit = None;
+        retention.apply(&mut loss_record(9, 1, 1, "gap"), &policy);
+        check(&mut retention, &policy, 9, ClientRequest, 9, 9, 9);
+    }
+
+    #[test]
+    fn missing_request_bytes_cannot_move_the_retention_limit_forward() {
+        let policy = CapturePolicy {
+            retain_body_samples: true,
+            request_body_limit: Some(5),
+            ..CapturePolicy::default()
+        };
+        for prefix in [None, Some(vec![1, 2])] {
+            let mut retention = CaptureBodyRetention::default();
+            let mut segment = CaptureRecord {
+                sequence: 1,
+                exchange_id: 7,
+                kind: CaptureRecordKind::BodySegment {
+                    boundary: ExchangeBoundary::ClientRequest,
+                    byte_count: 7,
+                    bytes: prefix,
+                    truncated: true,
+                },
+            };
+            retention.apply(&mut segment, &policy);
+            let mut later = CaptureRecord {
+                sequence: 2,
+                exchange_id: 7,
+                kind: CaptureRecordKind::BodySegment {
+                    boundary: ExchangeBoundary::ClientRequest,
+                    byte_count: 3,
+                    bytes: Some(vec![3; 3]),
+                    truncated: false,
+                },
+            };
+            retention.apply(&mut later, &policy);
+            assert!(
+                matches!(later.kind, CaptureRecordKind::BodySegment {bytes:Some(bytes), truncated:true, ..} if bytes.is_empty())
+            );
+        }
     }
 
     #[test]

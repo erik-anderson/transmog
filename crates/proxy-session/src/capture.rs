@@ -1,9 +1,10 @@
 use std::{
+    borrow::Cow,
     collections::HashMap,
-    fs::{File, OpenOptions},
+    fs::File,
     io::{self, Write},
     num::NonZeroUsize,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -12,7 +13,6 @@ use std::{
 use thiserror::Error;
 use transmog_capture::{
     CaptureBodyRetention, CaptureLimits, CapturePolicy, CaptureWriter, loss_record,
-    records_from_observer,
 };
 use transmog_core::observe::ObserverEvent;
 
@@ -96,14 +96,22 @@ pub enum CaptureServiceError {
 enum Command {
     Start(CaptureStart, mpsc::Sender<Result<(), CaptureServiceError>>),
     Mark {
+        generation: u64,
         note: String,
         origin: transmog_capture::support::MarkerOrigin,
         at: Instant,
         unix_millis: u64,
         reply: mpsc::Sender<Result<transmog_capture::support::IncidentMarker, CaptureServiceError>>,
     },
-    Record(ObserverEvent, Option<tokio::sync::OwnedSemaphorePermit>),
-    Stop(mpsc::Sender<Result<SealedCapture, CaptureServiceError>>),
+    Record(
+        ObserverEvent,
+        Option<tokio::sync::OwnedSemaphorePermit>,
+        u64,
+    ),
+    Stop(
+        u64,
+        mpsc::Sender<Result<SealedCapture, CaptureServiceError>>,
+    ),
     Shutdown(mpsc::Sender<()>),
 }
 
@@ -121,10 +129,26 @@ struct ActiveCapture {
     open_websockets: HashMap<u128, bool>,
 }
 
+// Associate queued work with the recording that admitted it. A producer may
+// wait for a byte permit or a queue slot across a stop and a subsequent start.
+struct WorkerState {
+    generation: u64,
+    status: CaptureStatus,
+}
+
+impl WorkerState {
+    fn new(status: CaptureStatus) -> Self {
+        Self {
+            generation: 0,
+            status,
+        }
+    }
+}
+
 struct CaptureInner {
     sender: mpsc::SyncSender<Command>,
     byte_budget: Arc<tokio::sync::Semaphore>,
-    status: Arc<Mutex<CaptureStatus>>,
+    status: Arc<Mutex<WorkerState>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -168,7 +192,7 @@ impl CaptureManager {
     /// system cannot create the dedicated worker thread.
     pub fn new(queue_capacity: NonZeroUsize) -> Result<Self, CaptureServiceError> {
         let (sender, receiver) = mpsc::sync_channel(queue_capacity.get());
-        let status = Arc::new(Mutex::new(CaptureStatus::Idle));
+        let status = Arc::new(Mutex::new(WorkerState::new(CaptureStatus::Idle)));
         let inner = Arc::new(CaptureInner {
             sender,
             byte_budget: Arc::new(tokio::sync::Semaphore::new(32 * 1024 * 1024)),
@@ -188,11 +212,7 @@ impl CaptureManager {
 
     /// Returns the latest worker-published status.
     pub fn status(&self) -> CaptureStatus {
-        self.inner
-            .status
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        current_status(&self.inner.status)
     }
 
     /// Creates a new capture without ever overwriting an existing path.
@@ -229,9 +249,8 @@ impl CaptureManager {
             false,
         )
         .map_err(|e| CaptureServiceError::Writer(e.to_string()))?;
-        if !matches!(self.status(), CaptureStatus::Active { .. }) {
-            return Err(CaptureServiceError::NotActive);
-        }
+        let generation =
+            active_generation(&self.inner.status).ok_or(CaptureServiceError::NotActive)?;
         let sender = self.inner.sender.clone();
         let at = Instant::now();
         let unix_millis = transmog_capture::support::unix_millis();
@@ -239,6 +258,7 @@ impl CaptureManager {
             let (reply, response) = mpsc::channel();
             sender
                 .try_send(Command::Mark {
+                    generation,
                     note,
                     origin,
                     at,
@@ -262,11 +282,14 @@ impl CaptureManager {
     ///
     /// Returns a typed state, worker, or writer failure.
     pub async fn stop(&self) -> Result<SealedCapture, CaptureServiceError> {
+        // A failed recording still needs a stop to release its writer. Take
+        // its generation even when active_generation() would return None.
+        let generation = current_generation(&self.inner.status);
         let sender = self.inner.sender.clone();
         run_command(move || {
             let (reply, response) = mpsc::channel();
             sender
-                .send(Command::Stop(reply))
+                .send(Command::Stop(generation, reply))
                 .map_err(|_| CaptureServiceError::WorkerUnavailable)?;
             response
                 .recv()
@@ -299,9 +322,13 @@ impl CaptureManager {
     /// it is full. The wait runs off the async executor; saturation is flow
     /// control rather than a failed capture or a missing record.
     pub async fn record(&self, event: ObserverEvent) {
-        if !matches!(self.status(), CaptureStatus::Active { .. }) {
+        self.enqueue(Cow::Owned(event)).await;
+    }
+
+    pub(crate) async fn enqueue(&self, event: Cow<'_, ObserverEvent>) {
+        let Some(generation) = active_generation(&self.inner.status) else {
             return;
-        }
+        };
         let charge =
             u32::try_from(event.retained_bytes().min(32 * 1024 * 1024)).unwrap_or(32 * 1024 * 1024);
         let Ok(permit) = self
@@ -313,11 +340,16 @@ impl CaptureManager {
         else {
             return;
         };
-        match self
-            .inner
-            .sender
-            .try_send(Command::Record(event, Some(permit)))
-        {
+        // Wait for the allocation budget before copying an event shared with
+        // the catalog. A stop or restart may have completed during the wait.
+        if active_generation(&self.inner.status) != Some(generation) {
+            return;
+        }
+        match self.inner.sender.try_send(Command::Record(
+            event.into_owned(),
+            Some(permit),
+            generation,
+        )) {
             Ok(()) => {}
             Err(mpsc::TrySendError::Full(command)) => {
                 let sender = self.inner.sender.clone();
@@ -347,7 +379,7 @@ async fn run_command<T: Send + 'static>(
         .map_err(|_| CaptureServiceError::WorkerUnavailable)?
 }
 
-fn capture_worker(receiver: &mpsc::Receiver<Command>, status: &Mutex<CaptureStatus>) {
+fn capture_worker(receiver: &mpsc::Receiver<Command>, status: &Mutex<WorkerState>) {
     let mut active: Option<ActiveCapture> = None;
     let mut last_checkpoint = Instant::now();
     loop {
@@ -371,15 +403,22 @@ fn capture_worker(receiver: &mpsc::Receiver<Command>, status: &Mutex<CaptureStat
         let command = match receiver.recv_timeout(Duration::from_millis(100)) {
             Ok(command) => command,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // The last manager was dropped. All accepted commands have drained.
+                // Seal the open file without publishing a replacement during Drop.
+                if let Some(mut capture) = active.take() {
+                    let _ = capture.writer.seal();
+                }
+                break;
+            }
         };
         match command {
             Command::Start(request, reply) => {
                 let result = start_capture(&mut active, status, request);
                 let _ = reply.send(result);
             }
-            Command::Record(event, _permit) => {
-                if matches!(current_status(status), CaptureStatus::Failed(_)) {
+            Command::Record(event, _permit, generation) => {
+                if active_generation(status) != Some(generation) {
                     continue;
                 }
                 if let Some(capture) = active.as_mut()
@@ -387,23 +426,23 @@ fn capture_worker(receiver: &mpsc::Receiver<Command>, status: &Mutex<CaptureStat
                 {
                     set_failure(status, error.to_string());
                 } else if let Some(capture) = active.as_ref() {
-                    set_status(
-                        status,
-                        CaptureStatus::Active {
-                            path: capture.path.clone(),
-                            bytes_written: capture.writer.bytes_written(),
-                        },
-                    );
+                    let mut state = status
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let CaptureStatus::Active { bytes_written, .. } = &mut state.status {
+                        *bytes_written = capture.writer.bytes_written();
+                    }
                 }
             }
             Command::Mark {
+                generation,
                 note,
                 origin,
                 at,
                 unix_millis,
                 reply,
             } => {
-                let result = if matches!(current_status(status), CaptureStatus::Active { .. }) {
+                let result = if active_generation(status) == Some(generation) {
                     active
                         .as_mut()
                         .ok_or(CaptureServiceError::NotActive)
@@ -415,8 +454,12 @@ fn capture_worker(receiver: &mpsc::Receiver<Command>, status: &Mutex<CaptureStat
                 };
                 let _ = reply.send(result);
             }
-            Command::Stop(reply) => {
-                let result = stop_capture(&mut active, status);
+            Command::Stop(generation, reply) => {
+                let result = if current_generation(status) == generation {
+                    stop_capture(&mut active, status)
+                } else {
+                    Err(CaptureServiceError::NotActive)
+                };
                 let _ = reply.send(result);
             }
             Command::Shutdown(reply) => {
@@ -433,7 +476,7 @@ fn capture_worker(receiver: &mpsc::Receiver<Command>, status: &Mutex<CaptureStat
 
 fn start_capture(
     active: &mut Option<ActiveCapture>,
-    status: &Mutex<CaptureStatus>,
+    status: &Mutex<WorkerState>,
     mut request: CaptureStart,
 ) -> Result<(), CaptureServiceError> {
     if active.is_some() {
@@ -459,24 +502,27 @@ fn start_capture(
             "Trace context exceeds its finite limit".into(),
         ));
     }
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&request.path)
+    if request.path.symlink_metadata().is_ok() {
+        return Err(CaptureServiceError::DestinationExists);
+    }
+    // Publish a complete initial checkpoint. Cleanup after a failed start must
+    // never unlink a file that took the requested name while preparing it.
+    let temporary = tempfile::NamedTempFile::new_in(capture_directory(&request.path))
+        .map_err(|error| CaptureServiceError::Writer(error.to_string()))?;
+    let file = temporary
+        .as_file()
+        .try_clone()
+        .map_err(|error| CaptureServiceError::Writer(error.to_string()))?;
+    let writer = prepare_writer(file, request.limits, request.metadata, &request.encoding)?;
+    temporary
+        .persist_noclobber(&request.path)
         .map_err(|error| {
-            if error.kind() == io::ErrorKind::AlreadyExists {
+            if error.error.kind() == io::ErrorKind::AlreadyExists {
                 CaptureServiceError::DestinationExists
             } else {
-                CaptureServiceError::Writer(error.to_string())
+                CaptureServiceError::Writer(error.error.to_string())
             }
         })?;
-    let writer = match prepare_writer(file, request.limits, request.metadata, &request.encoding) {
-        Ok(writer) => writer,
-        Err(error) => {
-            let _ = std::fs::remove_file(&request.path);
-            return Err(error);
-        }
-    };
     set_status(
         status,
         CaptureStatus::Active {
@@ -504,7 +550,7 @@ fn mark_capture(
     origin: transmog_capture::support::MarkerOrigin,
     at: Instant,
     unix_millis: u64,
-    status: &Mutex<CaptureStatus>,
+    status: &Mutex<WorkerState>,
 ) -> Result<transmog_capture::support::IncidentMarker, CaptureServiceError> {
     if capture.markers >= transmog_capture::support::MAX_MARKERS {
         return Err(CaptureServiceError::Writer(
@@ -571,45 +617,76 @@ fn prepare_writer(
     Ok(writer)
 }
 
+fn capture_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn recording_at_path(file: File, path: &Path, expected_bytes: u64) -> io::Result<bool> {
+    let metadata = path.symlink_metadata()?;
+    if !metadata.is_file() || metadata.len() != expected_bytes {
+        return Ok(false);
+    }
+    Ok(same_file::Handle::from_file(file)? == same_file::Handle::from_path(path)?)
+}
+
 fn stop_capture(
     active: &mut Option<ActiveCapture>,
-    status: &Mutex<CaptureStatus>,
+    status: &Mutex<WorkerState>,
 ) -> Result<SealedCapture, CaptureServiceError> {
     let Some(mut capture) = active.take() else {
         return Err(CaptureServiceError::NotActive);
     };
-    if let Err(error) = capture.writer.seal() {
+    // An observer error can leave a healthy prefix to flush. If the writer
+    // itself failed, a second attempt must not hide the original diagnostic.
+    let result = capture.writer.seal();
+    if let CaptureStatus::Failed(failure) = current_status(status) {
+        return Err(CaptureServiceError::Writer(failure.message));
+    }
+    if let Err(error) = result {
         let message = error.to_string();
         set_failure(status, &message);
         return Err(CaptureServiceError::Writer(message));
     }
     let mut bytes_written = capture.writer.bytes_written();
-    let compact = capture.writer.compact_sealed_bytes();
-    drop(capture.writer);
-    // Compaction is optional. A failed replacement leaves the already sealed
-    // original intact; no password/nonce context is reused for the replacement.
-    if let Ok(Some(bytes)) = compact {
-        let parent = capture
-            .path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        if let Ok(mut temporary) = tempfile::NamedTempFile::new_in(parent)
-            && temporary.write_all(&bytes).is_ok()
-            && temporary.persist(&capture.path).is_ok()
-        {
-            bytes_written = bytes.len() as u64;
-        }
+    // Compaction is optional. Stage it before checking that the requested
+    // name still refers to the open recording, even when no replacement fits.
+    let compact = capture
+        .writer
+        .compact_sealed_bytes()
+        .ok()
+        .flatten()
+        .and_then(|bytes| {
+            let mut temporary =
+                tempfile::NamedTempFile::new_in(capture_directory(&capture.path)).ok()?;
+            temporary.write_all(&bytes).ok()?;
+            Some((temporary, bytes.len() as u64))
+        });
+    let file = capture
+        .writer
+        .into_inner()
+        .map_err(|error| CaptureServiceError::Writer(error.to_string()))?;
+    if !recording_at_path(file, &capture.path, bytes_written).unwrap_or(false) {
+        let message = "The recording was sealed, but its original location could not be verified. Check whether the file was moved or replaced.".to_owned();
+        set_status(
+            status,
+            CaptureStatus::Failed(CaptureFailure {
+                path: None,
+                message: message.clone(),
+            }),
+        );
+        return Err(CaptureServiceError::Writer(message));
+    }
+    if let Some((temporary, size)) = compact
+        && temporary.persist(&capture.path).is_ok()
+    {
+        bytes_written = size;
     }
     let sealed = SealedCapture {
         path: capture.path,
         bytes_written,
     };
-    if matches!(current_status(status), CaptureStatus::Failed(_)) {
-        return Err(CaptureServiceError::Writer(
-            "capture stopped after an earlier writer failure".into(),
-        ));
-    }
     set_status(status, CaptureStatus::Sealed(sealed.clone()));
     Ok(sealed)
 }
@@ -626,12 +703,18 @@ fn append_event(
         .unwrap_or(0);
     if event.sequence > previous.saturating_add(1) {
         let first_missing = previous.saturating_add(1);
-        capture.writer.append(&loss_record(
+        let mut loss = loss_record(
             exchange_id,
             first_missing,
             event.sequence.saturating_sub(first_missing),
             "observer-delivery-gap",
-        ))?;
+        );
+        // A WebSocket may continue delivering events after the HTTP terminal
+        // record has already released the request counters.
+        if capture.open_websockets.get(&exchange_id) != Some(&true) {
+            capture.retention.apply(&mut loss, &capture.policy);
+        }
+        capture.writer.append(&loss)?;
     } else if event.sequence <= previous {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -639,8 +722,10 @@ fn append_event(
         )
         .into());
     }
-    for mut record in records_from_observer(event, &capture.policy) {
-        capture.retention.apply(&mut record, &capture.policy);
+    for record in capture
+        .retention
+        .records_from_observer(event, &capture.policy)
+    {
         capture.writer.append(&record)?;
     }
     let mut websocket_finished = false;
@@ -673,33 +758,52 @@ fn append_event(
     Ok(())
 }
 
-fn current_status(status: &Mutex<CaptureStatus>) -> CaptureStatus {
+fn current_generation(status: &Mutex<WorkerState>) -> u64 {
     status
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .generation
+}
+
+fn active_generation(status: &Mutex<WorkerState>) -> Option<u64> {
+    let state = status
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    matches!(state.status, CaptureStatus::Active { .. }).then_some(state.generation)
+}
+
+fn current_status(status: &Mutex<WorkerState>) -> CaptureStatus {
+    status
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .status
         .clone()
 }
 
-fn set_status(current: &Mutex<CaptureStatus>, status: CaptureStatus) {
-    *current
+fn set_status(current: &Mutex<WorkerState>, status: CaptureStatus) {
+    let mut state = current
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = status;
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if matches!(status, CaptureStatus::Active { .. })
+        && !matches!(state.status, CaptureStatus::Active { .. })
+    {
+        state.generation = state.generation.wrapping_add(1);
+    }
+    state.status = status;
 }
 
-fn set_failure(status: &Mutex<CaptureStatus>, message: impl Into<String>) {
-    let current = current_status(status);
-    let path = match current {
-        CaptureStatus::Active { path, .. } => Some(path),
-        CaptureStatus::Failed(failure) => failure.path,
-        _ => None,
-    };
-    set_status(
-        status,
-        CaptureStatus::Failed(CaptureFailure {
-            path,
+fn set_failure(status: &Mutex<WorkerState>, message: impl Into<String>) {
+    // A blocked producer can discover the closed queue after shutdown.
+    // Only the first failure of an active recording changes its status.
+    let mut state = status
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let CaptureStatus::Active { path, .. } = &state.status {
+        state.status = CaptureStatus::Failed(CaptureFailure {
+            path: Some(path.clone()),
             message: message.into(),
-        }),
-    );
+        });
+    }
 }
 
 #[cfg(test)]
@@ -830,7 +934,7 @@ mod tests {
             inner: Arc::new(CaptureInner {
                 sender,
                 byte_budget: Arc::new(tokio::sync::Semaphore::new(1)),
-                status: Arc::new(Mutex::new(status.clone())),
+                status: Arc::new(Mutex::new(WorkerState::new(status.clone()))),
                 worker: Mutex::new(None),
             }),
         };
@@ -1022,6 +1126,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_does_not_replace_a_different_file_at_the_recording_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("active.tmcap");
+        let moved = directory.path().join("moved.tmcap");
+        let manager = CaptureManager::new(NonZeroUsize::MIN).unwrap();
+        manager
+            .start(CaptureStart {
+                path: path.clone(),
+                encoding: transmog_capture::CaptureEncoding::default(),
+                limits: CaptureLimits::default(),
+                policy: CapturePolicy::default(),
+                metadata: None,
+            })
+            .await
+            .unwrap();
+        manager.record(start_event(1)).await;
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::write(&path, b"unrelated file").unwrap();
+        let result = manager.stop().await;
+        assert_eq!(std::fs::read(&path).unwrap(), b"unrelated file");
+        assert!(matches!(result, Err(CaptureServiceError::Writer(_))));
+        assert!(matches!(
+            manager.status(),
+            CaptureStatus::Failed(CaptureFailure { path: None, .. })
+        ));
+        let original = recover(File::open(&moved).unwrap(), CaptureLimits::default()).unwrap();
+        assert!(original.sealed);
+        assert_eq!(original.records.len(), 2);
+        manager.shutdown().await;
+    }
+
+    #[test]
+    fn same_length_files_are_distinguished_by_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("recording.tmcap");
+        let file = File::create(&path).unwrap();
+        assert!(recording_at_path(file.try_clone().unwrap(), &path, 0).unwrap());
+        std::fs::rename(&path, directory.path().join("moved.tmcap")).unwrap();
+        File::create(&path).unwrap();
+        assert!(!recording_at_path(file, &path, 0).unwrap());
+    }
+
+    #[tokio::test]
+    async fn dropping_the_last_manager_drains_and_seals_accepted_events() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("last-owner.tmcap");
+        let manager = CaptureManager::new(NonZeroUsize::MIN).unwrap();
+        manager
+            .start(CaptureStart {
+                path: path.clone(),
+                encoding: transmog_capture::CaptureEncoding::default(),
+                limits: CaptureLimits::default(),
+                policy: CapturePolicy::default(),
+                metadata: None,
+            })
+            .await
+            .unwrap();
+        let last = manager.clone();
+        manager.record(start_event(1)).await;
+        drop(manager);
+        assert!(matches!(last.status(), CaptureStatus::Active { .. }));
+        drop(last);
+        let saved = recover(File::open(path).unwrap(), CaptureLimits::default()).unwrap();
+        assert!(saved.sealed);
+        assert_eq!(saved.records.len(), 2);
+        assert!(matches!(
+            saved.records[0].kind,
+            CaptureRecordKind::ExchangeStarted { .. }
+        ));
+    }
+
+    #[tokio::test]
     async fn active_capture_publishes_a_checkpoint_then_compacts_atomically_on_stop() {
         let path = temp_path();
         let manager = CaptureManager::new(NonZeroUsize::new(8).unwrap()).unwrap();
@@ -1070,6 +1246,164 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delayed_event_cannot_replace_shutdown_with_a_disconnect_failure() {
+        use std::{future::poll_fn, task::Poll};
+
+        let directory = tempfile::tempdir().unwrap();
+        let manager = CaptureManager::new(NonZeroUsize::new(1).unwrap()).unwrap();
+        manager
+            .start(CaptureStart {
+                encoding: transmog_capture::CaptureEncoding::default(),
+                metadata: None,
+                path: directory.path().join("shutdown.tmcap"),
+                limits: CaptureLimits::default(),
+                policy: CapturePolicy::default(),
+            })
+            .await
+            .unwrap();
+        let budget = &manager.inner.byte_budget;
+        let permit = budget
+            .acquire_many(u32::try_from(budget.available_permits()).unwrap())
+            .await
+            .unwrap();
+        let mut delayed = Box::pin(manager.record(start_event(1)));
+        assert!(
+            poll_fn(|cx| Poll::Ready(delayed.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        manager.shutdown().await;
+        // Wait for the receiver to be dropped before releasing the producer.
+        let worker = manager.inner.worker.lock().unwrap().take().unwrap();
+        worker.join().unwrap();
+        drop(permit);
+        delayed.await;
+        assert_eq!(manager.status(), CaptureStatus::Shutdown);
+    }
+
+    #[tokio::test]
+    async fn shared_observer_waits_for_memory_before_cloning_events() {
+        use std::{future::poll_fn, task::Poll};
+        use transmog_core::observe::Observer;
+
+        let directory = tempfile::tempdir().unwrap();
+        let manager = CaptureManager::new(NonZeroUsize::MIN).unwrap();
+        manager
+            .start(CaptureStart {
+                path: directory.path().join("shared.tmcap"),
+                encoding: transmog_capture::CaptureEncoding::default(),
+                limits: CaptureLimits::default(),
+                policy: CapturePolicy::default(),
+                metadata: None,
+            })
+            .await
+            .unwrap();
+        let observer = crate::SessionObserver::new(
+            crate::SessionCatalog::new(crate::SessionLimits::default()),
+            manager.clone(),
+        );
+        let budget = &manager.inner.byte_budget;
+        let permit = budget
+            .acquire_many(u32::try_from(budget.available_permits()).unwrap())
+            .await
+            .unwrap();
+        let event = start_event(1);
+        let ObserverEventKind::ExchangeStarted { metadata } = &event.kind else {
+            unreachable!()
+        };
+        let probe = Arc::downgrade(metadata);
+        let mut delayed = observer.on_event(event);
+        assert!(
+            poll_fn(|cx| Poll::Ready(delayed.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        assert_eq!(probe.strong_count(), 1);
+        drop(permit);
+        delayed.await.unwrap();
+        manager.stop().await.unwrap();
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn delayed_event_cannot_cross_a_recording_boundary() {
+        use std::{future::poll_fn, task::Poll};
+
+        let directory = tempfile::tempdir().unwrap();
+        let manager = CaptureManager::new(NonZeroUsize::new(8).unwrap()).unwrap();
+        let request = |name: &str| CaptureStart {
+            encoding: transmog_capture::CaptureEncoding::default(),
+            metadata: None,
+            path: directory.path().join(name),
+            limits: CaptureLimits::default(),
+            policy: CapturePolicy::default(),
+        };
+        manager.start(request("first.tmcap")).await.unwrap();
+        let generation = current_generation(&manager.inner.status);
+        let budget = manager.inner.byte_budget.clone();
+        let permit = budget
+            .clone()
+            .acquire_many_owned(u32::try_from(budget.available_permits()).unwrap())
+            .await
+            .unwrap();
+        let mut delayed = Box::pin(manager.record(start_event(1)));
+        assert!(
+            poll_fn(|cx| Poll::Ready(delayed.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        manager.stop().await.unwrap();
+        manager.start(request("second.tmcap")).await.unwrap();
+        let sender = manager.inner.sender.clone();
+        run_command(move || {
+            let (reply, response) = mpsc::channel();
+            sender.send(Command::Stop(generation, reply)).unwrap();
+            assert_eq!(
+                response.recv().unwrap(),
+                Err(CaptureServiceError::NotActive)
+            );
+            let (reply, response) = mpsc::channel();
+            sender
+                .send(Command::Mark {
+                    generation,
+                    note: "first recording".into(),
+                    origin: transmog_capture::support::MarkerOrigin::Cli,
+                    at: Instant::now(),
+                    unix_millis: transmog_capture::support::unix_millis(),
+                    reply,
+                })
+                .unwrap();
+            assert_eq!(
+                response.recv().unwrap(),
+                Err(CaptureServiceError::NotActive)
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        drop(permit);
+        delayed.await;
+        manager.record(start_event(2)).await;
+        let sealed = manager.stop().await.unwrap();
+        manager.shutdown().await;
+        let capture = recover(File::open(sealed.path).unwrap(), CaptureLimits::default()).unwrap();
+        // The second recording must report the missing first event as a gap.
+        assert!(matches!(
+            capture.records[0].kind,
+            CaptureRecordKind::Loss {
+                first_missing_sequence: 1,
+                count: 1,
+                ..
+            }
+        ));
+        assert_eq!(capture.records[1].sequence, 2);
+        assert!(matches!(
+            capture.records[1].kind,
+            CaptureRecordKind::ExchangeStarted { .. }
+        ));
+    }
+
+    #[tokio::test]
     async fn saturated_writer_queue_waits_instead_of_failing_the_recording() {
         use std::{future::poll_fn, task::Poll, time::Duration};
 
@@ -1078,17 +1412,17 @@ mod tests {
             inner: Arc::new(CaptureInner {
                 sender,
                 byte_budget: Arc::new(tokio::sync::Semaphore::new(32 * 1024 * 1024)),
-                status: Arc::new(Mutex::new(CaptureStatus::Active {
+                status: Arc::new(Mutex::new(WorkerState::new(CaptureStatus::Active {
                     path: temp_path(),
                     bytes_written: 0,
-                })),
+                }))),
                 worker: Mutex::new(None),
             }),
         };
         manager
             .inner
             .sender
-            .send(Command::Record(start_event(1), None))
+            .send(Command::Record(start_event(1), None, 0))
             .unwrap();
         let mut record = Box::pin(manager.record(start_event(2)));
         let early = poll_fn(|cx| Poll::Ready(record.as_mut().poll(cx))).await;
@@ -1099,7 +1433,7 @@ mod tests {
             Poll::Pending
         };
         assert!(
-            matches!(receiver.recv().unwrap(), Command::Record(event, _) if event.sequence == 1)
+            matches!(receiver.recv().unwrap(), Command::Record(event, ..) if event.sequence == 1)
         );
         let waited = early.is_pending() && late.is_pending();
         if waited {
@@ -1109,7 +1443,7 @@ mod tests {
         assert!(waited, "recording failed instead of slowing the producer");
         assert!(matches!(manager.status(), CaptureStatus::Active { .. }));
         assert!(
-            matches!(receiver.recv().unwrap(), Command::Record(event, _) if event.sequence == 2)
+            matches!(receiver.recv().unwrap(), Command::Record(event, ..) if event.sequence == 2)
         );
         drop(receiver);
     }
@@ -1230,8 +1564,15 @@ mod tests {
         while matches!(manager.status(), CaptureStatus::Active { .. }) {
             tokio::task::yield_now().await;
         }
-        assert!(matches!(manager.status(), CaptureStatus::Failed(_)));
-        assert!(manager.stop().await.is_err());
+        let CaptureStatus::Failed(failure) = manager.status() else {
+            panic!("expected a record size failure");
+        };
+        assert_eq!(
+            manager.stop().await,
+            Err(CaptureServiceError::Writer(failure.message.clone()))
+        );
+        assert_eq!(manager.status(), CaptureStatus::Failed(failure));
+        assert_eq!(manager.stop().await, Err(CaptureServiceError::NotActive));
         std::fs::remove_file(path).unwrap();
         manager.shutdown().await;
     }

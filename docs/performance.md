@@ -152,6 +152,81 @@ stay on the writer thread. Eight pending records preserve order and bound
 speculation. See [native capture encoding](native-capture-format.md#compression-and-scheduling)
 for policy and backpressure.
 
+### File reads, copies and memory
+
+```text
+python scripts/dev-env.py --check
+python scripts/benchmark-capture-io.py --repeats 5
+```
+
+The [file benchmark](../crates/proxy-capture/examples/capture_io_benchmark.rs)
+uses temporary files, the normal writer and a fresh process per case. The
+[driver](../scripts/benchmark-capture-io.py) prints medians and saves individual
+runs in `artifacts/performance/capture-io.json`. Use `--no-build` to reuse the
+release executable. Each indexed copy case runs plain and password-protected.
+
+- Compare `aligned` with `fragmented` for the same 8 MiB body in 128 KiB and
+  2 KiB pieces. Both repeat a deterministic pseudorandom 128 KiB buffer.
+  `large` uses 128 MiB in 128 KiB pieces. `tiny` exercises 64 KiB compaction.
+  `stream` stores one 8 MiB binary message.
+- `writeMs` includes writer creation (`initMs`), appends and `sealMs`. This
+  includes password derivation and any direct compaction. `openMs` includes
+  unlocking the source. `indexMs` walks metadata and retains indexed frames.
+- `copyMs` uses one indexed reader for the body's pieces and writes a new
+  sealed capture. `scanMs` checks the copy sequentially against the original body
+  digests after opening it. The `sequentialCopyMs` control reads the same source
+  in file order through `read_next` and writes the same records. Both copy timers
+  include destination initialization and sealing and exclude source opening.
+  `copyReadBytes` excludes the earlier open and index walk. The sequential
+  read counter includes opening the source. Counters measure bytes delivered by
+  file reads, including repeated reads that may hit the OS cache.
+- Separate `jsonl-small` and `jsonl-large` cases time streaming decode and
+  JSONL conversion together for 8 and 128 MiB. `jsonlBytes` is the serialized
+  output size. The null sink excludes destination storage costs and the
+  additional validation pass used for stdout.
+- `jsonl-sse-ids` converts 4,096 stream messages with a 16 KiB event ID
+  per message. Each zero-padded ID appears twice. This exercises dictionary
+  resets and references across 64 MiB of logical ID text without retaining
+  an index of all the messages.
+- `jsonl-headers` converts 16 response heads, each containing a 256 KiB
+  pseudorandom binary field. It measures compact native header storage and
+  JSONL byte-array output over 4 MiB of logical header values.
+- `connections` records 4,096 samples with changing byte counts and one
+  shared TLS connection. It times creation, a full read that checks the
+  counters and TLS facts, and a separate JSONL conversion. Both read timers
+  include opening the capture. The reader must see exactly one definition.
+- `scan-raw` and `scan-compressed` each validate one 64 MiB binary stream
+  message. The inputs are deterministic pseudorandom bytes and a repeated
+  byte, respectively. Separate setup processes create both files so the
+  measured working set excludes their creation. Here `scanMs` includes opening
+  the file's reader and checking the seal. Use `--scan-only` for just these cases.
+- `circular-disk` records 2,048 short exchanges in unlimited disk mode.
+  `writeMs` includes recorder creation. `exportMs` covers writing and sealing
+  a separate trace. `cleanupMs` measures dropping the recorder. The benchmark
+  then reads the result and checks the record count, distinct exchanges and
+  seal. `scratchFiles` counts visible directory entries before export. Some
+  systems keep temporary files unnamed. Use `--circular-only` for this case.
+
+The sampler checks process resident memory every 2 ms across the whole case,
+including fixture buffers. It can miss short peaks. Missing samples are null.
+These synthetic cases isolate container operations. Desktop workspace rows,
+network traffic, redaction, concurrent observers, sync and final publication
+are outside the measurement. A sequential copy only models file-order access.
+Selection, merging and reordering can require indexed reads.
+
+### TMCap to SAZ body export
+
+```text
+python scripts/dev-env.py --run cargo test --locked -p transmog-saz --release --lib measure_large_body_export -- --ignored --nocapture
+```
+
+The benchmark starts with one recovered exchange containing a 32 MiB request
+and a 32 MiB response. It reports microseconds to produce an unencrypted
+compatibility SAZ in memory and the final ZIP size. It then reopens the archive
+and checks both body lengths outside the timed section. Repeated bytes make
+the output small so that copying costs are easier to see. Source decoding,
+file publication and actual network traffic are outside the measurement.
+
 ### Storage and lazy-read regressions
 
 These deterministic tests check structural savings and read bounds, not fixed

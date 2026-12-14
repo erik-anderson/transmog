@@ -101,9 +101,13 @@ impl Observer for SessionObserver {
             if let Some(control) = &self.control {
                 control.publish(&event);
             }
-            self.capture.record(event.clone()).await;
             if self.retain_traffic {
+                self.capture
+                    .enqueue(std::borrow::Cow::Borrowed(&event))
+                    .await;
                 self.catalog.apply(event);
+            } else {
+                self.capture.record(event).await;
             }
             Ok(())
         })

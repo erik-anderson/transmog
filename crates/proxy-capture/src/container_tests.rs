@@ -280,6 +280,30 @@ fn metadata_tree_spills_and_preserves_order_with_bounded_leaf_pages() {
 }
 
 #[test]
+fn queued_http_chunks_keep_only_one_copy_of_uncompressed_bytes() {
+    let mut writer = CaptureWriter::new(Vec::new(), CaptureLimits::default()).unwrap();
+    writer.set_compression_workers(2).unwrap();
+    let first = body(1, vec![7; BODY_CHUNK_BYTES]);
+    let second = body(1, binary());
+    let third = body(2, binary());
+    for record in [&first, &second, &third] {
+        writer.append(record).unwrap();
+    }
+    // The second chunk went to the worker, the third is queued behind it.
+    assert_eq!(writer.jobs.len(), 2);
+    assert!(writer.jobs.iter().all(|job| job.raw.is_none()));
+    writer.seal().unwrap();
+    let mut reader = CaptureReader::new(
+        Cursor::new(writer.into_inner().unwrap()),
+        CaptureLimits::default(),
+    )
+    .unwrap();
+    for record in [first, second, third] {
+        assert_eq!(reader.read_next().unwrap().unwrap().record, record);
+    }
+}
+
+#[test]
 fn pool_preserves_order_and_checkpoints_drain_outstanding_work() {
     let mut writer = CaptureWriter::new(Cursor::new(Vec::new()), CaptureLimits::default()).unwrap();
     writer.set_compression_workers(2).unwrap();
@@ -656,7 +680,7 @@ fn persistent_sse_ids_grow_once_and_remain_shared_after_random_reads() {
     message.event_id = Some(id);
     for sequence in 1..=1024 {
         legacy
-            .append(&CaptureRecord {
+            .append_one(&CaptureRecord {
                 sequence,
                 exchange_id: 7,
                 kind: CaptureRecordKind::Unknown {

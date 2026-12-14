@@ -80,7 +80,7 @@ pub(crate) fn protocol(session: &Session, boundary: &str) -> String {
         .unwrap_or("HTTP/1.1")
         .into()
 }
-pub(crate) fn reason(session: &Session) -> Option<&str> {
+pub(crate) fn reason<'a>(session: &'a Session<'_>) -> Option<&'a str> {
     session
         .evidence
         .performance

@@ -1,10 +1,34 @@
-//! Persistent SSE IDs are defined once and referenced by their defining record index.
+//! Persistent SSE IDs are shared within bounded runs of definitions.
 use crate::{CaptureError, FrameCodec, StoredRecord};
 use std::{collections::HashMap, sync::Arc};
 
+// These are wire rules. Charge the UTF-8 length and a fixed allowance for
+// each definition so even tiny IDs cannot accumulate indefinitely. An ID
+// larger than the budget can still be shared until the next definition.
+const ID_BUDGET: usize = 8 * 1024 * 1024;
+const DEFINITION_COST: usize = 64;
+
+#[derive(Default)]
+struct Definitions<K, V> {
+    entries: HashMap<K, V>,
+    charge: usize,
+}
+
+impl<K: Eq + std::hash::Hash, V> Definitions<K, V> {
+    fn define(&mut self, key: K, value: V, bytes: usize) {
+        let cost = bytes.saturating_add(DEFINITION_COST);
+        if self.charge.saturating_add(cost) > ID_BUDGET {
+            self.entries.clear();
+            self.charge = 0;
+        }
+        self.charge = self.charge.saturating_add(cost);
+        self.entries.insert(key, value);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct WriterIds {
-    values: HashMap<Arc<str>, u64>,
+    values: Definitions<Arc<str>, u64>,
     last: Option<(Arc<str>, u64)>,
 }
 impl WriterIds {
@@ -16,14 +40,19 @@ impl WriterIds {
         {
             return (*reference, false);
         }
-        let reference = *self.values.entry(value.clone()).or_insert(index);
+        let reference = if let Some(&reference) = self.values.entries.get(value) {
+            reference
+        } else {
+            self.values.define(value.clone(), index, value.len());
+            index
+        };
         self.last = Some((value.clone(), reference));
         (reference, reference == index)
     }
 }
 
 #[derive(Default)]
-pub(crate) struct ReaderIds(HashMap<u64, Arc<str>>);
+pub(crate) struct ReaderIds(Definitions<u64, Arc<str>>);
 impl ReaderIds {
     pub(crate) fn prepare(
         &mut self,
@@ -45,7 +74,7 @@ impl ReaderIds {
                     "missing stream ID definition",
                 ))?
                 .into();
-            self.0.insert(index, value.clone());
+            self.0.define(index, value.clone(), value.len());
             value
         } else {
             if !stored.payload["eventId"].is_null() {
@@ -54,6 +83,7 @@ impl ReaderIds {
                 ));
             }
             self.0
+                .entries
                 .get(&reference)
                 .cloned()
                 .ok_or(CaptureError::MalformedRecord("missing stream ID reference"))?
@@ -99,6 +129,50 @@ mod tests {
     use super::*;
     use crate::{CaptureEncoding, CaptureRecord, CaptureRecordKind, store};
     use transmog_core::stream::StreamMessage;
+
+    #[test]
+    fn unique_ids_release_old_definitions_without_invalidating_pinned_frames() {
+        let (mut codec, _) =
+            FrameCodec::create(&mut Vec::new(), &CaptureEncoding::default()).unwrap();
+        let mut writer = WriterIds::default();
+        let mut reader = ReaderIds::default();
+        let mut stored = store(&CaptureRecord {
+            sequence: 1,
+            exchange_id: 1,
+            kind: CaptureRecordKind::StreamMessage(StreamMessage::new(
+                "server",
+                "event",
+                Vec::new().into(),
+            )),
+        })
+        .unwrap();
+        let first: Arc<str> = "first".into();
+        let mut pinned = None;
+        for index in 0..=8 {
+            let id: Arc<str> = if index == 0 {
+                first.clone()
+            } else {
+                index.to_string().repeat(1024 * 1024).into()
+            };
+            assert_eq!(writer.store(&id, index), (index, true));
+            stored.stream_id = Some(index);
+            stored.payload["eventId"] = id.as_ref().into();
+            reader.prepare(&stored, index, &mut codec).unwrap();
+            if index == 0 {
+                pinned = Some(codec.clone());
+            }
+        }
+        stored.stream_id = Some(0);
+        stored.payload["eventId"] = serde_json::Value::Null;
+        assert!(reader.prepare(&stored, 9, &mut codec).is_err());
+        assert_eq!(
+            resolve(&mut stored, &pinned.unwrap()).unwrap().as_ref(),
+            Some(&first)
+        );
+        assert_eq!(Arc::strong_count(&first), 1);
+        assert_eq!(writer.store(&first, 9), (9, true));
+        assert_eq!(writer.store(&first, 10), (9, false));
+    }
 
     #[test]
     fn definitions_references_resets_and_invalid_links() {

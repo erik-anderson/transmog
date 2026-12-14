@@ -47,7 +47,7 @@ Planned work is in the [roadmap](roadmap.md).
 ## Captures and CLI
 
 - [Save traces](trace-saving.md): formats, encryption, redaction and source metadata.
-- [Native capture overview](native-capture-format.md) and [TMCap wire specification](tmcap-format.md).
+- [Read, check or recover a TMCap trace](native-capture-format.md) and [TMCap format specification](tmcap-format.md).
 - [SAZ compatibility](saz-compatibility.md) and [HAR/NetLog](json-archives.md).
 - [CLI commands](cli.md) and [guided support capture](cli-support-capture.md).
 - [Support capture profiles](support-capture-profiles.md): reproduction steps, issue markers and reviewed evidence export.

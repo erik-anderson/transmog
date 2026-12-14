@@ -236,6 +236,7 @@ pub struct BodyReadLease {
     key: BodyKey,
     inner: Arc<BodyStoreInner>,
     metadata: StoredBodyMetadata,
+    prefix_limit: u64,
 }
 
 impl std::fmt::Debug for BodyReadLease {
@@ -251,6 +252,11 @@ impl BodyReadLease {
     /// Immutable complete-body metadata captured when the lease opened.
     pub fn metadata(&self) -> &StoredBodyMetadata {
         &self.metadata
+    }
+
+    /// Bytes known to start at offset zero, excluding later isolated samples.
+    pub(crate) fn contiguous_bytes(&self) -> u64 {
+        self.metadata.retained_bytes.min(self.prefix_limit)
     }
 }
 
@@ -428,6 +434,8 @@ struct StoredBody {
     memory: Option<Vec<MemoryChunk>>,
     observed_bytes: u64,
     retained_bytes: u64,
+    // The inspector can show isolated samples, but export needs a contiguous prefix.
+    prefix_limit: u64,
     availability: BodyAvailability,
     media_type: Option<String>,
     charset: Option<String>,
@@ -451,6 +459,7 @@ impl StoredBody {
             memory: (storage == BufferStorage::Memory).then(Vec::new),
             observed_bytes: 0,
             retained_bytes: 0,
+            prefix_limit: u64::MAX,
             availability,
             media_type: None,
             charset: None,
@@ -1506,7 +1515,7 @@ impl BodyStore {
             exchange_id,
             boundary: BoundaryKey::from_boundary(boundary),
         };
-        let (path, source, memory, metadata) = {
+        let (path, source, memory, metadata, prefix_limit) = {
             let mut state = self.lock_state();
             let body_completed = state.body_completed_without_loss(key);
             let record = state
@@ -1524,6 +1533,7 @@ impl BodyStore {
                 source,
                 record.memory.clone(),
                 record.metadata(key, body_completed),
+                record.prefix_limit,
             )
         };
         let reader = if let Some(source) = source {
@@ -1543,6 +1553,7 @@ impl BodyStore {
                 key,
                 inner: Arc::clone(&self.inner),
                 metadata,
+                prefix_limit,
             })
         } else {
             let mut state = self.lock_state();
@@ -1827,8 +1838,18 @@ fn process_event(inner: &BodyStoreInner, event: ObserverEvent) {
                 exchange_id: event.exchange_id,
                 boundary: BoundaryKey::from_boundary(chunk.boundary),
             };
-            observe_chunk(inner, &mut state, event.exchange_id, chunk);
-            mark_late_body_data(&mut state, key);
+            let after_end = state
+                .completed_bodies
+                .get(&event.exchange_id)
+                .is_some_and(|boundaries| boundaries.contains(&key.boundary));
+            observe_chunk(inner, &mut state, key, chunk, after_end);
+            if after_end
+                && let Some(record) = state.records.get_mut(&key)
+                && record.availability != BodyAvailability::Disabled
+            {
+                record.availability = BodyAvailability::Lost;
+                record.reason = Some("body bytes were observed after its completion marker".into());
+            }
         }
         ObserverEventKind::Completed(_) => {
             finalize_exchange(inner, &mut state, event.exchange_id, None);
@@ -1914,13 +1935,11 @@ fn observe_headers(
 fn observe_chunk(
     inner: &BodyStoreInner,
     state: &mut StoreState,
-    exchange_id: ExchangeId,
+    key: BodyKey,
     chunk: ObservedBodyChunk,
+    after_end: bool,
 ) {
-    let key = BodyKey {
-        exchange_id,
-        boundary: BoundaryKey::from_boundary(chunk.boundary),
-    };
+    let exchange_id = key.exchange_id;
     let mode = exchange_mode(inner, state, exchange_id, key.boundary.direction());
     let request_limit = state.exchange_modes.get(&exchange_id).map_or_else(
         || inner.request_limit.load(Ordering::Acquire),
@@ -1938,6 +1957,9 @@ fn observe_chunk(
         .records
         .entry(key)
         .or_insert_with(|| StoredBody::for_capture(mode, storage, loss_reason));
+    if loss_reason.is_some() || after_end || record.retained_bytes < record.observed_bytes {
+        record.prefix_limit = record.prefix_limit.min(record.retained_bytes);
+    }
     record.observed_bytes = record
         .observed_bytes
         .saturating_add(u64::try_from(chunk.byte_count).unwrap_or(u64::MAX));
@@ -1950,7 +1972,13 @@ fn observe_chunk(
     if chunk.byte_count == 0 && chunk.sample.as_ref().is_none_or(bytes::Bytes::is_empty) {
         return;
     }
-    if loss_reason.is_some() || chunk.truncated || chunk.sample.is_none() {
+    if loss_reason.is_some()
+        || chunk.truncated
+        || chunk
+            .sample
+            .as_ref()
+            .is_none_or(|sample| sample.len() != chunk.byte_count)
+    {
         record.availability = BodyAvailability::Lost;
         record
             .reason
@@ -1959,6 +1987,7 @@ fn observe_chunk(
     let Some(sample) = chunk.sample else {
         return;
     };
+    let sample = &sample[..sample.len().min(chunk.byte_count)];
     if sample.is_empty() {
         return;
     }
@@ -1971,7 +2000,7 @@ fn observe_chunk(
         record.reason = Some("per-body retention limit reached".to_owned());
         return;
     }
-    retain_chunk(inner, state, key, &sample, desired, mode);
+    retain_chunk(inner, state, key, sample, desired, mode);
 }
 
 fn retain_chunk(
@@ -2047,19 +2076,6 @@ fn retain_chunk(
     if take < sample.len() || desired < u64::try_from(sample.len()).unwrap_or(u64::MAX) {
         record.availability = BodyAvailability::Truncated;
         record.reason = Some("body retention quota reached".to_owned());
-    }
-}
-
-fn mark_late_body_data(state: &mut StoreState, key: BodyKey) {
-    if state
-        .completed_bodies
-        .get(&key.exchange_id)
-        .is_some_and(|boundaries| boundaries.contains(&key.boundary))
-        && let Some(record) = state.records.get_mut(&key)
-        && record.availability != BodyAvailability::Disabled
-    {
-        record.availability = BodyAvailability::Lost;
-        record.reason = Some("body bytes were observed after its completion marker".into());
     }
 }
 
@@ -2233,8 +2249,8 @@ fn mark_exchange_loss(state: &mut StoreState, exchange_id: ExchangeId, reason: &
         .exchange_loss_reasons
         .entry(exchange_id)
         .or_insert(reason);
-    for (key, record) in &mut state.records {
-        if key.exchange_id == exchange_id
+    for key in BodyKey::for_exchange(exchange_id) {
+        if let Some(record) = state.records.get_mut(&key)
             && !record.terminal
             && matches!(
                 record.availability,
@@ -2901,6 +2917,13 @@ mod tests {
                         Some(hex::encode(Sha256::digest(b"tail")).as_str())
                     );
                     assert!(store.open_complete(ExchangeId(1), boundary).is_err());
+                    assert_eq!(
+                        store
+                            .open_context(ExchangeId(1), boundary, false)
+                            .unwrap()
+                            .contiguous_bytes(),
+                        0
+                    );
                     let retained = store.read_range(ExchangeId(1), boundary, 0, 4).unwrap();
                     assert_eq!(retained.bytes, b"tail");
                     assert_eq!(retained.availability, BodyAvailability::Lost);
@@ -3348,6 +3371,80 @@ mod tests {
         );
         drop(second);
         assert_eq!(store.buffer_status().retained_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn native_saves_stop_at_the_first_gap_even_when_later_samples_are_inspectable() {
+        use transmog_capture::{CaptureLimits, CaptureRecordKind, recover};
+        for storage in [BufferStorage::Memory, BufferStorage::Disk] {
+            let root = tempfile::tempdir().unwrap();
+            let mut settings = config(root.path().join("cache"), 4096);
+            settings.storage = storage;
+            let app = crate::Application::new(crate::AppConfig {
+                body_store: Some(settings),
+                ..Default::default()
+            })
+            .unwrap();
+            let store = app.body_store().unwrap();
+            let catalog = app.service.catalog();
+            for id in 1..=3 {
+                let mut first = chunk(id, 2, b"abc");
+                if id == 2
+                    && let ObserverEventKind::BodyChunk(part) = &mut first.kind
+                {
+                    part.byte_count = 5;
+                    part.truncated = true;
+                }
+                let next = if id == 1 { 4 } else { 3 };
+                for event in [
+                    started(id),
+                    first,
+                    chunk(id, next, b"xyz"),
+                    completed(id, next + 1),
+                ] {
+                    catalog.apply(event.clone());
+                    store.enqueue(event);
+                }
+            }
+            store.flush().unwrap();
+            let boundary = ExchangeBoundary::UpstreamResponse;
+            assert_eq!(
+                store
+                    .read_range(ExchangeId(1), boundary, 0, 6)
+                    .unwrap()
+                    .bytes,
+                b"abcxyz"
+            );
+            let review = app.review_traffic_export(None).unwrap();
+            let path = root.path().join("saved.tmcap");
+            let result = app
+                .save_workspace_capture(path.clone(), review.id)
+                .await
+                .unwrap();
+            assert_eq!(result.incomplete_bodies, 2);
+            let saved =
+                recover(std::fs::File::open(path).unwrap(), CaptureLimits::default()).unwrap();
+            for id in 1..=3 {
+                let mut retained = Vec::new();
+                let mut observed = 0;
+                for record in &saved.records {
+                    if record.exchange_id == id
+                        && let CaptureRecordKind::BodySegment {
+                            bytes, byte_count, ..
+                        } = &record.kind
+                    {
+                        retained.extend_from_slice(bytes.as_deref().unwrap_or_default());
+                        observed += byte_count;
+                    }
+                }
+                assert_eq!(observed, if id == 2 { 8 } else { 6 });
+                assert_eq!(
+                    retained,
+                    if id == 3 { &b"abcxyz"[..] } else { b"abc" },
+                    "exchange {id}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

@@ -63,6 +63,11 @@ impl ChunkCompressor {
     /// # Errors
     /// Returns a native compression failure.
     pub fn metadata(&mut self, input: &[u8]) -> io::Result<CompressedChunk> {
+        // Ordinary index pages may cross the batch threshold by one record.
+        // Keep exceptional pages out of the reusable worker allocation.
+        if input.len() > 2 * BODY_CHUNK_BYTES {
+            return self.large_chunk(std::borrow::Cow::Borrowed(input));
+        }
         let size = if input.len() >= 256 {
             self.compress(input)?
         } else {
@@ -71,9 +76,42 @@ impl ChunkCompressor {
         Ok(self.result(input, size))
     }
 
+    // Stream messages can be much larger than the HTTP chunk size. Keep
+    // their temporary storage out of the worker's long-lived scratch buffer.
+    pub(crate) fn message(&mut self, input: Vec<u8>) -> io::Result<CompressedChunk> {
+        if input.len() <= BODY_CHUNK_BYTES {
+            return self.metadata(&input);
+        }
+        self.large_chunk(std::borrow::Cow::Owned(input))
+    }
+
+    fn large_chunk(&mut self, input: std::borrow::Cow<'_, [u8]>) -> io::Result<CompressedChunk> {
+        let expanded = input.len();
+        self.attempted = self.attempted.saturating_add(expanded as u64);
+        let mut compressed = self.context.compress(&input)?;
+        let useful = Self::worth_compressing(expanded, compressed.len());
+        if useful {
+            compressed.shrink_to_fit();
+        }
+        Ok(CompressedChunk {
+            codec: u8::from(useful),
+            expanded,
+            bytes: if useful {
+                compressed
+            } else {
+                drop(compressed);
+                input.into_owned()
+            },
+        })
+    }
+
+    fn worth_compressing(expanded: usize, size: usize) -> bool {
+        let saved = expanded.saturating_sub(size);
+        saved >= 64 && saved >= expanded.div_ceil(50)
+    }
+
     fn result(&self, input: &[u8], size: usize) -> CompressedChunk {
-        let saved = input.len().saturating_sub(size);
-        let useful = saved >= 64 && saved >= input.len().div_ceil(50);
+        let useful = Self::worth_compressing(input.len(), size);
         CompressedChunk {
             codec: u8::from(useful),
             expanded: input.len(),
@@ -83,6 +121,26 @@ impl ChunkCompressor {
                 input.to_vec()
             },
         }
+    }
+
+    // The worker owns its input. Reuse that buffer for the uncompressed
+    // result, or return it alongside zstd for dictionary comparisons.
+    fn worker_body(&mut self, input: Vec<u8>) -> WorkerResult {
+        let expanded = input.len();
+        let size = self.compress(&input)?;
+        let (bytes, original) = if Self::worth_compressing(expanded, size) {
+            (self.scratch[..size].to_vec(), Some(input))
+        } else {
+            (input, None)
+        };
+        Ok((
+            CompressedChunk {
+                codec: u8::from(original.is_some()),
+                expanded,
+                bytes,
+            },
+            original,
+        ))
     }
 
     /// Compresses a body chunk or bypasses zstd after ineffective sampling.
@@ -163,10 +221,8 @@ pub(crate) struct CompressionPool {
     sender: Option<std::sync::mpsc::SyncSender<Job>>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
-type Job = (
-    Vec<u8>,
-    std::sync::mpsc::SyncSender<io::Result<CompressedChunk>>,
-);
+pub(crate) type WorkerResult = io::Result<(CompressedChunk, Option<Vec<u8>>)>;
+type Job = (Vec<u8>, std::sync::mpsc::SyncSender<WorkerResult>);
 impl CompressionPool {
     pub(crate) fn new(count: usize) -> io::Result<Self> {
         let (sender, receiver) = std::sync::mpsc::sync_channel::<Job>(8);
@@ -190,7 +246,7 @@ impl CompressionPool {
                             let Ok((bytes, reply)) = job else {
                                 break;
                             };
-                            let _ = reply.send(compressor.metadata(&bytes));
+                            let _ = reply.send(compressor.worker_body(bytes));
                         }
                     })?,
             );
@@ -200,7 +256,7 @@ impl CompressionPool {
     pub(crate) fn submit(
         &self,
         bytes: Vec<u8>,
-    ) -> io::Result<std::sync::mpsc::Receiver<io::Result<CompressedChunk>>> {
+    ) -> io::Result<std::sync::mpsc::Receiver<WorkerResult>> {
         let (reply, result) = std::sync::mpsc::sync_channel(1);
         self.sender
             .as_ref()
@@ -233,6 +289,35 @@ mod tests {
             })
             .collect()
     }
+    #[test]
+    fn worker_returns_the_submitted_allocation_for_raw_and_compressed_chunks() {
+        let mut compressor = ChunkCompressor::new(1).unwrap();
+        for (input, expected_codec) in [(random(), 0), (vec![b'a'; BODY_CHUNK_BYTES], 1)] {
+            let allocation = input.as_ptr();
+            let (chunk, original) = compressor.worker_body(input).unwrap();
+            assert_eq!(chunk.codec, expected_codec);
+            assert_eq!(original.is_some(), expected_codec == 1);
+            assert_eq!(
+                original.as_deref().unwrap_or(&chunk.bytes).as_ptr(),
+                allocation
+            );
+        }
+    }
+
+    #[test]
+    fn large_metadata_does_not_pin_the_largest_compression_buffer() {
+        let mut codec = ChunkCompressor::new(1).unwrap();
+        let large = vec![b'x'; 4 * 1024 * 1024];
+        let output = codec.metadata(&large).unwrap();
+        assert_eq!(output.codec, 1);
+        assert_eq!(
+            zstd::bulk::decompress(&output.bytes, output.expanded).unwrap(),
+            large
+        );
+        codec.metadata(b"next page").unwrap();
+        assert!(codec.scratch.capacity() < 1024 * 1024);
+    }
+
     #[test]
     fn incompressible_body_bypasses_work_and_recovers_when_content_changes() {
         let input = random();

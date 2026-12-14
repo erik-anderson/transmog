@@ -9,7 +9,7 @@ use std::{
         mpsc,
     },
 };
-use transmog_capture::{CaptureLimits, CaptureRecordKind, read_indexed_frame_with_codec};
+use transmog_capture::{CaptureLimits, CaptureRecordKind, IndexedFrameReader};
 use transmog_saz::{ArchiveBody, SazArchive};
 
 use crate::{body_buffer::BodyBuffer, body_store::SavedBodySource};
@@ -371,11 +371,7 @@ impl Read for ChunkReader {
 pub(crate) struct NativeBodyPiece {
     pub body_offset: u64,
     pub bytes: u64,
-    pub offset: u64,
-    pub index: u64,
     pub codec: transmog_capture::FrameCodec,
-    pub frame_bytes: u64,
-    pub digest: [u8; 32],
 }
 #[derive(Debug)]
 pub(crate) struct NativeBodySource {
@@ -385,13 +381,7 @@ pub(crate) struct NativeBodySource {
 }
 impl SavedBodySource for NativeBodySource {
     fn open(&self) -> io::Result<Box<dyn Read + Send>> {
-        Ok(Box::new(NativeBodyReader {
-            reader: self.reader.clone(),
-            pieces: self.pieces.clone(),
-            next: 0,
-            skip: 0,
-            current: io::Cursor::new(Vec::new()),
-        }))
+        self.open_at(0)
     }
     fn open_at(&self, offset: u64) -> io::Result<Box<dyn Read + Send>> {
         if offset > self.bytes {
@@ -405,7 +395,8 @@ impl SavedBodySource for NativeBodySource {
             .get(next)
             .map_or(0, |piece| offset - piece.body_offset);
         Ok(Box::new(NativeBodyReader {
-            reader: self.reader.clone(),
+            reader: IndexedFrameReader::new(self.reader.clone(), CaptureLimits::format_maximum())
+                .map_err(io::Error::other)?,
             pieces: self.pieces.clone(),
             next,
             skip,
@@ -417,7 +408,7 @@ impl SavedBodySource for NativeBodySource {
     }
 }
 struct NativeBodyReader {
-    reader: SourceReader,
+    reader: IndexedFrameReader<SourceReader>,
     pieces: Arc<[NativeBodyPiece]>,
     next: usize,
     skip: u64,
@@ -434,29 +425,19 @@ impl Read for NativeBodyReader {
                 return Ok(count);
             }
             let piece = &self.pieces[self.next];
-            self.reader.seek(SeekFrom::Start(piece.offset))?;
-            let limits = CaptureLimits {
-                max_file_bytes: u64::MAX,
-                max_records: 1,
-                ..CaptureLimits::format_maximum()
-            };
-            let record = read_indexed_frame_with_codec(
-                &mut self.reader,
-                piece.frame_bytes,
-                limits,
-                &piece.codec,
-                piece.index,
-            )
-            .map_err(|_| io::Error::other("Saved native frame changed or is corrupt"))?;
+            let record = self
+                .reader
+                .read_pinned(&piece.codec)
+                .map_err(|_| io::Error::other("Saved native frame changed or is corrupt"))?;
             let CaptureRecordKind::BodySegment {
                 bytes: Some(bytes), ..
             } = record.kind
             else {
                 return Err(io::Error::other("Saved body frame is unavailable"));
             };
-            if bytes.len() as u64 != piece.bytes
-                || <[u8; 32]>::from(Sha256::digest(&bytes)) != piece.digest
-            {
+            // read_pinned verified the bytes against the original index.
+            // Check the separate logical range used for seeking in this body.
+            if bytes.len() as u64 != piece.bytes {
                 return Err(io::Error::other("Saved body bytes changed since import"));
             }
             self.current = io::Cursor::new(bytes);
@@ -586,7 +567,7 @@ mod tests {
                 seed.to_le_bytes()[0]
             })
             .collect();
-        for (index, bytes) in [earlier.clone(), vec![9; 57]].into_iter().enumerate() {
+        for (index, bytes) in [earlier, vec![9; 57]].into_iter().enumerate() {
             writer
                 .append(&CaptureRecord {
                     sequence: index as u64 + 1,
@@ -606,16 +587,12 @@ mod tests {
             CaptureReader::new(io::Cursor::new(&bytes), CaptureLimits::default()).unwrap();
         let first = reader.read_next().unwrap().unwrap();
         let second = reader.read_next().unwrap().unwrap();
-        let pieces = [(&first, 0, earlier), (&second, 32768, vec![9; 57])]
+        let pieces = [(&first, 0), (&second, 32768)]
             .into_iter()
-            .map(|(frame, body_offset, body)| NativeBodyPiece {
+            .map(|(frame, body_offset)| NativeBodyPiece {
                 body_offset,
-                bytes: body.len() as u64,
-                offset: frame.offset,
-                index: frame.index,
+                bytes: frame.body.unwrap().bytes as u64,
                 codec: frame.codec.clone(),
-                frame_bytes: frame.frame_bytes,
-                digest: Sha256::digest(&body).into(),
             })
             .collect::<Vec<_>>();
         let mut corrupt = bytes;
@@ -666,27 +643,15 @@ mod tests {
 #[derive(Debug)]
 pub(crate) struct NativeStreamSource {
     pub reader: SourceReader,
-    pub offset: u64,
-    pub frame_bytes: u64,
     pub codec: transmog_capture::FrameCodec,
-    pub index: u64,
     pub exchange_id: u128,
     pub sequence: u64,
 }
 impl transmog_core::stream::StreamContentSource for NativeStreamSource {
     fn read(&self) -> Result<transmog_core::stream::StreamMessage, String> {
-        let mut reader = self.reader.clone();
-        reader
-            .seek(SeekFrom::Start(self.offset))
+        let record = IndexedFrameReader::new(self.reader.clone(), CaptureLimits::format_maximum())
+            .and_then(|mut reader| reader.read_pinned(&self.codec))
             .map_err(|e| e.to_string())?;
-        let record = read_indexed_frame_with_codec(
-            &mut reader,
-            self.frame_bytes,
-            CaptureLimits::format_maximum(),
-            &self.codec,
-            self.index,
-        )
-        .map_err(|e| e.to_string())?;
         if record.exchange_id != self.exchange_id || record.sequence != self.sequence {
             return Err("Saved stream message identity changed".into());
         }

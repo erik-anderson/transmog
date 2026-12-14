@@ -77,6 +77,7 @@ fn status(state: &Store, grant: &Grant) -> Value {
 }
 
 impl AccessManager {
+    #[cfg(feature = "desktop")]
     pub(crate) fn session_authority(&self, id: &str) -> Option<Grant> {
         let mut state = self.lock();
         prune(&mut state);

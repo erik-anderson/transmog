@@ -109,7 +109,7 @@ fn validate_definition(
             "connection context is not global metadata",
         ));
     }
-    let definition: Definition = serde_json::from_value(record.payload.clone())?;
+    let definition = Definition::deserialize(&record.payload)?;
     let evidence = PerformanceEvidence {
         transports: vec![definition.context.combine(TransportSample::default())],
         ..Default::default()
@@ -173,6 +173,7 @@ pub(crate) fn split(
     record: &CaptureRecord,
     evidence: &PerformanceEvidence,
     limits: CaptureLimits,
+    known: &WriterContexts,
 ) -> Result<(Vec<CaptureRecord>, CaptureRecord), CaptureError> {
     if !evidence.valid_for_capture(limits.uses_format_maximum()) {
         return Err(CaptureError::MalformedRecord(
@@ -180,21 +181,29 @@ pub(crate) fn split(
         ));
     }
     let mut definitions = Vec::new();
-    let mut transports = Vec::new();
+    let mut transports = Vec::with_capacity(evidence.transports.len());
+    let mut pending = HashSet::new();
     for transport in &evidence.transports {
         let context = ConnectionContext::split(transport);
         let sha256 = identity(&context)?;
-        definitions.push(CaptureRecord {
-            sequence: 0,
-            exchange_id: 0,
-            kind: CaptureRecordKind::Unknown {
-                kind: DEFINITION_KIND.into(),
-                payload: serde_json::to_value(Definition {
-                    sha256: sha256.clone(),
-                    context,
-                })?,
-            },
-        });
+        // Compute the identity from the current facts every time. Only generated
+        // definitions may skip serialization here. Caller-supplied records still
+        // pass through validate_definition before dictionary lookup.
+        if !known.seen.contains(&sha256)
+            && (evidence.transports.len() == 1 || pending.insert(sha256.clone()))
+        {
+            definitions.push(CaptureRecord {
+                sequence: 0,
+                exchange_id: 0,
+                kind: CaptureRecordKind::Unknown {
+                    kind: DEFINITION_KIND.into(),
+                    payload: serde_json::to_value(Definition {
+                        sha256: sha256.clone(),
+                        context,
+                    })?,
+                },
+            });
+        }
         transports.push(TransportSample {
             context: sha256,
             sampled_offset_micros: transport.sampled_offset_micros,
@@ -262,8 +271,24 @@ impl WriterContexts {
 pub(crate) struct ReaderContexts {
     definitions: Definitions,
     bytes: usize,
+    certificates: HashMap<String, Arc<[u8]>>,
+    certificate_bytes: usize,
 }
 impl ReaderContexts {
+    pub(crate) fn register_certificate(
+        &mut self,
+        definition: crate::CertificateDefinition,
+        limits: CaptureLimits,
+    ) -> Result<(), CaptureError> {
+        definition.validate_for_capture(limits.uses_format_maximum())?;
+        if !self.certificates.contains_key(&definition.sha256) {
+            self.certificate_bytes = definition.charge(self.certificate_bytes, limits)?;
+            self.certificates
+                .insert(definition.sha256, definition.der.into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn prepare(
         &mut self,
         stored: &StoredRecord,
@@ -290,17 +315,45 @@ impl ReaderContexts {
         }
         let mut codec = base.clone();
         if stored.kind == "performance" {
-            let referenced: ReferencedPerformance = serde_json::from_value(stored.payload.clone())?;
-            if !limits.uses_format_maximum() && referenced.transports.len() > 16 {
+            // Only pin references here. expand() decodes the complete snapshot
+            // once, including all sample fields and their validation.
+            let transports = stored.payload["transports"]
+                .as_array()
+                .ok_or(CaptureError::MalformedRecord("missing transport samples"))?;
+            if !limits.uses_format_maximum() && transports.len() > 16 {
                 return Err(CaptureError::QuotaExceeded);
             }
             let mut selected = Definitions::new();
-            for transport in referenced.transports {
+            for transport in transports {
+                let digest = transport["context"]
+                    .as_str()
+                    .ok_or(CaptureError::MalformedRecord("missing connection context"))?;
+                if selected.contains_key(digest) {
+                    continue;
+                }
                 let context = self
                     .definitions
-                    .get(&transport.context)
+                    .get_mut(digest)
                     .ok_or(CaptureError::MalformedRecord("missing connection context"))?;
-                selected.insert(transport.context, context.clone());
+                // A later sample can supply DER for a previously digest-only chain.
+                // Pin it to this context without changing any earlier frame handles.
+                if let Some(tls) = &context.tls
+                    && tls
+                        .server_chain
+                        .iter()
+                        .chain(&tls.client_chain)
+                        .any(|cert| {
+                            cert.der.is_empty() && self.certificates.contains_key(&cert.sha256)
+                        })
+                    && let Some(tls) = &mut Arc::make_mut(context).tls
+                {
+                    for cert in tls.server_chain.iter_mut().chain(&mut tls.client_chain) {
+                        if let Some(der) = self.certificates.get(&cert.sha256) {
+                            cert.der = der.clone();
+                        }
+                    }
+                }
+                selected.insert(digest.to_owned(), context.clone());
             }
             // Keep only the connection definitions used by this record. Lazy body frames retain no dictionary.
             codec.connections = Arc::new(selected);
@@ -317,13 +370,13 @@ pub(crate) fn expand(
     if stored.kind == DEFINITION_KIND {
         validate_definition(stored, limits)?;
     } else if stored.kind == "performance" {
-        let referenced: ReferencedPerformance = serde_json::from_value(stored.payload.clone())?;
+        let referenced = ReferencedPerformance::deserialize(&stored.payload)?;
         if !limits.uses_format_maximum() && referenced.transports.len() > 16 {
             return Err(CaptureError::QuotaExceeded);
         }
         let mut evidence = PerformanceEvidence {
             points: referenced.points,
-            transports: Vec::new(),
+            transports: Vec::with_capacity(referenced.transports.len()),
             protocols: referenced.protocols,
             work: referenced.work,
         };
@@ -363,6 +416,7 @@ mod tests {
             },
             &evidence,
             CaptureLimits::default(),
+            &WriterContexts::default(),
         )
         .unwrap()
         .0

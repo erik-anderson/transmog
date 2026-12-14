@@ -17,7 +17,6 @@ mod support_profile;
 mod support_recording;
 
 use std::{
-    collections::HashSet,
     env,
     error::Error,
     fs::{self, File, OpenOptions},
@@ -469,14 +468,10 @@ fn capture_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
 }
 
 fn recover_file(arguments: &[String]) -> Result<RecoveredCapture, Box<dyn Error>> {
-    Ok(recover_file_with_password(arguments)?.0)
-}
-fn recover_file_with_password(
-    arguments: &[String],
-) -> Result<(RecoveredCapture, Option<transmog_capture::CapturePassword>), Box<dyn Error>> {
-    with_capture_password(arguments, |file, password| {
+    Ok(with_capture_password(arguments, |file, password| {
         transmog_capture::recover_with_password(file, CaptureLimits::default(), password)
-    })
+    })?
+    .0)
 }
 
 fn with_capture_password<T>(
@@ -517,37 +512,7 @@ fn scan_capture(
     count_exchanges: bool,
 ) -> Result<(CaptureSummary, u64), transmog_capture::CaptureError> {
     let mut reader = CaptureReader::with_password(input, CaptureLimits::default(), password)?;
-    let mut exchanges = HashSet::new();
-    let mut summary = CaptureSummary {
-        records: 0,
-        exchanges: 0,
-        loss_markers: 0,
-        retained_body_bytes: 0,
-        sealed: false,
-        truncated_tail: false,
-    };
-    // Fully verify each payload, then release it before reading the next frame.
-    while let Some(frame) = reader.read_next()? {
-        summary.records += 1;
-        if count_exchanges && frame.record.exchange_id != 0 {
-            exchanges.insert(frame.record.exchange_id);
-        }
-        match frame.record.kind {
-            transmog_capture::CaptureRecordKind::Loss { .. } => summary.loss_markers += 1,
-            transmog_capture::CaptureRecordKind::BodySegment {
-                bytes: Some(bytes), ..
-            } => {
-                summary.retained_body_bytes = summary
-                    .retained_body_bytes
-                    .saturating_add(bytes.len() as u64);
-            }
-            _ => {}
-        }
-    }
-    summary.exchanges = exchanges.len();
-    summary.sealed = reader.sealed();
-    summary.truncated_tail = reader.truncated_tail();
-    Ok((summary, reader.valid_bytes()))
+    Ok((reader.scan(count_exchanges)?, reader.valid_bytes()))
 }
 
 fn capture_inspect(arguments: &[String]) -> Result<(), Box<dyn Error>> {
@@ -606,46 +571,43 @@ fn capture_seal(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         ],
         &[],
     )?;
-    let (capture, password) = recover_file_with_password(arguments)?;
-    if capture.sealed {
+    let (mut reader, password) = with_capture_password(arguments, |file, password| {
+        CaptureReader::with_password(file, CaptureLimits::default(), password)
+    })?;
+    if reader.sealed() {
+        // A final footer alone says nothing about unread body integrity.
+        // Preserve the corruption diagnostic for damaged sealed inputs.
+        reader.scan(false)?;
         return Err(invalid_input("capture is already sealed").into());
     }
+    // Batch recovery may supply a password file for a mix of protected and plain inputs.
+    let password = password.filter(|_| reader.encrypted());
     let output = PathBuf::from(required_option(arguments, "--output")?);
     output::write_new(&output, |file| {
-        Ok(write_sealed_capture_encoded(
+        Ok(write_sealed_capture(
             file,
-            &capture,
+            &mut reader,
             &transmog_capture::CaptureEncoding { password },
         )?)
     })?;
     println!("CAPTURE={}", output.display());
-    println!("RECOVERED_TAIL={}", capture.truncated_tail);
+    println!("RECOVERED_TAIL={}", reader.truncated_tail());
     Ok(())
 }
 
-#[cfg(test)]
 fn write_sealed_capture<W: Write>(
     output: W,
-    capture: &RecoveredCapture,
-) -> Result<(), transmog_capture::CaptureError> {
-    write_sealed_capture_encoded(
-        output,
-        capture,
-        &transmog_capture::CaptureEncoding::default(),
-    )
-}
-fn write_sealed_capture_encoded<W: Write>(
-    output: W,
-    capture: &RecoveredCapture,
+    reader: &mut CaptureReader<impl Read + std::io::Seek>,
     encoding: &transmog_capture::CaptureEncoding,
 ) -> Result<(), transmog_capture::CaptureError> {
     let mut writer = CaptureWriter::with_encoding(output, CaptureLimits::default(), encoding)?;
-    for record in &capture.records {
+    for record in reader.records() {
+        let record = record?;
         if !matches!(
             record.kind,
             transmog_capture::CaptureRecordKind::Seal { .. }
         ) {
-            writer.append(record)?;
+            writer.append(&record)?;
         }
     }
     writer.seal()
@@ -675,23 +637,33 @@ fn capture_export(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         return Err(invalid_input("SAZ output must be a seekable file, not stdout").into());
     }
     let password = passwords::output(arguments)?;
-    let capture = recover_file(arguments)?;
-    let report = match format {
-        "jsonl" if output == "-" => {
-            let stdout = io::stdout();
-            let mut lock = stdout.lock();
-            JsonLinesExporter::new(&mut lock).export(&capture)?
+    let (report, sealed, truncated) = match format {
+        "jsonl" => {
+            let (mut reader, _) = with_capture_password(arguments, |file, password| {
+                if output == "-" {
+                    // A pipe cannot discard an already published prefix on late corruption.
+                    CaptureReader::open_verified(file, CaptureLimits::default(), password)
+                } else {
+                    CaptureReader::with_password(file, CaptureLimits::default(), password)
+                }
+            })?;
+            let report = if output == "-" {
+                JsonLinesExporter::new(io::stdout().lock()).export_records(reader.records())?
+            } else {
+                output::write_new(Path::new(output), |file| {
+                    Ok(JsonLinesExporter::new(file).export_records(reader.records())?)
+                })?
+            };
+            (report, reader.sealed(), reader.truncated_tail())
         }
-        "jsonl" => output::write_new(Path::new(output), |file| {
-            Ok(JsonLinesExporter::new(file).export(&capture)?)
-        })?,
         "saz" | "saz-extended" => {
+            let capture = recover_file(arguments)?;
             let mode = if format == "saz" {
                 SazMode::Strict
             } else {
                 SazMode::Extended
             };
-            output::write_new(Path::new(output), |file| {
+            let report = output::write_new(Path::new(output), |file| {
                 let mut exporter = SazExporter::new(file, mode, SazLimits::default())?;
                 if let Some(password) = password {
                     exporter = exporter.encrypted(password)?;
@@ -719,14 +691,15 @@ fn capture_export(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                     );
                 }
                 Ok(report)
-            })?
+            })?;
+            (report, capture.sealed, capture.truncated_tail)
         }
         _ => return Err(invalid_input("--format must be jsonl, saz, or saz-extended").into()),
     };
     eprintln!("EXPORTED_RECORDS={}", report.records);
     eprintln!("EXPORTED_BYTES={}", report.bytes);
-    eprintln!("SOURCE_SEALED={}", capture.sealed);
-    eprintln!("SOURCE_TRUNCATED_TAIL={}", capture.truncated_tail);
+    eprintln!("SOURCE_SEALED={sealed}");
+    eprintln!("SOURCE_TRUNCATED_TAIL={truncated}");
     Ok(())
 }
 
@@ -1179,6 +1152,29 @@ mod tests {
         let mut damaged = bytes;
         damaged[usize::try_from(frame.offset + frame.frame_bytes - 1).unwrap()] ^= 1;
         assert!(scan_capture(std::io::Cursor::new(damaged.as_slice()), None, false).is_err());
+        assert!(
+            CaptureReader::open_verified(
+                std::io::Cursor::new(&damaged),
+                CaptureLimits::default(),
+                None
+            )
+            .is_err()
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("damaged.tmcap");
+        let destination = root.path().join("output");
+        std::fs::write(&source, damaged).unwrap();
+        let args = [
+            "--input".into(),
+            source.to_string_lossy().into_owned(),
+            "--output".into(),
+            destination.to_string_lossy().into_owned(),
+        ];
+        let error = capture_seal(&args).unwrap_err();
+        assert!(error.is::<transmog_capture::CaptureError>());
+        assert!(capture_export(&args).is_err());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -1287,19 +1283,69 @@ mod tests {
     }
 
     #[test]
+    fn capture_seal_preserves_encryption_with_a_shared_password_file() {
+        let root = tempfile::tempdir().unwrap();
+        let password = root.path().join("password");
+        std::fs::write(&password, "fixture password\n").unwrap();
+        let limits = CaptureLimits::default();
+        let record = transmog_capture::loss_record(7, 2, 1, "test-gap");
+        for encrypted in [false, true] {
+            let source = root.path().join(format!("source-{encrypted}.tmcap"));
+            let output = root.path().join(format!("output-{encrypted}.tmcap"));
+            let encoding = transmog_capture::CaptureEncoding {
+                password: encrypted
+                    .then(|| passwords::read_file(password.to_str().unwrap()).unwrap()),
+            };
+            let mut writer = CaptureWriter::with_encoding(Vec::new(), limits, &encoding).unwrap();
+            writer.append(&record).unwrap();
+            let original = writer.into_inner().unwrap();
+            std::fs::write(&source, &original).unwrap();
+            capture_seal(&[
+                "--input".into(),
+                source.to_string_lossy().into_owned(),
+                "--output".into(),
+                output.to_string_lossy().into_owned(),
+                "--source-password-file".into(),
+                password.to_string_lossy().into_owned(),
+            ])
+            .unwrap();
+            assert_eq!(std::fs::read(&source).unwrap(), original);
+            if encrypted {
+                assert!(matches!(
+                    CaptureReader::new(File::open(&output).unwrap(), limits),
+                    Err(transmog_capture::CaptureError::PasswordRequired)
+                ));
+            }
+            let mut reader = CaptureReader::with_password(
+                File::open(&output).unwrap(),
+                limits,
+                encoding.password.as_ref(),
+            )
+            .unwrap();
+            assert!(reader.sealed());
+            assert_eq!(reader.records().next().unwrap().unwrap(), record);
+        }
+    }
+
+    #[test]
     fn recovered_native_capture_can_be_resealed_without_mutating_records() {
         let source_record = transmog_capture::loss_record(7, 2, 1, "test-gap");
         let mut source = CaptureWriter::new(Vec::new(), CaptureLimits::default()).unwrap();
         source.append(&source_record).unwrap();
-        let recovered = transmog_capture::recover(
-            std::io::Cursor::new(&source.into_inner().unwrap()[..]),
+        let mut reader = CaptureReader::new(
+            std::io::Cursor::new(source.into_inner().unwrap()),
             CaptureLimits::default(),
         )
         .unwrap();
-        assert!(!recovered.sealed);
+        assert!(!reader.sealed());
 
         let mut output = Vec::new();
-        write_sealed_capture(&mut output, &recovered).unwrap();
+        write_sealed_capture(
+            &mut output,
+            &mut reader,
+            &transmog_capture::CaptureEncoding::default(),
+        )
+        .unwrap();
         let sealed =
             transmog_capture::recover(std::io::Cursor::new(&output[..]), CaptureLimits::default())
                 .unwrap();

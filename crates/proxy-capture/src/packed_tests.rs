@@ -12,6 +12,31 @@ fn pair(id: u128, upstream: bool, bytes: Vec<u8>) -> CaptureRecord {
 }
 
 #[test]
+fn circular_copy_checks_the_incoming_body_even_when_a_paired_blob_exists() {
+    let mut writer = CaptureWriter::new(Vec::new(), CaptureLimits::default()).unwrap();
+    writer.append(&pair(1, true, vec![1; 64])).unwrap();
+    let mut record = pair(1, false, vec![1; 64]);
+    if let CaptureRecordKind::BodySegment { bytes, .. } = &mut record.kind {
+        *bytes = None;
+    }
+    let mut stored = store(&record).unwrap();
+    stored.body_index = Some(StoredBodyIndex {
+        frame_bytes: 0,
+        bytes: 64,
+        digest: Sha256::digest([1; 64]).into(),
+    });
+    let damaged = CompressedChunk {
+        codec: 0,
+        expanded: 64,
+        bytes: vec![2; 64],
+    };
+    assert!(matches!(
+        writer.append_compressed(stored, damaged),
+        Err(CaptureError::AuthenticationFailed)
+    ));
+}
+
+#[test]
 fn body_expansion_must_match_index_before_decoding() {
     for password in [None, Some(CapturePassword::new("body size review".into()))] {
         let limits = CaptureLimits::default();
@@ -145,8 +170,8 @@ fn exact_and_near_identical_boundaries_share_bodies_with_bounded_lazy_reads() {
                 let json = packed::read_object(
                     &mut Cursor::new(&bytes),
                     &frames[1].codec,
-                    location.page.offset,
-                    u64::from(location.page.bytes),
+                    location.page.node.offset,
+                    u64::from(location.page.node.bytes),
                     LEAF,
                     INDEX_LIMIT,
                     None,

@@ -10,6 +10,7 @@
 //! proxy boundary or hook effect.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     io::{Seek, Write},
@@ -385,7 +386,7 @@ impl<W: Write + Seek> SazExporter<W> {
 
 #[derive(Default)]
 #[allow(clippy::struct_excessive_bools)] // Independent stream, body completeness and loss evidence.
-struct Session {
+struct Session<'a> {
     stream: Option<transmog_core::stream::StreamProtocol>,
     started_authority: Option<String>,
     websocket_messages: Vec<transmog_core::stream::StreamMessage>,
@@ -410,10 +411,8 @@ struct Session {
     ordering_unix_nanos: Option<u128>,
     request: Option<CapturedRequest>,
     response: Option<CapturedResponse>,
-    request_body: Vec<u8>,
-    response_body: Vec<u8>,
-    request_body_incomplete: bool,
-    response_body_incomplete: bool,
+    request_body: HttpBody<'a>,
+    response_body: HttpBody<'a>,
     request_body_completion: BodyCompletion,
     response_body_completion: BodyCompletion,
     loss: bool,
@@ -424,7 +423,7 @@ struct Session {
 
 fn mapped_connect_sessions(ordered: &[(Option<u128>, Session)]) -> Vec<Option<usize>> {
     use serde_json::Value;
-    fn source(session: &Session) -> Option<(&str, &Value)> {
+    fn source<'a>(session: &'a Session<'_>) -> Option<(&'a str, &'a Value)> {
         let source = session.evidence.provenance.as_ref()?.get("source")?;
         Some((source.get("traceId")?.as_str()?, source.get("sazSource")?))
     }
@@ -476,6 +475,85 @@ enum BodyCompletion {
     Complete,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum BodySamples {
+    #[default]
+    Intact,
+    // The source flags truncation but supplied every observed byte so far.
+    Truncated,
+    // Later samples would create false adjacency in the single SAZ entity.
+    Gap,
+}
+
+#[derive(Default)]
+struct HttpBody<'a> {
+    parts: Vec<Cow<'a, [u8]>>,
+    len: usize,
+    samples: BodySamples,
+}
+
+impl From<Vec<u8>> for HttpBody<'_> {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            len: bytes.len(),
+            parts: vec![Cow::Owned(bytes)],
+            samples: BodySamples::Intact,
+        }
+    }
+}
+
+impl<'a> HttpBody<'a> {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn observe(
+        &mut self,
+        bytes: &'a [u8],
+        observed: usize,
+        truncated: bool,
+        closed: bool,
+        limit: usize,
+    ) -> Result<(), SazError> {
+        if bytes.len() > observed {
+            return Err(SazError::InvalidArchive);
+        }
+        if closed || self.samples == BodySamples::Gap {
+            self.samples = BodySamples::Gap;
+            return Ok(());
+        }
+        if bytes.len() < observed {
+            self.samples = BodySamples::Gap;
+        } else if truncated {
+            self.samples = BodySamples::Truncated;
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.len = self
+            .len
+            .checked_add(bytes.len())
+            .filter(|&len| len <= limit)
+            .ok_or(SazError::BodyLimitExceeded)?;
+        // Borrow the recovered samples. Coalesce tiny fragments to bound
+        // descriptor overhead and the number of calls into the ZIP writer.
+        if bytes.len() < 1024
+            && let Some(last) = self.parts.last_mut()
+            && (last.len() < 1024
+                || matches!(last, Cow::Owned(_)) && last.len() + bytes.len() <= 8192)
+        {
+            last.to_mut().extend_from_slice(bytes);
+        } else {
+            self.parts.push(Cow::Borrowed(bytes));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 struct CapturedRequest {
     method: String,
@@ -509,7 +587,7 @@ fn collect_sessions(
     capture: &RecoveredCapture,
     limits: SazLimits,
     mode: SazMode,
-) -> Result<BTreeMap<u128, Session>, SazError> {
+) -> Result<BTreeMap<u128, Session<'_>>, SazError> {
     let mut sessions = BTreeMap::<u128, Session>::new();
     let mut head_terminated = BTreeSet::new();
     let mut upstream_responses = BTreeMap::new();
@@ -702,37 +780,26 @@ fn collect_sessions(
                 bytes,
                 truncated,
             } => {
-                let (body, incomplete, completed) = match boundary {
-                    ExchangeBoundary::ClientRequest => (
-                        &mut session.request_body,
-                        &mut session.request_body_incomplete,
-                        session.request_body_completion,
-                    ),
-                    ExchangeBoundary::ClientResponse => (
-                        &mut session.response_body,
-                        &mut session.response_body_incomplete,
-                        session.response_body_completion,
-                    ),
+                let (body, completed) = match boundary {
+                    ExchangeBoundary::ClientRequest => {
+                        (&mut session.request_body, session.request_body_completion)
+                    }
+                    ExchangeBoundary::ClientResponse => {
+                        (&mut session.response_body, session.response_body_completion)
+                    }
                     ExchangeBoundary::UpstreamRequest | ExchangeBoundary::UpstreamResponse => {
                         continue;
                     }
                 };
-                *incomplete |= completed == BodyCompletion::Complete;
-                let Some(bytes) = bytes else {
-                    *incomplete |= *truncated || *byte_count > 0;
-                    continue;
-                };
-                *incomplete |= *truncated || bytes.len() != *byte_count;
-                let next = body
-                    .len()
-                    .checked_add(bytes.len())
-                    .ok_or(SazError::BodyLimitExceeded)?;
-                if next > limits.max_body_bytes_per_direction {
-                    return Err(SazError::BodyLimitExceeded);
-                }
-                body.extend_from_slice(bytes);
+                body.observe(
+                    bytes.as_deref().unwrap_or_default(),
+                    *byte_count,
+                    *truncated,
+                    session.loss || completed == BodyCompletion::Complete,
+                    limits.max_body_bytes_per_direction,
+                )?;
             }
-            CaptureRecordKind::Loss { .. } => session.loss = true,
+            CaptureRecordKind::Loss { count, .. } => session.loss |= *count != 0,
             CaptureRecordKind::Completed => session.terminal = TerminalState::Completed,
             CaptureRecordKind::Failed { category, message } => {
                 session.terminal = TerminalState::Failed;
@@ -901,13 +968,13 @@ fn response_has_no_entity(request_method: &str, status: u16) -> bool {
         || request_method == "CONNECT" && (200..300).contains(&status)
 }
 
-fn render_request(
+fn render_request<'a>(
     request: &CapturedRequest,
-    body: &[u8],
+    body: &'a HttpBody<'a>,
     trailers: &[CapturedHeader],
     protocol: &str,
     chunked: Option<&[CapturedHeader]>,
-) -> Result<(Vec<u8>, bool), SazError> {
+) -> Result<(WireMessage<'a>, bool), SazError> {
     validate_line_component(request.method.as_bytes())?;
     validate_line_component(request.target.as_bytes())?;
     let asterisk = import::saved_asterisk_target(&request.method, &request.target);
@@ -957,22 +1024,22 @@ fn render_request(
         output.extend_from_slice(authority.as_bytes());
         output.extend_from_slice(b"\r\n");
     }
-    render_entity(&mut output, &request.headers, body, trailers, chunked)?;
-    Ok((output, generated_host))
+    let wire = render_entity(output, &request.headers, body, trailers, chunked)?;
+    Ok((wire, generated_host))
 }
 
-fn render_response(
+fn render_response<'a>(
     response: &CapturedResponse,
-    body: &[u8],
+    body: &'a HttpBody<'a>,
     trailers: &[CapturedHeader],
     protocol: &str,
     reason: &str,
     bodyless: bool,
-) -> Result<Vec<u8>, SazError> {
+) -> Result<WireMessage<'a>, SazError> {
     if !(100..=999).contains(&response.status) {
         return Err(SazError::UnsafeWireField);
     }
-    let mut output = format!("{protocol} {} {reason}\r\n", response.status).into_bytes();
+    let output = format!("{protocol} {} {reason}\r\n", response.status).into_bytes();
     if reason.contains(['\r', '\n']) {
         return Err(SazError::UnsafeWireField);
     }
@@ -984,8 +1051,7 @@ fn render_response(
     } else {
         chunked_headers(&headers, trailers)
     };
-    render_entity(&mut output, &headers, body, trailers, chunked.as_deref())?;
-    Ok(output)
+    render_entity(output, &headers, body, trailers, chunked.as_deref())
 }
 
 fn cache_headers_first(headers: &[CapturedHeader]) -> std::borrow::Cow<'_, [CapturedHeader]> {
@@ -1083,28 +1149,54 @@ fn chunked_headers(
     Some(fields)
 }
 
-fn render_entity(
-    output: &mut Vec<u8>,
+// Validate the framing before starting a member, then stream the retained prefix.
+struct WireMessage<'a> {
+    prefix: Vec<u8>,
+    body: &'a HttpBody<'a>,
+    suffix: Vec<u8>,
+}
+
+impl WireMessage<'_> {
+    fn write_to<W: Write + Seek>(
+        &self,
+        writer: &mut ZipWriter<W>,
+        name: &str,
+        options: FileOptions<'_, '_, ()>,
+    ) -> Result<(), SazError> {
+        writer.start_file(name, options)?;
+        writer.write_all(&self.prefix)?;
+        for part in &self.body.parts {
+            writer.write_all(part)?;
+        }
+        writer.write_all(&self.suffix)?;
+        Ok(())
+    }
+}
+
+fn render_entity<'a>(
+    mut prefix: Vec<u8>,
     headers: &[CapturedHeader],
-    body: &[u8],
+    body: &'a HttpBody<'a>,
     trailers: &[CapturedHeader],
     chunked: Option<&[CapturedHeader]>,
-) -> Result<(), SazError> {
-    render_headers(output, chunked.unwrap_or(headers))?;
-    output.extend_from_slice(b"\r\n");
-    if chunked.is_none() {
-        output.extend_from_slice(body);
-        return Ok(());
+) -> Result<WireMessage<'a>, SazError> {
+    render_headers(&mut prefix, chunked.unwrap_or(headers))?;
+    prefix.extend_from_slice(b"\r\n");
+    let mut suffix = Vec::new();
+    if chunked.is_some() {
+        if !body.is_empty() {
+            write!(&mut prefix, "{:X}\r\n", body.len())?;
+            suffix.extend_from_slice(b"\r\n");
+        }
+        suffix.extend_from_slice(b"0\r\n");
+        render_headers(&mut suffix, trailers)?;
+        suffix.extend_from_slice(b"\r\n");
     }
-    if !body.is_empty() {
-        output.extend_from_slice(format!("{:X}\r\n", body.len()).as_bytes());
-        output.extend_from_slice(body);
-        output.extend_from_slice(b"\r\n");
-    }
-    output.extend_from_slice(b"0\r\n");
-    render_headers(output, trailers)?;
-    output.extend_from_slice(b"\r\n");
-    Ok(())
+    Ok(WireMessage {
+        prefix,
+        body,
+        suffix,
+    })
 }
 
 fn request_headers_lost(original: &[CapturedHeader], archived: &[CapturedHeader]) -> bool {
@@ -1304,15 +1396,19 @@ fn write_http_session<W: Write + Seek>(
     let request = represented.as_ref().unwrap_or(original_request);
     let websocket_request = websocket::request(session, request);
     let request = websocket_request.as_ref().unwrap_or(request);
-    let request_incomplete = session.request_body_incomplete
+    let request_incomplete = session.request_body.samples != BodySamples::Intact
         || session.loss
+        || (session.request_representation.is_none()
+            && session
+                .client_body_length
+                .is_some_and(|length| length != session.request_body.len() as u64))
         || !body_finished(
             session.request_representation.as_ref(),
             session.request_body_completion,
             session.terminal,
             session.request_body.len(),
         );
-    let response_incomplete = session.response_body_incomplete
+    let response_incomplete = session.response_body.samples != BodySamples::Intact
         || session.loss
         || !body_finished(
             session.response_representation.as_ref(),
@@ -1337,8 +1433,10 @@ fn write_http_session<W: Write + Seek>(
     )?;
     // Preserve retained bytes even when their head is missing. Only an empty,
     // uncaptured response gets explanatory text for ordinary Fiddler inspectors.
+    let diagnostic_body;
     let response_body = if session.response.is_none() && session.response_body.is_empty() {
-        diagnostic.2.as_bytes()
+        diagnostic_body = HttpBody::from(diagnostic.2.into_bytes());
+        &diagnostic_body
     } else {
         &session.response_body
     };
@@ -1417,14 +1515,15 @@ fn write_http_session<W: Write + Seek>(
     )?;
     if opaque_response.is_some()
         && websocket_response.is_none()
-        && import::check_rendered_response_head(&response_wire, &metadata, &request.method).is_err()
+        && import::check_rendered_response_head(&response_wire.prefix, &metadata, &request.method)
+            .is_err()
     {
         // The CONNECT details also live in metadata. Keep the original head
         // readable if adding those display fields would exceed its budget.
         response_wire = render(response_before_connect_diagnostics)?;
     }
-    write_member(writer, &format!("raw/{id}_c.txt"), &request_wire, options)?;
-    write_member(writer, &format!("raw/{id}_s.txt"), &response_wire, options)?;
+    request_wire.write_to(writer, &format!("raw/{id}_c.txt"), options)?;
+    response_wire.write_to(writer, &format!("raw/{id}_s.txt"), options)?;
     write_member(
         writer,
         &format!("raw/{id}_m.xml"),
@@ -1668,8 +1767,13 @@ mod tests {
                 target: target.into(),
                 headers: Vec::new(),
             };
-            let (bytes, _) = render_request(&request, &[], &[], "HTTP/1.1", None).unwrap();
-            assert!(bytes.starts_with(format!("CONNECT {authority} HTTP/1.1\r\n").as_bytes()));
+            let empty = HttpBody::default();
+            let (bytes, _) = render_request(&request, &empty, &[], "HTTP/1.1", None).unwrap();
+            assert!(
+                bytes
+                    .prefix
+                    .starts_with(format!("CONNECT {authority} HTTP/1.1\r\n").as_bytes())
+            );
         }
     }
 
@@ -2486,6 +2590,223 @@ mod tests {
                     assert_eq!(retained, expected);
                 }
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "synthetic TMCap to SAZ export benchmark, run in release mode"]
+    fn measure_large_body_export() {
+        const SIZE: usize = 32 * 1024 * 1024;
+        let mut source = capture(true, true);
+        for record in &mut source.records {
+            if let CaptureRecordKind::BodySegment {
+                byte_count, bytes, ..
+            } = &mut record.kind
+            {
+                *byte_count = SIZE;
+                *bytes = Some(vec![42; SIZE]);
+            }
+        }
+        let start = std::time::Instant::now();
+        let (bytes, report) = export(SazMode::Strict, &source);
+        eprintln!(
+            "export_us={} archive_bytes={}",
+            start.elapsed().as_micros(),
+            bytes.len()
+        );
+        assert_eq!(report.incomplete_bodies, 0);
+        let mut archive =
+            SazArchive::open(Cursor::new(bytes), SazImportLimits::format_maximum()).unwrap();
+        let index = archive.index(|_, _| {}, || false).unwrap();
+        let row = &index.sessions[0];
+        for message in [
+            row.request.as_ref().unwrap(),
+            row.response.as_ref().unwrap(),
+        ] {
+            assert_eq!(
+                archive
+                    .copy_body(&message.body, &mut std::io::sink(), || false)
+                    .unwrap(),
+                SIZE as u64
+            );
+        }
+    }
+
+    #[test]
+    fn fragmented_entity_preserves_order_framing_and_aggregate_limit() {
+        let mut source = capture(true, true);
+        let mut expected = vec![42; 4096];
+        let boundary = ExchangeBoundary::ClientRequest;
+        let chunk = |bytes: Vec<u8>| CaptureRecordKind::BodySegment {
+            boundary,
+            byte_count: bytes.len(),
+            bytes: Some(bytes),
+            truncated: false,
+        };
+        let mut parts = vec![chunk(expected.clone()), chunk(Vec::new())];
+        for value in (0..=255u8).cycle().take(10_000) {
+            expected.push(value);
+            parts.push(chunk(vec![value]));
+        }
+        parts.push(CaptureRecordKind::Trailers {
+            boundary,
+            headers: vec![connections::header("X-End", "complete")],
+        });
+        source.records.splice(
+            1..2,
+            parts.into_iter().map(|kind| CaptureRecord {
+                exchange_id: 42,
+                sequence: 0,
+                kind,
+            }),
+        );
+        for (i, record) in source.records.iter_mut().enumerate() {
+            record.sequence = i as u64 + 1;
+        }
+        let mut limits = SazLimits {
+            max_body_bytes_per_direction: expected.len(),
+            ..SazLimits::default()
+        };
+        let sessions = collect_sessions(&source, limits, SazMode::Strict).unwrap();
+        let body = &sessions[&42].request_body;
+        assert!(matches!(body.parts[0], Cow::Borrowed(_)));
+        assert_eq!(body.parts.len(), 3);
+        for mode in [SazMode::Strict, SazMode::Extended] {
+            let (bytes, report) = export_with_limits(mode, &source, limits);
+            assert_eq!(report.incomplete_bodies, 0);
+            let mut archive =
+                SazArchive::open(Cursor::new(bytes), SazImportLimits::default()).unwrap();
+            let index = archive.index(|_, _| {}, || false).unwrap();
+            let body = &index.sessions[0].request.as_ref().unwrap().body;
+            let mut data = Vec::new();
+            let (_, trailers) = archive
+                .copy_body_with_trailers(body, &mut data, || false)
+                .unwrap();
+            assert_eq!(data, expected);
+            assert!(
+                trailers
+                    .iter()
+                    .any(|field| field.name_eq("X-End") && field.value() == b"complete")
+            );
+        }
+        limits.max_body_bytes_per_direction -= 1;
+        assert!(matches!(
+            collect_sessions(&source, limits, SazMode::Strict),
+            Err(SazError::BodyLimitExceeded)
+        ));
+    }
+
+    #[test]
+    fn conversion_keeps_only_contiguous_prefixes_across_missing_samples() {
+        for boundary in [
+            ExchangeBoundary::ClientRequest,
+            ExchangeBoundary::ClientResponse,
+        ] {
+            let request = boundary == ExchangeBoundary::ClientRequest;
+            for first in [None, Some(b"ab".to_vec())] {
+                let mut source = capture(true, true);
+                let index = if request { 1 } else { 3 };
+                source.records[index].kind = CaptureRecordKind::BodySegment {
+                    boundary,
+                    byte_count: 3,
+                    bytes: first.clone(),
+                    truncated: true,
+                };
+                source.records.insert(
+                    index + 1,
+                    CaptureRecord {
+                        exchange_id: 42,
+                        sequence: 0,
+                        kind: CaptureRecordKind::BodySegment {
+                            boundary,
+                            byte_count: 4,
+                            bytes: Some(b"late".to_vec()),
+                            truncated: false,
+                        },
+                    },
+                );
+                for (i, record) in source.records.iter_mut().enumerate() {
+                    record.sequence = i as u64 + 1;
+                }
+                for mode in [SazMode::Strict, SazMode::Extended] {
+                    let (bytes, report) = export(mode, &source);
+                    assert_eq!(report.incomplete_bodies, 1);
+                    let mut archive =
+                        SazArchive::open(Cursor::new(bytes), SazImportLimits::default()).unwrap();
+                    let index = archive.index(|_, _| {}, || false).unwrap();
+                    let row = &index.sessions[0];
+                    let client = &row.request.as_ref().unwrap().body;
+                    let server = &row.response.as_ref().unwrap().body;
+                    let (body, other) = if request {
+                        (client, server)
+                    } else {
+                        (server, client)
+                    };
+                    assert!(body.dropped);
+                    assert!(!other.dropped);
+                    assert_eq!(
+                        body.wire_bytes,
+                        first.as_ref().map_or(0, |bytes| bytes.len() as u64)
+                    );
+                    if let Some(expected) = &first {
+                        let mut prefix = Vec::new();
+                        archive
+                            .copy_retained_prefix(body, &mut prefix, || false)
+                            .unwrap();
+                        assert_eq!(&prefix, expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn admitted_size_detects_omitted_request_bytes_in_both_profiles() {
+        let mut source = capture(true, true);
+        source.records.insert(
+            0,
+            CaptureRecord {
+                exchange_id: 42,
+                sequence: 0,
+                kind: transmog_capture::message_admission_record_kind(Some(8), false).unwrap(),
+            },
+        );
+        for mode in [SazMode::Strict, SazMode::Extended] {
+            let (bytes, report) = export(mode, &source);
+            assert_eq!(report.incomplete_bodies, 1);
+            let mut archive =
+                SazArchive::open(Cursor::new(bytes), SazImportLimits::default()).unwrap();
+            let index = archive.index(|_, _| {}, || false).unwrap();
+            let row = &index.sessions[0];
+            assert!(row.request.as_ref().unwrap().body.dropped);
+            assert!(!row.response.as_ref().unwrap().body.dropped);
+        }
+    }
+
+    #[test]
+    fn conversion_stops_both_prefixes_at_observer_loss() {
+        for mode in [SazMode::Strict, SazMode::Extended] {
+            let mut source = capture(true, true);
+            for record in &mut source.records[2..] {
+                record.sequence += 1;
+            }
+            source
+                .records
+                .insert(2, transmog_capture::loss_record(42, 3, 1, "gap"));
+            let (bytes, report) = export(mode, &source);
+            assert_eq!(report.incomplete_bodies, 1);
+            let mut archive =
+                SazArchive::open(Cursor::new(bytes), SazImportLimits::default()).unwrap();
+            let index = archive.index(|_, _| {}, || false).unwrap();
+            let row = &index.sessions[0];
+            let mut prefix = Vec::new();
+            archive
+                .copy_retained_prefix(&row.request.as_ref().unwrap().body, &mut prefix, || false)
+                .unwrap();
+            assert_eq!(prefix, b"req");
+            let response = &row.response.as_ref().unwrap().body;
+            assert!(response.dropped);
+            assert_eq!(response.wire_bytes, 0);
         }
     }
 

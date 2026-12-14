@@ -906,6 +906,7 @@ fn har(
             format!("{:032x}", id.0),
             TraceEntry {
                 marker_anchor: None,
+                started_authority: None,
                 trace_id: trace_id.into(),
                 original_id: (position + 1).to_string(),
                 original_number: None,

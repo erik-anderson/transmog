@@ -490,7 +490,6 @@ fn write(
             password: password.clone(),
         },
         progress,
-        scope,
         options.include_original_context,
         &project_sources(
             &original_sources,
@@ -629,7 +628,6 @@ fn write_records(
     redact: bool,
     encoding: &transmog_capture::CaptureEncoding,
     progress: &Progress,
-    scope: &SaveScope,
     include_original_context: bool,
     original_sources: &[crate::traces::TraceMetadataView],
 ) -> Result<usize, AppError> {
@@ -683,6 +681,7 @@ fn write_records(
         )?;
     }
     let mut incomplete = 0;
+    let mut body_buffer = Vec::new();
     notify(progress, "writing", 0, sessions.len());
     for (position, session) in sessions.iter().enumerate() {
         incomplete += write_session(
@@ -692,7 +691,7 @@ fn write_records(
             session,
             redact,
             None,
-            scope,
+            &mut body_buffer,
         )?;
         notify(progress, "writing", position + 1, sessions.len());
     }
@@ -771,6 +770,7 @@ pub(crate) fn source_entry(application: &Application, session: &SessionSnapshot)
         .entry(&format!("{id:032x}"))
         .unwrap_or_else(|| TraceEntry {
             marker_anchor: None,
+            started_authority: None,
             trace_id: "live".into(),
             original_id: format!("{id:032x}"),
             original_number: None,
@@ -798,27 +798,33 @@ pub(crate) fn write_session<W: Write>(
     session: &SessionSnapshot,
     redact: bool,
     provenance: Option<TraceEntry>,
-    scope: &SaveScope,
+    body_buffer: &mut Vec<u8>,
 ) -> Result<usize, AppError> {
     let id = session.exchange_id.0;
     let mut sequence = 0;
     let mut emit = |mut kind| {
         if redact {
-            crate::export_privacy::redact(&mut kind);
+            crate::export_privacy::redact(&mut kind)?;
         }
         sequence += 1;
         append(writer, id, sequence, kind)
     };
+    let mut entry = provenance.unwrap_or_else(|| source_entry(application, session));
     emit(CaptureRecordKind::ExchangeStarted {
         client_addr: session.metadata.client_addr.to_string(),
         client_identity: session.metadata.client_identity.clone(),
         listener_addr: session.metadata.listener_addr.to_string(),
-        authority: session
-            .metadata
-            .original_target
-            .as_target()
-            .authority
-            .clone(),
+        authority: entry.started_authority.take().map_or_else(
+            || {
+                session
+                    .metadata
+                    .original_target
+                    .as_target()
+                    .authority
+                    .clone()
+            },
+            String::from,
+        ),
         started_unix_nanos: session
             .metadata
             .started_at
@@ -826,7 +832,6 @@ pub(crate) fn write_session<W: Write>(
             .unwrap_or_default()
             .as_nanos(),
     })?;
-    let mut entry = provenance.unwrap_or_else(|| source_entry(application, session));
     let prepared = crate::composer_response::PREPARED_REQUEST_NOTE;
     if crate::composer_response::is_prepared_request(session)
         && entry.diagnostics.len() < 64
@@ -872,17 +877,13 @@ pub(crate) fn write_session<W: Write>(
         kind: "request-order".into(),
         payload: serde_json::json!({"version":1,"ordinal":session.request_number.to_string()}),
     })?;
-    let mut client_body_length = None;
     for head in &session.request_heads {
-        if head.boundary == ExchangeBoundary::ClientRequest {
-            client_body_length = session.metadata.client_body_length;
-        }
         let target = &head.head.target;
         emit(CaptureRecordKind::RequestHead {
             boundary: head.boundary,
             method: head.head.method.clone(),
             target: transmog_capture::recorded_request_target(target),
-            headers: headers(&head.head.headers),
+            headers: headers(&head.head.headers, redact),
         })?;
     }
     let mut upstream_response_ended_at_headers = false;
@@ -893,23 +894,20 @@ pub(crate) fn write_session<W: Write>(
         emit(CaptureRecordKind::ResponseHead {
             boundary: head.boundary,
             status: head.head.status,
-            headers: headers(&head.head.headers),
+            headers: headers(&head.head.headers, redact),
         })?;
     }
     if let Some(response) = &session.breakpoint_local_response {
-        let mut fields = response.head.headers.clone();
-        if redact {
-            fields.redact_sensitive();
-        }
         emit(breakpoint_local_response_record_kind(
             response.head.status,
-            &headers(&fields),
+            &headers(&response.head.headers, redact),
             response.body_length,
         ))?;
     }
-    if let Some(admission) =
-        message_admission_record_kind(client_body_length, upstream_response_ended_at_headers)
-    {
+    if let Some(admission) = message_admission_record_kind(
+        session.metadata.client_body_length,
+        upstream_response_ended_at_headers,
+    ) {
         emit(admission)?;
     }
     let mut breakpoint_effects = entry.breakpoint_effects;
@@ -1022,6 +1020,7 @@ pub(crate) fn write_session<W: Write>(
     }
 
     let mut incomplete = 0;
+    let bodies = store.metadata(session.exchange_id);
     for boundary in [
         ExchangeBoundary::ClientRequest,
         ExchangeBoundary::UpstreamRequest,
@@ -1029,27 +1028,24 @@ pub(crate) fn write_session<W: Write>(
         ExchangeBoundary::ClientResponse,
     ] {
         let observed = session.bodies.iter().find(|body| body.boundary == boundary);
-        let metadata = store
-            .metadata(session.exchange_id)
-            .into_iter()
+        let metadata = bodies
+            .iter()
             .find(|body| body.boundary == crate::inspector::boundary(boundary));
         if metadata.is_none() && observed.is_none() {
             continue;
         }
-        let keep_retained = !matches!(scope, SaveScope::Traffic)
-            && metadata
-                .as_ref()
-                .is_some_and(|body| body.retained_bytes > 0);
+        let keep_retained = metadata.is_some_and(|body| body.retained_bytes > 0);
         if let Ok(body) = store.open_context(session.exchange_id, boundary, !keep_retained) {
             let recorded = body.metadata();
-            let complete = recorded.availability == crate::BodyAvailability::Complete;
+            let expected = body.contiguous_bytes();
+            let complete = recorded.availability == crate::BodyAvailability::Complete
+                && expected == recorded.retained_bytes;
             let observed_bytes = recorded.observed_bytes;
             emit(CaptureRecordKind::Unknown {
                 kind: "body-representation".into(),
-                payload: serde_json::json!({"boundary":crate::inspector::boundary(boundary),"observedBytes":observed_bytes,"retainedBytes":recorded.retained_bytes,"complete":complete,"mediaType":recorded.media_type,"charset":recorded.charset,"contentCodings":recorded.content_codings}),
+                payload: serde_json::json!({"boundary":crate::inspector::boundary(boundary),"observedBytes":observed_bytes,"retainedBytes":expected,"complete":complete,"mediaType":recorded.media_type,"charset":recorded.charset,"contentCodings":recorded.content_codings}),
             })?;
-            let expected = body.metadata().retained_bytes;
-            let length_known = body.metadata().length_known;
+            let length_known = recorded.length_known;
             // Imported prefixes need an EOF read for archive integrity checks.
             // A growing live body stays bounded by the prefix described by its lease.
             let limit = if complete || session.imported {
@@ -1059,10 +1055,12 @@ pub(crate) fn write_session<W: Write>(
             };
             let mut body = body.take(limit);
             let mut copied = 0u64;
-            let mut buffer = vec![0u8; 128 * 1024];
+            if body_buffer.is_empty() {
+                body_buffer.resize(128 * 1024, 0);
+            }
             loop {
                 let count = body
-                    .read(&mut buffer)
+                    .read(body_buffer)
                     .map_err(|_| error("Retained body changed or could not be read"))?;
                 if count == 0 {
                     break;
@@ -1074,7 +1072,7 @@ pub(crate) fn write_session<W: Write>(
                 emit(CaptureRecordKind::BodySegment {
                     boundary,
                     byte_count: count,
-                    bytes: Some(buffer[..count].to_vec()),
+                    bytes: Some(body_buffer[..count].to_vec()),
                     truncated: false,
                 })?;
             }
@@ -1103,7 +1101,7 @@ pub(crate) fn write_session<W: Write>(
                 return Err(error("Retained body changed or could not be read"));
             }
             incomplete += 1;
-            let count = metadata.as_ref().map_or_else(
+            let count = metadata.map_or_else(
                 || observed.map_or(0, |body| body.observed_bytes),
                 |body| body.observed_bytes,
             );
@@ -1118,7 +1116,7 @@ pub(crate) fn write_session<W: Write>(
         if let Some(trailers) = observed.and_then(|body| body.trailers.as_ref()) {
             emit(CaptureRecordKind::Trailers {
                 boundary,
-                headers: headers(trailers),
+                headers: headers(trailers, redact),
             })?;
         }
     }
@@ -1144,12 +1142,16 @@ pub(crate) fn write_session<W: Write>(
     })?;
     Ok(incomplete)
 }
-fn headers(block: &HeaderBlock) -> Vec<CapturedHeader> {
+// Skip sensitive bytes before copying or expanding them into breakpoint JSON.
+// The final export projection also covers already-serialized evidence.
+fn headers(block: &HeaderBlock, redact: bool) -> Vec<CapturedHeader> {
     block
         .iter()
         .map(|field| CapturedHeader {
             name: field.name().to_vec(),
-            value: (!field.is_redacted()).then(|| field.value().to_vec()),
+            value: (!(field.is_redacted()
+                || redact && crate::export_privacy::sensitive(field.name())))
+            .then(|| field.value().to_vec()),
             original_value_bytes: field.original_value_bytes(),
         })
         .collect()

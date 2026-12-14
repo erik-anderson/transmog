@@ -459,10 +459,9 @@
   },
   "stream-content-short": {
     "indexed": {
-      "records": [
-        "stream-message"
-      ],
-      "sealed": false
+      "stage": "index",
+      "records": [],
+      "error": "InvalidMagic"
     },
     "full": {
       "stage": "full",

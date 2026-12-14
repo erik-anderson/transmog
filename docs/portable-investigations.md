@@ -396,7 +396,8 @@ Selected evidence uses the production native session writer: retained boundary
 bodies, original entry IDs, raw fields, stream payloads, truncation, local response
 snapshot/operation evidence and per-exchange loss remain recorded. Capture-wide
 loss is preserved separately from per-request attribution, both in source context
-and native derived output. Parent artifact hashes come from pinned input handles,
+and native derived output. Incomplete bodies include their readable prefix.
+Samples beyond a gap remain outside that prefix. Parent artifact hashes come from pinned input handles,
 with bounded streaming and change checks against the indexed file's size/time.
 The internal source key inside that exact artifact is retained. Changed originals
 fail export; filenames and new runtime trace IDs are not used as origin identity.

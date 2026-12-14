@@ -10,6 +10,7 @@ use crate::compression::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::{
     collections::{BTreeSet, HashMap},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -53,6 +54,12 @@ struct Node {
     count: u64,
     level: u8,
 }
+// Shared across frame handles from one leaf. Keep the digest off the wire and
+// out of per-record storage, even when indexing many tiny body fragments.
+struct IndexedPage {
+    node: Node,
+    digest: [u8; 32],
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
@@ -85,9 +92,12 @@ struct PendingRecord {
     raw: Option<Vec<u8>>,
 }
 enum PendingBody {
+    // Already hashed locally or verified against the scratch descriptor.
+    // Streams need neither a paired dictionary nor a raw copy for sharing.
+    Stream(CompressedChunk),
     Ready(CompressedChunk),
     Worker {
-        result: std::sync::mpsc::Receiver<io::Result<CompressedChunk>>,
+        result: std::sync::mpsc::Receiver<crate::compression::WorkerResult>,
         key: (u128, String),
     },
 }
@@ -109,6 +119,7 @@ pub struct CaptureWriter<W> {
     jobs: VecDeque<PendingRecord>,
     bodies: HashMap<(u128, String), BodyCompression>,
     certificates: BTreeSet<String>,
+    certificate_bytes: usize,
     connections: crate::connections::WriterContexts,
     stream_ids: crate::stream_ids::WriterIds,
     start: u64,
@@ -127,27 +138,32 @@ pub struct CaptureWriter<W> {
     generation: u64,
 }
 
-fn check_metadata_record(
+pub(super) fn encode_metadata_record(
     record: &CaptureRecord,
     stored: &mut StoredRecord,
     limits: CaptureLimits,
-) -> Result<(), CaptureError> {
+) -> Result<Vec<u8>, CaptureError> {
     let bytes = serde_json::to_vec(stored)?;
-    let original = metadata::check_record(&bytes, limits);
-    // Keep using compact header encoding for large records even when the
-    // desktop's wire-size allowance would admit the expanded byte arrays.
-    if original.is_ok() && bytes.len() <= CaptureLimits::default().max_record_bytes {
-        return original;
-    }
+    // Large values already use compact headers. A tighter caller budget
+    // can also require compaction for otherwise ordinary fields.
+    let Err(error) = metadata::check_record(&bytes, limits) else {
+        return Ok(bytes);
+    };
     let (CaptureRecordKind::RequestHead { headers, .. }
     | CaptureRecordKind::ResponseHead { headers, .. }
     | CaptureRecordKind::Trailers { headers, .. }) = &record.kind
     else {
-        return original;
+        return Err(error);
     };
+    if !stored.payload["headers"].is_array() {
+        return Err(error);
+    }
+    drop(bytes);
     let compact = crate::SavedHeaderFields::compact(headers, limits.max_record_bytes)?;
     stored.payload["headers"] = serde_json::to_value(compact)?;
-    metadata::check_record(&serde_json::to_vec(stored)?, limits)
+    let bytes = serde_json::to_vec(stored)?;
+    metadata::check_record(&bytes, limits)?;
+    Ok(bytes)
 }
 
 impl<W: Write> CaptureWriter<W> {
@@ -202,6 +218,7 @@ impl<W: Write> CaptureWriter<W> {
             jobs: VecDeque::new(),
             bodies: HashMap::new(),
             certificates: BTreeSet::new(),
+            certificate_bytes: 0,
             connections: crate::connections::WriterContexts::default(),
             stream_ids: crate::stream_ids::WriterIds::default(),
             start,
@@ -256,8 +273,11 @@ impl<W: Write> CaptureWriter<W> {
     /// # Errors
     /// Returns a serialization error if the record cannot be encoded.
     pub fn metadata_record_fits(&self, record: &CaptureRecord) -> Result<bool, CaptureError> {
-        match check_metadata_record(record, &mut store(record)?, self.limits) {
-            Ok(()) => Ok(true),
+        if !super::extension_depth_fits(record, self.limits.uses_format_maximum()) {
+            return Ok(false);
+        }
+        match encode_metadata_record(record, &mut store(record)?, self.limits) {
+            Ok(_) => Ok(true),
             Err(CaptureError::RecordTooLarge { .. } | CaptureError::QuotaExceeded) => Ok(false),
             Err(error) => Err(error),
         }
@@ -285,7 +305,7 @@ impl<W: Write> CaptureWriter<W> {
             .filter_map(|transport| transport.tls.as_ref())
             .flat_map(|tls| tls.server_chain.iter().chain(&tls.client_chain))
         {
-            if !certificate.der.is_empty() && !self.certificates.contains(&certificate.sha256) {
+            if CertificateDefinition::needed(certificate, &self.certificates)? {
                 let definition = CertificateDefinition {
                     sha256: certificate.sha256.clone(),
                     der: certificate.der.to_vec(),
@@ -301,14 +321,15 @@ impl<W: Write> CaptureWriter<W> {
                 })?;
             }
         }
-        let (definitions, snapshot) = crate::connections::split(record, evidence, self.limits)?;
+        let (definitions, snapshot) =
+            crate::connections::split(record, evidence, self.limits, &self.connections)?;
         for definition in definitions {
             self.append_inner(&definition)?;
         }
         self.append_one(&snapshot)
     }
     fn append_inner(&mut self, record: &CaptureRecord) -> Result<(), CaptureError> {
-        super::validate_appended_record(record)?;
+        super::validate_appended_record(record, self.limits.uses_format_maximum())?;
         if let CaptureRecordKind::Performance(evidence) = &record.kind {
             return self.append_performance(record, evidence);
         }
@@ -325,9 +346,11 @@ impl<W: Write> CaptureWriter<W> {
             }
             let definition: CertificateDefinition = serde_json::from_value(payload.clone())?;
             definition.validate_for_capture(self.limits.uses_format_maximum())?;
-            if !self.certificates.insert(definition.sha256) {
+            if self.certificates.contains(&definition.sha256) {
                 return Ok(());
             }
+            self.certificate_bytes = definition.charge(self.certificate_bytes, self.limits)?;
+            self.certificates.insert(definition.sha256);
         }
         if matches!(
             record.kind,
@@ -414,7 +437,6 @@ impl<W: Write> CaptureWriter<W> {
             truncated,
         } = &record.kind
         {
-            raw = Some(bytes.clone());
             let key = (record.exchange_id, super::boundary(*boundary).into());
             let state = self.bodies.entry(key.clone()).or_default();
             body = Some(
@@ -430,7 +452,9 @@ impl<W: Write> CaptureWriter<W> {
                         key,
                     }
                 } else {
-                    PendingBody::Ready(self.compressor.body(bytes, state)?)
+                    let chunk = self.compressor.body(bytes, state)?;
+                    raw = (chunk.codec != 0).then(|| bytes.clone());
+                    PendingBody::Ready(chunk)
                 },
             );
             stored = store(&CaptureRecord {
@@ -449,7 +473,16 @@ impl<W: Write> CaptureWriter<W> {
                 digest: Sha256::digest(bytes).into(),
             });
         } else if let CaptureRecordKind::StreamMessage(message) = &record.kind {
-            let mut metadata = message.clone();
+            if message
+                .payload
+                .len()
+                .saturating_add(message.raw.as_ref().map_or(0, String::len))
+                > BODY_CHUNK_BYTES
+            {
+                // Never queue several arbitrarily large messages behind a worker.
+                self.drain_jobs()?;
+            }
+            let (mut metadata, bytes) = super::split_stream_content(message)?;
             let id = metadata.event_id.take().map(|value| {
                 let (reference, define) = self.stream_ids.store(&value, self.records);
                 if define {
@@ -457,14 +490,6 @@ impl<W: Write> CaptureWriter<W> {
                 }
                 reference
             });
-            let bytes = super::stream_content(&mut metadata)?;
-            if bytes.len() > u32::MAX as usize {
-                return Err(CaptureError::RecordTooLarge {
-                    actual: bytes.len(),
-                    limit: u32::MAX as usize,
-                });
-            }
-            body = Some(PendingBody::Ready(self.compressor.metadata(&bytes)?));
             stored = store(&CaptureRecord {
                 sequence: record.sequence,
                 exchange_id: record.exchange_id,
@@ -476,12 +501,12 @@ impl<W: Write> CaptureWriter<W> {
                 digest: Sha256::digest(&bytes).into(),
             });
             stored.stream_id = id;
-            raw = Some(bytes);
+            body = Some(PendingBody::Stream(self.compressor.message(bytes)?));
         } else {
             stored = store(record)?;
         }
         // Validate before retaining a metadata payload in the bounded job queue.
-        check_metadata_record(record, &mut stored, self.limits)?;
+        encode_metadata_record(record, &mut stored, self.limits)?;
         let ready = !matches!(body, Some(PendingBody::Worker { .. }));
         self.jobs.push_back(PendingRecord {
             stored,
@@ -509,20 +534,34 @@ impl<W: Write> CaptureWriter<W> {
                 return Err(CaptureError::RecordCountExceeded);
             }
             self.drain_jobs()?;
-            if stored.kind == "stream-message"
-                && let Some(value) = stored.payload["eventId"].as_str()
-            {
-                let (reference, define) = self.stream_ids.store(&value.into(), self.records);
-                stored.stream_id = Some(reference);
-                if !define {
-                    stored.payload["eventId"] = serde_json::Value::Null;
+            let descriptor = stored.body_index.ok_or(CaptureError::InvalidMagic)?;
+            let (pending, raw) = if stored.kind == "stream-message" {
+                if body.expanded != descriptor.bytes {
+                    return Err(CaptureError::InvalidMagic);
                 }
-            }
+                let observed = stored.payload["byteCount"]
+                    .as_u64()
+                    .ok_or(CaptureError::InvalidMagic)?;
+                packed::verify_stream(body.bytes.as_slice(), body.codec, descriptor, observed)?;
+                if let Some(value) = stored.payload["eventId"].as_str() {
+                    let (reference, define) = self.stream_ids.store(&value.into(), self.records);
+                    stored.stream_id = Some(reference);
+                    if !define {
+                        stored.payload["eventId"] = serde_json::Value::Null;
+                    }
+                }
+                (PendingBody::Stream(body), None)
+            } else {
+                // Check the incoming bytes even if an opposite boundary already
+                // has a matching descriptor and we can reuse its packed object.
+                let raw = packed::verified_http_chunk(&body, descriptor)?;
+                (PendingBody::Ready(body), raw)
+            };
             self.jobs.push_back(PendingRecord {
                 stored,
                 index: self.records,
-                body: Some(PendingBody::Ready(body)),
-                raw: None,
+                body: Some(pending),
+                raw,
             });
             self.records += 1;
             self.dirty = true;
@@ -549,25 +588,28 @@ impl<W: Write> CaptureWriter<W> {
         else {
             return Ok(());
         };
-        let body = match body {
+        let reference = match body {
             None => None,
-            Some(PendingBody::Ready(chunk)) => Some(chunk),
+            Some(PendingBody::Stream(chunk)) => Some(self.write_body(&mut stored, &chunk, None)?),
+            Some(PendingBody::Ready(chunk)) => {
+                Some(self.store_body(&mut stored, &chunk, raw.as_deref())?)
+            }
             Some(PendingBody::Worker { result, key }) => {
-                let chunk = result
+                let (chunk, raw) = result
                     .recv()
                     .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))??;
                 self.bodies
                     .entry(key)
                     .or_default()
                     .observe(chunk.expanded, &chunk);
-                Some(chunk)
+                Some(self.store_body(&mut stored, &chunk, raw.as_deref())?)
             }
         };
-        let reference = body
-            .map(|chunk| self.store_body(&mut stored, chunk, raw))
-            .transpose()?;
-        let metadata = serde_json::to_vec(&stored)?;
-        metadata::check_record(&metadata, self.limits)?;
+        // Only body descriptors change after the pre-queue validation.
+        // Circular copies also arrive here with a fresh body location.
+        if reference.is_some() {
+            metadata::check_record(&serde_json::to_vec(&stored)?, self.limits)?;
+        }
         let entry = Entry {
             index,
             stored,
@@ -598,8 +640,8 @@ impl<W: Write> CaptureWriter<W> {
     fn store_body(
         &mut self,
         stored: &mut StoredRecord,
-        mut chunk: CompressedChunk,
-        raw: Option<Vec<u8>>,
+        chunk: &CompressedChunk,
+        raw: Option<&[u8]>,
     ) -> Result<BodyRef, CaptureError> {
         let reference;
         let descriptor = stored.body_index.ok_or(CaptureError::InvalidMagic)?;
@@ -629,57 +671,71 @@ impl<W: Write> CaptureWriter<W> {
             stored.body_index = Some(descriptor);
             reference = shared;
         } else {
-            let verify_raw = raw.is_none();
-            let raw = match raw {
-                Some(raw) => raw,
-                None => match chunk.codec {
-                    0 => chunk.bytes.clone(),
-                    1 => zstd::bulk::decompress(&chunk.bytes, descriptor.bytes)?,
-                    _ => return Err(CaptureError::InvalidMagic),
-                },
+            let raw = if chunk.codec == 0 {
+                chunk.bytes.as_slice()
+            } else {
+                raw.ok_or(CaptureError::InvalidMagic)?
             };
-            if raw.len() != descriptor.bytes
-                || (verify_raw && <[u8; 32]>::from(Sha256::digest(&raw)) != descriptor.digest)
-            {
+            if raw.len() != descriptor.bytes {
                 return Err(CaptureError::AuthenticationFailed);
             }
             let mut dictionary = None;
+            let derived;
+            let mut selected = chunk;
             if let Some(base) =
                 pair.and_then(|(key, upstream)| self.sharing.dictionary(key, upstream))
             {
                 let compressed =
-                    zstd::bulk::Compressor::with_dictionary(1, &base.bytes)?.compress(&raw)?;
+                    zstd::bulk::Compressor::with_dictionary(1, &base.bytes)?.compress(raw)?;
                 let saved = chunk.bytes.len().saturating_sub(compressed.len());
                 if saved >= 256 && saved >= raw.len().div_ceil(50) {
-                    chunk = CompressedChunk {
+                    derived = CompressedChunk {
                         codec: 2,
                         expanded: raw.len(),
                         bytes: compressed,
                     };
+                    selected = &derived;
                     dictionary = Some(base.reference);
                 }
             }
-            let bytes = packed::pack(DATA, &chunk)?;
-            let offset = self.append_object_bytes(&bytes)?;
-            let descriptor = StoredBodyIndex {
-                frame_bytes: bytes.len() as u64,
-                ..descriptor
-            };
-            let body = BodyRef { offset, dictionary };
-            stored.body_index = Some(descriptor);
-            self.sharing.insert(descriptor, &body, pair, raw);
-            reference = body;
-            if self.small.as_ref().is_some_and(|small| {
-                small.object_bytes.saturating_add(bytes.len()) > SMALL_CAPTURE_LIMIT
-            }) {
-                self.small = None;
-            }
-            if let Some(small) = &mut self.small {
-                small.object_bytes += bytes.len();
-                small.objects.push((offset, bytes));
-            }
+            reference = self.write_body(stored, selected, dictionary)?;
+            let descriptor = stored.body_index.ok_or(CaptureError::InvalidMagic)?;
+            self.sharing.insert(descriptor, &reference, pair, raw);
         }
         Ok(reference)
+    }
+    fn write_body(
+        &mut self,
+        stored: &mut StoredRecord,
+        chunk: &CompressedChunk,
+        dictionary: Option<packed::BaseRef>,
+    ) -> Result<BodyRef, CaptureError> {
+        let descriptor = stored
+            .body_index
+            .as_mut()
+            .ok_or(CaptureError::InvalidMagic)?;
+        let header = packed::object_header(DATA, chunk)?;
+        let length = header
+            .len()
+            .checked_add(chunk.bytes.len())
+            .ok_or(CaptureError::QuotaExceeded)?;
+        descriptor.frame_bytes = length as u64;
+        // Feed the block buffer directly. Only compact candidates need a
+        // contiguous copy of each packed object for a possible second layout.
+        let offset = self.append_object_bytes(&header)?;
+        self.append_data(&chunk.bytes)?;
+        if self
+            .small
+            .as_ref()
+            .is_some_and(|small| small.object_bytes.saturating_add(length) > SMALL_CAPTURE_LIMIT)
+        {
+            self.small = None;
+        }
+        if let Some(small) = &mut self.small {
+            small.object_bytes += length;
+            small.objects.push((offset, packed::pack(DATA, chunk)?));
+        }
+        Ok(BodyRef { offset, dictionary })
     }
     fn append_object_bytes(&mut self, bytes: &[u8]) -> Result<u64, CaptureError> {
         if self.data.len() == self.codec.payload() {
@@ -1025,11 +1081,9 @@ pub struct CaptureReader<R> {
     codec: FrameCodec,
     stack: Vec<Node>,
     entries: VecDeque<metadata::RawEntry>,
-    certificates: HashMap<String, std::sync::Arc<[u8]>>,
     connections: crate::connections::ReaderContexts,
     stream_ids: crate::stream_ids::ReaderIds,
-    certificate_bytes: usize,
-    page: Option<Node>,
+    page: Option<Arc<IndexedPage>>,
     current_body: Option<(BodyRef, StoredBodyIndex)>,
     records: u64,
     count: u64,
@@ -1048,15 +1102,41 @@ impl<R: Read + Seek> CaptureReader<R> {
     /// # Errors
     /// Reports password, framing, authentication or resource-limit failures.
     pub fn with_password(
-        mut input: R,
+        input: R,
         limits: CaptureLimits,
         password: Option<&CapturePassword>,
     ) -> Result<Self, CaptureError> {
+        Self::open(input, limits, password, false)
+    }
+
+    /// Validates all records before returning a reader at the beginning of
+    /// the same checkpoint. Later appends cannot change the selected roots.
+    /// The source must still be readable and stable during the second pass.
+    /// # Errors
+    /// Reports the same errors as opening and fully scanning the source.
+    pub fn open_verified(
+        input: R,
+        limits: CaptureLimits,
+        password: Option<&CapturePassword>,
+    ) -> Result<Self, CaptureError> {
+        Self::open(input, limits, password, true)
+    }
+
+    fn open(
+        mut input: R,
+        limits: CaptureLimits,
+        password: Option<&CapturePassword>,
+        verify: bool,
+    ) -> Result<Self, CaptureError> {
         let limits = limits.validate()?;
         let mut magic = [0; 9];
-        input
-            .read_exact(&mut magic)
-            .map_err(|_| CaptureError::TruncatedPreamble)?;
+        if let Err(error) = input.read_exact(&mut magic) {
+            return Err(if error.kind() == io::ErrorKind::UnexpectedEof {
+                CaptureError::TruncatedPreamble
+            } else {
+                error.into()
+            });
+        }
         if magic != MAGIC {
             return Err(CaptureError::InvalidMagic);
         }
@@ -1069,33 +1149,15 @@ impl<R: Read + Seek> CaptureReader<R> {
         if end > limits.max_file_bytes || end < start {
             return Err(CaptureError::QuotaExceeded);
         }
-        let blocks = (end - start) / codec.block_bytes() as u64;
-        let mut candidates = Vec::new();
-        if blocks > 0 && (end - start).is_multiple_of(codec.block_bytes() as u64) {
-            candidates.push(blocks - 1);
-        }
-        let mut saved = (0..2)
-            .filter_map(|slot| {
-                codec
-                    .decode_locator(
-                        &locators[slot * LOCATOR_BYTES..(slot + 1) * LOCATOR_BYTES],
-                        slot,
-                    )
-                    .ok()
-            })
-            .collect::<Vec<_>>();
-        saved.sort_unstable_by_key(|item| std::cmp::Reverse(item.0));
-        candidates.extend(saved.into_iter().map(|(_, block)| block));
-        // Generic append-only sinks lack mutable locators. Their recovery search
-        // is bounded to 16 MiB; product file writers always install locators.
-        candidates.extend((blocks.saturating_sub(1024)..blocks).rev());
         let mut found = None;
-        for index in candidates {
-            if index >= blocks {
-                continue;
-            }
-            let Ok((kind, bytes)) = block(&mut input, &codec, index) else {
-                continue;
+        for index in footer_candidates(&codec, &locators, end - start) {
+            // Candidates are complete blocks within the measured file length.
+            // A failed seek/read or a structurally invalid authenticated block
+            // must not silently select an older checkpoint.
+            let (kind, bytes) = match block(&mut input, &codec, index) {
+                Ok(block) => block,
+                Err(CaptureError::AuthenticationFailed) => continue,
+                Err(error) => return Err(error),
             };
             if kind != FOOTER {
                 continue;
@@ -1125,16 +1187,14 @@ impl<R: Read + Seek> CaptureReader<R> {
         }
         let mut stack = commit.roots;
         stack.reverse();
-        Ok(Self {
+        let reader = |input, codec, stack| Self {
             input,
             limits,
             codec,
             stack,
             entries: VecDeque::new(),
-            certificates: HashMap::new(),
             connections: crate::connections::ReaderContexts::default(),
             stream_ids: crate::stream_ids::ReaderIds::default(),
-            certificate_bytes: 0,
             page: None,
             current_body: None,
             records: 0,
@@ -1142,7 +1202,15 @@ impl<R: Read + Seek> CaptureReader<R> {
             committed,
             sealed: commit.sealed,
             truncated: committed != end,
-        })
+        };
+        if verify {
+            // Reuse the selected footer and unlocked keys, but start with
+            // empty dictionaries on both passes to reject forward references.
+            let mut check = reader(input, codec.clone(), stack.clone());
+            check.scan(false)?;
+            input = check.input;
+        }
+        Ok(reader(input, codec, stack))
     }
     fn object(&mut self, node: &Node) -> Result<Vec<u8>, CaptureError> {
         packed::read_object(
@@ -1156,35 +1224,15 @@ impl<R: Read + Seek> CaptureReader<R> {
             None,
         )
     }
-    fn resolve_certificates(&mut self, record: &mut CaptureRecord) -> Result<(), CaptureError> {
+    fn register_certificate(&mut self, record: &CaptureRecord) -> Result<(), CaptureError> {
         if let CaptureRecordKind::Unknown { kind, payload } = &record.kind
             && kind == "public-certificate"
         {
-            let definition: CertificateDefinition = serde_json::from_value(payload.clone())?;
-            definition.validate_for_capture(self.limits.uses_format_maximum())?;
             if record.exchange_id != 0 {
                 return Err(CaptureError::InvalidMagic);
             }
-            if !self.certificates.contains_key(&definition.sha256) {
-                self.certificate_bytes += definition.der.len();
-                if self.certificate_bytes > self.limits.dictionary_bytes() {
-                    return Err(CaptureError::QuotaExceeded);
-                }
-                self.certificates
-                    .insert(definition.sha256, definition.der.into());
-            }
-        }
-        if let CaptureRecordKind::Performance(evidence) = &mut record.kind {
-            for certificate in evidence
-                .transports
-                .iter_mut()
-                .filter_map(|transport| transport.tls.as_mut())
-                .flat_map(|tls| tls.server_chain.iter_mut().chain(&mut tls.client_chain))
-            {
-                if let Some(der) = self.certificates.get(&certificate.sha256) {
-                    certificate.der = der.clone();
-                }
-            }
+            self.connections
+                .register_certificate(serde_json::from_value(payload.clone())?, self.limits)?;
         }
         Ok(())
     }
@@ -1227,7 +1275,10 @@ impl<R: Read + Seek> CaptureReader<R> {
                 if entries.len() as u64 != node.count {
                     return Err(CaptureError::InvalidMagic);
                 }
-                self.page = Some(node);
+                self.page = Some(Arc::new(IndexedPage {
+                    node,
+                    digest: Sha256::digest(&bytes).into(),
+                }));
                 self.entries = entries.into();
             }
         }
@@ -1240,10 +1291,10 @@ impl<R: Read + Seek> CaptureReader<R> {
             return Err(CaptureError::InvalidMagic);
         }
         let page = self.page.clone().ok_or(CaptureError::InvalidMagic)?;
-        validate_entry(&entry, &self.codec, page.offset, self.limits)?;
+        validate_entry(&entry, &self.codec, page.node.offset, self.limits)?;
         let (offset, frame_bytes) = match (&entry.body, entry.stored.body_index) {
             (Some(body), Some(descriptor)) => (body.offset, descriptor.frame_bytes),
-            (None, None) => (page.offset, u64::from(page.bytes)),
+            (None, None) => (page.node.offset, u64::from(page.node.bytes)),
             _ => return Err(CaptureError::InvalidMagic),
         };
         let mut frame_codec = self
@@ -1257,10 +1308,10 @@ impl<R: Read + Seek> CaptureReader<R> {
             offset,
             frame_bytes,
         });
-        let (mut record, body) = entry
+        let (record, body) = entry
             .stored
             .load_container_metadata(&frame_codec, self.limits)?;
-        self.resolve_certificates(&mut record)?;
+        self.register_certificate(&record)?;
         if let CaptureRecordKind::Seal { record_count } = record.kind {
             if !self.sealed || record_count != entry.index || entry.index + 1 != self.count {
                 return Err(CaptureError::AuthenticationFailed);
@@ -1289,19 +1340,65 @@ impl<R: Read + Seek> CaptureReader<R> {
         let Some(mut frame) = self.read_next_indexed()? else {
             return Ok(None);
         };
-        if let Some((reference, descriptor)) = self.current_body.take() {
-            let before = self.page.as_ref().ok_or(CaptureError::InvalidMagic)?.offset;
-            let bytes = packed::read_body(
-                &mut self.input,
-                &frame.codec,
-                &reference,
-                descriptor,
-                before,
-                content_limit(&frame.record.kind, self.limits),
-            )?;
+        if let Some(bytes) = self.read_current_body(&frame)? {
             super::restore_content(&mut frame.record.kind, bytes)?;
         }
         Ok(Some(frame))
+    }
+    pub(super) fn verify_current_stream(
+        &mut self,
+        frame: &CaptureFrame,
+        observed: u64,
+    ) -> Result<(), CaptureError> {
+        // read_next_indexed has validated the range and ruled out dictionaries.
+        let Some((reference, descriptor)) = self.current_body.take() else {
+            return Ok(());
+        };
+        packed::scan_stream(
+            &mut self.input,
+            &frame.codec,
+            reference.offset,
+            descriptor,
+            observed,
+        )
+    }
+    pub(super) fn read_current_body(
+        &mut self,
+        frame: &CaptureFrame,
+    ) -> Result<Option<Vec<u8>>, CaptureError> {
+        let Some((reference, descriptor)) = self.current_body.take() else {
+            return Ok(None);
+        };
+        let before = self
+            .page
+            .as_ref()
+            .ok_or(CaptureError::InvalidMagic)?
+            .node
+            .offset;
+        packed::read_body(
+            &mut self.input,
+            &frame.codec,
+            &reference,
+            descriptor,
+            before,
+            content_limit(&frame.record.kind, self.limits),
+        )
+        .map(Some)
+    }
+    /// Iterates over complete, checked records including the final seal, if present.
+    /// Stops at the first read error.
+    pub fn records(&mut self) -> impl Iterator<Item = Result<CaptureRecord, CaptureError>> {
+        let mut failed = false;
+        std::iter::from_fn(move || {
+            if failed {
+                return None;
+            }
+            let frame = self.read_next();
+            failed = frame.is_err();
+            frame
+                .transpose()
+                .map(|result| result.map(|frame| frame.record))
+        })
     }
     /// Cryptographic context for independent lazy body readers.
     /// For random reads use the returned frame's codec: it pins the canonical
@@ -1317,11 +1414,41 @@ impl<R: Read + Seek> CaptureReader<R> {
     pub fn truncated_tail(&self) -> bool {
         self.truncated
     }
+    /// Whether the source capture uses password-based encryption.
+    pub fn encrypted(&self) -> bool {
+        self.codec.encrypted()
+    }
     /// Whether an authenticated final index commits the complete file.
     pub fn sealed(&self) -> bool {
         self.sealed && !self.truncated
     }
 }
+// A clean close normally needs only the last block. Defer locator decoding
+// and walk the recovery range lazily so opening does not allocate 1024 slots.
+fn footer_candidates(
+    codec: &FrameCodec,
+    locators: &[u8; LOCATORS],
+    length: u64,
+) -> impl Iterator<Item = u64> {
+    let stride = codec.block_bytes() as u64;
+    let blocks = length / stride;
+    // A partial following block must not demote a complete footer below
+    // an older locator when the most recent slot update was lost.
+    let last = blocks.checked_sub(1);
+    let saved = std::iter::once_with(move || {
+        let (bytes, _) = locators.as_chunks::<LOCATOR_BYTES>();
+        let mut slots = [0, 1].map(|slot| codec.decode_locator(&bytes[slot], slot).ok());
+        slots.sort_unstable_by_key(|slot| std::cmp::Reverse(slot.map(|item| item.0)));
+        slots
+            .into_iter()
+            .flatten()
+            .map(|(_, block)| block)
+            .filter(move |&block| block < blocks && Some(block) != last)
+    });
+    let search = (blocks.saturating_sub(1024)..last.unwrap_or(blocks)).rev();
+    last.into_iter().chain(saved.flatten()).chain(search)
+}
+
 fn validate_entry(
     entry: &Entry,
     codec: &FrameCodec,
@@ -1331,6 +1458,9 @@ fn validate_entry(
     match (&entry.body, entry.stored.body_index) {
         (Some(body), Some(descriptor)) => {
             let maximum = if entry.stored.kind == "stream-message" {
+                if body.dictionary.is_some() {
+                    return Err(CaptureError::InvalidMagic);
+                }
                 u32::MAX as usize
             } else {
                 limits.max_record_bytes
@@ -1400,71 +1530,148 @@ pub fn read_indexed_frame_with_codec(
     codec: &FrameCodec,
     index: u64,
 ) -> Result<CaptureRecord, CaptureError> {
-    let limits = limits.validate()?;
-    let location = codec.record.as_ref().ok_or(CaptureError::InvalidMagic)?;
-    if input.stream_position()? != location.offset
-        || frame_bytes != location.frame_bytes
-        || index != location.index
-    {
-        return Err(CaptureError::AuthenticationFailed);
+    let offset = input.stream_position()?;
+    IndexedFrameReader::new(input, limits)?.read_at(offset, frame_bytes, codec, index)
+}
+
+/// Sequential accesses to indexed pieces of one pinned source. Each cursor
+/// retains at most one normal-sized authenticated leaf, never decoded bodies.
+/// Start a new cursor for an independent read or if the source may have changed.
+pub struct IndexedFrameReader<R> {
+    input: R,
+    limits: CaptureLimits,
+    leaf: Option<(Arc<IndexedPage>, Vec<metadata::RawEntry>)>,
+}
+
+impl<R: Read + Seek> IndexedFrameReader<R> {
+    /// Binds the cache to one source and one set of reader limits.
+    /// # Errors
+    /// Returns an error for invalid limits.
+    pub fn new(input: R, limits: CaptureLimits) -> Result<Self, CaptureError> {
+        Ok(Self {
+            input,
+            limits: limits.validate()?,
+            leaf: None,
+        })
     }
-    if input.seek(SeekFrom::End(0))? > limits.max_file_bytes {
-        return Err(CaptureError::QuotaExceeded);
-    }
-    let page = &location.page;
-    let bytes = packed::read_object(
-        &mut input,
-        codec,
-        page.offset,
-        u64::from(page.bytes),
-        LEAF,
-        index_limit(limits),
-        None,
-        None,
-    )?;
-    let entries: Vec<metadata::RawEntry> = metadata::array(
-        &bytes,
-        usize::try_from(page.count).map_err(|_| CaptureError::QuotaExceeded)?,
-    )?;
-    if entries.len() as u64 != page.count {
-        return Err(CaptureError::InvalidMagic);
-    }
-    let relative = index
-        .checked_sub(page.first)
-        .ok_or(CaptureError::InvalidMagic)?;
-    let entry = entries
-        .into_iter()
-        .nth(usize::try_from(relative).map_err(|_| CaptureError::QuotaExceeded)?)
-        .ok_or(CaptureError::InvalidMagic)?
-        .decode(limits)?;
-    if entry.index != index {
-        return Err(CaptureError::InvalidMagic);
-    }
-    validate_entry(&entry, codec, page.offset, limits)?;
-    let reference = entry.body.clone();
-    let (mut record, descriptor) = entry.stored.load_container_metadata(codec, limits)?;
-    match (reference, descriptor, &mut record.kind) {
-        (Some(reference), Some(descriptor), kind) => {
-            if reference.offset != location.offset || descriptor.frame_bytes != frame_bytes {
-                return Err(CaptureError::AuthenticationFailed);
-            }
-            super::restore_content(
-                kind,
-                packed::read_body(
-                    &mut input,
-                    codec,
-                    &reference,
-                    descriptor,
-                    page.offset,
-                    content_limit(kind, limits),
-                )?,
-            )?;
+
+    fn entry(
+        &mut self,
+        codec: &FrameCodec,
+        page: &Arc<IndexedPage>,
+        index: u64,
+    ) -> Result<Entry, CaptureError> {
+        let node = &page.node;
+        let relative = index
+            .checked_sub(node.first)
+            .ok_or(CaptureError::InvalidMagic)?;
+        let slot = usize::try_from(relative).map_err(|_| CaptureError::QuotaExceeded)?;
+        // Only frames issued for the same leaf by the same reader share this
+        // allocation. Equal offsets in unrelated files cannot give a cache hit.
+        if let Some((cached, entries)) = &self.leaf
+            && Arc::ptr_eq(cached, page)
+        {
+            return entries
+                .get(slot)
+                .ok_or(CaptureError::InvalidMagic)?
+                .decode(self.limits);
         }
-        (None, None, _)
-            if location.offset == page.offset && frame_bytes == u64::from(page.bytes) => {}
-        _ => return Err(CaptureError::InvalidMagic),
+        self.leaf = None;
+        let bytes = packed::read_object(
+            &mut self.input,
+            codec,
+            node.offset,
+            u64::from(node.bytes),
+            LEAF,
+            index_limit(self.limits),
+            None,
+            None,
+        )?;
+        if <[u8; 32]>::from(Sha256::digest(&bytes)) != page.digest {
+            return Err(CaptureError::AuthenticationFailed);
+        }
+        let entries: Vec<metadata::RawEntry> = metadata::array(
+            &bytes,
+            usize::try_from(node.count).map_err(|_| CaptureError::QuotaExceeded)?,
+        )?;
+        if entries.len() as u64 != node.count {
+            return Err(CaptureError::InvalidMagic);
+        }
+        let entry = entries
+            .get(slot)
+            .ok_or(CaptureError::InvalidMagic)?
+            .decode(self.limits)?;
+        if node.count > 1 && bytes.len() <= INDEX_BATCH * 2 {
+            self.leaf = Some((page.clone(), entries));
+        }
+        Ok(entry)
     }
-    Ok(record)
+
+    /// Reads one indexed frame. Body and dictionary blocks are checked on every read.
+    /// # Errors
+    /// Rejects mismatched locations, malformed records, corruption and I/O failures.
+    pub fn read_at(
+        &mut self,
+        offset: u64,
+        frame_bytes: u64,
+        codec: &FrameCodec,
+        index: u64,
+    ) -> Result<CaptureRecord, CaptureError> {
+        let location = codec.record.as_ref().ok_or(CaptureError::InvalidMagic)?;
+        if offset != location.offset
+            || frame_bytes != location.frame_bytes
+            || index != location.index
+        {
+            return Err(CaptureError::AuthenticationFailed);
+        }
+        self.read_pinned(codec)
+    }
+
+    /// Reads the frame identified by an indexed frame's own codec. The pinned
+    /// page digest binds the location and body digest to the original index walk.
+    /// # Errors
+    /// Rejects a codec without a frame, changed metadata, corrupt content or I/O failures.
+    pub fn read_pinned(&mut self, codec: &FrameCodec) -> Result<CaptureRecord, CaptureError> {
+        let location = codec.record.as_ref().ok_or(CaptureError::InvalidMagic)?;
+        let index = location.index;
+        let frame_bytes = location.frame_bytes;
+        let limits = self.limits;
+        if limits.max_file_bytes != u64::MAX
+            && self.input.seek(SeekFrom::End(0))? > limits.max_file_bytes
+        {
+            return Err(CaptureError::QuotaExceeded);
+        }
+        let page = &location.page.node;
+        let entry = self.entry(codec, &location.page, index)?;
+        if entry.index != index {
+            return Err(CaptureError::InvalidMagic);
+        }
+        validate_entry(&entry, codec, page.offset, limits)?;
+        let reference = entry.body.clone();
+        let (mut record, descriptor) = entry.stored.load_container_metadata(codec, limits)?;
+        match (reference, descriptor, &mut record.kind) {
+            (Some(reference), Some(descriptor), kind) => {
+                if reference.offset != location.offset || descriptor.frame_bytes != frame_bytes {
+                    return Err(CaptureError::AuthenticationFailed);
+                }
+                super::restore_content(
+                    kind,
+                    packed::read_body(
+                        &mut self.input,
+                        codec,
+                        &reference,
+                        descriptor,
+                        page.offset,
+                        content_limit(kind, limits),
+                    )?,
+                )?;
+            }
+            (None, None, _)
+                if location.offset == page.offset && frame_bytes == u64::from(page.bytes) => {}
+            _ => return Err(CaptureError::InvalidMagic),
+        }
+        Ok(record)
+    }
 }
 
 #[cfg(test)]

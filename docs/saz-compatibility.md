@@ -251,7 +251,23 @@ describes the metadata stream as XML.
 Redacted fields are omitted from raw headers. When body bytes were not retained,
 observer delivery was lost, or the body capture did not finish, conventional
 `log-drop-request-body` or `log-drop-response-body` flags disclose that the wire
-file is incomplete. Complete boundary captures remain complete after a later
+file is incomplete. Both SAZ profiles write only the contiguous prefix of each
+HTTP entity. If a TMCap sample omits bytes, later samples on that boundary stay
+out of the SAZ body. An observer delivery gap can affect either direction, so
+both prefixes stop at that point. Keep the original TMCap for later samples
+and their individual byte counts. Both profiles also flag a dropped request body
+when the raw client byte count differs from the exact length recorded at
+admission. Decoded or edited copies can have a different length and use their
+own saved representation metadata.
+
+When a partial capture has trailers, its SAZ member can contain a complete
+chunk sequence for just the retained prefix. The viewer verifies the member
+and the entire chunk sequence before exposing that prefix and its trailers.
+Only entity bytes count toward the prefix length. The dropped-body flag still
+prevents ordinary replay. Conflicting framing, a missing final chunk or bytes
+after the trailers make the chunked prefix unavailable.
+
+Complete boundary captures remain complete after a later
 exchange failure. Saved representations require matching retained-byte counts;
 recordings retain ordered body-completion markers. The independent
 `x-transmog-terminal` session flag preserves the exchange outcome in both SAZ

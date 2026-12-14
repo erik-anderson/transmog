@@ -1,12 +1,9 @@
-use std::{
-    fs::{File, OpenOptions},
-    path::PathBuf,
-};
+use std::{fs::File, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use transmog_capture::{
-    CaptureExporter, CaptureLimits, CapturePolicy, CaptureRecordKind, CaptureWriter,
-    JsonLinesExporter, recover_with_password,
+    CaptureExporter, CaptureLimits, CapturePolicy, CaptureReader, CaptureRecordKind, CaptureWriter,
+    JsonLinesExporter,
 };
 use transmog_saz::{SazExporter, SazLimits, SazMode};
 use transmog_session::{ApplicationSessionService, CaptureStart, CaptureStatus, SealedCapture};
@@ -232,12 +229,22 @@ pub(crate) fn capture_status(service: &ApplicationSessionService) -> CaptureRead
 
 pub(crate) async fn import_capture(request: ImportRequest) -> Result<CaptureSummaryView, AppError> {
     tokio::task::spawn_blocking(move || {
-        let capture = recover_path(
+        let mut reader = open_source(
             &request.path,
             request.max_file_bytes,
             request.password.as_ref(),
         )?;
-        Ok(summary(&capture))
+        let valid_bytes = reader.valid_bytes();
+        let value = reader.scan(true).map_err(AppError::from)?;
+        Ok(CaptureSummaryView {
+            records: value.records,
+            exchanges: value.exchanges,
+            loss_markers: value.loss_markers,
+            retained_body_bytes: value.retained_body_bytes,
+            sealed: value.sealed,
+            truncated_tail: value.truncated_tail,
+            valid_bytes,
+        })
     })
     .await
     .map_err(|_| AppError::new(ErrorCategory::Internal, "capture import task failed", true))?
@@ -264,82 +271,84 @@ fn export_blocking(request: &ExportRequest) -> Result<ExportResult, AppError> {
             false,
         ));
     }
-    let mut capture = recover_path(
+    let mut reader = open_source(
         &request.source,
         request.max_source_bytes,
         request.source_password.as_ref(),
     )?;
-    if request.redact_sensitive_headers {
-        for record in &mut capture.records {
-            crate::export_privacy::redact(&mut record.kind);
-        }
+    let source_sealed = reader.sealed();
+    let source_truncated_tail = reader.truncated_tail();
+    let destination = &request.destination;
+    if destination.symlink_metadata().is_ok() {
+        return Err(export_error("destination already exists"));
     }
-    let destination = request.destination.clone();
-    let mut destination_created = false;
-    let result = match request.format {
-        ExportFormat::Native => create_new(&destination)
-            .map_err(|error| error.to_string())
-            .inspect(|_file| {
-                destination_created = true;
-            })
-            .and_then(|file| export_native(file, &capture, request.password.clone())),
-        ExportFormat::JsonLines => create_new(&destination)
-            .map_err(|error| error.to_string())
-            .inspect(|_file| {
-                destination_created = true;
-            })
-            .and_then(|file| export_json_lines(file, &capture)),
+    // A late authentication failure must never publish a partial export.
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(export_error)?;
+    let file = temporary.as_file_mut();
+    let valid_bytes = reader.valid_bytes();
+    let records = reader.records().map(|record| {
+        let mut record = record?;
+        if request.redact_sensitive_headers {
+            crate::export_privacy::redact(&mut record.kind)?;
+        }
+        Ok(record)
+    });
+    let (records, bytes, fidelity) = match request.format {
+        ExportFormat::Native => export_native(file, records, request.password.clone()),
+        ExportFormat::JsonLines => export_json_lines(file, records),
         ExportFormat::SazStrict | ExportFormat::SazExtended => {
             let mode = if request.format == ExportFormat::SazStrict {
                 SazMode::Strict
             } else {
                 SazMode::Extended
             };
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&destination)
-                .map_err(|error| error.to_string())
-                .inspect(|_file| {
-                    destination_created = true;
-                })
-                .and_then(|file| export_saz(file, mode, &capture, request.password.clone()))
+            // SAZ groups records by exchange and still needs a complete snapshot.
+            let capture = transmog_capture::RecoveredCapture {
+                records: records.collect::<Result<_, _>>().map_err(AppError::from)?,
+                valid_bytes,
+                sealed: source_sealed,
+                truncated_tail: source_truncated_tail,
+            };
+            export_saz(file, mode, &capture, request.password.clone())
         }
-    };
-    match result {
-        Ok((records, bytes, fidelity)) => Ok(ExportResult {
-            destination,
-            records,
-            bytes,
-            source_sealed: capture.sealed,
-            source_truncated_tail: capture.truncated_tail,
-            fidelity: if request.redact_sensitive_headers {
-                format!(
-                    "{fidelity} Sensitive header values redacted; bodies, URLs and metadata may still contain private data."
-                )
-            } else {
-                fidelity
-            },
-        }),
-        Err(error) => {
-            if destination_created {
-                let _ = std::fs::remove_file(&destination);
-            }
-            Err(AppError::new(
-                ErrorCategory::Unavailable,
-                format!("capture export failed: {error}"),
-                true,
-            ))
-        }
-    }
+    }?;
+    temporary
+        .persist_noclobber(destination)
+        .map_err(|e| export_error(e.error))?;
+    Ok(ExportResult {
+        destination: destination.clone(),
+        records,
+        bytes,
+        source_sealed,
+        source_truncated_tail,
+        fidelity: if request.redact_sensitive_headers {
+            format!(
+                "{fidelity} Sensitive header values redacted; bodies, URLs and metadata may still contain private data."
+            )
+        } else {
+            fidelity
+        },
+    })
 }
 
-type ExportOutcome = Result<(usize, u64, String), String>;
+fn export_error(error: impl std::fmt::Display) -> AppError {
+    AppError::new(
+        ErrorCategory::Unavailable,
+        format!("capture export failed: {error}"),
+        true,
+    )
+}
+
+type ExportOutcome = Result<(usize, u64, String), AppError>;
+type SourceRecord = Result<transmog_capture::CaptureRecord, transmog_capture::CaptureError>;
 
 fn export_native(
-    file: File,
-    capture: &transmog_capture::RecoveredCapture,
+    file: &mut File,
+    source: impl Iterator<Item = SourceRecord>,
     password: Option<transmog_capture::CapturePassword>,
 ) -> ExportOutcome {
     let limits = CaptureLimits {
@@ -352,17 +361,16 @@ fn export_native(
         limits,
         &transmog_capture::CaptureEncoding { password },
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(export_error)?;
     let mut records = 0_usize;
-    for record in capture
-        .records
-        .iter()
-        .filter(|record| !matches!(record.kind, CaptureRecordKind::Seal { .. }))
-    {
-        writer.append(record).map_err(|error| error.to_string())?;
-        records = records.saturating_add(1);
+    for record in source {
+        let record = record?;
+        if !matches!(record.kind, CaptureRecordKind::Seal { .. }) {
+            writer.append(&record).map_err(export_error)?;
+            records += 1;
+        }
     }
-    writer.seal().map_err(|error| error.to_string())?;
+    writer.seal().map_err(export_error)?;
     Ok((
         records,
         writer.bytes_written(),
@@ -371,10 +379,16 @@ fn export_native(
     ))
 }
 
-fn export_json_lines(file: File, capture: &transmog_capture::RecoveredCapture) -> ExportOutcome {
+fn export_json_lines(file: &mut File, source: impl Iterator<Item = SourceRecord>) -> ExportOutcome {
+    // Both source decoding and the buffered destination can return an I/O error.
+    // Only a destination failure should offer a retry with a new output file.
+    let mut source_failed = false;
     let report = JsonLinesExporter::new(file)
-        .export(capture)
-        .map_err(|error| error.to_string())?;
+        .export_records(source.inspect(|record| source_failed = record.is_err()))
+        .map_err(|error| match error {
+            transmog_capture::CaptureError::Io(error) if !source_failed => export_error(error),
+            other => AppError::from(other),
+        })?;
     Ok((
         report.records,
         report.bytes,
@@ -383,21 +397,17 @@ fn export_json_lines(file: File, capture: &transmog_capture::RecoveredCapture) -
 }
 
 fn export_saz(
-    file: File,
+    file: &mut File,
     mode: SazMode,
     capture: &transmog_capture::RecoveredCapture,
     password: Option<transmog_capture::CapturePassword>,
 ) -> ExportOutcome {
-    let mut exporter = SazExporter::new(file, mode, SazLimits::format_maximum())
-        .map_err(|error| error.to_string())?;
+    let mut exporter =
+        SazExporter::new(file, mode, SazLimits::format_maximum()).map_err(export_error)?;
     if let Some(password) = password {
-        exporter = exporter
-            .encrypted(password)
-            .map_err(|error| error.to_string())?;
+        exporter = exporter.encrypted(password).map_err(export_error)?;
     }
-    let report = exporter
-        .export(capture)
-        .map_err(|error| error.to_string())?;
+    let report = exporter.export(capture).map_err(export_error)?;
     let detail = exporter.report().unwrap_or_default();
     Ok((
         report.records,
@@ -411,11 +421,11 @@ fn export_saz(
     ))
 }
 
-fn recover_path(
+fn open_source(
     path: &PathBuf,
     requested_max_bytes: u64,
     password: Option<&transmog_capture::CapturePassword>,
-) -> Result<transmog_capture::RecoveredCapture, AppError> {
+) -> Result<CaptureReader<File>, AppError> {
     if requested_max_bytes == 0 {
         return Err(AppError::new(
             ErrorCategory::InvalidInput,
@@ -444,7 +454,7 @@ fn recover_path(
             false,
         )
     })?;
-    recover_with_password(
+    CaptureReader::with_password(
         file,
         CaptureLimits {
             max_file_bytes: requested_max_bytes,
@@ -456,27 +466,6 @@ fn recover_path(
     .map_err(AppError::from)
 }
 
-fn create_new(path: &PathBuf) -> Result<File, transmog_capture::CaptureError> {
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(Into::into)
-}
-
-fn summary(capture: &transmog_capture::RecoveredCapture) -> CaptureSummaryView {
-    let value = capture.summary();
-    CaptureSummaryView {
-        records: value.records,
-        exchanges: value.exchanges,
-        loss_markers: value.loss_markers,
-        retained_body_bytes: value.retained_body_bytes,
-        sealed: value.sealed,
-        truncated_tail: value.truncated_tail,
-        valid_bytes: capture.valid_bytes,
-    }
-}
-
 fn sealed_model(sealed: SealedCapture) -> CaptureReadModel {
     CaptureReadModel::Sealed {
         path: sealed.path,
@@ -486,6 +475,7 @@ fn sealed_model(sealed: SealedCapture) -> CaptureReadModel {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::OpenOptions;
     use std::io::Write as _;
 
     use transmog_capture::{CaptureRecord, CaptureRecordKind, CaptureWriter};
@@ -496,13 +486,206 @@ mod tests {
         std::env::temp_dir().join(format!("transmog-app-{label}-{}.tmcap", std::process::id()))
     }
 
+    #[test]
+    fn json_lines_distinguishes_failed_source_reads_from_destination_writes() {
+        let output = tempfile::NamedTempFile::new().unwrap();
+        let record = || Ok(transmog_capture::loss_record(1, 1, 1, "gap"));
+        let input_error = transmog_capture::CaptureError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid compressed input",
+        ));
+        let error = export_json_lines(
+            &mut output.reopen().unwrap(),
+            [record(), Err(input_error)].into_iter(),
+        )
+        .unwrap_err();
+        assert_eq!(error.category, ErrorCategory::InvalidInput);
+        assert!(!error.retryable);
+
+        let mut read_only = File::open(output.path()).unwrap();
+        let error = export_json_lines(&mut read_only, std::iter::once(record())).unwrap_err();
+        assert_eq!(error.category, ErrorCategory::Unavailable);
+        assert!(error.retryable);
+    }
+
+    #[test]
+    fn converted_breakpoint_headers_follow_redaction_and_leave_the_source_unchanged() {
+        use transmog_capture::CapturedHeader;
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("original.tmcap");
+        let limits = CaptureLimits::default();
+        let header = |name: &str, value: &[u8]| CapturedHeader {
+            name: name.as_bytes().to_vec(),
+            value: Some(value.to_vec()),
+            original_value_bytes: None,
+        };
+        let fields = vec![
+            header("SeT-CooKie", b"private"),
+            header("X-Visible", b"keep"),
+            header("set-cookie", b"cookie2"),
+            CapturedHeader {
+                name: b"Authorization".to_vec(),
+                value: None,
+                original_value_bytes: Some(49),
+            },
+        ];
+        let original = CaptureRecord {
+            sequence: 1,
+            exchange_id: 7,
+            kind: transmog_capture::breakpoint_local_response_record_kind(202, &fields, Some(8)),
+        };
+        let mut writer = CaptureWriter::new(File::create_new(&source).unwrap(), limits).unwrap();
+        writer.append(&original).unwrap();
+        writer.seal().unwrap();
+        drop(writer);
+        let mut expected = fields;
+        for i in [0, 2] {
+            expected[i].original_value_bytes = expected[i].value.take().map(|bytes| bytes.len());
+        }
+        for format in [ExportFormat::Native, ExportFormat::JsonLines] {
+            let destination = directory.path().join(format!("{format:?}"));
+            export_blocking(&ExportRequest {
+                source: source.clone(),
+                destination: destination.clone(),
+                format,
+                password: None,
+                source_password: None,
+                redact_sensitive_headers: true,
+                max_source_bytes: u64::MAX,
+            })
+            .unwrap();
+            let payload = if matches!(format, ExportFormat::Native) {
+                let mut reader =
+                    CaptureReader::new(File::open(destination).unwrap(), limits).unwrap();
+                let CaptureRecordKind::Unknown { payload, .. } =
+                    reader.read_next().unwrap().unwrap().record.kind
+                else {
+                    panic!()
+                };
+                payload
+            } else {
+                let text = std::fs::read_to_string(destination).unwrap();
+                serde_json::from_str::<serde_json::Value>(text.lines().next().unwrap()).unwrap()["payload"].take()
+            };
+            assert_eq!(payload["headers"], serde_json::json!(expected));
+            assert_eq!(payload["bodyLength"], 8);
+            assert_eq!(payload["status"], 202);
+        }
+        assert_eq!(
+            transmog_capture::recover(File::open(source).unwrap(), limits)
+                .unwrap()
+                .records[0],
+            original
+        );
+    }
+
+    #[test]
+    fn unrecognized_breakpoint_headers_prevent_publication_only_when_redacting() {
+        for payload in [
+            serde_json::json!({"version":2,"headers":[]}),
+            serde_json::json!({"version":1,"headers":"invalid"}),
+            serde_json::json!({"version":1,"headers":[{"name":null,"value":[1]}]}),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let source = directory.path().join("original.tmcap");
+            let mut writer =
+                CaptureWriter::new(File::create_new(&source).unwrap(), CaptureLimits::default())
+                    .unwrap();
+            writer
+                .append(&CaptureRecord {
+                    exchange_id: 7,
+                    sequence: 1,
+                    kind: CaptureRecordKind::Unknown {
+                        kind: transmog_capture::BREAKPOINT_LOCAL_RESPONSE_KIND.into(),
+                        payload,
+                    },
+                })
+                .unwrap();
+            writer.seal().unwrap();
+            drop(writer);
+            let mut request = ExportRequest {
+                source,
+                destination: directory.path().join("copy.tmcap"),
+                format: ExportFormat::Native,
+                password: None,
+                source_password: None,
+                redact_sensitive_headers: true,
+                max_source_bytes: u64::MAX,
+            };
+            assert_eq!(
+                export_blocking(&request).unwrap_err().category,
+                ErrorCategory::InvalidInput
+            );
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+            request.redact_sensitive_headers = false;
+            export_blocking(&request).unwrap();
+            assert!(request.destination.exists());
+        }
+    }
+
+    #[test]
+    fn late_body_corruption_leaves_no_export_or_staging_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.tmcap");
+        let limits = CaptureLimits::default();
+        let mut writer = CaptureWriter::new(Vec::new(), limits).unwrap();
+        writer
+            .append(&transmog_capture::loss_record(1, 1, 1, "gap"))
+            .unwrap();
+        writer.checkpoint().unwrap();
+        // Force the body to span several blocks, separate from its index.
+        let mut state = 1_u32;
+        let bytes = (0..128 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state.to_le_bytes()[0]
+            })
+            .collect::<Vec<_>>();
+        writer
+            .append(&CaptureRecord {
+                sequence: 2,
+                exchange_id: 1,
+                kind: CaptureRecordKind::BodySegment {
+                    boundary: transmog_core::observe::ExchangeBoundary::ClientRequest,
+                    byte_count: bytes.len(),
+                    bytes: Some(bytes),
+                    truncated: false,
+                },
+            })
+            .unwrap();
+        writer.seal().unwrap();
+        let mut data = writer.into_inner().unwrap();
+        let mut reader = CaptureReader::new(std::io::Cursor::new(&data), limits).unwrap();
+        reader.read_next().unwrap().unwrap();
+        let body = reader.read_next_indexed().unwrap().unwrap();
+        data[usize::try_from(body.offset).unwrap() + 10] ^= 1;
+        std::fs::write(&source, data).unwrap();
+        for format in [ExportFormat::Native, ExportFormat::JsonLines] {
+            let request = ExportRequest {
+                source: source.clone(),
+                destination: directory.path().join("output"),
+                password: None,
+                source_password: None,
+                redact_sensitive_headers: false,
+                format,
+                max_source_bytes: u64::MAX,
+            };
+            let error = export_blocking(&request).unwrap_err();
+            assert_eq!(error.category, ErrorCategory::InvalidInput);
+            assert!(!error.retryable);
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        }
+    }
+
     #[tokio::test]
     async fn partial_native_tail_recovers_and_exports_without_overwrite() {
         let source = temp("partial");
         let destination = temp("export");
         let _ = std::fs::remove_file(&source);
         let _ = std::fs::remove_file(&destination);
-        let file = create_new(&source).unwrap();
+        let file = File::create_new(&source).unwrap();
         let mut writer = CaptureWriter::new(file, CaptureLimits::default()).unwrap();
         writer
             .append(&CaptureRecord {

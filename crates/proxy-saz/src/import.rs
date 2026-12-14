@@ -102,7 +102,8 @@ pub struct ArchiveBody {
     pub unsupported_transfer: bool,
     /// Whether source metadata explicitly declares omitted body bytes.
     pub dropped: bool,
-    /// Bytes eligible for retention as a prefix after ZIP integrity verification.
+    /// Stored bytes eligible for prefix verification, including any chunk framing.
+    /// The copy operation returns the verified entity length without framing.
     pub stored_prefix_bytes: Option<u64>,
 }
 
@@ -962,7 +963,7 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
         self.copy_stored_body(body, output, canceled)
     }
 
-    /// Streams a retained incomplete entity prefix from an unchunked member.
+    /// Streams a retained incomplete entity prefix, removing any chunk framing.
     ///
     /// # Errors
     /// Rejects ambiguous framing, unavailable, corrupt, oversized or canceled reads.
@@ -972,15 +973,28 @@ impl<R: Read + Seek + Clone> SazArchive<R> {
         output: &mut impl Write,
         canceled: impl Fn() -> bool,
     ) -> Result<u64, SazError> {
+        self.copy_retained_prefix_with_trailers(body, output, canceled)
+            .map(|(length, _)| length)
+    }
+
+    /// Streams an incomplete entity prefix and returns any validated trailers.
+    /// A correctly terminated member can still represent a partial capture.
+    ///
+    /// # Errors
+    /// Discard all output on framing, integrity, limit, cancellation or I/O errors.
+    pub fn copy_retained_prefix_with_trailers(
+        &mut self,
+        body: &ArchiveBody,
+        output: &mut impl Write,
+        canceled: impl Fn() -> bool,
+    ) -> Result<(u64, HeaderBlock), SazError> {
         if !body.dropped
-            || body.chunked
             || body.unsupported_transfer
             || body.stored_prefix_bytes != Some(body.wire_bytes)
         {
             return Err(SazError::InvalidArchive);
         }
         self.copy_stored_body(body, output, canceled)
-            .map(|(length, _)| length)
     }
 
     fn copy_stored_body(
@@ -1187,11 +1201,12 @@ fn read_archive_message(
             );
     let stored_prefix_bytes = (dropped
         && !unsupported_transfer
-        && !chunked
         && !empty_without_entity
         && wire_bytes != 0
         && content_length.as_ref().is_ok_and(|length| {
-            length.is_none_or(|length| transfer_codings.is_empty() && length >= wire_bytes)
+            length.is_none_or(|length| {
+                !chunked && transfer_codings.is_empty() && length >= wire_bytes
+            })
         }))
     .then_some(wire_bytes);
     Ok(ArchiveMessage {
@@ -2344,18 +2359,23 @@ fn copy_chunked(
     let mut total = 0_u64;
     let local = limit == u64::MAX;
     let trailer_limit = if local { usize::MAX } else { 64 * 1024 };
+    let mut line = Vec::new();
+    let mut buffer = [0_u8; 16 * 1024];
     loop {
         if canceled() {
             return Err(SazError::Canceled);
         }
-        let line = bounded_line(reader, if local { usize::MAX } else { 8192 })?;
-        let length = line
-            .split(|byte| *byte == b';')
-            .next()
-            .ok_or(SazError::InvalidArchive)?;
-        let length = std::str::from_utf8(length)
-            .map_err(|_| SazError::InvalidArchive)?
-            .trim();
+        line.clear();
+        append_bounded_line(reader, &mut line, if local { usize::MAX } else { 8192 })?;
+        // Only SP and HTAB before a chunk extension can follow the hex digits.
+        let mut parts = line[..line.len() - 2].splitn(2, |byte| *byte == b';');
+        let length = std::str::from_utf8(parts.next().ok_or(SazError::InvalidArchive)?)
+            .map_err(|_| SazError::InvalidArchive)?;
+        let length = if parts.next().is_some() {
+            length.trim_end_matches([' ', '\t'])
+        } else {
+            length
+        };
         if length.is_empty() || !length.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(SazError::InvalidArchive);
         }
@@ -2363,12 +2383,10 @@ fn copy_chunked(
         if count == 0 {
             let mut trailers = Vec::new();
             loop {
-                let line = bounded_line(reader, trailer_limit)?;
-                trailers.extend_from_slice(&line);
-                if trailers.len() > trailer_limit {
-                    return Err(SazError::ImportLimitExceeded);
+                if canceled() {
+                    return Err(SazError::Canceled);
                 }
-                if line == b"\r\n" {
+                if append_bounded_line(reader, &mut trailers, trailer_limit)? == 2 {
                     break;
                 }
             }
@@ -2402,7 +2420,6 @@ fn copy_chunked(
             .filter(|total| *total <= limit)
             .ok_or(SazError::ImportLimitExceeded)?;
         let mut remaining = count;
-        let mut buffer = [0_u8; 16 * 1024];
         while remaining > 0 {
             if canceled() {
                 return Err(SazError::Canceled);
@@ -2421,15 +2438,22 @@ fn copy_chunked(
     }
 }
 
-fn bounded_line(reader: &mut impl BufRead, limit: usize) -> Result<Vec<u8>, SazError> {
-    let mut line = Vec::new();
-    reader
-        .take((limit as u64).saturating_add(1))
-        .read_until(b'\n', &mut line)?;
-    if line.len() > limit || !line.ends_with(b"\r\n") {
+fn append_bounded_line(
+    reader: &mut impl BufRead,
+    output: &mut Vec<u8>,
+    limit: usize,
+) -> Result<usize, SazError> {
+    let start = output.len();
+    let bytes = reader
+        .take((limit.saturating_sub(start) as u64).saturating_add(1))
+        .read_until(b'\n', output)?;
+    if output.len() > limit {
+        return Err(SazError::ImportLimitExceeded);
+    }
+    if !output[start..].ends_with(b"\r\n") {
         return Err(SazError::InvalidArchive);
     }
-    Ok(line)
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -2962,6 +2986,85 @@ mod tests {
         let body = &result.sessions[0].request.as_ref().unwrap().body;
         assert!(body.dropped);
         assert!(archive.copy_body(body, &mut Vec::new(), || false).is_err());
+    }
+
+    #[test]
+    fn chunked_reader_rejects_invalid_size_whitespace_and_checks_trailer_cancellation() {
+        for size in ["\u{a0}1", "1\u{a0}", "1\r", " 1"] {
+            let input = format!("{size}\r\nx\r\n0\r\n\r\n");
+            let result = copy_chunked(&mut Cursor::new(input), &mut Vec::new(), 1024, || false);
+            assert!(result.is_err(), "{size:?}");
+        }
+        let mut input = Cursor::new(b"0\r\nX-Trailer: one\r\nX-Trailer: two\r\n\r\n");
+        let polls = AtomicUsize::new(0);
+        assert!(matches!(
+            copy_chunked(&mut input, &mut Vec::new(), 1024, || polls
+                .fetch_add(1, Ordering::Relaxed)
+                > 0),
+            Err(SazError::Canceled)
+        ));
+    }
+
+    #[test]
+    fn chunked_reader_handles_many_small_chunks_and_extensions() {
+        let mut input = b"1\r\na\r\n2 ;id=1\r\nbc\r\n".repeat(16_384);
+        input.extend_from_slice(b"0\r\nX-End: recorded\r\n\r\n");
+        let mut output = Vec::new();
+        let (bytes, trailers) =
+            copy_chunked(&mut Cursor::new(input), &mut output, 49_152, || false).unwrap();
+        assert_eq!(bytes, 49_152);
+        assert_eq!(output, b"abc".repeat(16_384));
+        assert_eq!(
+            trailers.values("X-End").next(),
+            Some(b"recorded".as_slice())
+        );
+    }
+
+    #[test]
+    fn dropped_chunked_prefix_requires_complete_unambiguous_framing() {
+        let metadata = br#"<Session BitFlags="100000"/>"#;
+        for (extra, chunks, eligible, readable) in [
+            (
+                "",
+                "2\r\nab\r\n1\r\nc\r\n0\r\nX-End: yes\r\n\r\n",
+                true,
+                true,
+            ),
+            ("", "3\r\nabc\r\n", true, false),
+            ("", "0\r\n\r\nextra", true, false),
+            (
+                "Content-Length: 3\r\n",
+                "3\r\nabc\r\n0\r\n\r\n",
+                false,
+                false,
+            ),
+        ] {
+            let request = format!(
+                "POST http://example.invalid/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n{extra}\r\n{chunks}"
+            );
+            let (mut archive, result) = index(zip(
+                &[
+                    ("raw/1_c.txt", request.as_bytes()),
+                    ("raw/1_m.xml", metadata),
+                ],
+                CompressionMethod::Deflated,
+            ));
+            let body = &result.sessions[0].request.as_ref().unwrap().body;
+            assert!(body.dropped);
+            assert!(archive.copy_body(body, &mut Vec::new(), || false).is_err());
+            assert_eq!(body.stored_prefix_bytes.is_some(), eligible);
+            let mut prefix = Vec::new();
+            let copied = archive.copy_retained_prefix(body, &mut prefix, || false);
+            assert_eq!(copied.is_ok(), readable);
+            if readable {
+                assert_eq!(copied.unwrap(), 3);
+                assert_eq!(prefix, b"abc");
+                assert!(matches!(
+                    archive.copy_retained_prefix(body, &mut Vec::new(), || true),
+                    Err(SazError::Canceled)
+                ));
+            }
+        }
     }
 
     #[test]

@@ -194,12 +194,8 @@ fn connection_records(data: &[u8]) -> Option<Vec<u8>> {
                         transmog_core::stream::StreamMessage,
                     >(record["payload"].clone())
                 {
-                    let mut content = u32::try_from(message.payload.len())
-                        .unwrap()
-                        .to_le_bytes()
-                        .to_vec();
-                    content.extend_from_slice(&message.payload);
-                    content.extend_from_slice(message.raw.take().unwrap_or_default().as_bytes());
+                    let content = stream_bytes(&message);
+                    message.raw = None;
                     message.payload.clear();
                     body = page(0, &content);
                     let digest: [u8; 32] = Sha256::digest(&content).into();
@@ -212,6 +208,18 @@ fn connection_records(data: &[u8]) -> Option<Vec<u8>> {
             .collect::<Vec<_>>(),
     ))
 }
+fn stream_bytes(message: &transmog_core::stream::StreamMessage) -> Vec<u8> {
+    let prefix = if message.raw.as_deref() == Some("") {
+        u32::MAX
+    } else {
+        u32::try_from(message.payload.len()).unwrap()
+    };
+    let mut bytes = prefix.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&message.payload);
+    bytes.extend_from_slice(message.raw.as_deref().unwrap_or_default().as_bytes());
+    bytes
+}
+
 fn template(normal: bool) -> &'static [u8] {
     static TEMPLATE: OnceLock<Vec<u8>> = OnceLock::new();
     static NORMAL: OnceLock<Vec<u8>> = OnceLock::new();
@@ -391,15 +399,7 @@ fn exercise_file(bytes: &[u8], control: u8) {
                 CaptureRecordKind::BodySegment {
                     bytes: Some(bytes), ..
                 } => bytes,
-                CaptureRecordKind::StreamMessage(message) => {
-                    let mut bytes = u32::try_from(message.payload.len())
-                        .unwrap()
-                        .to_le_bytes()
-                        .to_vec();
-                    bytes.extend_from_slice(&message.payload);
-                    bytes.extend_from_slice(message.raw.as_deref().unwrap_or_default().as_bytes());
-                    bytes
-                }
+                CaptureRecordKind::StreamMessage(message) => stream_bytes(&message),
                 _ => panic!("missing body"),
             };
             assert_eq!(bytes.len(), body.bytes);
@@ -477,6 +477,16 @@ pub(crate) fn fixture(input: &[u8]) -> Option<Vec<u8>> {
                     transmog_core::stream::StreamMessage::new("server", "event", Vec::new().into()),
                 )
                 .unwrap();
+                // Supply the observed count for valid payloads. Leave malformed
+                // prefixes intact so the content reader checks them.
+                if let Some(prefix) = body.get(..4) {
+                    let length = u32::from_le_bytes(prefix.try_into().unwrap());
+                    stored["payload"]["byteCount"] = if length == u32::MAX {
+                        (body.len() - 4).into()
+                    } else {
+                        length.into()
+                    };
+                }
             }
             record_file(stored, &encoded)
         }

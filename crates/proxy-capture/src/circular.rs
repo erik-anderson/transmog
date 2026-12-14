@@ -5,22 +5,29 @@ use crate::{
 };
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
-    io::{Read, Seek, SeekFrom, Write},
+    io::Write,
     path::PathBuf,
 };
+#[path = "circular_storage.rs"]
+mod storage;
+use storage::{Disk, Storage};
 
 struct Frame {
     certificate: Option<String>,
     body: bool,
     index: u64,
     bytes: u64,
-    offset: u64,
-    memory: Option<Vec<u8>>,
+    storage: Storage,
 }
+
+fn frame_charge(bytes: u64, count: u64) -> u64 {
+    bytes.saturating_add(count.saturating_mul(std::mem::size_of::<Frame>() as u64))
+}
+
+#[derive(Default)]
 struct Entry {
     certificates: BTreeSet<String>,
     frames: Vec<Frame>,
-    disk: Option<tempfile::NamedTempFile>,
     charged: u64,
     terminal: bool,
     stream_active: bool,
@@ -41,14 +48,14 @@ impl Entry {
 }
 
 /// Independently compressed circular trace storage. Memory mode creates no files.
-/// Disk mode stores encoded frames in owned temporary files; encrypted runs store ciphertext.
+/// Disk mode stores encoded frames in one temporary file. Encrypted runs store ciphertext.
 pub struct CircularCapture {
     certificate_references: HashMap<String, usize>,
     encoder: ScratchWriter<Vec<u8>>,
     encoding: CaptureEncoding,
     limits: CaptureLimits,
     maximum: Option<u64>,
-    directory: Option<PathBuf>,
+    disk: Option<Disk>,
     entries: HashMap<u128, Entry>,
     order: VecDeque<u128>,
     retained: u64,
@@ -66,12 +73,12 @@ impl CircularCapture {
         encoding: CaptureEncoding,
         limits: CaptureLimits,
     ) -> Result<Self, CaptureError> {
-        if maximum == Some(0) {
+        let limits = limits.validate()?;
+        // Even an empty circular export has a retention summary and a seal.
+        if maximum == Some(0) || limits.max_records < 2 {
             return Err(CaptureError::InvalidLimits);
         }
-        if let Some(root) = &directory {
-            std::fs::create_dir_all(root)?;
-        }
+        let disk = directory.map(|root| Disk::new(&root)).transpose()?;
         let mut encoder = ScratchWriter::with_encoding(
             Vec::new(),
             CaptureLimits {
@@ -88,7 +95,7 @@ impl CircularCapture {
             encoding,
             limits,
             maximum,
-            directory,
+            disk,
             entries: HashMap::new(),
             order: VecDeque::new(),
             retained: 0,
@@ -103,18 +110,36 @@ impl CircularCapture {
     /// Returns a record bound, metadata quota, compression or disk error.
     /// After a failure, subsequent appends are rejected; retained frames can still be saved.
     pub fn append(&mut self, record: &CaptureRecord) -> Result<(), CaptureError> {
+        self.append_with_evictions(record, |_| {})
+    }
+
+    /// Appends a record and reports each evicted exchange so observers can
+    /// release its accounting without scanning all retained exchanges.
+    ///
+    /// # Errors
+    /// Returns the same failures as [`Self::append`].
+    pub fn append_with_evictions(
+        &mut self,
+        record: &CaptureRecord,
+        evicted: impl FnMut(u128),
+    ) -> Result<(), CaptureError> {
         if self.failed {
             return Err(CaptureError::AlreadySealed);
         }
-        let result = self.append_inner(record);
+        let result = self.append_inner(record, evicted);
         if result.is_err() {
             // Encoding and disk storage may have advanced by only part of an
             // append. Never retry against that partially committed state.
             self.failed = true;
+            self.encoder.output = Vec::new();
         }
         result
     }
-    fn append_inner(&mut self, record: &CaptureRecord) -> Result<(), CaptureError> {
+    fn append_inner(
+        &mut self,
+        record: &CaptureRecord,
+        evicted: impl FnMut(u128),
+    ) -> Result<(), CaptureError> {
         let id = record.exchange_id;
         if !self.entries.contains_key(&id)
             && id != 0
@@ -122,15 +147,48 @@ impl CircularCapture {
         {
             return Ok(());
         }
-        self.ensure_entry(id)?;
         let index_base = self.encoder.records_written;
-        self.record_certificate_references(record)?;
         self.encoder.append(record)?;
         let encoded = std::mem::take(&mut self.encoder.output);
+        if id == 0 {
+            self.ensure_entry(0);
+        }
+        self.record_certificate_references(record)?;
+        if id == 0
+            && let Some(maximum) = self.maximum
+        {
+            let added = frame_charge(
+                encoded.len() as u64,
+                self.encoder.records_written - index_base,
+            );
+            self.check_global_capacity(added, maximum)?;
+        }
+        // One append can produce multiple HTTP chunks or certificate
+        // definitions. Publish the whole batch only after all writes succeed.
+        for (frame_id, frame) in self.stage_frames(encoded, index_base)? {
+            let charge = frame_charge(frame.bytes, 1);
+            let entry = self.ensure_entry(frame_id);
+            entry.frames.push(frame);
+            entry.charged = entry.charged.saturating_add(charge);
+            self.retained = self.retained.saturating_add(charge);
+        }
+        self.entries
+            .get_mut(&id)
+            .ok_or(CaptureError::InvalidMagic)?
+            .observe_lifecycle(&record.kind);
+        self.evict_to_budget(evicted)
+    }
+
+    fn stage_frames(
+        &mut self,
+        encoded: Vec<u8>,
+        index_base: u64,
+    ) -> Result<Vec<(u128, Frame)>, CaptureError> {
+        let length = encoded.len() as u64;
         let mut scanner = crate::ScratchReader {
             certificates: HashMap::new(),
             certificate_bytes: 0,
-            input: std::io::Cursor::new(&encoded),
+            input: std::io::Cursor::new(encoded),
             limits: crate::CaptureLimits {
                 max_file_bytes: u64::MAX,
                 max_records: usize::MAX,
@@ -144,71 +202,114 @@ impl CircularCapture {
             codec: self.encoder.codec.clone(),
             index_base,
         };
-        while let Some(frame) = scanner.read_next_indexed()? {
+        let mut staged = Vec::with_capacity(
+            usize::try_from(self.encoder.records_written - index_base)
+                .map_err(|_| CaptureError::QuotaExceeded)?,
+        );
+        while scanner.valid_bytes < length {
+            let frame = scanner
+                .read_next_indexed()?
+                .ok_or(CaptureError::TruncatedPreamble)?;
             let start = usize::try_from(frame.offset).map_err(|_| CaptureError::QuotaExceeded)?;
             let end = usize::try_from(frame.offset + frame.frame_bytes)
                 .map_err(|_| CaptureError::QuotaExceeded)?;
-            let bytes = encoded.get(start..end).ok_or(CaptureError::InvalidMagic)?;
-            let frame_id = frame.record.exchange_id;
-            self.ensure_entry(frame_id)?;
-            let entry = self
-                .entries
-                .get_mut(&frame_id)
+            let bytes = scanner
+                .input
+                .get_ref()
+                .get(start..end)
                 .ok_or(CaptureError::InvalidMagic)?;
-            let (offset, memory) = if let Some(file) = &mut entry.disk {
-                let offset = file.as_file_mut().seek(SeekFrom::End(0))?;
-                file.write_all(bytes)?;
-                (offset, None)
+            let frame_id = frame.record.exchange_id;
+            let storage = if let Some(disk) = &mut self.disk {
+                disk.store(bytes)?
+            } else if frame.frame_bytes == length {
+                // Most appends contain one frame, including large SSE messages.
+                Storage::Memory(std::mem::take(scanner.input.get_mut()).into_boxed_slice())
             } else {
-                (0, Some(bytes.to_vec()))
+                Storage::Memory(bytes.into())
             };
-            let charge = frame.frame_bytes + std::mem::size_of::<Frame>() as u64;
-            entry.frames.push(Frame {
-                body: frame.body.is_some(),
-                certificate: match &frame.record.kind {
-                    CaptureRecordKind::Unknown { kind, payload }
-                        if kind == "public-certificate" =>
-                    {
-                        payload["sha256"].as_str().map(str::to_owned)
-                    }
-                    _ => None,
+            staged.push((
+                frame_id,
+                Frame {
+                    body: frame.body.is_some(),
+                    certificate: match &frame.record.kind {
+                        CaptureRecordKind::Unknown { kind, payload }
+                            if kind == "public-certificate" =>
+                        {
+                            payload["sha256"].as_str().map(str::to_owned)
+                        }
+                        _ => None,
+                    },
+                    index: frame.index,
+                    bytes: frame.frame_bytes,
+                    storage,
                 },
-                index: frame.index,
-                bytes: frame.frame_bytes,
-                offset,
-                memory,
-            });
-            entry.charged = entry.charged.saturating_add(charge);
-            self.retained = self.retained.saturating_add(charge);
+            ));
         }
-        self.entries
-            .get_mut(&id)
-            .ok_or(CaptureError::InvalidMagic)?
-            .observe_lifecycle(&record.kind);
+        if scanner.records as u64 != self.encoder.records_written - index_base {
+            return Err(CaptureError::TruncatedPreamble);
+        }
+        Ok(staged)
+    }
+
+    fn evict_to_budget(&mut self, mut evicted: impl FnMut(u128)) -> Result<(), CaptureError> {
         while self.maximum.is_some_and(|maximum| self.retained > maximum) {
-            let candidate = self
+            let position = self
                 .order
                 .iter()
-                .copied()
-                .find(|id| {
+                .position(|id| {
                     self.entries
                         .get(id)
                         .is_some_and(|entry| entry.terminal && !entry.stream_active)
                 })
-                .or_else(|| self.order.front().copied());
-            let Some(candidate) = candidate else {
-                return Err(CaptureError::QuotaExceeded);
-            };
-            self.order.retain(|id| *id != candidate);
+                .unwrap_or(0);
+            let candidate = self
+                .order
+                .remove(position)
+                .ok_or(CaptureError::QuotaExceeded)?;
             if let Some(entry) = self.entries.remove(&candidate) {
+                if let Some(disk) = &mut self.disk {
+                    for frame in &entry.frames {
+                        disk.release(&frame.storage);
+                    }
+                }
                 self.retained = self.retained.saturating_sub(entry.charged);
                 self.encoder.bodies.retain(|(id, _), _| *id != candidate);
                 self.evicted = self.evicted.saturating_add(1);
-                self.release_certificates(entry.certificates)?;
+                evicted(candidate);
+                self.release_certificates(entry.certificates);
             }
+        }
+        if let Some(disk) = &mut self.disk {
+            disk.trim()?;
         }
         Ok(())
     }
+    // Global records survive eviction. Reject an impossible batch before writing
+    // any of its frames or throwing away exchanges that cannot make it fit.
+    fn check_global_capacity(&self, added: u64, maximum: u64) -> Result<(), CaptureError> {
+        let global = self.entries.get(&0).ok_or(CaptureError::InvalidMagic)?;
+        let available = maximum
+            .checked_sub(added)
+            .ok_or(CaptureError::QuotaExceeded)?;
+        if global.charged <= available {
+            return Ok(());
+        }
+        // Only certificates referenced exclusively by exchanges can be reclaimed.
+        let mut minimum = global.charged;
+        for frame in &global.frames {
+            if let Some(digest) = &frame.certificate
+                && self.certificate_references.contains_key(digest)
+                && !global.certificates.contains(digest)
+            {
+                minimum -= frame_charge(frame.bytes, 1);
+                if minimum <= available {
+                    return Ok(());
+                }
+            }
+        }
+        Err(CaptureError::QuotaExceeded)
+    }
+
     fn record_certificate_references(
         &mut self,
         record: &CaptureRecord,
@@ -235,31 +336,16 @@ impl CircularCapture {
         Ok(())
     }
 
-    fn ensure_entry(&mut self, id: u128) -> Result<(), CaptureError> {
-        if !self.entries.contains_key(&id) {
-            self.entries.insert(
-                id,
-                Entry {
-                    certificates: BTreeSet::new(),
-                    frames: Vec::new(),
-                    disk: self
-                        .directory
-                        .as_ref()
-                        .map(tempfile::NamedTempFile::new_in)
-                        .transpose()?,
-                    charged: 0,
-                    terminal: false,
-                    stream_active: false,
-                },
-            );
+    fn ensure_entry(&mut self, id: u128) -> &mut Entry {
+        self.entries.entry(id).or_insert_with(|| {
             if id != 0 {
                 self.order.push_back(id);
             }
-        }
-        Ok(())
+            Entry::default()
+        })
     }
 
-    fn release_certificates(&mut self, certificates: BTreeSet<String>) -> Result<(), CaptureError> {
+    fn release_certificates(&mut self, certificates: BTreeSet<String>) {
         let mut unused = BTreeSet::new();
         for digest in certificates {
             if let Some(count) = self.certificate_references.get_mut(&digest) {
@@ -270,54 +356,33 @@ impl CircularCapture {
                 }
             }
         }
-        self.prune_certificates(&unused)
+        self.prune_certificates(&unused);
     }
 
-    fn prune_certificates(&mut self, unused: &BTreeSet<String>) -> Result<(), CaptureError> {
+    fn prune_certificates(&mut self, unused: &BTreeSet<String>) {
         if unused.is_empty() {
-            return Ok(());
+            return;
         }
         let Some(global) = self.entries.get_mut(&0) else {
-            return Ok(());
+            return;
         };
         let mut removed = 0;
         global.frames.retain(|frame| {
             if let Some(digest) = &frame.certificate
                 && unused.contains(digest)
             {
-                removed += frame.bytes + std::mem::size_of::<Frame>() as u64;
+                removed += frame_charge(frame.bytes, 1);
+                if let Some(disk) = &mut self.disk {
+                    disk.release(&frame.storage);
+                }
                 self.encoder.certificates.remove(digest);
                 false
             } else {
                 true
             }
         });
-        if removed == 0 {
-            return Ok(());
-        }
         global.charged = global.charged.saturating_sub(removed);
         self.retained = self.retained.saturating_sub(removed);
-        if let Some(file) = &mut global.disk {
-            let mut compact = tempfile::NamedTempFile::new_in(
-                self.directory.as_ref().ok_or(CaptureError::InvalidMagic)?,
-            )?;
-            let mut offsets = Vec::with_capacity(global.frames.len());
-            for frame in &global.frames {
-                file.as_file_mut().seek(SeekFrom::Start(frame.offset))?;
-                let offset = compact.as_file_mut().seek(SeekFrom::End(0))?;
-                let copied =
-                    std::io::copy(&mut file.as_file_mut().take(frame.bytes), &mut compact)?;
-                if copied != frame.bytes {
-                    return Err(CaptureError::TruncatedPreamble);
-                }
-                offsets.push(offset);
-            }
-            for (frame, offset) in global.frames.iter_mut().zip(offsets) {
-                frame.offset = offset;
-            }
-            *file = compact;
-        }
-        Ok(())
     }
 
     /// Whether an exchange still has retained evidence.
@@ -340,56 +405,43 @@ impl CircularCapture {
         let mut writer = crate::CaptureWriter::with_encoding(output, self.limits, &self.encoding)?;
         let codec = self.encoder.codec.clone();
         for id in std::iter::once(0).chain(self.order.iter().copied()) {
-            if let Some(entry) = self.entries.get_mut(&id) {
-                write_entry(entry, &codec, &mut writer, self.limits)?;
+            if let Some(entry) = self.entries.get(&id) {
+                write_entry(entry, &mut self.disk, &codec, &mut writer, self.limits)?;
             }
         }
-        writer.append(&CaptureRecord {exchange_id:0,sequence:0,kind:CaptureRecordKind::Unknown {kind:"circular-retention".into(),payload:serde_json::json!({"evictedExchanges":self.evicted,"retainedEncodedBytes":self.retained,"maximumBytes":self.maximum,"storage":if self.directory.is_some(){"disk"}else{"memory"}})}})?;
+        writer.append(&CaptureRecord {
+            exchange_id: 0,
+            sequence: 0,
+            kind: CaptureRecordKind::Unknown {
+                kind: "circular-retention".into(),
+                payload: serde_json::json!({
+                    "evictedExchanges": self.evicted,
+                    "retainedEncodedBytes": self.retained,
+                    "maximumBytes": self.maximum,
+                    "storage": if self.disk.is_some() { "disk" } else { "memory" }
+                }),
+            },
+        })?;
         writer.seal()?;
         Ok(writer.bytes_written())
     }
 }
 fn write_entry(
-    entry: &mut Entry,
+    entry: &Entry,
+    disk: &mut Option<Disk>,
     codec: &FrameCodec,
     writer: &mut crate::CaptureWriter<impl Write>,
     limits: CaptureLimits,
 ) -> Result<(), CaptureError> {
     for frame in &entry.frames {
+        let bytes = frame.storage.read(disk.as_mut(), frame.bytes)?;
         if frame.body {
-            let bytes = if let Some(bytes) = &frame.memory {
-                bytes.clone()
-            } else {
-                let file = entry.disk.as_mut().ok_or(CaptureError::InvalidMagic)?;
-                file.as_file_mut().seek(SeekFrom::Start(frame.offset))?;
-                let mut bytes =
-                    vec![0; usize::try_from(frame.bytes).map_err(|_| CaptureError::QuotaExceeded)?];
-                file.read_exact(&mut bytes)?;
-                bytes
-            };
             let (stored, body) = compressed_body(&bytes, codec, frame.index, limits)?;
             writer.append_compressed(stored, body)?;
             continue;
         }
-        let record = if let Some(bytes) = &frame.memory {
-            read_scratch_frame_with_codec(
-                bytes.as_slice(),
-                frame.bytes,
-                limits,
-                codec,
-                frame.index,
-            )?
-        } else {
-            let file = entry.disk.as_mut().ok_or(CaptureError::InvalidMagic)?;
-            file.as_file_mut().seek(SeekFrom::Start(frame.offset))?;
-            read_scratch_frame_with_codec(
-                file.as_file_mut().take(frame.bytes),
-                frame.bytes,
-                limits,
-                codec,
-                frame.index,
-            )?
-        };
+        let record =
+            read_scratch_frame_with_codec(&*bytes, frame.bytes, limits, codec, frame.index)?;
         writer.append(&record)?;
     }
     Ok(())
@@ -435,6 +487,136 @@ fn compressed_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn circular_and_direct_headers_fit_the_same_metadata_budget() {
+        use transmog_core::observe::ExchangeBoundary;
+        let limits = CaptureLimits {
+            max_record_bytes: 4096,
+            ..CaptureLimits::default()
+        };
+        let fields = vec![
+            crate::CapturedHeader {
+                name: b"X-Binary".to_vec(),
+                value: Some(vec![255; 2048]),
+                original_value_bytes: Some(2048),
+            },
+            crate::CapturedHeader {
+                name: b"X-Binary".to_vec(),
+                value: None,
+                original_value_bytes: Some(42),
+            },
+        ];
+        let records = [
+            started(1),
+            CaptureRecord {
+                exchange_id: 1,
+                sequence: 2,
+                kind: CaptureRecordKind::RequestHead {
+                    boundary: ExchangeBoundary::ClientRequest,
+                    method: "GET".into(),
+                    target: "/".into(),
+                    headers: fields.clone(),
+                },
+            },
+            CaptureRecord {
+                exchange_id: 1,
+                sequence: 3,
+                kind: CaptureRecordKind::ResponseHead {
+                    boundary: ExchangeBoundary::ClientResponse,
+                    status: 200,
+                    headers: fields.clone(),
+                },
+            },
+            CaptureRecord {
+                exchange_id: 1,
+                sequence: 4,
+                kind: CaptureRecordKind::Trailers {
+                    boundary: ExchangeBoundary::ClientResponse,
+                    headers: fields,
+                },
+            },
+        ];
+        let mut writer = crate::CaptureWriter::new(Vec::new(), limits).unwrap();
+        for record in &records {
+            assert!(writer.metadata_record_fits(record).unwrap());
+            writer.append(record).unwrap();
+        }
+        writer.seal().unwrap();
+        let direct =
+            crate::recover(std::io::Cursor::new(writer.into_inner().unwrap()), limits).unwrap();
+        assert_eq!(direct.records[..records.len()], records);
+        let dir = tempfile::tempdir().unwrap();
+        for directory in [None, Some(dir.path().to_owned())] {
+            let mut ring =
+                CircularCapture::new(None, directory, CaptureEncoding::default(), limits).unwrap();
+            for record in &records {
+                ring.append(record).unwrap();
+            }
+            let mut bytes = Vec::new();
+            ring.write(&mut bytes).unwrap();
+            let capture = crate::recover(std::io::Cursor::new(bytes), limits).unwrap();
+            assert_eq!(capture.records[..records.len()], records);
+        }
+        let mut exporter = crate::JsonLinesExporter::new(Vec::new());
+        exporter.export_records(records.iter().map(Ok)).unwrap();
+        let output = String::from_utf8(exporter.into_inner()).unwrap();
+        for (line, record) in output.lines().zip(&records) {
+            let json: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(
+                json,
+                serde_json::to_value(crate::store(record).unwrap()).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn circular_limits_are_checked_before_creating_scratch_storage() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("scratch");
+        for (max_records, max_file_bytes) in [(0, u64::MAX), (1, u64::MAX), (2, 0)] {
+            let limits = CaptureLimits {
+                max_file_bytes,
+                max_records,
+                ..CaptureLimits::default()
+            };
+            assert!(matches!(
+                CircularCapture::new(None, Some(path.clone()), CaptureEncoding::default(), limits),
+                Err(CaptureError::InvalidLimits)
+            ));
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn impossible_global_append_cannot_evict_retained_exchanges() {
+        let root = tempfile::tempdir().unwrap();
+        for directory in [None, Some(root.path().to_owned())] {
+            let limits = CaptureLimits::default();
+            let mut ring =
+                CircularCapture::new(Some(2048), directory, CaptureEncoding::default(), limits)
+                    .unwrap();
+            let first = crate::loss_record(0, 1, 1, "earlier loss");
+            ring.append(&first).unwrap();
+            ring.append(&started(1)).unwrap();
+            ring.append(&terminal(1)).unwrap();
+            let before = ring.retained_bytes();
+            // Independent global records cannot be reclaimed by exchange eviction.
+            let text = hex::encode((0..2048_u16).flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+            let rejected = crate::loss_record(0, 2, 1, &text);
+            assert!(matches!(
+                ring.append(&rejected),
+                Err(CaptureError::QuotaExceeded)
+            ));
+            assert_eq!(ring.retained_bytes(), before);
+            assert_eq!(ring.evicted_exchanges(), 0);
+            let mut output = Vec::new();
+            ring.write(&mut output).unwrap();
+            let saved = crate::recover(std::io::Cursor::new(output), limits).unwrap();
+            assert_eq!(saved.records[..3], [first, started(1), terminal(1)]);
+            assert_eq!(saved.records.len(), 5);
+        }
+    }
+
     #[test]
     fn failed_append_stops_recording_but_preserves_the_retained_prefix() {
         let root = tempfile::tempdir().unwrap();
@@ -795,10 +977,15 @@ mod tests {
             assert!(!ring.retains_exchange(1));
             assert_eq!(ring.encoder.certificates.len(), 1);
             let global = ring.entries.get(&0).unwrap();
-            if let Some(file) = &global.disk {
+            let certificate_charge = global.charged;
+            if let Some(disk) = &ring.disk {
                 assert_eq!(
-                    file.as_file().metadata().unwrap().len(),
-                    global.frames.iter().map(|frame| frame.bytes).sum::<u64>()
+                    disk.allocated(),
+                    ring.entries
+                        .values()
+                        .flat_map(|entry| &entry.frames)
+                        .map(|frame| frame.bytes.next_multiple_of(64))
+                        .sum::<u64>()
                 );
             }
             let mut bytes = Vec::new();
@@ -818,10 +1005,137 @@ mod tests {
                     );
                 }
             }
+            // This independent record only fits by reclaiming the last exchange's
+            // certificate. The global capacity check must allow that eviction.
+            ring.maximum = Some(certificate_charge);
+            ring.append(&crate::loss_record(0, 1, 1, "global loss"))
+                .unwrap();
+            assert!(!ring.retains_exchange(10));
+            assert!(ring.encoder.certificates.is_empty());
+            assert!(ring.retained_bytes() <= certificate_charge);
         }
     }
     #[test]
+    fn repeated_disk_eviction_preserves_live_data_and_limits_file_growth() {
+        let root = tempfile::tempdir().unwrap();
+        let limits = CaptureLimits::default();
+        let budget = 16 * 1024;
+        let mut ring = CircularCapture::new(
+            Some(budget),
+            Some(root.path().into()),
+            CaptureEncoding::default(),
+            limits,
+        )
+        .unwrap();
+        ring.append(&started(1)).unwrap();
+        let mut evicted = Vec::new();
+        let mut latest = Vec::new();
+        for id in 2..=300 {
+            let sample = hex::encode(
+                (0..=(id % 80))
+                    .flat_map(u128::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            );
+            latest = vec![
+                started(id),
+                crate::loss_record(id, 2, 1, sample),
+                CaptureRecord {
+                    exchange_id: id,
+                    sequence: 3,
+                    kind: CaptureRecordKind::Completed,
+                },
+            ];
+            for record in &latest {
+                ring.append_with_evictions(record, |id| evicted.push(id))
+                    .unwrap();
+            }
+            assert!(ring.retained_bytes() <= budget);
+            assert!(ring.disk.as_ref().unwrap().file.metadata().unwrap().len() <= 2 * budget);
+        }
+        assert!(evicted.len() > 200);
+        assert_eq!(evicted.len() as u64, ring.evicted_exchanges());
+        assert!(ring.retains_exchange(1));
+        let mut output = Vec::new();
+        ring.write(&mut output).unwrap();
+        let saved = crate::recover(std::io::Cursor::new(output), limits).unwrap();
+        assert_eq!(saved.records[0], started(1));
+        assert_eq!(
+            saved.records[saved.records.len() - 5..saved.records.len() - 2],
+            latest
+        );
+        assert!(
+            saved
+                .records
+                .iter()
+                .all(|record| !evicted.contains(&record.exchange_id))
+        );
+    }
+
+    #[test]
+    fn failed_disk_write_does_not_admit_an_empty_exchange() {
+        use std::io::{Read, Seek};
+        let root = tempfile::tempdir().unwrap();
+        let limits = CaptureLimits::default();
+        let mut ring = CircularCapture::new(
+            None,
+            Some(root.path().to_owned()),
+            CaptureEncoding::default(),
+            limits,
+        )
+        .unwrap();
+        ring.append(&started(1)).unwrap();
+        ring.append(&terminal(1)).unwrap();
+        let before = ring.retained_bytes();
+        // Preserve the existing data but make the next write fail on every OS.
+        let file = &mut ring.disk.as_mut().unwrap().file;
+        file.rewind().unwrap();
+        let mut copy = Vec::new();
+        file.read_to_end(&mut copy).unwrap();
+        let path = root.path().join("read-only");
+        std::fs::write(&path, copy).unwrap();
+        *file = std::fs::File::open(path).unwrap();
+        assert!(matches!(ring.append(&started(2)), Err(CaptureError::Io(_))));
+        assert!(!ring.retains_exchange(2));
+        assert_eq!(ring.retained_bytes(), before);
+        let mut bytes = Vec::new();
+        ring.write(&mut bytes).unwrap();
+        let saved = crate::recover(std::io::Cursor::new(bytes), limits).unwrap();
+        assert_eq!(saved.records[..2], [started(1), terminal(1)]);
+        assert_eq!(saved.records.len(), 4);
+    }
+
+    #[test]
+    fn disk_storage_does_not_open_one_file_per_exchange() {
+        let root = tempfile::tempdir().unwrap();
+        let limits = CaptureLimits::default();
+        let mut ring = CircularCapture::new(
+            None,
+            Some(root.path().to_owned()),
+            CaptureEncoding::default(),
+            limits,
+        )
+        .unwrap();
+        for id in 1..=256 {
+            ring.append(&started(id)).unwrap();
+        }
+        let files = std::fs::read_dir(root.path()).unwrap().count();
+        assert!(files <= 1, "{files} files for 256 active exchanges");
+        for id in (1..=256).rev() {
+            ring.append(&terminal(id)).unwrap();
+        }
+        let mut output = Vec::new();
+        ring.write(&mut output).unwrap();
+        let saved = crate::recover(std::io::Cursor::new(output), limits).unwrap();
+        assert_eq!(saved.records.len(), 514);
+        for (index, group) in saved.records[..512].as_chunks::<2>().0.iter().enumerate() {
+            let id = index as u128 + 1;
+            assert_eq!(group, &[started(id), terminal(id)]);
+        }
+    }
+
+    #[test]
     fn encrypted_disk_circular_rewrites_only_retained_frames() {
+        use std::io::{Read, Seek};
         let root = tempfile::tempdir().unwrap();
         let password = crate::CapturePassword::new("password".into());
         let mut ring = CircularCapture::new(
@@ -847,14 +1161,12 @@ mod tests {
         .unwrap();
         assert!(result.sealed);
         assert!(result.records.iter().any(|record| record.exchange_id == 5));
-        for file in std::fs::read_dir(root.path()).unwrap() {
-            assert!(
-                !std::fs::read(file.unwrap().path())
-                    .unwrap()
-                    .windows(12)
-                    .any(|part| part == b"example.test")
-            );
-        }
+        let file = &mut ring.disk.as_mut().unwrap().file;
+        file.rewind().unwrap();
+        let mut scratch = Vec::new();
+        file.read_to_end(&mut scratch).unwrap();
+        assert!(scratch.len() >= 12);
+        assert!(!scratch.windows(12).any(|part| part == b"example.test"));
         drop(ring);
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }

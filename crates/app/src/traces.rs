@@ -369,6 +369,10 @@ pub(crate) struct TraceEntry {
     pub timings: BTreeMap<String, String>,
     pub protocol_known: bool,
     pub target_known: bool,
+    /// Original exchange authority when a missing or rewritten head cannot supply it.
+    /// Saved in `ExchangeStarted`, separately from the displayed request target.
+    #[serde(skip)]
+    pub started_authority: Option<Box<str>>,
     #[serde(skip)]
     pub request_head_gaps: RequestHeadGaps,
     /// The retained UTF-8 request representation does not establish the original body size.
@@ -2542,45 +2546,49 @@ fn import_saz(
                 }
                 diagnostics.push(diagnostic);
             }
-            let (observed, mut trailers, mut complete) = if has_connect_diagnostic {
+            // Validate partial members before publishing a lazy body. A valid
+            // final chunk only proves the end of the stored prefix.
+            let prefix = message.body.stored_prefix_bytes.is_some();
+            let unframed_bytes = if message.body.chunked {
+                0
+            } else {
+                message.body.wire_bytes
+            };
+            let (observed, mut trailers, readable) = if has_connect_diagnostic {
                 (0, None, true)
-            } else if message.body.chunked && !message.body.dropped {
-                match archive.copy_body_with_trailers(&message.body, &mut std::io::sink(), || {
-                    canceled.load(Ordering::Acquire)
-                }) {
-                    Ok((bytes, trailers)) => (bytes, Some(trailers), true),
+            } else if prefix || message.body.chunked && !message.body.dropped {
+                let cancel = || canceled.load(Ordering::Acquire);
+                let checked = if prefix {
+                    archive.copy_retained_prefix_with_trailers(
+                        &message.body,
+                        &mut std::io::sink(),
+                        cancel,
+                    )
+                } else {
+                    archive.copy_body_with_trailers(&message.body, &mut std::io::sink(), cancel)
+                };
+                match checked {
+                    Ok((bytes, trailers)) => {
+                        (bytes, message.body.chunked.then_some(trailers), true)
+                    }
                     Err(_) if canceled.load(Ordering::Acquire) => {
                         return Err(unavailable("Trace import canceled"));
                     }
                     Err(_) => {
                         if result.issues.len() < 512 {
                             result.issues.push(format!(
-                                "Session {}: chunked body or checksum unavailable",
+                                "Session {}: body framing or checksum unavailable",
                                 session.source_id
                             ));
                         } else {
                             omitted_body_issues += 1;
                         }
-                        (message.body.wire_bytes, None, false)
+                        (unframed_bytes, None, false)
                     }
                 }
             } else {
-                (message.body.wire_bytes, None, !message.body.dropped)
+                (unframed_bytes, None, !message.body.dropped)
             };
-            let retained_prefix =
-                if message.body.stored_prefix_bytes.is_some() && !has_connect_diagnostic {
-                    match archive.copy_retained_prefix(&message.body, &mut std::io::sink(), || {
-                        canceled.load(Ordering::Acquire)
-                    }) {
-                        Ok(length) => Some(length),
-                        Err(transmog_saz::SazError::Canceled) => {
-                            return Err(unavailable("Trace import canceled"));
-                        }
-                        Err(_) => None,
-                    }
-                } else {
-                    None
-                };
             if let Some(evidence) = &evidence {
                 let fields = if boundary == ExchangeBoundary::ClientRequest {
                     &evidence.request_trailers
@@ -2591,7 +2599,7 @@ fn import_saz(
                     trailers = Some(native_headers(fields.clone())?);
                 }
             }
-            complete &= has_connect_diagnostic || !message.body.dropped;
+            let complete = readable && (has_connect_diagnostic || !message.body.dropped);
             if let Some(trailers) = &trailers {
                 charge_trailers(&mut head_bytes, trailers, limits.max_index_bytes)?;
             }
@@ -2638,13 +2646,13 @@ fn import_saz(
                 response: storage_response,
                 observed,
                 complete,
-                source: if has_connect_diagnostic || !complete && retained_prefix.is_none() {
+                source: if has_connect_diagnostic || !readable {
                     Arc::new(EmptySavedBody)
                 } else {
                     Arc::new(SazBodySource::new(
                         archive.clone(),
                         message.body,
-                        complete.then_some(observed).or(retained_prefix),
+                        Some(observed),
                     ))
                 },
             });
@@ -2846,6 +2854,7 @@ fn import_saz(
             }
             TraceEntry {
                 marker_anchor: None,
+                started_authority: None,
                 trace_id: trace_id.into(),
                 original_number: if evidence.is_none() {
                     original_saz_number.map(|value| SourceRequestNumber {
@@ -3131,6 +3140,7 @@ struct NativeSession {
     route_selection: Option<(Arc<str>, Arc<str>)>,
     route_attempts: Vec<transmog_core::observe::ObservedRouteAttempt>,
     client: Option<SocketAddr>,
+    listener: Option<SocketAddr>,
     explicit_client_ip: Option<IpAddr>,
     client_body_length: Option<u64>,
     upstream_response_ended_at_headers: bool,
@@ -3584,10 +3594,7 @@ fn apply_native_frame(
             let source = frame.body.map(|_| {
                 Arc::new(crate::trace_body::NativeStreamSource {
                     reader: reader.clone(),
-                    offset: frame.offset,
-                    frame_bytes: frame.frame_bytes,
                     codec: frame.codec,
-                    index: frame.index,
                     exchange_id: frame.record.exchange_id,
                     sequence: frame.record.sequence,
                 }) as Arc<dyn transmog_core::stream::StreamContentSource>
@@ -3796,9 +3803,9 @@ fn apply_native_frame(
         CaptureRecordKind::ExchangeStarted {
             client_addr,
             client_identity,
+            listener_addr,
             authority,
             started_unix_nanos,
-            ..
         } => {
             if let ClientIdentity::LocalProcess {
                 name: Some(name), ..
@@ -3807,6 +3814,7 @@ fn apply_native_frame(
                 charge_native_index(budget, name.len())?;
             }
             row.client = client_addr.parse().ok();
+            row.listener = listener_addr.parse().ok();
             row.caller = client_identity;
             charge_native_index(budget, authority.len())?;
             row.started_authority = Some(authority);
@@ -3917,10 +3925,6 @@ fn apply_native_frame(
             }
             body.incomplete |= truncated || captured != byte_count;
             if captured > 0 && contiguous {
-                let digest = frame.body.map_or_else(
-                    || Sha256::digest(bytes.as_ref().unwrap()).into(),
-                    |index| index.digest,
-                );
                 body.retained = body
                     .retained
                     .checked_add(captured as u64)
@@ -3928,11 +3932,7 @@ fn apply_native_frame(
                 body.pieces.push(NativeBodyPiece {
                     body_offset: body.retained - captured as u64,
                     bytes: captured as u64,
-                    offset: frame.offset,
-                    index: frame.index,
-                    codec: frame.codec.clone(),
-                    frame_bytes: frame.frame_bytes,
-                    digest,
+                    codec: frame.codec,
                 });
                 budget.used = budget
                     .used
@@ -4331,14 +4331,10 @@ fn append_native(
         ingress,
         row.started.unwrap_or(SystemTime::UNIX_EPOCH),
     );
-    // A direct recording can stop after admitting the exchange but before observing its head.
-    if let Some(length) = row.client_body_length
-        && row
-            .requests
-            .iter()
-            .any(|head| head.boundary == ExchangeBoundary::ClientRequest)
-    {
-        Arc::make_mut(&mut metadata).client_body_length = Some(length);
+    // Admission can precede the first observed head in an interrupted recording.
+    Arc::make_mut(&mut metadata).client_body_length = row.client_body_length;
+    if let Some(listener) = row.listener {
+        Arc::make_mut(&mut metadata).listener_addr = listener;
     }
     if row
         .breakpoint_preview
@@ -4445,9 +4441,11 @@ fn append_native(
                         } else {
                             ExchangeBoundary::UpstreamRequest
                         }
-                        && request.head.method == "HEAD"
+                        && (request.head.method == "HEAD"
+                            || request.head.method == "CONNECT"
+                                && (200..300).contains(&head.head.status))
                 }) || (100..200).contains(&head.head.status)
-                    || [204, 304].contains(&head.head.status),
+                    || [204, 205, 304].contains(&head.head.status),
             )
         }))
     {
@@ -4458,26 +4456,33 @@ fn append_native(
         if body.representation.is_some() {
             continue;
         }
+        if bodyless {
+            // The head proves an empty entity only. Unexpected bytes need
+            // independent completion evidence, regardless of Content-Length.
+            body.framing_complete = body.observed == 0;
+            continue;
+        }
         // Transfer coding overrides Content-Length. Only a completion event
         // proves the end of a chunked body, including its terminal chunk.
         if headers
             .iter()
             .any(|field| field.name_eq("transfer-encoding"))
         {
-            body.framing_complete = bodyless;
             continue;
         }
-        let lengths = headers
-            .values("content-length")
-            .map(|value| {
-                std::str::from_utf8(value)
-                    .ok()
-                    .and_then(|value| value.trim().parse::<u64>().ok())
-            })
-            .collect::<Vec<_>>();
-        body.framing_complete = bodyless
-            || !lengths.is_empty() && lengths.iter().all(|length| *length == Some(body.observed));
-        body.incomplete |= !bodyless && !lengths.is_empty() && !body.framing_complete;
+        // Only decimal digits and HTTP field whitespace are valid here.
+        // Integer parsing alone also accepts a leading plus sign.
+        let mut lengths = headers.values("content-length").peekable();
+        let declared = lengths.peek().is_some();
+        body.framing_complete = declared
+            && lengths.all(|value| {
+                std::str::from_utf8(value).is_ok_and(|text| {
+                    let digits = text.trim_matches([' ', '\t']);
+                    digits.as_bytes().iter().all(u8::is_ascii_digit)
+                        && digits.parse::<u64>() == Ok(body.observed)
+                })
+            });
+        body.incomplete |= declared && !body.framing_complete;
     }
     for (name, body) in row.bodies {
         let boundary = parse_boundary(&name)?;
@@ -4546,7 +4551,13 @@ fn append_native(
                     && representation["retainedBytes"].as_u64() == Some(body.retained)
             },
         );
-        let complete = finished && !body.incomplete && row.loss == 0;
+        // Admission measures raw client bytes. A decoded or edited copy can differ in size.
+        let size_mismatch = boundary == ExchangeBoundary::ClientRequest
+            && body.representation.is_none()
+            && row
+                .client_body_length
+                .is_some_and(|length| length != body.observed);
+        let complete = finished && !body.incomplete && !size_mismatch && row.loss == 0;
         snapshot.bodies.push(BodySnapshot {
             boundary,
             observed_bytes: observed,
@@ -4578,6 +4589,7 @@ fn append_native(
     } else {
         TraceEntry {
             marker_anchor: None,
+            started_authority: None,
             trace_id: trace_id.into(),
             original_id: format!("{original:032x}"),
             original_number: None,
@@ -4596,6 +4608,10 @@ fn append_native(
             diagnostics: row.diagnostics,
         }
     };
+    entry.started_authority = row
+        .started_authority
+        .filter(|authority| *authority != snapshot.metadata.original_target.as_target().authority)
+        .map(String::into_boxed_str);
     entry.client_ip = row
         .client
         .and_then(recorded_socket_ip)
@@ -5484,6 +5500,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn traffic_copy_preserves_reviewed_prefix_without_enabling_replay() {
+        use crate::TraceSaveFormat::{Native, SazExtended, SazStrict};
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("prefix.tmcap");
+        native(&source, Some(b"prefix".to_vec()), 12);
+        let workspace = app(root.path());
+        workspace
+            .import_trace(request(source, "prefix"), Arc::new(|_| {}))
+            .await
+            .unwrap();
+        for (format, name) in [
+            (Native, "copy.tmcap"),
+            (SazStrict, "strict.saz"),
+            (SazExtended, "extended.saz"),
+        ] {
+            let review = workspace.review_traffic_export(None).unwrap();
+            assert_eq!(review.retained_body_bytes, 6);
+            assert_eq!(review.incomplete_bodies, 1);
+            let path = root.path().join(name);
+            let result = workspace
+                .save_traffic_trace(
+                    path.clone(),
+                    crate::TraceSaveOptions {
+                        format,
+                        review_id: Some(review.id),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.incomplete_bodies, 1);
+            let reader = app(&root.path().join("reader"));
+            reader
+                .import_trace(request(path, "reopen"), Arc::new(|_| {}))
+                .await
+                .unwrap();
+            let session = reader
+                .query_sessions(SessionQueryInput::default())
+                .unwrap()
+                .sessions
+                .remove(0);
+            let body = reader
+                .read_body_range(crate::BodyRangeRequest {
+                    session_id: session.id.clone(),
+                    boundary: "client-request".into(),
+                    offset: "0".into(),
+                    max_bytes: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(body.bytes, b"prefix", "{format:?}");
+            assert_eq!(body.metadata.retained_bytes, 6);
+            assert_eq!(body.metadata.availability, crate::BodyAvailability::Lost);
+            if format == Native {
+                assert_eq!(body.metadata.observed_bytes, 12);
+            }
+            assert!(
+                reader
+                    .request_command(&session.id, RequestCommandFormat::Curl)
+                    .unwrap()
+                    .body_file_required
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn workspace_saves_preserve_readable_prefixes_without_claiming_a_complete_body() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("prefix.tmcap");
@@ -5686,6 +5768,7 @@ mod tests {
             "entry".into(),
             TraceEntry {
                 marker_anchor: None,
+                started_authority: None,
                 trace_id: "capture-a".into(),
                 original_id: "source-entry".into(),
                 original_number: None,

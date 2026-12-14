@@ -273,6 +273,65 @@ fn head(target: String) -> CaptureRecord {
 }
 
 #[tokio::test]
+async fn native_save_keeps_exchange_start_and_admission_without_a_client_head() {
+    let root = tempfile::tempdir().unwrap();
+    for upstream in [false, true] {
+        let source = root.path().join("source.tmcap");
+        let started = CaptureRecordKind::ExchangeStarted {
+            client_addr: "192.0.2.3:4567".into(),
+            client_identity: ClientIdentity::Remote,
+            listener_addr: "[::1]:8877".into(),
+            authority: "original.invalid:443".into(),
+            started_unix_nanos: 1_800_000_000_123_456_700,
+        };
+        let admission = transmog_capture::message_admission_record_kind(Some(17), false).unwrap();
+        let mut records = vec![record(started.clone()), record(admission.clone())];
+        if upstream {
+            records.push(record(CaptureRecordKind::RequestHead {
+                boundary: ExchangeBoundary::UpstreamRequest,
+                method: "POST".into(),
+                target: "https://rewritten.invalid/".into(),
+                headers: vec![],
+            }));
+        }
+        write_records(&source, records);
+        let workspace = app(&root.path().join(format!("viewer-{upstream}")));
+        workspace
+            .import_trace(request(&source), Arc::new(|_| {}))
+            .await
+            .unwrap();
+        let copy = root.path().join(format!("copy-{upstream}.tmcap"));
+        workspace
+            .save_traffic_trace(copy.clone(), crate::TraceSaveOptions::default())
+            .await
+            .unwrap();
+        let saved = transmog_capture::recover(File::open(&copy).unwrap(), CaptureLimits::default())
+            .unwrap();
+        let first = saved
+            .records
+            .iter()
+            .find(|r| matches!(r.kind, CaptureRecordKind::ExchangeStarted { .. }))
+            .unwrap();
+        assert_eq!(first.kind, started);
+        assert!(saved.records.iter().any(|r| r.kind == admission));
+        let reopened = read(&copy).unwrap();
+        let session = &reopened.sessions[0];
+        assert_eq!(
+            session.metadata.listener_addr,
+            "[::1]:8877".parse().unwrap()
+        );
+        assert_eq!(session.metadata.client_body_length, Some(17));
+        assert_eq!(session.request_heads.len(), usize::from(upstream));
+        assert!(
+            session
+                .request_heads
+                .iter()
+                .all(|head| head.boundary == ExchangeBoundary::UpstreamRequest)
+        );
+    }
+}
+
+#[tokio::test]
 async fn native_route_attempts_survive_preview_and_repeated_saves() {
     let root = tempfile::tempdir().unwrap();
     let mut path = root.path().join("attempts.tmcap");
@@ -409,19 +468,10 @@ async fn native_raw_deflate_request_opens_in_the_body_inspector() {
 
 #[test]
 fn native_rejects_retained_bytes_exceeding_segment_observation() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("counts.tmcap");
     for count in [0, 1] {
-        write_records(
-            &path,
-            vec![
-                head("https://example.invalid/".into()),
-                body(count, Some(vec![1, 2])),
-                record(CaptureRecordKind::Completed),
-            ],
-        );
+        let mut writer = CaptureWriter::new(Vec::new(), CaptureLimits::format_maximum()).unwrap();
         assert!(
-            read(&path).is_err(),
+            writer.append(&body(count, Some(vec![1, 2]))).is_err(),
             "accepted two saved bytes with byte_count={count}"
         );
     }
@@ -1975,6 +2025,176 @@ fn native_samples_after_a_gap_do_not_become_a_false_contiguous_prefix() {
             bytes, expected,
             "samples on either side of a gap were joined"
         );
+    }
+}
+
+#[tokio::test]
+async fn native_incomplete_request_with_trailers_keeps_its_prefix_in_both_saz_profiles() {
+    use crate::TraceSaveFormat::{SazExtended, SazStrict};
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("partial.tmcap");
+    let boundary = ExchangeBoundary::ClientRequest;
+    write_records(
+        &source,
+        vec![
+            head("https://example.invalid/".into()),
+            body(12, Some(b"prefix".to_vec())),
+            record(CaptureRecordKind::Trailers {
+                boundary,
+                headers: vec![header("X-End", "recorded")],
+            }),
+            record(CaptureRecordKind::ResponseHead {
+                boundary: ExchangeBoundary::ClientResponse,
+                status: 204,
+                headers: vec![],
+            }),
+            record(CaptureRecordKind::Completed),
+        ],
+    );
+    let workspace = app(root.path());
+    workspace
+        .import_trace(request(&source), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    for format in [SazStrict, SazExtended] {
+        let copy = root.path().join(format!("{format:?}.saz"));
+        workspace
+            .save_traffic_trace(
+                copy.clone(),
+                crate::TraceSaveOptions {
+                    format,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let imported = read(&copy).unwrap();
+        let saved = imported
+            .bodies
+            .iter()
+            .find(|body| body.boundary == boundary)
+            .unwrap();
+        assert!(!saved.complete);
+        assert_eq!(saved.source.length(), Some(6), "{format:?}");
+        assert_eq!(saved.observed, 6);
+        let mut bytes = Vec::new();
+        saved
+            .source
+            .open()
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, b"prefix");
+        let body = imported.sessions[0]
+            .bodies
+            .iter()
+            .find(|body| body.boundary == boundary)
+            .unwrap();
+        assert!(body.truncated);
+        assert_eq!(
+            body.trailers.as_ref().unwrap().values("X-End").next(),
+            Some(b"recorded".as_slice())
+        );
+    }
+}
+
+#[test]
+fn native_admitted_size_detects_missing_request_bytes_but_allows_decoded_copies() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("admitted.tmcap");
+    for (expected, decoded, complete) in [(3, false, true), (8, false, false), (1, true, true)] {
+        let mut records = vec![
+            record(transmog_capture::message_admission_record_kind(Some(expected), false).unwrap()),
+            head("https://example.invalid/".into()),
+        ];
+        if decoded {
+            records.push(record(CaptureRecordKind::Unknown {
+                kind: "body-representation".into(),
+                payload: serde_json::json!({"boundary":"client-request","contentCodings":[],
+                    "observedBytes":expected,"retainedBytes":3,"complete":true}),
+            }));
+        }
+        records.push(body(3, Some(b"abc".to_vec())));
+        records.push(record(CaptureRecordKind::Completed));
+        write_records(&path, records);
+        let imported = read(&path).unwrap();
+        let saved = &imported.bodies[0];
+        assert_eq!(saved.complete, complete, "admitted {expected} bytes");
+        assert_eq!(saved.observed, if decoded { expected } else { 3 });
+        assert_eq!(saved.source.length(), Some(3));
+    }
+}
+
+#[test]
+fn native_only_uses_unambiguous_decimal_lengths_for_body_completion() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("length.tmcap");
+    for (length, expected) in [
+        ("3", true),
+        ("\t003 ", true),
+        ("+3", false),
+        ("\u{a0}3", false),
+        ("", false),
+    ] {
+        let mut request = head("https://example.invalid/".into());
+        if let CaptureRecordKind::RequestHead { headers, .. } = &mut request.kind {
+            headers.push(header("Content-Length", length));
+        }
+        write_records(
+            &path,
+            vec![request, body(3, Some(b"abc".to_vec())), failed()],
+        );
+        assert_eq!(
+            read(&path).unwrap().bodies[0].complete,
+            expected,
+            "{length:?}"
+        );
+    }
+}
+
+#[test]
+fn native_bodyless_responses_use_the_method_and_status_on_the_same_leg() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("connect.tmcap");
+    for (method, status, bytes, expected) in [
+        ("CONNECT", 200, vec![], true),
+        ("CONNECT", 299, vec![], true),
+        ("CONNECT", 407, vec![], false),
+        ("GET", 205, vec![], true),
+        ("GET", 200, vec![], false),
+        ("CONNECT", 200, vec![1], false),
+        ("HEAD", 200, vec![1], false),
+    ] {
+        let mut records = vec![
+            record(CaptureRecordKind::RequestHead {
+                boundary: ExchangeBoundary::ClientRequest,
+                method: method.into(),
+                target: "https://example.invalid:443/".into(),
+                headers: vec![],
+            }),
+            record(CaptureRecordKind::ResponseHead {
+                boundary: ExchangeBoundary::ClientResponse,
+                status,
+                headers: vec![header("Content-Length", "42")],
+            }),
+        ];
+        if !bytes.is_empty() {
+            records.push(record(CaptureRecordKind::BodySegment {
+                boundary: ExchangeBoundary::ClientResponse,
+                byte_count: bytes.len(),
+                bytes: Some(bytes),
+                truncated: false,
+            }));
+        }
+        records.push(failed());
+        write_records(&path, records);
+        let result = read(&path).unwrap();
+        let response = result
+            .bodies
+            .iter()
+            .find(|b| b.boundary == ExchangeBoundary::ClientResponse)
+            .unwrap();
+        assert_eq!(response.complete, expected, "{method} {status}");
     }
 }
 

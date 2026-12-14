@@ -63,6 +63,10 @@ On a fresh setup, `record` retains response bodies, byte counts and the first
 25 MB (25,000,000 bytes) of each request body. Larger requests still reach the
 server. The trace file has no fixed size limit.
 
+If the recorder misses an event, it can lose track of the request body position.
+With a request limit enabled, it then stops saving request bytes for that
+exchange. It still records subsequent byte counts and response bodies.
+
 | Recording preference | Option |
 | --- | --- |
 | Redact Authorization, Proxy-Authorization, Cookie and Set-Cookie header values | `--redact` |
@@ -275,7 +279,9 @@ process termination loses an unsaved memory buffer. Specify a custom limit such
 as `--circular-buffer 512MiB`, `2GB`, or a positive byte count (at least 1 MiB).
 Limits above half installed RAM use disk. `--circular-buffer unlimited` has no
 buffer maximum and uses disk. Saved traces have no fixed file-size ceiling.
-Disk circular caches hold compressed frames and, for encrypted runs, ciphertext.
+Disk recording reuses space in one temporary file. Encrypted runs also encrypt
+the temporary frames. Eviction excludes old frames from the saved trace but
+does not securely erase temporary storage.
 Completed older exchanges are evicted first; if active traffic alone
 exceeds the quota, older active evidence can be dropped without interrupting
 forwarding. The saved trace’s metadata records eviction counts.

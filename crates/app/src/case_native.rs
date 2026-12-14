@@ -125,6 +125,7 @@ pub(super) fn snapshot(
         )?;
     }
     let mut incomplete_sources = BTreeSet::new();
+    let mut body_buffer = Vec::new();
     for (session, entry) in sessions.iter().zip(&entries) {
         check_cancel(canceled)?;
         let incomplete = crate::trace_save::write_session(
@@ -134,7 +135,7 @@ pub(super) fn snapshot(
             session,
             false,
             Some(entry.clone()),
-            &crate::trace_save::SaveScope::Traffic,
+            &mut body_buffer,
         )?;
         if incomplete > 0 || session.sequence_loss > 0 {
             incomplete_sources.insert(entry.trace_id.clone());

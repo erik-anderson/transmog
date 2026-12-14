@@ -1,6 +1,6 @@
 //! Header byte encodings shared by native and Extended SAZ evidence.
 use boring::base64::{decode_block, encode_block};
-use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
+use serde::{Deserialize, Serialize};
 
 use crate::{CaptureError, CapturedHeader};
 
@@ -89,11 +89,29 @@ impl SavedHeaderFields {
     }
 }
 
-pub(crate) fn read_native_fields<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<CapturedHeader>, D::Error> {
-    SavedHeaderFields::deserialize(deserializer)?
-        // The enclosing native record was checked before deserialization.
-        .into_decoded(u32::MAX as usize)
-        .map_err(D::Error::custom)
+/// Avoid constructing a JSON number for every byte of a large header.
+/// For lists dominated by many short fields, the Base64 field wrappers
+/// can cost more than the ordinary representation. Keep those as arrays.
+pub(crate) fn native_fields(
+    fields: &[CapturedHeader],
+) -> Result<impl Serialize + '_, CaptureError> {
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Fields<'a> {
+        Ordinary(&'a [CapturedHeader]),
+        Compact(SavedHeaderFields),
+    }
+    let bytes = fields.iter().fold(0_usize, |total, field| {
+        total
+            .saturating_add(field.name.len())
+            .saturating_add(field.value.as_ref().map_or(0, Vec::len))
+    });
+    if bytes >= 64 * 1024 && bytes >= fields.len().saturating_mul(64) {
+        Ok(Fields::Compact(SavedHeaderFields::compact(
+            fields,
+            u32::MAX as usize,
+        )?))
+    } else {
+        Ok(Fields::Ordinary(fields))
+    }
 }
