@@ -1,3 +1,16 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -142,7 +142,9 @@
+ version = "0.10.3"
+ 
+ [dependencies.libc]
+-version = ">=0.2.76, <0.2.190"
++# The upstream ceiling works around rust-lang/libc#5601 on iOS.
++# Transmog targets desktop platforms and pins libc in its workspace.
++version = "0.2.76"
+ default-features = false
+ 
+ [dependencies.libm]
 --- a/include/quiche.h
 +++ b/include/quiche.h
 @@ -137,6 +137,8 @@
@@ -58,7 +71,7 @@
          // settings.
 --- a/src/h3/mod.rs
 +++ b/src/h3/mod.rs
-@@ -575,6 +575,7 @@
+@@ -583,6 +583,7 @@
  
  /// An HTTP/3 configuration.
  pub struct Config {
@@ -66,7 +79,7 @@
      max_field_section_size: Option<u64>,
      qpack_max_table_capacity: Option<u64>,
      qpack_blocked_streams: Option<u64>,
-@@ -590,6 +591,7 @@
+@@ -598,6 +599,7 @@
      /// Creates a new configuration object with default settings.
      pub const fn new() -> Result<Config> {
          Ok(Config {
@@ -74,7 +87,7 @@
              max_field_section_size: Some(SETTINGS_MAX_FIELD_SECTION_SIZE_DEFAULT),
              qpack_max_table_capacity: None,
              qpack_blocked_streams: None,
-@@ -618,6 +620,56 @@
+@@ -626,6 +628,56 @@
      /// [`Error::ExcessiveLoad`]: enum.Error.html#variant.ExcessiveLoad
      pub fn set_max_field_section_size(&mut self, v: u64) {
          self.max_field_section_size = Some(v);
@@ -131,7 +144,7 @@
      }
  
      /// Sets the `SETTINGS_QPACK_MAX_TABLE_CAPACITY` setting.
-@@ -939,6 +991,7 @@
+@@ -947,6 +999,7 @@
      }
  }
  
@@ -139,7 +152,7 @@
  struct ConnectionSettings {
      pub max_field_section_size: Option<u64>,
      pub qpack_max_table_capacity: Option<u64>,
-@@ -949,6 +1002,75 @@
+@@ -957,6 +1010,75 @@
      pub raw: Option<Vec<(u64, u64)>>,
  }
  
@@ -215,7 +228,7 @@
  #[derive(Default)]
  struct QpackStreams {
      pub encoder_stream_id: Option<u64>,
-@@ -1116,6 +1238,13 @@
+@@ -1124,6 +1246,13 @@
          let mut http3_conn =
              Connection::new(config, conn.is_server, conn.dgram_enabled())?;
  
@@ -229,7 +242,7 @@
          match http3_conn.send_settings(conn) {
              Ok(_) => (),
  
-@@ -1160,6 +1289,7 @@
+@@ -1168,6 +1297,7 @@
      pub fn send_request<T: NameValue, F: BufFactory>(
          &mut self, conn: &mut super::Connection<F>, headers: &[T], fin: bool,
      ) -> Result<u64> {
@@ -237,7 +250,7 @@
          // If we received a GOAWAY from the peer, MUST NOT initiate new
          // requests.
          if self.peer_goaway_id.is_some() {
-@@ -1460,12 +1590,27 @@
+@@ -1468,12 +1598,27 @@
          Ok(())
      }
  
@@ -268,7 +281,7 @@
  
          let mut header_block = vec![0; headers_len];
          let len = self
-@@ -1485,12 +1630,12 @@
+@@ -1493,12 +1638,12 @@
          let mut d = [42; 10];
          let mut b = octets::OctetsMut::with_slice(&mut d);
  
@@ -283,7 +296,7 @@
  
          let overhead = octets::varint_len(frame::HEADERS_FRAME_TYPE_ID) +
              octets::varint_len(header_block.len() as u64);
-@@ -3051,7 +3196,7 @@
+@@ -3098,7 +3243,7 @@
                  raw,
                  ..
              } => {
@@ -292,7 +305,7 @@
                      max_field_section_size,
                      qpack_max_table_capacity,
                      qpack_blocked_streams,
-@@ -3059,7 +3204,7 @@
+@@ -3106,7 +3251,7 @@
                      h3_datagram,
                      additional_settings,
                      raw,
@@ -301,7 +314,7 @@
  
                  if let Some(1) = h3_datagram {
                      // The peer MUST have also enabled DATAGRAM with a TP
-@@ -6065,6 +6210,10 @@
+@@ -6118,6 +6263,10 @@
  
          s.handshake().unwrap();
  
@@ -312,10 +325,13 @@
          let req = vec![
              Header::new(b":method", b"GET"),
              Header::new(b":scheme", b"https"),
-@@ -6855,6 +7004,83 @@
-     }
+@@ -6904,6 +7053,83 @@
  
-     #[test]
+         assert!(s.client.peer_settings_raw().is_some());
+         assert!(s.server.peer_settings_raw().is_some());
++    }
++
++    #[test]
 +    fn transmog_alps_validation_and_wire_settings_merge() {
 +        let mut config = Config::new().unwrap();
 +        // Unknown extension followed by SETTINGS and an empty ACCEPT_CH frame.
@@ -390,15 +406,12 @@
 +            Connection::with_transport(&mut session.pipe.client, &config),
 +            Err(Error::SettingsError)
 +        ));
-+    }
-+
-+    #[test]
-     /// Tests that receiving a H3_DATAGRAM setting is ok.
-     fn dgram_setting() {
-         let mut config = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
+     }
+ 
+     #[test]
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -560,6 +560,7 @@
+@@ -575,6 +575,7 @@
  
  /// Stores configuration shared between multiple connections.
  pub struct Config {
@@ -406,7 +419,7 @@
      local_transport_params: TransportParams,
  
      version: u32,
-@@ -646,6 +647,7 @@
+@@ -664,6 +665,7 @@
          }
  
          Ok(Config {
@@ -414,7 +427,7 @@
              local_transport_params: TransportParams::default(),
              version,
              tls_ctx,
-@@ -937,6 +939,60 @@
+@@ -977,6 +979,60 @@
          self.max_send_udp_payload_size = cmp::max(v, MAX_SEND_UDP_PAYLOAD_SIZE);
      }
  
@@ -475,7 +488,7 @@
      /// Sets the `initial_max_data` transport parameter.
      ///
      /// When set to a non-zero value quiche will only allow at most `v` bytes of
-@@ -1356,6 +1412,7 @@
+@@ -1414,6 +1470,7 @@
  
      /// Local transport parameters.
      local_transport_params: TransportParams,
@@ -483,7 +496,7 @@
  
      /// TLS handshake state.
      handshake: tls::Handshake,
-@@ -2085,6 +2142,7 @@
+@@ -2147,6 +2204,7 @@
                  .track_unknown_transport_params,
  
              local_transport_params: config.local_transport_params.clone(),
@@ -491,7 +504,7 @@
  
              handshake: tls,
  
-@@ -4098,8 +4156,8 @@
+@@ -4123,8 +4181,8 @@
              return Err(Error::Done);
          }
  
@@ -502,7 +515,7 @@
  
              // Fill padding area with null bytes, to avoid leaking information
              // in case the application reuses the packet buffer.
-@@ -6757,7 +6815,7 @@
+@@ -6876,7 +6934,7 @@
  
          // Allow for 1200 bytes (minimum QUIC packet size) during the
          // handshake.
@@ -511,7 +524,7 @@
      }
  
      /// Schedule an ack-eliciting packet on the active path.
-@@ -7975,6 +8033,13 @@
+@@ -8094,6 +8152,13 @@
      fn parse_peer_transport_params(
          &mut self, peer_params: TransportParams,
      ) -> Result<()> {
@@ -566,7 +579,7 @@
  /// Pick a numeric expectation based on the active `boring` major version.
  ///
  /// `boring` 5.x ships BoringSSL with post-quantum (X25519MLKEM768) key
-@@ -59,6 +91,9 @@
+@@ -78,6 +110,9 @@
  fn transport_params() {
      // Server encodes, client decodes.
      let tp = TransportParams {
@@ -576,7 +589,7 @@
          original_destination_connection_id: None,
          max_idle_timeout: 30,
          stateless_reset_token: Some(u128::from_be_bytes([0xba; 16])),
-@@ -89,6 +124,9 @@
+@@ -108,6 +143,9 @@
  
      // Client encodes, server decodes.
      let tp = TransportParams {

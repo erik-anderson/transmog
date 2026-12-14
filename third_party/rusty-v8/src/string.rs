@@ -196,6 +196,12 @@ unsafe extern "C" {
   #[allow(dead_code)]
   fn v8__String__IsOneByte(this: *const String) -> bool;
   fn v8__String__ContainsOnlyOneByte(this: *const String) -> bool;
+  fn v8__String__StringEquals(this: *const String, that: *const String)
+  -> bool;
+  fn v8__String__InternalizeString(
+    this: *const String,
+    isolate: *mut RealIsolate,
+  ) -> *const String;
   fn v8__ExternalOneByteStringResource__data(
     this: *const ExternalOneByteStringResource,
   ) -> *const char;
@@ -624,11 +630,37 @@ impl String {
   /// string.
   #[inline(always)]
   pub fn utf8_length(&self, scope: &Isolate) -> usize {
+    crate::handle::assert_locals_in_isolate(scope);
     unsafe { v8__String__Utf8Length(self, scope.as_real_ptr()) as usize }
+  }
+
+  /// Returns the clamped `(offset, length)` shared by [`Self::write_v2`],
+  /// [`Self::write_one_byte_v2`], and [`Self::write_one_byte_uninit_v2`].
+  ///
+  /// `None` when [`WriteFlags::kNullTerminate`] is set and the buffer is
+  /// empty: there is no slot for the terminator, so the caller does not write.
+  #[inline(always)]
+  fn clamped_write_range(
+    &self,
+    offset: u32,
+    buffer_len: usize,
+    flags: WriteFlags,
+  ) -> Option<(u32, u32)> {
+    let nul = flags.contains(WriteFlags::kNullTerminate);
+    if nul && buffer_len == 0 {
+      return None;
+    }
+    let string_len = self.length();
+    let offset = (offset as usize).min(string_len);
+    let length =
+      (string_len - offset).min(buffer_len - usize::from(nul)) as u32;
+    Some((offset as u32, length))
   }
 
   /// Writes the contents of the string to an external buffer, as 16-bit
   /// (UTF-16) character codes.
+  ///
+  /// With [`WriteFlags::kNullTerminate`] and an empty buffer, this is a no-op.
   #[inline(always)]
   pub fn write_v2(
     &self,
@@ -637,12 +669,18 @@ impl String {
     buffer: &mut [u16],
     flags: WriteFlags,
   ) {
+    crate::handle::assert_locals_in_isolate(scope);
+    let Some((offset, length)) =
+      self.clamped_write_range(offset, buffer.len(), flags)
+    else {
+      return;
+    };
     unsafe {
       v8__String__Write_v2(
         self,
         scope.as_real_ptr(),
         offset,
-        self.length().min(buffer.len()) as _,
+        length,
         buffer.as_mut_ptr(),
         flags.bits(),
       )
@@ -651,6 +689,8 @@ impl String {
 
   /// Writes the contents of the string to an external buffer, as one-byte
   /// (Latin-1) characters.
+  ///
+  /// With [`WriteFlags::kNullTerminate`] and an empty buffer, this is a no-op.
   #[inline(always)]
   pub fn write_one_byte_v2(
     &self,
@@ -659,12 +699,18 @@ impl String {
     buffer: &mut [u8],
     flags: WriteFlags,
   ) {
+    crate::handle::assert_locals_in_isolate(scope);
+    let Some((offset, length)) =
+      self.clamped_write_range(offset, buffer.len(), flags)
+    else {
+      return;
+    };
     unsafe {
       v8__String__WriteOneByte_v2(
         self,
         scope.as_real_ptr(),
         offset,
-        self.length().min(buffer.len()) as _,
+        length,
         buffer.as_mut_ptr(),
         flags.bits(),
       )
@@ -673,6 +719,8 @@ impl String {
 
   /// Writes the contents of the string to an external [`MaybeUninit`] buffer, as one-byte
   /// (Latin-1) characters.
+  ///
+  /// With [`WriteFlags::kNullTerminate`] and an empty buffer, this is a no-op.
   #[inline(always)]
   pub fn write_one_byte_uninit_v2(
     &self,
@@ -681,12 +729,18 @@ impl String {
     buffer: &mut [MaybeUninit<u8>],
     flags: WriteFlags,
   ) {
+    crate::handle::assert_locals_in_isolate(scope);
+    let Some((offset, length)) =
+      self.clamped_write_range(offset, buffer.len(), flags)
+    else {
+      return;
+    };
     unsafe {
       v8__String__WriteOneByte_v2(
         self,
         scope.as_real_ptr(),
         offset,
-        self.length().min(buffer.len()) as _,
+        length,
         buffer.as_mut_ptr() as _,
         flags.bits(),
       )
@@ -702,6 +756,7 @@ impl String {
     flags: WriteFlags,
     processed_characters_return: Option<&mut usize>,
   ) -> usize {
+    crate::handle::assert_locals_in_isolate(scope);
     unsafe {
       // SAFETY:
       // We assume that v8 will overwrite the buffer without de-initializing any byte in it.
@@ -729,6 +784,7 @@ impl String {
     flags: WriteFlags,
     processed_characters_return: Option<&mut usize>,
   ) -> usize {
+    crate::handle::assert_locals_in_isolate(scope);
     let bytes = unsafe {
       v8__String__WriteUtf8_v2(
         self,
@@ -1044,6 +1100,29 @@ impl String {
     unsafe { v8__String__ContainsOnlyOneByte(self) }
   }
 
+  /// Returns true if the string is identical to `other`, comparing by
+  /// contents rather than by identity.
+  #[inline(always)]
+  pub fn string_equals(&self, other: Local<String>) -> bool {
+    unsafe { v8__String__StringEquals(self, &*other) }
+  }
+
+  /// Converts this string to an internalized string, which is guaranteed to
+  /// be unique for its contents within the isolate: two internalized strings
+  /// with equal contents are the same object.
+  #[inline(always)]
+  pub fn internalize_string<'s>(
+    &self,
+    scope: &PinScope<'s, '_, ()>,
+  ) -> Local<'s, String> {
+    unsafe {
+      scope.cast_local(|sd| {
+        v8__String__InternalizeString(self, sd.get_isolate_ptr())
+      })
+    }
+    .unwrap()
+  }
+
   /// Creates a copy of a [`crate::String`] in a [`std::string::String`].
   /// Convenience function not present in the original V8 API.
   ///
@@ -1051,6 +1130,7 @@ impl String {
   /// data, with SIMD-accelerated transcoding for Latin-1 and two-byte
   /// strings.
   pub fn to_rust_string_lossy(&self, scope: &Isolate) -> std::string::String {
+    crate::handle::assert_locals_in_isolate(scope);
     // No preliminary `self.length()` FFI call: the `ValueView` reports the
     // length, and `data()` yields an empty slice for empty strings, which the
     // ASCII arm below turns into an empty `String`.
@@ -1077,6 +1157,7 @@ impl String {
     scope: &mut Isolate,
     buf: &mut std::string::String,
   ) {
+    crate::handle::assert_locals_in_isolate(scope);
     buf.clear();
     // No preliminary `self.length()` FFI call; an empty string yields an empty
     // `data()` slice and leaves `buf` cleared.
@@ -1128,6 +1209,7 @@ impl String {
     scope: &mut Isolate,
     buffer: &'a mut [MaybeUninit<u8>; N],
   ) -> Cow<'a, str> {
+    crate::handle::assert_locals_in_isolate(scope);
     // No preliminary `self.length()` FFI call; an empty string yields an empty
     // `data()` slice, which the ASCII arm borrows as an empty `&str`.
     // SAFETY: `self` is a valid V8 string reachable from a handle scope.
@@ -1229,6 +1311,7 @@ pub struct ValueView<'s>(
 impl<'s> ValueView<'s> {
   #[inline(always)]
   pub fn new(isolate: &mut Isolate, string: Local<'s, String>) -> Self {
+    crate::handle::assert_locals_in_isolate(isolate);
     // SAFETY: Local<'s, String> guarantees the V8 string is rooted in a
     // HandleScope that lives for at least 's.  Deref on Local erases the
     // scope lifetime, so we recover it via pointer cast.

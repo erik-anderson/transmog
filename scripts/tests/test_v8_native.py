@@ -159,7 +159,7 @@ class NativeSourceTests(unittest.TestCase):
 
     def test_corrupt_registry_source_cannot_be_used(self):
         with tempfile.TemporaryDirectory() as temporary:
-            archive = Path(temporary) / "registry/cache/fixture/v8-152.2.0.crate"
+            archive = Path(temporary) / f"registry/cache/fixture/v8-{v8_native.source_pin()['version']}.crate"
             archive.parent.mkdir(parents=True)
             archive.write_bytes(b"unreviewed native engine")
             with self.assertRaisesRegex(ValueError, "checksum"):
@@ -223,7 +223,7 @@ class NativeSourceTests(unittest.TestCase):
         properties = {p["name"]: p["value"] for p in component["properties"]}
         self.assertIn("v8_enable_i18n_support = true", properties["transmog:v8:gnProfile"])
         self.assertIn('"excludedFiles": ["nfkc_scf.nrm"]', properties["transmog:v8:icuData"])
-        self.assertEqual(properties["transmog:v8:nativeRevision"], "c4ca1eccb90c5464d826b7713dc27178a53b0cfe")
+        self.assertEqual(properties["transmog:v8:nativeRevision"], v8_dependencies.NATIVE_REVISION)
         self.assertIn("V8 native runtime", notice)
         self.assertIn("Abseil", notice)
         self.assertIn("FP16", properties["transmog:v8:nativeLicenseSources"])

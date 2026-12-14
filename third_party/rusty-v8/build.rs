@@ -240,6 +240,8 @@ fn main() {
   let _tools_lock = acquire_tools_lock();
   let _lockfile = acquire_lock();
 
+  check_multi_cage_config();
+
   // Build from source
   {
     if is_asan && env::var_os("OPT_LEVEL").unwrap_or_default() == "0" {
@@ -393,6 +395,8 @@ fn build_binding() {
   if custom_libcxx {
     clang_args.extend([
       "-nostdinc++".to_string(),
+      // Exclude the recursive aligned_union definition unsupported by bindgen.
+      "-D_LIBCPP___TYPE_TRAITS_ALIGNED_UNION_H".to_string(),
       "-isystembuildtools/third_party/libc++".to_string(),
       "-isystemthird_party/libc++/src/include".to_string(),
       "-isystemthird_party/libc++abi/src/include".to_string(),
@@ -567,11 +571,12 @@ fn build_v8(is_asan: bool) {
     env::set_var("DEPOT_TOOLS_WIN_TOOLCHAIN", "0");
   }
 
-  if need_gn_ninja_download() {
-    download_ninja_gn_binaries();
-  }
+  // A system GN may predate syntax used by this V8 revision. Use the
+  // archive's tool pair even if both executables are already on PATH.
+  download_ninja_gn_binaries();
 
-  // Temporal is absent, so the native graph contains no Rust/CXX targets.
+  // Temporal and ICU4X are disabled, so the native graph contains no Rust/CXX targets.
+  // Torque generates the layouts, so the metagen libclang tools are also unnecessary.
 
   // `#[cfg(...)]` attributes don't work as expected from build.rs -- they refer to the configuration
   // of the host system which the build.rs script will be running on. In short, `cfg!(target_<os/arch>)`
@@ -621,6 +626,15 @@ fn build_v8(is_asan: bool) {
         opts.push("v8_enable_pointer_compression=true");
       } else {
         opts.push("v8_enable_pointer_compression=false");
+      }
+
+      if multi_cage_requested() {
+        // Give each isolate group its own pointer compression cage, which is
+        // what `v8::IsolateGroup::CanCreateNewGroups()` reports on. V8 turns
+        // `v8_enable_partition_alloc` and `v8_enable_external_code_space` off
+        // by themselves in this mode; both of their defaults are derived from
+        // the shared cage flag.
+        opts.push("v8_enable_pointer_compression_shared_cage=false");
       }
 
       opts
@@ -699,6 +713,14 @@ fn build_v8(is_asan: bool) {
       maybe_install_sysroot("arm64");
       maybe_install_sysroot("amd64");
     }
+  }
+  // Without this, GN defaults target_cpu to host_cpu, which the Apple Silicon
+  // block above pins to "arm64". An x86_64 macOS build hosted on arm64 (as CI
+  // does, to stay on the free standard runner) would then silently produce an
+  // arm64 V8 for an x86_64 Rust target. On an x86_64 host this matches GN's
+  // own default and is a no-op.
+  if target_arch == "x86_64" {
+    gn_args.push(r#"target_cpu="x64""#.to_string());
   }
   if target_arch == "arm" {
     gn_args.push(r#"target_cpu="arm""#.to_string());
@@ -908,7 +930,11 @@ fn maybe_install_sysroot(arch: &str) {
 }
 
 fn download_ninja_gn_binaries() {
-  let target_dir = native_tools_dir().join("ninja_gn_binaries");
+  // The GN language and Ninja pins come from this archive's V8 DEPS.
+  // A previous release's executables may not support the new build graph.
+  let target_dir = native_tools_dir()
+    .join("ninja_gn_binaries")
+    .join(env!("CARGO_PKG_VERSION"));
 
   let gn = target_dir.join("gn").join("gn");
   let ninja = target_dir.join("ninja").join("ninja");
@@ -932,11 +958,7 @@ fn download_ninja_gn_binaries() {
   assert!(ninja.exists());
   unsafe {
     env::set_var("GN", gn);
-  }
-  if env::var("NINJA").is_err() {
-    unsafe {
-      env::set_var("NINJA", ninja);
-    }
+    env::set_var("NINJA", ninja);
   }
 }
 
@@ -950,6 +972,7 @@ fn download_rust_toolchain() {
   );
 }
 
+
 fn prebuilt_profile() -> &'static str {
   let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
   // Use v8 in release mode unless $V8_FORCE_DEBUG=true
@@ -959,6 +982,39 @@ fn prebuilt_profile() -> &'static str {
   } else {
     "release"
   }
+}
+
+fn multi_cage_requested() -> bool {
+  env::var("CARGO_FEATURE_V8_ENABLE_MULTI_CAGE").is_ok()
+}
+
+/// The multi-cage configuration differs from the published `_ptrcomp` builds in
+/// ways that don't show up at link time: it swaps
+/// `V8_COMPRESS_POINTERS_IN_SHARED_CAGE` for
+/// `V8_COMPRESS_POINTERS_IN_MULTIPLE_CAGES` and turns off partition_alloc and
+/// the external code space. Nothing publishes a static library built that way,
+/// so without this check enabling the feature would quietly download the shared
+/// cage `_ptrcomp` library, link successfully, and leave
+/// `IsolateGroup::can_create_new_groups()` returning false at run time.
+fn check_multi_cage_config() {
+  if !multi_cage_requested() {
+    return;
+  }
+  assert!(
+    env::var("CARGO_FEATURE_V8_ENABLE_SANDBOX").is_err(),
+    "The 'v8_enable_multi_cage' and 'v8_enable_sandbox' features are mutually \
+     exclusive: V8's sandbox requires a shared pointer compression cage."
+  );
+  // A custom archive is the other supported way to consume an experimental
+  // configuration, so take the embedder's word for it if one is supplied.
+  assert!(
+    env_bool("V8_FROM_SOURCE") || env::var_os("RUSTY_V8_ARCHIVE").is_some(),
+    "The 'v8_enable_multi_cage' feature requires building V8 from source (set \
+     V8_FROM_SOURCE=1) or supplying a matching library via RUSTY_V8_ARCHIVE. \
+     No prebuilt libraries are published for this configuration, and the \
+     prebuilt '_ptrcomp' libraries use a shared cage, in which isolate groups \
+     cannot be created."
+  );
 }
 
 fn prebuilt_features_suffix() -> String {
@@ -1995,23 +2051,6 @@ fn print_prebuilt_src_binding_path() {
   );
 }
 
-// Chromium depot_tools contains helpers
-// which delegate to the "relevant" `buildtools`
-// directory when invoked, so they don't count.
-#[allow(clippy::needless_pass_by_value)]
-fn not_in_depot_tools(p: PathBuf) -> bool {
-  !p.to_str().unwrap().contains("depot_tools")
-}
-
-fn need_gn_ninja_download() -> bool {
-  let has_ninja = which("ninja").is_ok_and(not_in_depot_tools)
-    || env::var_os("NINJA").is_some();
-  let has_gn =
-    which("gn").is_ok_and(not_in_depot_tools) || env::var_os("GN").is_some();
-
-  !has_ninja || !has_gn
-}
-
 // Chromiums gn arg clang_base_path is currently compatible with:
 // * Apples clang and clang from homebrew's llvm@x packages
 // * the official binaries from releases.llvm.org
@@ -2236,6 +2275,18 @@ fn ninja(gn_out_dir: &Path, maybe_env: Option<NinjaEnv>) -> Command {
   {
     cmd.arg("-j");
     cmd.arg(jobs);
+  }
+  // V8's metagen step runs `gn desc` itself and looks for gn only under
+  // buildtools/ or on PATH, so put the gn we use first on PATH.
+  if let Ok(gn) = env::var("GN")
+    && let Some(gn_dir) = Path::new(&gn).parent()
+    && !gn_dir.as_os_str().is_empty()
+  {
+    let mut paths = vec![gn_dir.to_path_buf()];
+    if let Some(path) = env::var_os("PATH") {
+      paths.extend(env::split_paths(&path));
+    }
+    cmd.env("PATH", env::join_paths(paths).unwrap());
   }
   if let Some(env) = maybe_env {
     for item in env {

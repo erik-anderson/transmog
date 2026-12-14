@@ -1,6 +1,6 @@
 --- a/src/binding.cc
 +++ b/src/binding.cc
-@@ -15,9 +15,11 @@
+@@ -17,9 +17,11 @@
  #include "cppgc/platform.h"
  #include "libplatform/libplatform.h"
  #include "support.h"
@@ -12,7 +12,7 @@
  #include "v8-callbacks.h"
  #include "v8-cppgc.h"
  #include "v8-fast-api-calls.h"
-@@ -4002,6 +4004,7 @@
+@@ -4583,6 +4585,7 @@
    return local_to_ptr(self.GetImportAttributes());
  }
  
@@ -20,7 +20,7 @@
  struct WasmStreamingSharedPtr {
    std::shared_ptr<v8::WasmStreaming> inner;
  };
-@@ -4063,6 +4066,7 @@
+@@ -4644,6 +4647,7 @@
    return local_to_ptr(ptr_to_local(&self)->Buffer());
  }
  
@@ -28,7 +28,7 @@
  using HeapSnapshotCallback = bool (*)(void*, const char*, size_t);
  
  void v8__HeapProfiler__TakeHeapSnapshot(v8::Isolate* isolate,
-@@ -4388,6 +4392,7 @@
+@@ -4969,6 +4973,7 @@
  }
  }  // extern "C"
  
@@ -36,18 +36,18 @@
  // v8::WasmModuleCompilation
  
  extern "C" {
-@@ -4500,8 +4505,10 @@
- void v8__CompiledWasmModule__DELETE(v8::CompiledWasmModule* self) {
+@@ -5082,7 +5087,9 @@
    delete self;
  }
  }  // extern "C"
+-
 +#endif
- 
++
 +#ifdef V8_INTL_SUPPORT
  // icu
  
  extern "C" {
-@@ -4556,6 +4563,7 @@
+@@ -5137,6 +5144,7 @@
  
  }  // extern "C"
  
@@ -57,27 +57,27 @@
  extern "C" {
 --- a/build/vs_toolchain.py
 +++ b/build/vs_toolchain.py
-@@ -430,7 +430,7 @@
-   _CopyRuntime(target_dir, runtime_dir, target_cpu, debug=False)
-   if configuration == 'Debug':
-     _CopyRuntime(target_dir, runtime_dir, target_cpu, debug=True)
--  _CopyDebugger(target_dir, target_cpu)
-+  # Static V8 build: SDK debugger DLL deployment is unnecessary.
-   if target_cpu == 'arm64':
-     target_dir = os.path.join(target_dir, 'win_clang_x64')
-     target_cpu = 'x64'
-@@ -439,7 +439,7 @@
+@@ -459,7 +459,7 @@
      _CopyRuntime(target_dir, runtime_dir, target_cpu, debug=False)
      if configuration == 'Debug':
-       _CopyRuntime(target_dir, runtime_dir, target_cpu, debug=True)
+         _CopyRuntime(target_dir, runtime_dir, target_cpu, debug=True)
 -    _CopyDebugger(target_dir, target_cpu)
 +    # Static V8 build: SDK debugger DLL deployment is unnecessary.
+     if target_cpu == 'arm64':
+         target_dir = os.path.join(target_dir, 'win_clang_x64')
+         target_cpu = 'x64'
+@@ -468,7 +468,7 @@
+         _CopyRuntime(target_dir, runtime_dir, target_cpu, debug=False)
+         if configuration == 'Debug':
+             _CopyRuntime(target_dir, runtime_dir, target_cpu, debug=True)
+-        _CopyDebugger(target_dir, target_cpu)
++        # Static V8 build: SDK debugger DLL deployment is unnecessary.
  
  
  def _CopyDebugger(target_dir, target_cpu):
 --- a/v8/src/objects/js-interceptor-map.h
 +++ b/v8/src/objects/js-interceptor-map.h
-@@ -40,8 +40,6 @@
+@@ -42,8 +42,6 @@
    inline void init_flags_and_clear_extended_padding();
  
   public:
@@ -100,10 +100,10 @@
    // This prototype validity cell guards modifications of the interceptor's
 --- a/v8/src/objects/map.h
 +++ b/v8/src/objects/map.h
-@@ -1288,7 +1288,9 @@
+@@ -1292,7 +1292,9 @@
    static const int kStartOfStrongExtendedFieldsOffset;
  
-   std::atomic<uint8_t> bit_field_ex_;
+   std::atomic<BitsEx> bit_field_ex_;
 -  // Leaves kTaggedSize-1 unused bytes, they will be used by subclasses.
 +  // Complete this tagged slot before deriving further map layouts.
 +  uint8_t flags_;
@@ -113,10 +113,10 @@
  constexpr int ExtendedMapSizeForKind(ExtendedMapKind kind);
 --- a/v8/src/objects/map.tq
 +++ b/v8/src/objects/map.tq
-@@ -116,7 +116,10 @@
+@@ -120,7 +120,10 @@
  @doNotGenerateCast
  extern class ExtendedMap extends Map {
-   bit_field_ex: ExtendedMapBitFields;
+   bit_field_ex: ExtendedMapBitsEx;
 -  // Leaves kTaggedSize-1 unused bytes, they will be used by subclasses.
 +  // Complete this tagged slot before deriving further map layouts.
 +  flags: uint8;
@@ -125,17 +125,6 @@
  }
  
  @export
---- a/v8/src/objects/backing-store.cc
-+++ b/v8/src/objects/backing-store.cc
-@@ -323,7 +323,7 @@
-   // For accounting purposes, whether a GC was necessary.
-   bool did_retry = false;
- 
--  auto gc_retry = [&](const std::function<bool()>& fn) {
-+  auto gc_retry = [&](const auto& fn) {
-     if (fn()) return true;
-     // Collect garbage and retry.
-     did_retry = true;
 --- a/build/config/win/BUILD.gn
 +++ b/build/config/win/BUILD.gn
 @@ -17,6 +17,9 @@
@@ -148,7 +137,7 @@
    # Turn this on to have the linker output extra timing information.
    win_linker_timing = false
  
-@@ -517,7 +520,7 @@
+@@ -531,7 +534,7 @@
  # See https://msdn.microsoft.com/en-us/library/2kzt1wy3.aspx for a reference of
  # what each value does.
  config("default_crt") {
@@ -157,7 +146,7 @@
      # Component mode: dynamic CRT. Since the library is shared, it requires
      # exceptions or will give errors about things not matching, so keep
      # exceptions on.
-@@ -540,7 +543,7 @@
+@@ -554,7 +557,7 @@
  # when the debug CRT is part of the bottleneck. This also avoids *implicitly*
  # defining _DEBUG.
  config("release_crt") {

@@ -1,15 +1,15 @@
 {
   "name": "v8",
-  "version": "152.2.0",
-  "archive_sha256": "a10fe1a92da5c32c7c7f838ce36c0ccfcfd5edf0865b58bdde820aa64cea9888",
-  "archive_url": "https://static.crates.io/crates/v8/v8-152.2.0.crate",
-  "upstream_revision": "2768994f664e8a6e3aba27503606c58339136e2a",
+  "version": "158.1.0",
+  "archive_sha256": "9d75077d9df3edb43e4826380649c15c228af8f3d4b4fa1f9565341e8bff6d0f",
+  "archive_url": "https://static.crates.io/crates/v8/v8-158.1.0.crate",
+  "upstream_revision": "f7258fb721d8c52a96ea366a94f67c17c846fbfe",
   "icuData": {
-    "revision": "d578f2e8b7bd5938e21cfb6bf15c079e0aa5b738",
-    "url": "https://chromium.googlesource.com/chromium/deps/icu/+/d578f2e8b7bd5938e21cfb6bf15c079e0aa5b738/common/icudtl.dat?format=TEXT",
-    "sha256": "9f48c7f9c7c94d516a14870707e910ab94d75ae640ff6842c4af53276cd26ebe",
-    "bytes": 10876560,
-    "licenseUrl": "https://chromium.googlesource.com/chromium/deps/icu/+/d578f2e8b7bd5938e21cfb6bf15c079e0aa5b738/LICENSE?format=TEXT",
+    "revision": "2a51536dfb3b448bdf3dae70c782ea2879c90904",
+    "url": "https://chromium.googlesource.com/chromium/deps/icu/+/2a51536dfb3b448bdf3dae70c782ea2879c90904/common/icudtl.dat?format=TEXT",
+    "sha256": "e1ed8f674bb8449731b79cae956042da59f9ecbd37c8d3f86586a22b4836e5b2",
+    "bytes": 10824576,
+    "licenseUrl": "https://chromium.googlesource.com/chromium/deps/icu/+/2a51536dfb3b448bdf3dae70c782ea2879c90904/LICENSE?format=TEXT",
     "licenseSha256": "e55522d81edc687a341a4411e0776e54ca654e90147f354a90458aaced4116af",
     "filter": {
       "excludedSuffixes": [
@@ -19,7 +19,7 @@
         "nfkc_scf.nrm"
       ]
     },
-    "filteredSha256": "2de2f8a8f20b5544736d0c5877bb36ea5fca8cba1ed3c591c2d65f4d20165898",
-    "filteredBytes": 9889328
+    "filteredSha256": "0589239859a92afe762956ebd371a988defe40d52219a7557bd9d38fb66eda59",
+    "filteredBytes": 9890368
   }
 }

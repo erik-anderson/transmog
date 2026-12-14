@@ -181,7 +181,7 @@
          let orig_headers = match extensions.get::<HeaderCaseMap>() {
              None if msg.title_case_headers => {
                  orig_headers = HeaderCaseMap::default();
-@@ -684,6 +684,31 @@
+@@ -695,6 +695,31 @@
          let mut is_name_written = false;
          let mut must_write_chunked = false;
          let mut prev_con_len = None;
@@ -213,7 +213,7 @@
  
          macro_rules! handle_is_name_written {
              () => {{
-@@ -925,7 +950,10 @@
+@@ -936,7 +961,10 @@
  
          handle_is_name_written!();
  
@@ -225,7 +225,7 @@
              encoder = match msg.body {
                  Some(BodyLength::Unknown) => {
                      if msg.head.version == Version::HTTP_10
-@@ -971,7 +999,8 @@
+@@ -982,7 +1010,8 @@
              };
          }
  
@@ -235,7 +235,7 @@
              trace!(
                  "server body forced to 0; method={:?}, status={:?}",
                  msg.req_method,
-@@ -1123,8 +1152,10 @@
+@@ -1134,8 +1163,10 @@
                  None
              };
  
@@ -247,7 +247,7 @@
                  Some(OriginalHeaderOrder::default())
              } else {
                  None
-@@ -1153,8 +1184,6 @@
+@@ -1164,8 +1195,6 @@
                  if let Some(header_case_map) = &mut header_case_map {
                      header_case_map.append(&name, slice.slice(header.name.0..header.name.1));
                  }
@@ -256,7 +256,7 @@
                  if let Some(header_order) = &mut header_order {
                      header_order.append(&name);
                  }
-@@ -1167,8 +1196,6 @@
+@@ -1185,8 +1214,6 @@
              if let Some(header_case_map) = header_case_map {
                  extensions.insert(header_case_map);
              }
@@ -265,7 +265,7 @@
              if let Some(header_order) = header_order {
                  extensions.insert(header_order);
              }
-@@ -1243,7 +1270,15 @@
+@@ -1261,7 +1288,15 @@
          }
          extend(dst, b"\r\n");
  
@@ -282,7 +282,7 @@
              write_headers_original_case(
                  &msg.head.headers,
                  orig_headers,
-@@ -1636,6 +1671,37 @@
+@@ -1655,6 +1690,37 @@
  }
  
  #[cold]

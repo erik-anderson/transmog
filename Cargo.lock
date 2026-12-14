@@ -2030,7 +2030,7 @@ dependencies = [
 
 [[package]]
 name = "h2"
-version = "0.4.20"
+version = "0.4.21"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -2290,7 +2290,7 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.12.0"
+version = "1.13.1"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -4549,7 +4549,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "quiche"
-version = "0.30.0"
+version = "0.30.1"
 dependencies = [
  "boring",
  "boring-sys",
@@ -7709,7 +7709,7 @@ dependencies = [
 
 [[package]]
 name = "v8"
-version = "152.2.0"
+version = "158.1.0"
 dependencies = [
  "bindgen",
  "bitflags",

@@ -79,7 +79,7 @@ swc_ecma_transforms_base = { version = "=50.0.3", features = ["inline-helpers"] 
 swc_ecma_transforms_typescript = "=56.0.1"
 swc_ecma_visit = "=29.0.0"
 url = "=2.5.9"
-v8 = { version = "=152.2.0", default-features = false, features = ["simdutf"] }
+v8 = { version = "=158.1.0", default-features = false, features = ["simdutf"] }
 crc32fast = "1.5.3"
 flate2 = "1.1.10"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
@@ -93,12 +93,12 @@ image = { version = "=0.25.10", default-features = false, features = ["gif", "ic
 libc = "=0.2.191"
 percent-encoding = "2.3.2"
 prost = "=0.14.6"
-hyper = { version = "=1.12.0", features = ["client", "http1", "http2", "server"] }
-h2 = "=0.4.20"
+hyper = { version = "=1.13.1", features = ["client", "http1", "http2", "server"] }
+h2 = "=0.4.21"
 hyper-boring = "=5.6.1"
 hickory-resolver = { version = "=0.26.4", default-features = false, features = ["tokio", "system-config"] }
 hyper-util = { version = "0.1.21", features = ["client", "client-legacy", "http1", "http2", "server", "service", "tokio"] }
-quiche = { version = "=0.30.0", default-features = false, features = ["boringssl-boring-crate", "custom-client-dcid"] }
+quiche = { version = "=0.30.1", default-features = false, features = ["boringssl-boring-crate", "custom-client-dcid"] }
 rustls-native-certs = "0.8.5"
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = "1.0.157"

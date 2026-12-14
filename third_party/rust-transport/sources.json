@@ -1,14 +1,14 @@
 {
   "h2": {
-    "version": "0.4.20",
-    "archiveSha256": "7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c18c05b8ab635fc118"
+    "version": "0.4.21",
+    "archiveSha256": "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
   },
   "hyper": {
-    "version": "1.12.0",
-    "archiveSha256": "2c3e324da4c95177d6291d4c8730197c0d1822f8a9766814a4a44fa5ab797c9c"
+    "version": "1.13.1",
+    "archiveSha256": "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
   },
   "quiche": {
-    "version": "0.30.0",
-    "archiveSha256": "52b35a721a2a56797347929745fa783fc99e680d9484b80324ce40106b75493a"
+    "version": "0.30.1",
+    "archiveSha256": "8ba5af7b73277657f07f47615a3440f6920bf1b747fecd7ca5e9957ff77c5b98"
   }
 }

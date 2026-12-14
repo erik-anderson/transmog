@@ -1,5 +1,5 @@
 ## Strongtalk assembler
-Source: https://raw.githubusercontent.com/denoland/v8/c4ca1eccb90c5464d826b7713dc27178a53b0cfe/LICENSE.strongtalk
+Source: https://raw.githubusercontent.com/denoland/v8/297f7771e10071f09a77a53b3d1955957e4ceca5/LICENSE.strongtalk
 
 Copyright (c) 1994-2006 Sun Microsystems Inc.
 All Rights Reserved.
@@ -32,7 +32,7 @@ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## fdlibm
-Source: https://raw.githubusercontent.com/denoland/v8/c4ca1eccb90c5464d826b7713dc27178a53b0cfe/LICENSE.fdlibm
+Source: https://raw.githubusercontent.com/denoland/v8/297f7771e10071f09a77a53b3d1955957e4ceca5/LICENSE.fdlibm
 
 Copyright (C) 1993-2004 by Sun Microsystems, Inc. All rights reserved.
 
@@ -42,7 +42,7 @@ software is freely granted, provided that this notice
 is preserved.
 
 ## Inspector protocol
-Source: https://raw.githubusercontent.com/denoland/v8/c4ca1eccb90c5464d826b7713dc27178a53b0cfe/third_party/inspector_protocol/LICENSE
+Source: https://raw.githubusercontent.com/denoland/v8/297f7771e10071f09a77a53b3d1955957e4ceca5/third_party/inspector_protocol/LICENSE
 
 // Copyright 2016 The Chromium Authors
 //
@@ -73,7 +73,7 @@ Source: https://raw.githubusercontent.com/denoland/v8/c4ca1eccb90c5464d826b7713d
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## Abseil
-Source: https://chromium.googlesource.com/chromium/src/third_party/abseil-cpp/+/d16e32215c3ab90ba57c2e904a5344d85c7353e4/LICENSE?format=TEXT
+Source: https://chromium.googlesource.com/chromium/src/third_party/abseil-cpp/+/9a0a43cbad88a77703bd73093011a62bbe0a6740/LICENSE?format=TEXT
 
 
                                  Apache License
@@ -898,7 +898,7 @@ the License, but only in their entirety and only with respect to the Combined
 Software.
 
 ## fast_float
-Source: https://raw.githubusercontent.com/fastfloat/fast_float/34164f547b7df3f5d794ff67e9f885c36819ebfc/LICENSE-MIT
+Source: https://raw.githubusercontent.com/fastfloat/fast_float/42f254836ee416ffcf2f4e6576260003ac33d48c/LICENSE-MIT
 
 MIT License
 

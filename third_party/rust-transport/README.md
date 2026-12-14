@@ -31,8 +31,16 @@ wire/interoperability tests and local Chromium comparison. Remove each local
 patch as soon as an upstream release exposes the required capability.
 
 Run `python scripts/test-transport-patches.py` for focused quiche regressions in
-an isolated source copy. It verifies the shared TLS pins and uses a separate
-test-only lockfile (including upstream development dependencies). Use
-`--update-lock` after a roll and review that lockfile separately; it never
-changes production Cargo.lock. `--package` and `--filter` select other upstream
-unit checks.
+an isolated source copy. The runner uses the workspace features, verifies the
+shared TLS pins and uses a separate test-only lockfile (including upstream
+development dependencies). Use `--update-lock` after a roll and review that
+lockfile separately. The production Cargo.lock stays unchanged.
+
+Use `--package hyper` or `--package h2` for their full library suites. Use
+`--filter ""` for all quiche tests or `--filter SUBSTRING` to narrow any suite.
+A filter that matches no tests fails the check.
+
+The h2 registry archive excludes HPACK test data. When those tests are selected,
+the runner fetches the fixtures from the exact Git commit recorded in the
+verified h2 archive. For offline runs, pass `--h2-repository PATH` pointing to
+a local h2 Git repository containing that commit.

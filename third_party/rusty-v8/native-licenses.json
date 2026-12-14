@@ -1,22 +1,22 @@
 [
   {
     "name": "Strongtalk assembler",
-    "source": "https://raw.githubusercontent.com/denoland/v8/c4ca1eccb90c5464d826b7713dc27178a53b0cfe/LICENSE.strongtalk",
+    "source": "https://raw.githubusercontent.com/denoland/v8/297f7771e10071f09a77a53b3d1955957e4ceca5/LICENSE.strongtalk",
     "sha256": "6a585a9f466654abc8fc0829d56b1bc987e3a073d31faa03bba37d33640a23cd"
   },
   {
     "name": "fdlibm",
-    "source": "https://raw.githubusercontent.com/denoland/v8/c4ca1eccb90c5464d826b7713dc27178a53b0cfe/LICENSE.fdlibm",
+    "source": "https://raw.githubusercontent.com/denoland/v8/297f7771e10071f09a77a53b3d1955957e4ceca5/LICENSE.fdlibm",
     "sha256": "e7115e18444dae09d17f361ddc365fb1d342640fe500796209c63f7c80dfae10"
   },
   {
     "name": "Inspector protocol",
-    "source": "https://raw.githubusercontent.com/denoland/v8/c4ca1eccb90c5464d826b7713dc27178a53b0cfe/third_party/inspector_protocol/LICENSE",
+    "source": "https://raw.githubusercontent.com/denoland/v8/297f7771e10071f09a77a53b3d1955957e4ceca5/third_party/inspector_protocol/LICENSE",
     "sha256": "450ebb9e9e50c2809d9ca581931fc8946d8d5aa0c8c35aae9ac471342fe4a88e"
   },
   {
     "name": "Abseil",
-    "source": "https://chromium.googlesource.com/chromium/src/third_party/abseil-cpp/+/d16e32215c3ab90ba57c2e904a5344d85c7353e4/LICENSE?format=TEXT",
+    "source": "https://chromium.googlesource.com/chromium/src/third_party/abseil-cpp/+/9a0a43cbad88a77703bd73093011a62bbe0a6740/LICENSE?format=TEXT",
     "sha256": "c79a7fea0e3cac04cd43f20e7b648e5a0ff8fa5344e644b0ee09ca1162b62747"
   },
   {
@@ -36,7 +36,7 @@
   },
   {
     "name": "fast_float",
-    "source": "https://raw.githubusercontent.com/fastfloat/fast_float/34164f547b7df3f5d794ff67e9f885c36819ebfc/LICENSE-MIT",
+    "source": "https://raw.githubusercontent.com/fastfloat/fast_float/42f254836ee416ffcf2f4e6576260003ac33d48c/LICENSE-MIT",
     "sha256": "e562f3f974ced7e69dd1db77b820b36bcf8f30377f1aa105723fba449c53c4e6"
   },
   {
@@ -46,7 +46,7 @@
   },
   {
     "name": "ICU",
-    "source": "https://chromium.googlesource.com/chromium/deps/icu/+/d578f2e8b7bd5938e21cfb6bf15c079e0aa5b738/LICENSE?format=TEXT",
+    "source": "https://chromium.googlesource.com/chromium/deps/icu/+/2a51536dfb3b448bdf3dae70c782ea2879c90904/LICENSE?format=TEXT",
     "sha256": "e55522d81edc687a341a4411e0776e54ca654e90147f354a90458aaced4116af",
     "license": "Unicode-3.0"
   }

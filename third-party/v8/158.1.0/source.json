@@ -1,0 +1,8 @@
+{
+  "package": "v8",
+  "version": "158.1.0",
+  "commit": "f7258fb721d8c52a96ea366a94f67c17c846fbfe",
+  "sources": [
+    "https://raw.githubusercontent.com/denoland/rusty_v8/f7258fb721d8c52a96ea366a94f67c17c846fbfe/LICENSE"
+  ]
+}

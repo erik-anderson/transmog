@@ -26,16 +26,24 @@ const ERROR_BYTES: usize = 2048;
 
 /// Process-global engine initialization, including string-code restrictions.
 /// Safe to call repeatedly and from multiple host entry points.
+///
+/// # Panics
+/// Panics if the linked V8 engine rejects a required startup flag.
 pub fn initialize() {
     static INITIALIZE: Once = Once::new();
     INITIALIZE.call_once(|| {
         // Temporal and WebAssembly are omitted by the native build.
         // Extension bootstrap removes queueMicrotask; traffic scripts retain it.
-        v8::V8::set_flags_from_string(concat!(
-            "--disallow-code-generation-from-strings",
-            " --js-float16array --js-explicit-resource-management",
-            " --js-source-phase-imports --js-defer-import-eval --enable-queue-microtask",
-        ));
+        // The string parser skips later flags after a retired option.
+        // The command-line parser returns argv[0] and any unrecognized options.
+        let remaining = v8::V8::set_flags_from_command_line(vec![
+            "transmog".into(),
+            "--disallow-code-generation-from-strings".into(),
+            "--js-source-phase-imports".into(),
+            "--js-defer-import-eval".into(),
+            "--enable-queue-microtask".into(),
+        ]);
+        assert_eq!(remaining, ["transmog"], "Unrecognized V8 startup flags");
         let platform = v8::new_default_platform(4, false).make_shared();
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();

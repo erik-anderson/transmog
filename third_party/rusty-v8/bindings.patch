@@ -142,7 +142,7 @@
      "PYTHON",
      "DISABLE_CLANG",
      "EXTRA_GN_ARGS",
-@@ -125,10 +235,13 @@
+@@ -125,12 +235,15 @@
    // Cargo likes to run multiple build scripts at once sometimes.
    // Nothing that follows is safe to run multiple times at once,
    // because we store everything in a parent directory of OUT_DIR.
@@ -151,13 +151,15 @@
 +  let _tools_lock = acquire_tools_lock();
    let _lockfile = acquire_lock();
  
+   check_multi_cage_config();
+ 
    // Build from source
 -  if env_bool("V8_FROM_SOURCE") {
 +  {
      if is_asan && env::var_os("OPT_LEVEL").unwrap_or_default() == "0" {
        panic!(
          "v8 crate cannot be compiled with OPT_LEVEL=0 and ASAN.\nTry `[profile.dev.package.v8] opt-level = 1`.\nAborting before miscompilations cause issues."
-@@ -142,29 +255,73 @@
+@@ -144,29 +257,73 @@
  
      build_v8(is_asan);
      build_binding();
@@ -243,7 +245,7 @@
    lockfile
  }
  
-@@ -180,17 +337,34 @@
+@@ -182,17 +339,34 @@
      );
    }
  
@@ -281,7 +283,7 @@
    let filtered_args: Vec<&str> = args
      .iter()
      .filter(|arg| {
-@@ -198,27 +372,32 @@
+@@ -200,31 +374,34 @@
          && !arg.starts_with("-fno-implicit-module")
          && !arg.starts_with("-Xclang")
          && !arg.contains("DUSE_LIBCXX_MODULES")
@@ -311,11 +313,17 @@
 -    "-isystembuildtools/third_party/libc++".to_string(),
 -    "-isystemthird_party/libc++/src/include".to_string(),
 -    "-isystemthird_party/libc++abi/src/include".to_string(),
+-    // libc++ now defines std::aligned_union with a recursive variadic union
+-    // that bindgen can't lay out ("Not an item" panic). Nothing we bind uses
+-    // it, so skip that header by defining its include guard.
+-    "-D_LIBCPP___TYPE_TRAITS_ALIGNED_UNION_H".to_string(),
    ];
 +  clang_args.push(format!("--target={}", env::var("TARGET").unwrap()));
 +  if custom_libcxx {
 +    clang_args.extend([
 +      "-nostdinc++".to_string(),
++      // Exclude the recursive aligned_union definition unsupported by bindgen.
++      "-D_LIBCPP___TYPE_TRAITS_ALIGNED_UNION_H".to_string(),
 +      "-isystembuildtools/third_party/libc++".to_string(),
 +      "-isystemthird_party/libc++/src/include".to_string(),
 +      "-isystemthird_party/libc++abi/src/include".to_string(),
@@ -324,7 +332,7 @@
  
    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
    if target_os == "macos" {
-@@ -271,9 +450,11 @@
+@@ -277,9 +454,11 @@
              println!("clang_resource_dir (from LIBCLANG_PATH) {resource_dir}");
              clang_args.push(format!("-resource-dir={resource_dir}"));
            }
@@ -339,7 +347,7 @@
          }
        } else {
          println!(
-@@ -330,7 +511,10 @@
+@@ -336,7 +515,10 @@
      .generate()
      .expect("Unable to generate bindings");
  
@@ -351,16 +359,26 @@
    println!(
      "cargo:rustc-env=RUSTY_V8_SRC_BINDING_PATH={}",
      out_path.display()
-@@ -387,7 +571,7 @@
-     download_ninja_gn_binaries();
+@@ -389,12 +571,12 @@
+     env::set_var("DEPOT_TOOLS_WIN_TOOLCHAIN", "0");
    }
  
+-  if need_gn_ninja_download() {
+-    download_ninja_gn_binaries();
+-  }
+-
 -  download_rust_toolchain();
-+  // Temporal is absent, so the native graph contains no Rust/CXX targets.
+-  download_gcs_dep("third_party/llvm-libclang");
++  // A system GN may predate syntax used by this V8 revision. Use the
++  // archive's tool pair even if both executables are already on PATH.
++  download_ninja_gn_binaries();
++
++  // Temporal and ICU4X are disabled, so the native graph contains no Rust/CXX targets.
++  // Torque generates the layouts, so the metagen libclang tools are also unnecessary.
  
    // `#[cfg(...)]` attributes don't work as expected from build.rs -- they refer to the configuration
    // of the host system which the build.rs script will be running on. In short, `cfg!(target_<os/arch>)`
-@@ -402,6 +586,13 @@
+@@ -409,6 +591,13 @@
    } else {
      vec!["is_debug=false".to_string()]
    };
@@ -374,7 +392,7 @@
    if is_asan {
      gn_args.push("is_asan=true".to_string());
    }
-@@ -480,8 +671,8 @@
+@@ -496,8 +685,8 @@
      println!("cargo:warning=Not using sccache or ccache");
    }
  
@@ -385,16 +403,52 @@
    if !gn_args_env.trim().is_empty() {
      gn_args.push(gn_args_env.clone());
    }
-@@ -717,7 +908,7 @@
+@@ -741,7 +930,11 @@
  }
  
  fn download_ninja_gn_binaries() {
 -  let target_dir = build_dir().join("ninja_gn_binaries");
-+  let target_dir = native_tools_dir().join("ninja_gn_binaries");
++  // The GN language and Ninja pins come from this archive's V8 DEPS.
++  // A previous release's executables may not support the new build graph.
++  let target_dir = native_tools_dir()
++    .join("ninja_gn_binaries")
++    .join(env!("CARGO_PKG_VERSION"));
  
    let gn = target_dir.join("gn").join("gn");
    let ninja = target_dir.join("ninja").join("ninja");
-@@ -966,24 +1157,7 @@
+@@ -765,11 +958,7 @@
+   assert!(ninja.exists());
+   unsafe {
+     env::set_var("GN", gn);
+-  }
+-  if env::var("NINJA").is_err() {
+-    unsafe {
+-      env::set_var("NINJA", ninja);
+-    }
++    env::set_var("NINJA", ninja);
+   }
+ }
+ 
+@@ -783,18 +972,6 @@
+   );
+ }
+ 
+-/// Downloads a GCS dependency listed in V8's DEPS, such as the libclang
+-/// Python bindings that V8's metagen step needs.
+-fn download_gcs_dep(dir: &str) {
+-  assert!(
+-    Command::new(python())
+-      .arg("./tools/rust_toolchain.py")
+-      .arg(dir)
+-      .status()
+-      .unwrap()
+-      .success()
+-  );
+-}
+ 
+ fn prebuilt_profile() -> &'static str {
+   let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
+@@ -1036,24 +1213,7 @@
  }
  
  fn build_dir() -> PathBuf {
@@ -420,7 +474,7 @@
  }
  
  fn replace_non_alphanumeric(url: &str) -> String {
-@@ -1114,7 +1288,6 @@
+@@ -1184,7 +1344,6 @@
  
  /// One-shot [`Sha256`] over an in-memory slice; only the tests need it, the
  /// build itself hashes files via [`sha256_hex_of_file`].
@@ -428,7 +482,31 @@
  fn sha256_hex(data: &[u8]) -> String {
    let mut hasher = Sha256::new();
    hasher.update(data);
-@@ -1871,7 +2044,7 @@
+@@ -1892,23 +2051,6 @@
+   );
+ }
+ 
+-// Chromium depot_tools contains helpers
+-// which delegate to the "relevant" `buildtools`
+-// directory when invoked, so they don't count.
+-#[allow(clippy::needless_pass_by_value)]
+-fn not_in_depot_tools(p: PathBuf) -> bool {
+-  !p.to_str().unwrap().contains("depot_tools")
+-}
+-
+-fn need_gn_ninja_download() -> bool {
+-  let has_ninja = which("ninja").is_ok_and(not_in_depot_tools)
+-    || env::var_os("NINJA").is_some();
+-  let has_gn =
+-    which("gn").is_ok_and(not_in_depot_tools) || env::var_os("GN").is_some();
+-
+-  !has_ninja || !has_gn
+-}
+-
+ // Chromiums gn arg clang_base_path is currently compatible with:
+ // * Apples clang and clang from homebrew's llvm@x packages
+ // * the official binaries from releases.llvm.org
+@@ -1941,7 +2083,7 @@
  // Download chromium's clang into OUT_DIR because Cargo will not allow us to
  // modify the source directory.
  fn clang_download() -> PathBuf {
@@ -437,7 +515,7 @@
    println!("clang_base_path (downloaded) {}", clang_base_path.display());
    assert!(
      Command::new(python())
-@@ -1911,34 +2084,60 @@
+@@ -1981,34 +2123,60 @@
    clang_base_path
  }
  
@@ -522,7 +600,7 @@
    let mut dirs = Dirs { out, root };
    maybe_symlink_root_dir(&mut dirs);
    dirs
-@@ -2009,16 +2208,8 @@
+@@ -2079,16 +2247,8 @@
  }
  
  pub fn is_debug() -> bool {
@@ -541,7 +619,7 @@
  }
  
  fn gn() -> String {
-@@ -2058,11 +2249,11 @@
+@@ -2140,11 +2300,11 @@
    let dirs = get_dirs();
    let gn_out_dir = dirs.out.join("gn_out");
  
@@ -576,7 +654,7 @@
  [package]
  edition = "2024"
  name = "v8"
- version = "152.2.0"
+ version = "158.1.0"
  authors = ["the Deno authors"]
  build = "build.rs"
 -exclude = [
@@ -666,7 +744,7 @@
  autolib = false
  autobins = false
  autoexamples = false
-@@ -104,7 +14,7 @@
+@@ -104,14 +14,13 @@
  autobenches = false
  description = "Rust bindings to V8"
  readme = "README.md"
@@ -675,7 +753,14 @@
  repository = "https://github.com/denoland/rusty_v8"
  
  [features]
-@@ -119,148 +29,11 @@
+ default = ["use_custom_libcxx"]
+ simdutf = []
+ use_custom_libcxx = []
+-v8_enable_multi_cage = ["v8_enable_pointer_compression"]
+ v8_enable_pointer_compression = []
+ v8_enable_sandbox = ["v8_enable_pointer_compression"]
+ v8_enable_v8_checks = []
+@@ -120,164 +29,11 @@
  name = "v8"
  path = "src/lib.rs"
  
@@ -736,8 +821,24 @@
 -path = "tests/test_custom_platform.rs"
 -
 -[[test]]
+-name = "test_custom_platform_page_allocator"
+-path = "tests/test_custom_platform_page_allocator.rs"
+-
+-[[test]]
 -name = "test_external_deserialize"
 -path = "tests/test_external_deserialize.rs"
+-
+-[[test]]
+-name = "test_isolate_address_reuse"
+-path = "tests/test_isolate_address_reuse.rs"
+-
+-[[test]]
+-name = "test_isolate_group_uninitialized"
+-path = "tests/test_isolate_group_uninitialized.rs"
+-
+-[[test]]
+-name = "test_isolate_scope_owner"
+-path = "tests/test_isolate_scope_owner.rs"
 -
 -[[test]]
 -name = "test_platform_atomics_pump_message_loop"
@@ -824,7 +925,7 @@
  
  [build-dependencies.bindgen]
  version = "0.72"
-@@ -280,5 +53,3 @@
+@@ -297,5 +53,3 @@
  [build-dependencies.which]
  version = "6"
  
@@ -1429,7 +1530,7 @@
 +++ b/LICENSE-THIRD-PARTY
 @@ -0,0 +1,944 @@
 +## Strongtalk assembler
-+Source: https://raw.githubusercontent.com/denoland/v8/c4ca1eccb90c5464d826b7713dc27178a53b0cfe/LICENSE.strongtalk
++Source: https://raw.githubusercontent.com/denoland/v8/297f7771e10071f09a77a53b3d1955957e4ceca5/LICENSE.strongtalk
 +
 +Copyright (c) 1994-2006 Sun Microsystems Inc.
 +All Rights Reserved.
@@ -1462,7 +1563,7 @@
 +SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 +
 +## fdlibm
-+Source: https://raw.githubusercontent.com/denoland/v8/c4ca1eccb90c5464d826b7713dc27178a53b0cfe/LICENSE.fdlibm
++Source: https://raw.githubusercontent.com/denoland/v8/297f7771e10071f09a77a53b3d1955957e4ceca5/LICENSE.fdlibm
 +
 +Copyright (C) 1993-2004 by Sun Microsystems, Inc. All rights reserved.
 +
@@ -1472,7 +1573,7 @@
 +is preserved.
 +
 +## Inspector protocol
-+Source: https://raw.githubusercontent.com/denoland/v8/c4ca1eccb90c5464d826b7713dc27178a53b0cfe/third_party/inspector_protocol/LICENSE
++Source: https://raw.githubusercontent.com/denoland/v8/297f7771e10071f09a77a53b3d1955957e4ceca5/third_party/inspector_protocol/LICENSE
 +
 +// Copyright 2016 The Chromium Authors
 +//
@@ -1503,7 +1604,7 @@
 +// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 +
 +## Abseil
-+Source: https://chromium.googlesource.com/chromium/src/third_party/abseil-cpp/+/d16e32215c3ab90ba57c2e904a5344d85c7353e4/LICENSE?format=TEXT
++Source: https://chromium.googlesource.com/chromium/src/third_party/abseil-cpp/+/9a0a43cbad88a77703bd73093011a62bbe0a6740/LICENSE?format=TEXT
 +
 +
 +                                 Apache License
@@ -2328,7 +2429,7 @@
 +Software.
 +
 +## fast_float
-+Source: https://raw.githubusercontent.com/fastfloat/fast_float/34164f547b7df3f5d794ff67e9f885c36819ebfc/LICENSE-MIT
++Source: https://raw.githubusercontent.com/fastfloat/fast_float/42f254836ee416ffcf2f4e6576260003ac33d48c/LICENSE-MIT
 +
 +MIT License
 +
@@ -2442,22 +2543,22 @@
 +[
 +  {
 +    "name": "Strongtalk assembler",
-+    "source": "https://raw.githubusercontent.com/denoland/v8/c4ca1eccb90c5464d826b7713dc27178a53b0cfe/LICENSE.strongtalk",
++    "source": "https://raw.githubusercontent.com/denoland/v8/297f7771e10071f09a77a53b3d1955957e4ceca5/LICENSE.strongtalk",
 +    "sha256": "6a585a9f466654abc8fc0829d56b1bc987e3a073d31faa03bba37d33640a23cd"
 +  },
 +  {
 +    "name": "fdlibm",
-+    "source": "https://raw.githubusercontent.com/denoland/v8/c4ca1eccb90c5464d826b7713dc27178a53b0cfe/LICENSE.fdlibm",
++    "source": "https://raw.githubusercontent.com/denoland/v8/297f7771e10071f09a77a53b3d1955957e4ceca5/LICENSE.fdlibm",
 +    "sha256": "e7115e18444dae09d17f361ddc365fb1d342640fe500796209c63f7c80dfae10"
 +  },
 +  {
 +    "name": "Inspector protocol",
-+    "source": "https://raw.githubusercontent.com/denoland/v8/c4ca1eccb90c5464d826b7713dc27178a53b0cfe/third_party/inspector_protocol/LICENSE",
++    "source": "https://raw.githubusercontent.com/denoland/v8/297f7771e10071f09a77a53b3d1955957e4ceca5/third_party/inspector_protocol/LICENSE",
 +    "sha256": "450ebb9e9e50c2809d9ca581931fc8946d8d5aa0c8c35aae9ac471342fe4a88e"
 +  },
 +  {
 +    "name": "Abseil",
-+    "source": "https://chromium.googlesource.com/chromium/src/third_party/abseil-cpp/+/d16e32215c3ab90ba57c2e904a5344d85c7353e4/LICENSE?format=TEXT",
++    "source": "https://chromium.googlesource.com/chromium/src/third_party/abseil-cpp/+/9a0a43cbad88a77703bd73093011a62bbe0a6740/LICENSE?format=TEXT",
 +    "sha256": "c79a7fea0e3cac04cd43f20e7b648e5a0ff8fa5344e644b0ee09ca1162b62747"
 +  },
 +  {
@@ -2477,7 +2578,7 @@
 +  },
 +  {
 +    "name": "fast_float",
-+    "source": "https://raw.githubusercontent.com/fastfloat/fast_float/34164f547b7df3f5d794ff67e9f885c36819ebfc/LICENSE-MIT",
++    "source": "https://raw.githubusercontent.com/fastfloat/fast_float/42f254836ee416ffcf2f4e6576260003ac33d48c/LICENSE-MIT",
 +    "sha256": "e562f3f974ced7e69dd1db77b820b36bcf8f30377f1aa105723fba449c53c4e6"
 +  },
 +  {
@@ -2487,17 +2588,17 @@
 +  },
 +  {
 +    "name": "ICU",
-+    "source": "https://chromium.googlesource.com/chromium/deps/icu/+/d578f2e8b7bd5938e21cfb6bf15c079e0aa5b738/LICENSE?format=TEXT",
++    "source": "https://chromium.googlesource.com/chromium/deps/icu/+/2a51536dfb3b448bdf3dae70c782ea2879c90904/LICENSE?format=TEXT",
 +    "sha256": "e55522d81edc687a341a4411e0776e54ca654e90147f354a90458aaced4116af",
 +    "license": "Unicode-3.0"
 +  }
 +]
 --- /dev/null
 +++ b/native.patch
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,171 @@
 +--- a/src/binding.cc
 ++++ b/src/binding.cc
-+@@ -15,9 +15,11 @@
++@@ -17,9 +17,11 @@
 + #include "cppgc/platform.h"
 + #include "libplatform/libplatform.h"
 + #include "support.h"
@@ -2509,7 +2610,7 @@
 + #include "v8-callbacks.h"
 + #include "v8-cppgc.h"
 + #include "v8-fast-api-calls.h"
-+@@ -4002,6 +4004,7 @@
++@@ -4583,6 +4585,7 @@
 +   return local_to_ptr(self.GetImportAttributes());
 + }
 + 
@@ -2517,7 +2618,7 @@
 + struct WasmStreamingSharedPtr {
 +   std::shared_ptr<v8::WasmStreaming> inner;
 + };
-+@@ -4063,6 +4066,7 @@
++@@ -4644,6 +4647,7 @@
 +   return local_to_ptr(ptr_to_local(&self)->Buffer());
 + }
 + 
@@ -2525,7 +2626,7 @@
 + using HeapSnapshotCallback = bool (*)(void*, const char*, size_t);
 + 
 + void v8__HeapProfiler__TakeHeapSnapshot(v8::Isolate* isolate,
-+@@ -4388,6 +4392,7 @@
++@@ -4969,6 +4973,7 @@
 + }
 + }  // extern "C"
 + 
@@ -2533,18 +2634,18 @@
 + // v8::WasmModuleCompilation
 + 
 + extern "C" {
-+@@ -4500,8 +4505,10 @@
-+ void v8__CompiledWasmModule__DELETE(v8::CompiledWasmModule* self) {
++@@ -5082,7 +5087,9 @@
 +   delete self;
 + }
 + }  // extern "C"
++-
 ++#endif
-+ 
+++
 ++#ifdef V8_INTL_SUPPORT
 + // icu
 + 
 + extern "C" {
-+@@ -4556,6 +4563,7 @@
++@@ -5137,6 +5144,7 @@
 + 
 + }  // extern "C"
 + 
@@ -2554,27 +2655,27 @@
 + extern "C" {
 +--- a/build/vs_toolchain.py
 ++++ b/build/vs_toolchain.py
-+@@ -430,7 +430,7 @@
-+   _CopyRuntime(target_dir, runtime_dir, target_cpu, debug=False)
-+   if configuration == 'Debug':
-+     _CopyRuntime(target_dir, runtime_dir, target_cpu, debug=True)
-+-  _CopyDebugger(target_dir, target_cpu)
-++  # Static V8 build: SDK debugger DLL deployment is unnecessary.
-+   if target_cpu == 'arm64':
-+     target_dir = os.path.join(target_dir, 'win_clang_x64')
-+     target_cpu = 'x64'
-+@@ -439,7 +439,7 @@
++@@ -459,7 +459,7 @@
 +     _CopyRuntime(target_dir, runtime_dir, target_cpu, debug=False)
 +     if configuration == 'Debug':
-+       _CopyRuntime(target_dir, runtime_dir, target_cpu, debug=True)
++         _CopyRuntime(target_dir, runtime_dir, target_cpu, debug=True)
 +-    _CopyDebugger(target_dir, target_cpu)
 ++    # Static V8 build: SDK debugger DLL deployment is unnecessary.
++     if target_cpu == 'arm64':
++         target_dir = os.path.join(target_dir, 'win_clang_x64')
++         target_cpu = 'x64'
++@@ -468,7 +468,7 @@
++         _CopyRuntime(target_dir, runtime_dir, target_cpu, debug=False)
++         if configuration == 'Debug':
++             _CopyRuntime(target_dir, runtime_dir, target_cpu, debug=True)
++-        _CopyDebugger(target_dir, target_cpu)
+++        # Static V8 build: SDK debugger DLL deployment is unnecessary.
 + 
 + 
 + def _CopyDebugger(target_dir, target_cpu):
 +--- a/v8/src/objects/js-interceptor-map.h
 ++++ b/v8/src/objects/js-interceptor-map.h
-+@@ -40,8 +40,6 @@
++@@ -42,8 +42,6 @@
 +   inline void init_flags_and_clear_extended_padding();
 + 
 +  public:
@@ -2597,10 +2698,10 @@
 +   // This prototype validity cell guards modifications of the interceptor's
 +--- a/v8/src/objects/map.h
 ++++ b/v8/src/objects/map.h
-+@@ -1288,7 +1288,9 @@
++@@ -1292,7 +1292,9 @@
 +   static const int kStartOfStrongExtendedFieldsOffset;
 + 
-+   std::atomic<uint8_t> bit_field_ex_;
++   std::atomic<BitsEx> bit_field_ex_;
 +-  // Leaves kTaggedSize-1 unused bytes, they will be used by subclasses.
 ++  // Complete this tagged slot before deriving further map layouts.
 ++  uint8_t flags_;
@@ -2610,10 +2711,10 @@
 + constexpr int ExtendedMapSizeForKind(ExtendedMapKind kind);
 +--- a/v8/src/objects/map.tq
 ++++ b/v8/src/objects/map.tq
-+@@ -116,7 +116,10 @@
++@@ -120,7 +120,10 @@
 + @doNotGenerateCast
 + extern class ExtendedMap extends Map {
-+   bit_field_ex: ExtendedMapBitFields;
++   bit_field_ex: ExtendedMapBitsEx;
 +-  // Leaves kTaggedSize-1 unused bytes, they will be used by subclasses.
 ++  // Complete this tagged slot before deriving further map layouts.
 ++  flags: uint8;
@@ -2622,17 +2723,6 @@
 + }
 + 
 + @export
-+--- a/v8/src/objects/backing-store.cc
-++++ b/v8/src/objects/backing-store.cc
-+@@ -323,7 +323,7 @@
-+   // For accounting purposes, whether a GC was necessary.
-+   bool did_retry = false;
-+ 
-+-  auto gc_retry = [&](const std::function<bool()>& fn) {
-++  auto gc_retry = [&](const auto& fn) {
-+     if (fn()) return true;
-+     // Collect garbage and retry.
-+     did_retry = true;
 +--- a/build/config/win/BUILD.gn
 ++++ b/build/config/win/BUILD.gn
 +@@ -17,6 +17,9 @@
@@ -2645,7 +2735,7 @@
 +   # Turn this on to have the linker output extra timing information.
 +   win_linker_timing = false
 + 
-+@@ -517,7 +520,7 @@
++@@ -531,7 +534,7 @@
 + # See https://msdn.microsoft.com/en-us/library/2kzt1wy3.aspx for a reference of
 + # what each value does.
 + config("default_crt") {
@@ -2654,7 +2744,7 @@
 +     # Component mode: dynamic CRT. Since the library is shared, it requires
 +     # exceptions or will give errors about things not matching, so keep
 +     # exceptions on.
-+@@ -540,7 +543,7 @@
++@@ -554,7 +557,7 @@
 + # when the debug CRT is part of the bottleneck. This also avoids *implicitly*
 + # defining _DEBUG.
 + config("release_crt") {
@@ -2679,25 +2769,29 @@
 + def EnsureDirExists(path):
 --- /dev/null
 +++ b/profile.gn
-@@ -0,0 +1,10 @@
+@@ -0,0 +1,14 @@
 +v8_enable_sparkplug = true
 +v8_enable_turbofan = false
 +v8_enable_maglev = false
 +v8_enable_webassembly = false
 +v8_enable_i18n_support = true
++# Keep Intl on native ICU without the optional Rust ICU4X backend.
++v8_enable_ecma402_icu4x = false
 +v8_enable_temporal_support = false
++# The crate archive omits tools/metagen. Use V8's Torque layout generator.
++v8_use_metagen = false
 +enable_rust = false
 +enable_rust_cxx = false
 +# Chromium's warning policy also covers the host's MSVC standard library.
 +treat_warnings_as_errors = false
 --- a/README.md
 +++ b/README.md
-@@ -1,401 +1,59 @@
+@@ -1,403 +1,61 @@
 -# Rusty V8 Binding
 +# Transmog V8 profile
  
--V8 Version: 15.2.124.1
-+This private binding fork uses rusty_v8 152.2.0's Rust interface and a native
+-V8 Version: 15.8.62.23
++This private binding fork uses rusty_v8 158.1.0's Rust interface and a native
 +source build from the checksum-pinned registry archive in `source.json`.
 +Only the binding sources are vendored here; `scripts/v8_native.py` verifies and
 +stages the full native source under `.tools/rusty-v8/sources`. Each archive,
@@ -2709,7 +2803,8 @@
 -[![crates](https://img.shields.io/crates/v/v8.svg)](https://crates.io/crates/v8)
 -[![docs](https://docs.rs/v8/badge.svg)](https://docs.rs/v8)
 +`profile.gn` selects Sparkplug, omitting TurboFan, Maglev, WebAssembly and
-+Temporal. Inspector, Intl, Unicode normalization, Unicode property expressions,
++Temporal. Intl uses native ICU with the optional Rust ICU4X backend disabled.
++Inspector, Intl, Unicode normalization, Unicode property expressions,
 +locale-sensitive casing/collation, and segmentation remain available.
 +The Rust interface also omits WebAssembly compilation and streaming wrappers so
 +Debug builds cannot reference native entry points excluded by this profile.
@@ -2721,7 +2816,7 @@
 +mode [also removed upstream](https://chromium.googlesource.com/chromium/deps/icu/+/8cc91d9b6ab9991802fd208ee03a69714fd0251c).
 +Every other resource retains its original bytes, including all upstream locale,
 +collation, timezone, dictionary, property and normalization resources. The bundle
-+shrinks from 10,876,560 to 9,889,328 bytes; no additional locale restrictions apply.
++shrinks from 10,824,576 to 9,890,368 bytes; no additional locale restrictions apply.
 +Rust URL/IDNA handling is independent. See the
 +[runtime contract](../../docs/scripting.md#javascript-runtime).
  
@@ -2731,10 +2826,9 @@
 +`native.patch` keeps ICU/Wasm binding entry points conditional on native features,
 +omits Chromium's SDK debugger-DLL deployment step for this static archive, and
 +adapts the [Windows ExtendedMap layout fix used by workerd](https://github.com/cloudflare/workerd/blob/main/patches/v8/0035-Fix-ExtendedMap-layout-on-Windows.patch)
-+to the pinned V8 source. C++/Torque layout assertions remain enabled. The fix
++to the pinned V8 source. The crate omits metagen, so V8's Torque generator supplies the object layouts.
++C++/Torque layout assertions remain enabled. The fix
 +places the interceptor flag/padding bytes in the base class's tagged slot.
-+The allocation-retry callback also uses the generic callback signature from newer
-+V8 sources, allowing Chromium Clang to build against the installed MSVC library.
 +The Windows CRT configuration follows Rust's `crt-static` target feature, keeping
 +V8 and the host on the same C/C++ runtime.
  
@@ -2747,6 +2841,8 @@
 +`target/native-v8` (or `CARGO_TARGET_DIR/native-v8`) with a process lock and a
 +source/profile/target/ABI key. GN, Ninja and Chromium Clang are pinned by the
 +reviewed upstream source and cached under `.tools/rusty-v8/tools`.
++The native build always uses the GN and Ninja pair for this V8 version,
++ignoring system copies and the `GN` and `NINJA` environment variables.
 +Their installation is locked across builds that share the host tools.
 +Generated Rust bindings stay in each Cargo build's own output directory.
 +Native preparation and compilation hold a cache lease shared with
@@ -2995,7 +3091,7 @@
 -
 -```bash
 -mkdir -p tools/win
--curl -fL https://chromium.googlesource.com/chromium/src/tools/win/+archive/faefd1b6fa9eeb033ad6fe60368ccb9bf908cbd0.tar.gz |
+-curl -fL https://chromium.googlesource.com/chromium/src/tools/win/+archive/d72db9e3040567a7589e00c0ad7ddf25c3b070bc.tar.gz |
 -  tar -xz -C tools/win
 -```
 -
@@ -3141,6 +3237,8 @@
 -rusty_v8 includes experimental support for certain feature(s) that may be useful in security focused contexts but are not as well tested and do not undergo any sort of CI related testing or prebuilt archives. Due to their experimental status, these features require either ``V8_FROM_SOURCE=1`` to be set or the use of a custom-built archive of v8. 
 -
 -- ``v8_enable_sandbox``: Enables v8 sandbox mode. The v8 sandbox enables improved safety while executing potentially malicious JavaScript code through the use of memory cages. Note that the v8 sandbox will allocate ~1TB of virtual memory (although this should not be an issue as many operating systems allow 128-256TB of virtual memory per process). Creating isolates with the sandbox enabled comes with API limitations and may have increased overhead. Note that enabling the V8 sandbox also implies pointer compression to be enabled as well.
+-
+-- ``v8_enable_multi_cage``: Builds pointer compression in multi-cage mode, giving each isolate group its own pointer compression cage. This is what ``v8::IsolateGroup::create()`` requires; without it ``v8::IsolateGroup::can_create_new_groups()`` returns false and only the default group exists. Use it to get past the 4GB per-group heap ceiling that pointer compression otherwise imposes, by spreading isolates over several groups. This mode turns off partition_alloc and the external code space, and is mutually exclusive with ``v8_enable_sandbox``, which requires a shared cage. Enabling it also implies pointer compression. Unlike the prebuilt ``_ptrcomp`` archives, nothing is published for this configuration, so the build script requires either ``V8_FROM_SOURCE=1`` or a matching ``RUSTY_V8_ARCHIVE``, and refuses to proceed otherwise rather than silently linking a shared-cage library in which isolate groups cannot be created.
 +`bindings.patch` records the local binding/build/profile delta against the registry
 +archive; `transmog-snapshot.json` inventories this fork for build preflight and
 +supply-chain notices. Preserve the MIT binding license and BSD V8 license.
@@ -3149,22 +3247,22 @@
 --- /dev/null
 +++ b/source-receipt.sha256
 @@ -0,0 +1 @@
-+06c1c84e94df77936b9f21f0120d93de6510ca322921af7bc9ad16b2d7e7c20f
++2a2953c757c9a54b6dbf16466b20fc4a8eba38a40668c51a1e02cf52705b475f
 --- /dev/null
 +++ b/source.json
 @@ -0,0 +1,25 @@
 +{
 +  "name": "v8",
-+  "version": "152.2.0",
-+  "archive_sha256": "a10fe1a92da5c32c7c7f838ce36c0ccfcfd5edf0865b58bdde820aa64cea9888",
-+  "archive_url": "https://static.crates.io/crates/v8/v8-152.2.0.crate",
-+  "upstream_revision": "2768994f664e8a6e3aba27503606c58339136e2a",
++  "version": "158.1.0",
++  "archive_sha256": "9d75077d9df3edb43e4826380649c15c228af8f3d4b4fa1f9565341e8bff6d0f",
++  "archive_url": "https://static.crates.io/crates/v8/v8-158.1.0.crate",
++  "upstream_revision": "f7258fb721d8c52a96ea366a94f67c17c846fbfe",
 +  "icuData": {
-+    "revision": "d578f2e8b7bd5938e21cfb6bf15c079e0aa5b738",
-+    "url": "https://chromium.googlesource.com/chromium/deps/icu/+/d578f2e8b7bd5938e21cfb6bf15c079e0aa5b738/common/icudtl.dat?format=TEXT",
-+    "sha256": "9f48c7f9c7c94d516a14870707e910ab94d75ae640ff6842c4af53276cd26ebe",
-+    "bytes": 10876560,
-+    "licenseUrl": "https://chromium.googlesource.com/chromium/deps/icu/+/d578f2e8b7bd5938e21cfb6bf15c079e0aa5b738/LICENSE?format=TEXT",
++    "revision": "2a51536dfb3b448bdf3dae70c782ea2879c90904",
++    "url": "https://chromium.googlesource.com/chromium/deps/icu/+/2a51536dfb3b448bdf3dae70c782ea2879c90904/common/icudtl.dat?format=TEXT",
++    "sha256": "e1ed8f674bb8449731b79cae956042da59f9ecbd37c8d3f86586a22b4836e5b2",
++    "bytes": 10824576,
++    "licenseUrl": "https://chromium.googlesource.com/chromium/deps/icu/+/2a51536dfb3b448bdf3dae70c782ea2879c90904/LICENSE?format=TEXT",
 +    "licenseSha256": "e55522d81edc687a341a4411e0776e54ca654e90147f354a90458aaced4116af",
 +    "filter": {
 +      "excludedSuffixes": [
@@ -3174,13 +3272,13 @@
 +        "nfkc_scf.nrm"
 +      ]
 +    },
-+    "filteredSha256": "2de2f8a8f20b5544736d0c5877bb36ea5fca8cba1ed3c591c2d65f4d20165898",
-+    "filteredBytes": 9889328
++    "filteredSha256": "0589239859a92afe762956ebd371a988defe40d52219a7557bd9d38fb66eda59",
++    "filteredBytes": 9890368
 +  }
 +}
 --- a/src/binding.cc
 +++ b/src/binding.cc
-@@ -15,9 +15,11 @@
+@@ -17,9 +17,11 @@
  #include "cppgc/platform.h"
  #include "libplatform/libplatform.h"
  #include "support.h"
@@ -3192,7 +3290,7 @@
  #include "v8-callbacks.h"
  #include "v8-cppgc.h"
  #include "v8-fast-api-calls.h"
-@@ -4002,6 +4004,7 @@
+@@ -4583,6 +4585,7 @@
    return local_to_ptr(self.GetImportAttributes());
  }
  
@@ -3200,7 +3298,7 @@
  struct WasmStreamingSharedPtr {
    std::shared_ptr<v8::WasmStreaming> inner;
  };
-@@ -4063,6 +4066,7 @@
+@@ -4644,6 +4647,7 @@
    return local_to_ptr(ptr_to_local(&self)->Buffer());
  }
  
@@ -3208,7 +3306,7 @@
  using HeapSnapshotCallback = bool (*)(void*, const char*, size_t);
  
  void v8__HeapProfiler__TakeHeapSnapshot(v8::Isolate* isolate,
-@@ -4388,6 +4392,7 @@
+@@ -4969,6 +4973,7 @@
  }
  }  // extern "C"
  
@@ -3216,7 +3314,7 @@
  // v8::WasmModuleCompilation
  
  extern "C" {
-@@ -4501,7 +4506,9 @@
+@@ -5082,7 +5087,9 @@
    delete self;
  }
  }  // extern "C"
@@ -3227,7 +3325,7 @@
  // icu
  
  extern "C" {
-@@ -4556,6 +4563,7 @@
+@@ -5137,6 +5144,7 @@
  
  }  // extern "C"
  
@@ -3237,7 +3335,7 @@
  extern "C" {
 --- a/src/isolate.rs
 +++ b/src/isolate.rs
-@@ -25,7 +25,6 @@
+@@ -26,7 +26,6 @@
  pub use crate::binding::v8__ModuleImportPhase as ModuleImportPhase;
  use crate::cppgc::Heap;
  use crate::external_references::ExternalReference;
@@ -3245,7 +3343,7 @@
  use crate::gc::GCCallbackFlags;
  use crate::gc::GCType;
  use crate::handle::FinalizerCallback;
-@@ -42,8 +41,6 @@
+@@ -43,8 +42,6 @@
  use crate::support::char;
  use crate::support::int;
  use crate::support::size_t;
@@ -3254,7 +3352,7 @@
  use std::cell::UnsafeCell;
  use std::ffi::CStr;
  
-@@ -840,10 +837,6 @@
+@@ -862,10 +859,6 @@
      function: *const Function,
    );
    fn v8__Isolate__SetAllowAtomicsWait(isolate: *mut RealIsolate, allow: bool);
@@ -3265,7 +3363,7 @@
    fn v8__Isolate__DateTimeConfigurationChangeNotification(
      isolate: *mut RealIsolate,
      time_zone_detection: TimeZoneDetection,
-@@ -1985,31 +1978,6 @@
+@@ -2055,31 +2048,6 @@
      unsafe { v8__Isolate__SetAllowAtomicsWait(self.as_real_ptr(), allow) }
    }
  
@@ -3297,7 +3395,7 @@
    /// Notification that the embedder has changed the time zone, daylight savings
    /// time or other date / time configuration parameters. V8 keeps a cache of
    /// various values used for date / time computation. This notification will
-@@ -2314,7 +2282,7 @@
+@@ -2388,7 +2356,7 @@
      // from another TLS destructor, where panicking would abort the process.
      // A relaxed global counter is sufficient because IDs are only compared.
      let id = NEXT_THREAD_ID
@@ -3316,19 +3414,7 @@
  
  mod array_buffer;
  mod array_buffer_view;
-@@ -44,10 +43,10 @@
- pub mod fast_api;
- mod fixed_array;
- mod function;
-+pub mod icu;
- mod gc;
- mod get_property_names_args_builder;
- mod handle;
--pub mod icu;
- mod isolate;
- mod isolate_create_params;
- mod locker;
-@@ -82,7 +81,9 @@
+@@ -83,7 +82,9 @@
  mod value;
  mod value_deserializer;
  mod value_serializer;
@@ -3339,7 +3425,7 @@
  
  pub mod crdtp;
  pub mod inspector;
-@@ -199,10 +200,6 @@
+@@ -204,10 +205,6 @@
  pub use value_serializer::ValueSerializer;
  pub use value_serializer::ValueSerializerHelper;
  pub use value_serializer::ValueSerializerImpl;

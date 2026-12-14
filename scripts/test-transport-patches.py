@@ -2,7 +2,9 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import shutil
+import sys
 import tempfile
 import tomllib
 
@@ -11,10 +13,55 @@ from tls_dependencies import FAMILY, verify_stack
 from transport_dependencies import check_repository
 
 
+def feature_flags(dependency):
+    if isinstance(dependency, str):
+        return []
+    flags = [] if dependency.get("default-features", True) else ["--no-default-features"]
+    if dependency.get("features"):
+        flags.extend(["--features", ",".join(dependency["features"])])
+    return flags
+
+
+def stage_hpack(crate, repository, environment):
+    # The published h2 archive excludes fixtures/**. Use its verified VCS
+    # revision, including when the caller supplies an offline repository.
+    revision = json.loads((crate / ".cargo_vcs_info.json").read_text(encoding="utf-8"))["git"]["sha1"]
+    if not re.fullmatch("[0-9a-f]{40}", revision):
+        raise ValueError("Expected an immutable h2 source revision")
+    if repository is None and environment.get("CARGO_NET_OFFLINE", "").lower() == "true":
+        raise ValueError("Offline HPACK tests require --h2-repository with commit " + revision)
+    source = repository.resolve(strict=True) if repository else "https://github.com/hyperium/h2.git"
+    checkout = crate.parent / "h2-fixtures"
+    command(["git", "init", "--quiet", checkout], env=environment)
+    command(["git", "fetch", "--depth=1", "--no-tags", source, revision], cwd=checkout, env=environment)
+    command(["git", "-c", "core.autocrlf=false", "checkout", revision, "--", "fixtures/hpack"],
+            cwd=checkout, env=environment)
+    (checkout / "fixtures").rename(crate / "fixtures")
+
+
+def run_tests(crate, flags, test_filter, repository, environment):
+    if test_filter is None:
+        test_filter = "transmog_" if crate.name == "quiche" else ""
+    argv = ["cargo", "test", "--locked", "-p", crate.name, "--lib", *flags, "--"]
+    # Keep filters literal even when they resemble a libtest switch.
+    filters = ["--", test_filter] if test_filter else []
+    listing = command([*argv, "--list", *filters], cwd=crate, env=environment, capture=True, check=False)
+    if listing.returncode:
+        print(listing.stderr, file=sys.stderr)
+        listing.check_returncode()
+    tests = [line for line in listing.stdout.splitlines() if line.endswith(": test")]
+    if not tests:
+        raise ValueError(f"No {crate.name} tests matched {test_filter!r}")
+    if crate.name == "h2" and any(name.startswith("hpack::test::fixture::") for name in tests):
+        stage_hpack(crate, repository, environment)
+    command([*argv, *filters], cwd=crate, env=environment)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", choices=("h2", "hyper", "quiche"), default="quiche")
-    parser.add_argument("--filter", default="transmog_")
+    parser.add_argument("--filter", help="Test substring (default: transmog_ for quiche, all for h2 and hyper)")
+    parser.add_argument("--h2-repository", type=Path, help="Local h2 Git repository for offline HPACK fixtures")
     parser.add_argument("--update-lock", action="store_true", help="Review and save test-only dependency resolution after an upstream roll")
     args = parser.parse_args()
     check_repository()
@@ -45,9 +92,12 @@ def main():
         elif not args.update_lock:
             raise ValueError("Missing test dependency lock; use --update-lock and review it")
         locked = [] if args.update_lock else ["--locked"]
-        metadata = json.loads(command(["cargo", "metadata", "--format-version", "1", *locked], cwd=directory, env=environment, capture=True).stdout)
+        crate = directory / args.package
+        flags = feature_flags(cargo["workspace"]["dependencies"][args.package])
+        metadata = json.loads(command(["cargo", "metadata", "--format-version", "1", *locked, *flags],
+                                      cwd=crate, env=environment, capture=True).stdout)
         verify_stack(metadata, ROOT)
-        command(["cargo", "test", "--locked", "-p", args.package, "--lib", args.filter], cwd=directory / args.package, env=environment)
+        run_tests(crate, flags, args.filter, args.h2_repository, environment)
         if args.update_lock:
             shutil.copyfile(directory / "Cargo.lock", lock)
 

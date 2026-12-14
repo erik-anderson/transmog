@@ -1,14 +1,14 @@
 {
-  "sourceRevision": "6baa586063d26e723f468ec8f213069fdb2d120c",
-  "rootStoreVersion": 41,
-  "source": "https://chromium.googlesource.com/chromium/src/+/6baa586063d26e723f468ec8f213069fdb2d120c/",
+  "sourceRevision": "feb46ee808abee961e9321277b70b55697d3f8ad",
+  "rootStoreVersion": 45,
+  "source": "https://chromium.googlesource.com/chromium/src/+/feb46ee808abee961e9321277b70b55697d3f8ad/",
   "inputSha256": {
     "root_store.proto": "1ac767106082670f11439f6a9a82a7fa6d628e67807636f5d44f975114989c9f",
-    "root_store.textproto": "302327ee5fd60944851a1cafc75af6163ad1349c02dbb629c3acc249ea5b4c54",
-    "root_store.certs": "653230aea8ce815391eb8a13bc22fb3a0243ba0f09395b61c319aa6d52348102",
+    "root_store.textproto": "4a9d68df095a0a079bf9636fa9b1a3a736b74bd57f98139d2a56aa484e231934",
+    "root_store.certs": "88fdf305210c64f1946e650175017f6f6bfd2df94c275ecb4568dc37dca8dd81",
     "additional.certs": "8e054876f8b480600a60165f3b95e9bf850d8fc9b599ea6086b48109290e0384",
     "LICENSE": "368cca1106be99d39ecd32a38d8305585d802a475effb66380b91ffc9bcf709b"
   },
-  "protobufSha256": "bd55faffcbda8a411ef975505bbd0207b4e43ce5b1b7973ecbefce750c497edc",
-  "protobufBytes": 350640
+  "protobufSha256": "d882f9f2099564934d1f6adb6a92c000f7e7cf5ce68cbdff17e372f6a49a46ad",
+  "protobufBytes": 344073
 }

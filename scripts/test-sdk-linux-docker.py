@@ -27,7 +27,7 @@ def main():
         f"type=bind,source={reports},target=/qualification",
     )
     argv = container_arguments(docker, image, mounts=mounts,
-        environment=("CFLAGS=", "CXXFLAGS=", "RUSTUP_TOOLCHAIN=1.100.0", "PYTHONUNBUFFERED=1",
+        environment=("CFLAGS=", "CXXFLAGS=", "RUSTUP_TOOLCHAIN=1.100.1", "PYTHONUNBUFFERED=1",
                      "CARGO_TARGET_DIR=/work/.local/sdk/rust-target", "CARGO_BUILD_JOBS=4",
                      "CMAKE_BUILD_PARALLEL_LEVEL=4", "DOTNET_CLI_TELEMETRY_OPTOUT=1",
                      "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1", "GIT_OPTIONAL_LOCKS=0"))

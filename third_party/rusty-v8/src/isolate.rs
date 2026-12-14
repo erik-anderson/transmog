@@ -6,6 +6,7 @@ use crate::Data;
 use crate::FixedArray;
 use crate::Function;
 use crate::FunctionCodeHandling;
+use crate::IsolateGroup;
 use crate::Local;
 use crate::Message;
 use crate::Module;
@@ -81,6 +82,19 @@ pub enum MicrotasksPolicy {
   Explicit = 0,
   // Scoped = 1 (RAII) is omitted for now, doesn't quite map to idiomatic Rust.
   Auto = 2,
+}
+
+/// Signal for dependants of contexts. Useful for
+/// [`Isolate::context_disposed_notification`] to implement different
+/// strategies.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContextDependants {
+  /// Context has no dependants. These are usually top-level contexts.
+  NoDependants,
+  /// Context has some dependants, i.e., it may depend on other contexts. This
+  /// is usually the case for inner contexts.
+  SomeDependants,
 }
 
 /// Memory pressure level for the MemoryPressureNotification.
@@ -669,6 +683,10 @@ pub type UseCounterCallback =
 
 unsafe extern "C" {
   fn v8__Isolate__New(params: *const raw::CreateParams) -> *mut RealIsolate;
+  fn v8__Isolate__NewInGroup(
+    group: *const IsolateGroup,
+    params: *const raw::CreateParams,
+  ) -> *mut RealIsolate;
   fn v8__Isolate__Dispose(this: *mut RealIsolate);
   fn v8__Isolate__GetNumberOfDataSlots(this: *const RealIsolate) -> u32;
   fn v8__Isolate__GetData(
@@ -687,6 +705,10 @@ unsafe extern "C" {
   fn v8__Isolate__MemoryPressureNotification(this: *mut RealIsolate, level: u8);
   fn v8__Isolate__ClearKeptObjects(isolate: *mut RealIsolate);
   fn v8__Isolate__LowMemoryNotification(isolate: *mut RealIsolate);
+  fn v8__Isolate__ContextDisposedNotification(
+    isolate: *mut RealIsolate,
+    dependants: ContextDependants,
+  );
   fn v8__Isolate__SetIdle(isolate: *mut RealIsolate, is_idle: bool);
   fn v8__CpuProfiler__CollectSample(
     isolate: *mut RealIsolate,
@@ -989,11 +1011,23 @@ impl Isolate {
     )
   }
 
-  fn new_impl(params: CreateParams) -> *mut RealIsolate {
+  fn new_impl(
+    group: Option<&IsolateGroup>,
+    params: CreateParams,
+  ) -> *mut RealIsolate {
     crate::V8::assert_initialized();
     let (raw_create_params, create_param_allocations) = params.finalize();
     let has_embedder_cpp_heap = !raw_create_params.cpp_heap.is_null();
-    let cxx_isolate = unsafe { v8__Isolate__New(&raw_create_params) };
+    let cxx_isolate = match group {
+      // Calls the group-less V8 overload, which is itself defined as passing
+      // the default group, so this only saves materializing an `IsolateGroup`
+      // handle on the Rust side. Keeping it means `Isolate::new` reaches V8 by
+      // exactly the path it always has.
+      None => unsafe { v8__Isolate__New(&raw_create_params) },
+      Some(group) => unsafe {
+        v8__Isolate__NewInGroup(group, &raw_create_params)
+      },
+    };
     let mut isolate = unsafe { Isolate::from_raw_ptr(cxx_isolate) };
     isolate.initialize(create_param_allocations);
     isolate.get_annex_mut().has_embedder_cpp_heap = has_embedder_cpp_heap;
@@ -1014,7 +1048,27 @@ impl Isolate {
   /// V8::initialize() must have run prior to this.
   #[allow(clippy::new_ret_no_self)]
   pub fn new(params: CreateParams) -> OwnedIsolate {
-    OwnedIsolate::new(Self::new_impl(params))
+    OwnedIsolate::new(Self::new_impl(None, params))
+  }
+
+  /// Creates a new isolate belonging to the given [`IsolateGroup`]. Does not
+  /// change the currently entered isolate.
+  ///
+  /// Isolates in different groups have separate pointer-compression cages, so
+  /// this is how an embedder gets past the 4 GB per-group heap ceiling that
+  /// pointer compression otherwise imposes. Pass the same group to several
+  /// calls to place those isolates together.
+  ///
+  /// When an isolate is no longer used its resources should be freed
+  /// by calling V8::dispose(). Using the delete operator is not allowed.
+  ///
+  /// V8::initialize() must have run prior to this.
+  #[allow(clippy::new_ret_no_self)]
+  pub fn new_with_group(
+    group: &IsolateGroup,
+    params: CreateParams,
+  ) -> OwnedIsolate {
+    OwnedIsolate::new(Self::new_impl(Some(group), params))
   }
 
   #[allow(clippy::new_ret_no_self)]
@@ -1401,6 +1455,21 @@ impl Isolate {
   pub fn memory_pressure_notification(&mut self, level: MemoryPressureLevel) {
     unsafe {
       v8__Isolate__MemoryPressureNotification(self.as_real_ptr(), level as u8)
+    }
+  }
+
+  /// Optional notification that a context has been disposed. V8 uses these
+  /// notifications to guide heuristics on e.g. GC or compilers.
+  ///
+  /// `dependants` signals whether the disposed context possibly had any
+  /// dependants.
+  #[inline(always)]
+  pub fn context_disposed_notification(
+    &mut self,
+    dependants: ContextDependants,
+  ) {
+    unsafe {
+      v8__Isolate__ContextDisposedNotification(self.as_real_ptr(), dependants);
     }
   }
 
@@ -1967,6 +2036,7 @@ impl Isolate {
   /// Enqueues the callback to the default MicrotaskQueue
   #[inline(always)]
   pub fn enqueue_microtask(&mut self, microtask: Local<Function>) {
+    crate::handle::assert_locals_in_isolate(self);
     unsafe { v8__Isolate__EnqueueMicrotask(self.as_real_ptr(), &*microtask) }
   }
 
@@ -2089,6 +2159,7 @@ impl Isolate {
   /// Panics if the isolate was not created using [`Isolate::snapshot_creator`]
   #[inline(always)]
   pub fn set_default_context(&mut self, context: Local<Context>) {
+    crate::handle::assert_locals_in_isolate(self);
     let snapshot_creator = self
       .get_annex_mut()
       .maybe_snapshot_creator
@@ -2107,6 +2178,7 @@ impl Isolate {
   /// Panics if the isolate was not created using [`Isolate::snapshot_creator`]
   #[inline(always)]
   pub fn add_context(&mut self, context: Local<Context>) -> usize {
+    crate::handle::assert_locals_in_isolate(self);
     let snapshot_creator = self
       .get_annex_mut()
       .maybe_snapshot_creator
@@ -2128,6 +2200,7 @@ impl Isolate {
   where
     for<'l> Local<'l, T>: Into<Local<'l, Data>>,
   {
+    crate::handle::assert_locals_in_isolate(self);
     let snapshot_creator = self
       .get_annex_mut()
       .maybe_snapshot_creator
@@ -2153,6 +2226,7 @@ impl Isolate {
   where
     for<'l> Local<'l, T>: Into<Local<'l, Data>>,
   {
+    crate::handle::assert_locals_in_isolate(self);
     let snapshot_creator = self
       .get_annex_mut()
       .maybe_snapshot_creator

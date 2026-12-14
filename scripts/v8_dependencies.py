@@ -9,11 +9,11 @@ from dependency_snapshots import snapshot_file
 from repo_tools import ROOT
 
 DIRECTORY = "third_party/rusty-v8"
-VERSION = "152.2.0"
-ARCHIVE_SHA256 = "a10fe1a92da5c32c7c7f838ce36c0ccfcfd5edf0865b58bdde820aa64cea9888"
-NATIVE_REVISION = "c4ca1eccb90c5464d826b7713dc27178a53b0cfe"
-ICU_REVISION = "d578f2e8b7bd5938e21cfb6bf15c079e0aa5b738"
-ICU_DATA_SHA256 = "9f48c7f9c7c94d516a14870707e910ab94d75ae640ff6842c4af53276cd26ebe"
+VERSION = "158.1.0"
+ARCHIVE_SHA256 = "9d75077d9df3edb43e4826380649c15c228af8f3d4b4fa1f9565341e8bff6d0f"
+NATIVE_REVISION = "297f7771e10071f09a77a53b3d1955957e4ceca5"
+ICU_REVISION = "2a51536dfb3b448bdf3dae70c782ea2879c90904"
+ICU_DATA_SHA256 = "e1ed8f674bb8449731b79cae956042da59f9ecbd37c8d3f86586a22b4836e5b2"
 
 
 def check_repository(root=ROOT, metadata=None):

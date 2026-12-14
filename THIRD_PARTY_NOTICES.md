@@ -208,7 +208,7 @@ Transmog includes the following third-party software.
 | gtk-sys | 0.19.0 | MIT | https://github.com/gtk-rs/gtk3-rs |
 | gtk3-macros | 0.19.0 | MIT | https://github.com/gtk-rs/gtk3-rs |
 | gzip-header | 1.1.0 | MIT/Apache-2.0 | https://github.com/oyvindln/gzip-header |
-| h2 | 0.4.20 | MIT | https://static.crates.io/crates/h2/h2-0.4.20.crate |
+| h2 | 0.4.21 | MIT | https://static.crates.io/crates/h2/h2-0.4.21.crate |
 | hashbrown | 0.12.3 | MIT OR Apache-2.0 | https://github.com/rust-lang/hashbrown |
 | hashbrown | 0.14.5 | MIT OR Apache-2.0 | https://github.com/rust-lang/hashbrown |
 | hashbrown | 0.17.2 | MIT OR Apache-2.0 | https://github.com/rust-lang/hashbrown |
@@ -232,7 +232,7 @@ Transmog includes the following third-party software.
 | httparse | 1.10.1 | MIT OR Apache-2.0 | https://github.com/seanmonstar/httparse |
 | httpdate | 1.0.3 | MIT OR Apache-2.0 | https://github.com/pyfisch/httpdate |
 | hybrid-array | 0.4.16 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hybrid-array |
-| hyper | 1.12.0 | MIT | https://static.crates.io/crates/hyper/hyper-1.12.0.crate |
+| hyper | 1.13.1 | MIT | https://static.crates.io/crates/hyper/hyper-1.13.1.crate |
 | hyper-boring | 5.6.1 | MIT OR Apache-2.0 | https://github.com/cloudflare/boring/tree/bc01bd8249003637bbe5d7745fcb8502467f3a0b |
 | hyper-rustls | 0.27.10 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/hyper-rustls |
 | hyper-util | 0.1.22 | MIT | https://github.com/hyperium/hyper-util |
@@ -442,7 +442,7 @@ Transmog includes the following third-party software.
 | prost-derive | 0.14.6 | Apache-2.0 | https://github.com/tokio-rs/prost |
 | psm | 0.1.32 | MIT OR Apache-2.0 | https://github.com/rust-lang/stacker/ |
 | pxfm | 0.1.30 | BSD-3-Clause OR Apache-2.0 | https://github.com/awxkee/pxfm |
-| quiche | 0.30.0 | BSD-2-Clause | https://static.crates.io/crates/quiche/quiche-0.30.0.crate |
+| quiche | 0.30.1 | BSD-2-Clause | https://static.crates.io/crates/quiche/quiche-0.30.1.crate |
 | quick-error | 2.0.1 | MIT/Apache-2.0 | http://github.com/tailhook/quick-error |
 | quick-xml | 0.42.0 | MIT | https://github.com/tafia/quick-xml |
 | quote | 1.0.47 | MIT OR Apache-2.0 | https://github.com/dtolnay/quote |
@@ -645,7 +645,7 @@ Transmog includes the following third-party software.
 | utf_types | 1.0.0 | Apache-2.0 OR MIT | https://github.com/hsivonen/utf_types |
 | utf8_iter | 1.1.0 | Apache-2.0 OR MIT | https://github.com/hsivonen/utf8_iter |
 | uuid | 1.29.3 | Apache-2.0 OR MIT | https://github.com/uuid-rs/uuid |
-| v8 | 152.2.0 | MIT AND BSD-3-Clause AND Unicode-3.0 | https://static.crates.io/crates/v8/v8-152.2.0.crate |
+| v8 | 158.1.0 | MIT AND BSD-3-Clause AND Unicode-3.0 | https://static.crates.io/crates/v8/v8-158.1.0.crate |
 | valuable | 0.1.1 | MIT | https://github.com/tokio-rs/valuable |
 | version_check | 0.9.5 | MIT/Apache-2.0 | https://github.com/SergioBenitez/version_check |
 | version-compare | 0.2.1 | MIT | https://gitlab.com/timvisee/version-compare |
@@ -768,11 +768,11 @@ The registry archives below are vendored with local patches. Original license an
 
 | Package | Archive SHA-256 | Local patch | Patch SHA-256 |
 |---|---|---|---|
-| h2 | 7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c18c05b8ab635fc118 | [third_party/rust-transport/patches/h2.patch](third_party/rust-transport/patches/h2.patch) | ac2771bb502d4449fc1fc24c9046b4a97b645be7830f6feb0f7246b1f32a6014 |
-| hyper | 2c3e324da4c95177d6291d4c8730197c0d1822f8a9766814a4a44fa5ab797c9c | [third_party/rust-transport/patches/hyper.patch](third_party/rust-transport/patches/hyper.patch) | 7deacd693b6faae2c5e75f0abd767ef7554eaa9b7ae2a6944ef4c4595857ad21 |
-| quiche | 52b35a721a2a56797347929745fa783fc99e680d9484b80324ce40106b75493a | [third_party/rust-transport/patches/quiche.patch](third_party/rust-transport/patches/quiche.patch) | eda5505fa0c32aab58a1f79606ef7c5b5693b33e49321d6a5ca2d4d488a36484 |
+| h2 | b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8 | [third_party/rust-transport/patches/h2.patch](third_party/rust-transport/patches/h2.patch) | 23360cafdd6440138cc93cea999ddc93a3b8df770b428215c3601ec0fa9e1252 |
+| hyper | 0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c | [third_party/rust-transport/patches/hyper.patch](third_party/rust-transport/patches/hyper.patch) | 62b25a3371e409bc5fedb9a4a19f41b7dbde7459708d6b18dad61da5cf7ac395 |
+| quiche | 8ba5af7b73277657f07f47615a3440f6920bf1b747fecd7ca5e9957ff77c5b98 | [third_party/rust-transport/patches/quiche.patch](third_party/rust-transport/patches/quiche.patch) | 275922e636979aa75df6879ee239bd8a331598c4df3c44b8e2b639dbd3231f84 |
 | swc_ecma_parser | a032f869f6690d4eddd6e67757c8d849f2c8219d8c5f3bb05a7ec8b456867642 | [third_party/swc-ecma-parser/parser.patch](third_party/swc-ecma-parser/parser.patch) | 7fb96a5ca82d3c6398819742d37a012a3777182bf3b7e00f331d21608dda9d1e |
-| v8 | a10fe1a92da5c32c7c7f838ce36c0ccfcfd5edf0865b58bdde820aa64cea9888 | [third_party/rusty-v8/bindings.patch](third_party/rusty-v8/bindings.patch) | 6734d530ab22d1e843b5e5e7ca69ca528cef19c68f1f77a24df34b14a95a06c6 |
+| v8 | 9d75077d9df3edb43e4826380649c15c228af8f3d4b4fa1f9565341e8bff6d0f | [third_party/rusty-v8/bindings.patch](third_party/rusty-v8/bindings.patch) | d7ef3c6613e265fdc03bf5e23d29a143089981132472a8ca1fc5b931cc67f6fa |
 
 ## Desktop npm production packages
 
@@ -857,7 +857,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## Strongtalk assembler
-Source: https://raw.githubusercontent.com/denoland/v8/c4ca1eccb90c5464d826b7713dc27178a53b0cfe/LICENSE.strongtalk
+Source: https://raw.githubusercontent.com/denoland/v8/297f7771e10071f09a77a53b3d1955957e4ceca5/LICENSE.strongtalk
 
 Copyright (c) 1994-2006 Sun Microsystems Inc.
 All Rights Reserved.
@@ -890,7 +890,7 @@ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## fdlibm
-Source: https://raw.githubusercontent.com/denoland/v8/c4ca1eccb90c5464d826b7713dc27178a53b0cfe/LICENSE.fdlibm
+Source: https://raw.githubusercontent.com/denoland/v8/297f7771e10071f09a77a53b3d1955957e4ceca5/LICENSE.fdlibm
 
 Copyright (C) 1993-2004 by Sun Microsystems, Inc. All rights reserved.
 
@@ -900,7 +900,7 @@ software is freely granted, provided that this notice
 is preserved.
 
 ## Inspector protocol
-Source: https://raw.githubusercontent.com/denoland/v8/c4ca1eccb90c5464d826b7713dc27178a53b0cfe/third_party/inspector_protocol/LICENSE
+Source: https://raw.githubusercontent.com/denoland/v8/297f7771e10071f09a77a53b3d1955957e4ceca5/third_party/inspector_protocol/LICENSE
 
 // Copyright 2016 The Chromium Authors
 //
@@ -931,7 +931,7 @@ Source: https://raw.githubusercontent.com/denoland/v8/c4ca1eccb90c5464d826b7713d
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## Abseil
-Source: https://chromium.googlesource.com/chromium/src/third_party/abseil-cpp/+/d16e32215c3ab90ba57c2e904a5344d85c7353e4/LICENSE?format=TEXT
+Source: https://chromium.googlesource.com/chromium/src/third_party/abseil-cpp/+/9a0a43cbad88a77703bd73093011a62bbe0a6740/LICENSE?format=TEXT
 
 
                                  Apache License
@@ -1756,7 +1756,7 @@ the License, but only in their entirety and only with respect to the Combined
 Software.
 
 ## fast_float
-Source: https://raw.githubusercontent.com/fastfloat/fast_float/34164f547b7df3f5d794ff67e9f885c36819ebfc/LICENSE-MIT
+Source: https://raw.githubusercontent.com/fastfloat/fast_float/42f254836ee416ffcf2f4e6576260003ac33d48c/LICENSE-MIT
 
 MIT License
 
@@ -2615,7 +2615,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## Chromium Public Suffix List
 
-Chromium 158.0.8117.2's Public Suffix List is used for ICANN wildcard boundaries and fixed CA domain restrictions. Original source, generated ICANN and full rules, hashes and the MPL-2.0 license are in `third_party/chromium-suffix-list`.
+Chromium 159.0.8154.59's Public Suffix List is used for ICANN wildcard boundaries and fixed CA domain restrictions. Original source, generated ICANN and full rules, hashes and the MPL-2.0 license are in `third_party/chromium-suffix-list`.
 
 Mozilla Public License Version 2.0
 ==================================
@@ -2993,7 +2993,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 
 ## Chromium certificate policy data
 
-Chromium 158.0.8117.2 certificate blocklist, public CT log list and wire schemas are in `third_party/chromium-certificate-policy`. The generated ct_config.pb supplies the shared verifier's CT baseline; installed browser component packages are not bundled.
+Chromium 159.0.8154.59 certificate blocklist, public CT log list and wire schemas are in `third_party/chromium-certificate-policy`. The generated ct_config.pb supplies the shared verifier's CT baseline; installed browser component packages are not bundled.
 
 // Copyright 2015 The Chromium Authors
 //
@@ -3025,7 +3025,7 @@ Chromium 158.0.8117.2 certificate blocklist, public CT log list and wire schemas
 
 ## Chromium root-store data
 
-The bundled crs.pb is generated from public Chromium source revision 6baa586063d26e723f468ec8f213069fdb2d120c (root-store version 41). It supplies certificate-based Trust Anchor IDs and public certificates. Network profiles can select these public TLS anchors for verification; OS mode uses them as untrusted chain-building helpers.
+The bundled crs.pb is generated from public Chromium source revision feb46ee808abee961e9321277b70b55697d3f8ad (root-store version 45). It supplies certificate-based Trust Anchor IDs and public certificates. Network profiles can select these public TLS anchors for verification; OS mode uses them as untrusted chain-building helpers.
 
 Source and reproducible generator: `third_party/chromium-root-store` and `scripts/generate-chromium-root-store.py`. Google’s PKIMetadata CRX package is not redistributed.
 

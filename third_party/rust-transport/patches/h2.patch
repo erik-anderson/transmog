@@ -69,7 +69,7 @@
              stream_dep,
              header_block: HeaderBlock {
 +                authority_first: false,
-                 fields: HeaderMap::new(),
+                 fields: HeaderMap::with_capacity(capacity),
                  field_size: 0,
                  is_over_size: false,
 @@ -287,7 +299,11 @@
@@ -98,7 +98,7 @@
              flags,
              header_block: HeaderBlock {
 +                authority_first: false,
-                 fields: HeaderMap::new(),
+                 fields: HeaderMap::with_capacity(capacity),
                  field_size: 0,
                  is_over_size: false,
 @@ -719,6 +737,12 @@
@@ -138,7 +138,7 @@
              dependency_id,
 --- a/src/proto/streams/streams.rs
 +++ b/src/proto/streams/streams.rs
-@@ -269,6 +269,7 @@
+@@ -272,6 +272,7 @@
          use http::Method;
  
          let protocol = request.extensions_mut().remove::<Protocol>();
@@ -146,7 +146,7 @@
  
          // Clear before taking lock, incase extensions contain a StreamRef.
          request.extensions_mut().clear();
-@@ -317,8 +318,11 @@
+@@ -320,8 +321,11 @@
          }
  
          // Convert the message

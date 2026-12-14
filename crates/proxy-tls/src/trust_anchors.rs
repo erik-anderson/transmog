@@ -157,7 +157,13 @@ impl PkiMetadata {
     /// # Errors
     /// Rejects malformed or oversized inputs and invalid certificate/ID material.
     pub fn decode(bytes: &[u8], source: String) -> Result<Self, MetadataError> {
-        let store = decode_store(bytes, &source)?;
+        if source.len() > 1024 {
+            return Err(MetadataError::Invalid("size limit"));
+        }
+        Self::from_store(&decode_store(bytes)?, bytes, source)
+    }
+
+    fn from_store(store: &RootStore, bytes: &[u8], source: String) -> Result<Self, MetadataError> {
         let mut ids = Vec::new();
         let mut issuers = Vec::new();
         let mut trusted_anchors = Vec::new();
@@ -268,12 +274,14 @@ impl PkiMetadata {
         static VALUE: OnceLock<Arc<PkiMetadata>> = OnceLock::new();
         VALUE
             .get_or_init(|| {
+                let store = decode_store(BUNDLED).expect("qualified bundled Chrome root store");
+                let source = format!(
+                    "Bundled Chromium root-store source (version {})",
+                    store.version_major
+                );
                 Arc::new(
-                    Self::decode(
-                        BUNDLED,
-                        "Bundled Chromium root-store source (version 41)".into(),
-                    )
-                    .expect("qualified bundled Chrome metadata"),
+                    Self::from_store(&store, BUNDLED, source)
+                        .expect("qualified bundled Chrome metadata"),
                 )
             })
             .clone()
@@ -356,8 +364,8 @@ fn make_policy(
     })
 }
 
-fn decode_store(bytes: &[u8], source: &str) -> Result<RootStore, MetadataError> {
-    if bytes.len() as u64 > MAX_BYTES || source.len() > 1024 {
+fn decode_store(bytes: &[u8]) -> Result<RootStore, MetadataError> {
+    if bytes.len() as u64 > MAX_BYTES {
         return Err(MetadataError::Invalid("size limit"));
     }
     preflight_store(bytes)?;
@@ -792,7 +800,11 @@ mod tests {
     #[test]
     fn bundle_has_the_exact_measured_chromium_certificate_based_offer() {
         let metadata = PkiMetadata::bundled();
-        assert_eq!(metadata.version, 41);
+        assert_eq!(metadata.version, 45);
+        assert_eq!(
+            metadata.source,
+            "Bundled Chromium root-store source (version 45)"
+        );
         assert_eq!(metadata.id_count(), 28);
         assert_eq!(metadata.requested_ids().len(), 184);
         // Independent original Chrome ClientHello extension bytes (without
@@ -805,6 +817,7 @@ mod tests {
     #[test]
     fn discovery_uses_root_version_and_keeps_last_good_after_corruption() {
         let directory = tempfile::tempdir().unwrap();
+        let bundled_version = PkiMetadata::bundled().version;
         let provider =
             PkiMetadataProvider::new(PkiMetadata::bundled(), Some(directory.path().into()));
         let put = |name: &str, data: &[u8]| {
@@ -812,22 +825,22 @@ mod tests {
             std::fs::create_dir_all(&path).unwrap();
             std::fs::write(path.join("crs.pb"), data).unwrap();
         };
-        put("9999", &encoded(40));
-        put("100.2", &encoded(42));
-        put("100.10", &encoded(43));
+        put("9999", &encoded(bundled_version - 1));
+        put("100.2", &encoded(bundled_version + 1));
+        put("100.10", &encoded(bundled_version + 2));
         put("100.11", b"incomplete");
-        put("ignore-me", &encoded(99));
+        put("ignore-me", &encoded(bundled_version + 4));
         provider.refresh();
         let old = provider.current();
-        assert_eq!(old.version, 43);
+        assert_eq!(old.version, bundled_version + 2);
         assert!(old.source.contains("100.10"));
-        put("101", &encoded(44));
+        put("101", &encoded(bundled_version + 3));
         provider.refresh();
-        assert_eq!(provider.current().version, 44);
-        assert_eq!(old.version, 43); // Existing connections keep their Arc.
+        assert_eq!(provider.current().version, bundled_version + 3);
+        assert_eq!(old.version, bundled_version + 2); // Existing connections keep their Arc.
         put("101", b"truncated");
         provider.refresh();
-        assert_eq!(provider.current().version, 44);
+        assert_eq!(provider.current().version, bundled_version + 3);
     }
     #[test]
     fn loader_rejects_bad_catalog_and_bounds_before_allocation() {

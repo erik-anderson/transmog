@@ -7,6 +7,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <span>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -29,7 +31,12 @@
 #include "v8-platform.h"
 #include "v8-profiler.h"
 #include "v8.h"
+#include "v8/src/execution/isolate-inl.h"
+#include "v8/src/execution/isolate.h"
+#include "v8/src/execution/microtask-queue.h"
 #include "v8/src/flags/flags.h"
+#include "v8/src/heap/base-page.h"
+#include "v8/src/heap/memory-chunk-inl.h"
 #include "v8/src/libplatform/default-platform.h"
 
 using namespace support;
@@ -61,6 +68,9 @@ static_assert(sizeof(v8::EscapableHandleScope) ==
 
 static_assert(sizeof(v8::PromiseRejectMessage) == sizeof(size_t) * 3,
               "PromiseRejectMessage size mismatch");
+
+static_assert(sizeof(v8::IsolateGroup) == sizeof(size_t),
+              "IsolateGroup size mismatch");
 
 static_assert(sizeof(v8::Locker) == sizeof(size_t) * 2, "Locker size mismatch");
 
@@ -136,7 +146,75 @@ extern "C" bool v8__V8__IsSandboxEnabled() {
   return v8::internal::SandboxIsEnabled();
 }
 
+namespace {
+
+// Returns the isolate whose heap holds `value`, or nullptr if `value` is a Smi
+// or lives in read-only or writable shared space. Those spaces belong to an
+// isolate group rather than to an isolate.
+const v8::internal::Isolate* MaybeGetIsolate(v8::internal::Address value) {
+  namespace i = v8::internal;
+  if (!i::Internals::HasHeapObjectTag(value)) return nullptr;
+  const i::MemoryChunk* chunk = i::MemoryChunk::FromAddress(value);
+  if (chunk->InReadOnlySpace() || chunk->InWritableSharedSpace()) {
+    return nullptr;
+  }
+  return i::Isolate::FromHeap(chunk->MetadataNoIsolateCheck()->heap());
+}
+
+// Returns whether two heap objects belong to the same isolate group. Each
+// group has its own pointer compression cage when there can be more than one
+// group; otherwise all isolates are in the same group.
+bool InSameIsolateGroup(v8::internal::Address a, v8::internal::Address b) {
+#ifdef V8_COMPRESS_POINTERS_IN_MULTIPLE_CAGES
+  namespace i = v8::internal;
+  constexpr i::Address kCageMask = ~(i::kPtrComprCageBaseAlignment - 1);
+  return (a & kCageMask) == (b & kCageMask);
+#else
+  return true;
+#endif
+}
+
+}  // namespace
+
 extern "C" {
+
+const v8::Isolate* v8__Data__MaybeGetIsolate(const v8::Data& self) {
+  namespace i = v8::internal;
+  return reinterpret_cast<const v8::Isolate*>(
+      MaybeGetIsolate(i::ValueHelper::ValueAsAddress(&self)));
+}
+
+// Smis can be used in any isolate, read-only and writable shared space values
+// in any isolate of the group they belong to, and all other values only in the
+// isolate whose heap holds them.
+bool v8__Data__IsCompatibleWithIsolate(const v8::Data& self,
+                                       const v8::Isolate& isolate) {
+  namespace i = v8::internal;
+  i::Address value = i::ValueHelper::ValueAsAddress(&self);
+  if (!i::Internals::HasHeapObjectTag(value)) return true;
+  const i::Isolate* i_isolate = reinterpret_cast<const i::Isolate*>(&isolate);
+  if (!InSameIsolateGroup(value, i_isolate->cage_base())) return false;
+  const i::Isolate* owner = MaybeGetIsolate(value);
+  return owner == nullptr || owner == i_isolate;
+}
+
+// Returns whether `self` can be used in an isolate that `other` can be used
+// in. When neither value identifies an isolate, only their groups are
+// compared.
+bool v8__Data__IsCompatibleWith(const v8::Data& self, const v8::Data& other) {
+  namespace i = v8::internal;
+  i::Address a = i::ValueHelper::ValueAsAddress(&self);
+  i::Address b = i::ValueHelper::ValueAsAddress(&other);
+  if (!i::Internals::HasHeapObjectTag(a) ||
+      !i::Internals::HasHeapObjectTag(b)) {
+    return true;
+  }
+  if (!InSameIsolateGroup(a, b)) return false;
+  const i::Isolate* owner_a = MaybeGetIsolate(a);
+  const i::Isolate* owner_b = MaybeGetIsolate(b);
+  return owner_a == nullptr || owner_b == nullptr || owner_a == owner_b;
+}
+
 void v8__V8__SetFlagsFromCommandLine(int* argc, char** argv,
                                      const char* usage) {
   namespace i = v8::internal;
@@ -175,6 +253,45 @@ bool v8__V8__EnableWebAssemblyTrapHandler(bool use_v8_signal_handler) {
 
 v8::Isolate* v8__Isolate__New(const v8::Isolate::CreateParams& params) {
   return v8::Isolate::New(params);
+}
+
+v8::Isolate* v8__Isolate__NewInGroup(const v8::IsolateGroup& group,
+                                     const v8::Isolate::CreateParams& params) {
+  return v8::Isolate::New(group, params);
+}
+
+// `v8::IsolateGroup` is a reference-counted handle whose only member is an
+// `internal::IsolateGroup*`. `make_pod` moves that pointer out without running
+// the destructor, so the reference acquired by `GetDefault`/`Create`/the copy
+// constructor is handed to Rust rather than released here.
+v8::internal::IsolateGroup* v8__IsolateGroup__GetDefault() {
+  return make_pod<v8::internal::IsolateGroup*>(v8::IsolateGroup::GetDefault());
+}
+
+bool v8__IsolateGroup__CanCreateNewGroups() {
+  return v8::IsolateGroup::CanCreateNewGroups();
+}
+
+v8::internal::IsolateGroup* v8__IsolateGroup__Create() {
+  return make_pod<v8::internal::IsolateGroup*>(v8::IsolateGroup::Create());
+}
+
+v8::internal::IsolateGroup* v8__IsolateGroup__CLONE(
+    const v8::IsolateGroup& self) {
+  return make_pod<v8::internal::IsolateGroup*>(v8::IsolateGroup(self));
+}
+
+v8::internal::IsolateGroup* v8__Isolate__GetGroup(const v8::Isolate* isolate) {
+  return make_pod<v8::internal::IsolateGroup*>(isolate->GetGroup());
+}
+
+void v8__IsolateGroup__DESTRUCT(v8::IsolateGroup* self) {
+  self->~IsolateGroup();
+}
+
+bool v8__IsolateGroup__EQ(const v8::IsolateGroup& self,
+                          const v8::IsolateGroup& other) {
+  return self == other;
 }
 
 void v8__Isolate__Dispose(v8::Isolate* isolate) { isolate->Dispose(); }
@@ -222,6 +339,11 @@ void v8__Isolate__ClearKeptObjects(v8::Isolate* isolate) {
 
 void v8__Isolate__LowMemoryNotification(v8::Isolate* isolate) {
   isolate->LowMemoryNotification();
+}
+
+void v8__Isolate__ContextDisposedNotification(
+    v8::Isolate* isolate, v8::ContextDependants dependants) {
+  isolate->ContextDisposedNotification(dependants);
 }
 
 void v8__Isolate__SetIdle(v8::Isolate* isolate, bool is_idle) {
@@ -660,6 +782,16 @@ void v8__ScriptCompiler__CachedData__DELETE(
   delete self;
 }
 
+int v8__ScriptCompiler__CachedData__CompatibilityCheck(
+    v8::ScriptCompiler::CachedData* self, v8::Isolate* isolate) {
+  return static_cast<int>(self->CompatibilityCheck(isolate));
+}
+
+bool v8__ScriptCompiler__CompileOptionsIsValid(int compile_options) {
+  return v8::ScriptCompiler::CompileOptionsIsValid(
+      static_cast<v8::ScriptCompiler::CompileOptions>(compile_options));
+}
+
 const v8::ScriptCompiler::CachedData* v8__ScriptCompiler__Source__GetCachedData(
     const v8::ScriptCompiler::Source* source) {
   return source->GetCachedData();
@@ -753,6 +885,10 @@ bool v8__Data__IsNumber(const v8::Data& self) {
 
 bool v8__Data__IsObjectTemplate(const v8::Data& self) {
   return self.IsObjectTemplate();
+}
+
+bool v8__Data__IsDictionaryTemplate(const v8::Data& self) {
+  return self.IsDictionaryTemplate();
 }
 
 bool v8__Data__IsPrimitive(const v8::Data& self) {
@@ -875,6 +1011,10 @@ bool v8__Value__IsSetGeneratorObject(const v8::Value& self) {
 bool v8__Value__IsWeakMap(const v8::Value& self) { return self.IsWeakMap(); }
 
 bool v8__Value__IsWeakSet(const v8::Value& self) { return self.IsWeakSet(); }
+
+bool v8__Value__IsWeakRef(const v8::Value& self) { return self.IsWeakRef(); }
+
+bool v8__Value__IsWasmNull(const v8::Value& self) { return self.IsWasmNull(); }
 
 bool v8__Value__IsArrayBuffer(const v8::Value& self) {
   return self.IsArrayBuffer();
@@ -1058,6 +1198,8 @@ const v8::Boolean* v8__Boolean__New(v8::Isolate* isolate, bool value) {
   return local_to_ptr(v8::Boolean::New(isolate, value));
 }
 
+bool v8__Boolean__Value(const v8::Boolean& self) { return self.Value(); }
+
 int v8__FixedArray__Length(const v8::FixedArray& self) { return self.Length(); }
 
 const v8::Data* v8__FixedArray__Get(const v8::FixedArray& self, int index) {
@@ -1088,6 +1230,22 @@ v8::BackingStore* v8__ArrayBuffer__NewBackingStore__with_byte_length(
     v8::Isolate* isolate, size_t byte_length) {
   std::unique_ptr<v8::BackingStore> u =
       v8::ArrayBuffer::NewBackingStore(isolate, byte_length);
+  return u.release();
+}
+
+v8::BackingStore* v8__ArrayBuffer__NewBackingStore__with_mode(
+    v8::Isolate* isolate, size_t byte_length,
+    v8::BackingStoreInitializationMode initialization_mode,
+    v8::BackingStoreOnFailureMode on_failure) {
+  std::unique_ptr<v8::BackingStore> u = v8::ArrayBuffer::NewBackingStore(
+      isolate, byte_length, initialization_mode, on_failure);
+  return u.release();
+}
+
+v8::BackingStore* v8__ArrayBuffer__NewResizableBackingStore(
+    size_t byte_length, size_t max_byte_length) {
+  std::unique_ptr<v8::BackingStore> u =
+      v8::ArrayBuffer::NewResizableBackingStore(byte_length, max_byte_length);
   return u.release();
 }
 
@@ -1125,6 +1283,14 @@ bool v8__ArrayBuffer__WasDetached(const v8::ArrayBuffer& self) {
   return ptr_to_local(&self)->WasDetached();
 }
 
+bool v8__ArrayBuffer__IsResizableByUserJavaScript(const v8::ArrayBuffer& self) {
+  return ptr_to_local(&self)->IsResizableByUserJavaScript();
+}
+
+bool v8__ArrayBuffer__IsImmutable(const v8::ArrayBuffer& self) {
+  return ptr_to_local(&self)->IsImmutable();
+}
+
 void v8__ArrayBuffer__SetDetachKey(const v8::ArrayBuffer& self,
                                    const v8::Value* key) {
   return ptr_to_local(&self)->SetDetachKey(ptr_to_local(key));
@@ -1136,6 +1302,10 @@ void* v8__BackingStore__Data(const v8::BackingStore& self) {
 
 size_t v8__BackingStore__ByteLength(const v8::BackingStore& self) {
   return self.ByteLength();
+}
+
+size_t v8__BackingStore__MaxByteLength(const v8::BackingStore& self) {
+  return self.MaxByteLength();
 }
 
 bool v8__BackingStore__IsShared(const v8::BackingStore& self) {
@@ -1412,6 +1582,15 @@ bool v8__String__ContainsOnlyOneByte(const v8::String& self) {
   return self.ContainsOnlyOneByte();
 }
 
+bool v8__String__StringEquals(const v8::String& self, const v8::String* that) {
+  return self.StringEquals(ptr_to_local(that));
+}
+
+const v8::String* v8__String__InternalizeString(v8::String& self,
+                                                v8::Isolate* isolate) {
+  return local_to_ptr(ptr_to_local(&self)->InternalizeString(isolate));
+}
+
 void v8__String__ValueView__CONSTRUCT(uninit_t<v8::String::ValueView>* buf,
                                       v8::Isolate* isolate,
                                       const v8::String& string) {
@@ -1454,6 +1633,8 @@ V(Split)
 V(ToPrimitive)
 V(ToStringTag)
 V(Unscopables)
+V(Dispose)
+V(AsyncDispose)
 #undef V
 
 const v8::Value* v8__Symbol__Description(const v8::Symbol& self,
@@ -1488,6 +1669,39 @@ void v8__Template__SetIntrinsicDataProperty(const v8::Template& self,
                                                 attr);
 }
 
+// Rust passes accessor setters with the old PropertyCallbackInfo<void>
+// signature. V8 calls every setter through AccessorNameSetterCallbackV2 and
+// treats an unset return value as success, so this cast matches what V8
+// does internally (see PropertyCallbackArguments::CallAccessorSetter).
+using RustAccessorNameSetterCallback =
+    void (*)(v8::Local<v8::Name> property, v8::Local<v8::Value> value,
+             const v8::PropertyCallbackInfo<void>& info);
+
+static v8::AccessorNameSetterCallbackV2 to_setter_v2(
+    RustAccessorNameSetterCallback setter) {
+  return reinterpret_cast<v8::AccessorNameSetterCallbackV2>(setter);
+}
+
+void v8__Template__SetNativeDataProperty(const v8::Template& self,
+                                         const v8::Name& key,
+                                         v8::AccessorNameGetterCallback getter,
+                                         RustAccessorNameSetterCallback setter,
+                                         const v8::Value* data_or_null,
+                                         v8::PropertyAttribute attr) {
+  ptr_to_local(&self)->SetNativeDataProperty(ptr_to_local(&key), getter,
+                                             to_setter_v2(setter),
+                                             ptr_to_local(data_or_null), attr);
+}
+
+void v8__Template__SetLazyDataProperty(const v8::Template& self,
+                                       const v8::Name& key,
+                                       v8::AccessorNameGetterCallback getter,
+                                       const v8::Value* data_or_null,
+                                       v8::PropertyAttribute attr) {
+  ptr_to_local(&self)->SetLazyDataProperty(ptr_to_local(&key), getter,
+                                           ptr_to_local(data_or_null), attr);
+}
+
 const v8::ObjectTemplate* v8__ObjectTemplate__New(
     v8::Isolate* isolate, const v8::FunctionTemplate& templ) {
   return local_to_ptr(v8::ObjectTemplate::New(isolate, ptr_to_local(&templ)));
@@ -1511,9 +1725,10 @@ void v8__ObjectTemplate__SetInternalFieldCount(const v8::ObjectTemplate& self,
 void v8__ObjectTemplate__SetNativeDataProperty(
     const v8::ObjectTemplate& self, const v8::Name& key,
     v8::AccessorNameGetterCallback getter,
-    v8::AccessorNameSetterCallback setter, const v8::Value* data_or_null,
+    RustAccessorNameSetterCallback setter, const v8::Value* data_or_null,
     v8::PropertyAttribute attr) {
-  ptr_to_local(&self)->SetNativeDataProperty(ptr_to_local(&key), getter, setter,
+  ptr_to_local(&self)->SetNativeDataProperty(ptr_to_local(&key), getter,
+                                             to_setter_v2(setter),
                                              ptr_to_local(data_or_null), attr);
 }
 
@@ -1617,7 +1832,13 @@ bool v8__Object__IsApiWrapper(const v8::Object& self) {
 }
 
 const v8::Value* v8__Object__GetPrototype(const v8::Object& self) {
-  return local_to_ptr(ptr_to_local(&self)->GetPrototypeV2());
+  return local_to_ptr(ptr_to_local(&self)->GetPrototype());
+}
+
+const v8::Object* v8__Object__FindInstanceInPrototypeChain(
+    const v8::Object& self, const v8::FunctionTemplate& tmpl) {
+  return local_to_ptr(
+      ptr_to_local(&self)->FindInstanceInPrototypeChain(ptr_to_local(&tmpl)));
 }
 
 MaybeBool v8__Object__Set(const v8::Object& self, const v8::Context& context,
@@ -1646,7 +1867,7 @@ MaybeBool v8__Object__SetIndex(const v8::Object& self,
 MaybeBool v8__Object__SetPrototype(const v8::Object& self,
                                    const v8::Context& context,
                                    const v8::Value& prototype) {
-  return maybe_to_maybe_bool(ptr_to_local(&self)->SetPrototypeV2(
+  return maybe_to_maybe_bool(ptr_to_local(&self)->SetPrototype(
       ptr_to_local(&context), ptr_to_local(&prototype)));
 }
 
@@ -1683,11 +1904,11 @@ MaybeBool v8__Object__SetAccessor(const v8::Object& self,
                                   const v8::Context& context,
                                   const v8::Name& key,
                                   v8::AccessorNameGetterCallback getter,
-                                  v8::AccessorNameSetterCallback setter,
+                                  RustAccessorNameSetterCallback setter,
                                   const v8::Value* data_or_null,
                                   v8::PropertyAttribute attr) {
   return maybe_to_maybe_bool(ptr_to_local(&self)->SetNativeDataProperty(
-      ptr_to_local(&context), ptr_to_local(&key), getter, setter,
+      ptr_to_local(&context), ptr_to_local(&key), getter, to_setter_v2(setter),
       ptr_to_local(data_or_null), attr));
 }
 
@@ -1918,6 +2139,48 @@ const v8::Array* v8__Array__New_with_elements(v8::Isolate* isolate,
 
 uint32_t v8__Array__Length(const v8::Array& self) { return self.Length(); }
 
+// The Rust `ArrayIterationResult` enum is declared `#[repr(i32)]` with its
+// variants in this order, and is returned directly from the Rust callback, so
+// both the discriminants and the width must keep matching V8's. A scoped enum
+// with no fixed underlying type is `int` ([dcl.enum]/5); if V8 ever gives
+// CallbackResult an explicit underlying type, the size assert catches it even
+// though the discriminants would be unchanged.
+static_assert(static_cast<int>(v8::Array::CallbackResult::kException) == 0 &&
+                  static_cast<int>(v8::Array::CallbackResult::kBreak) == 1 &&
+                  static_cast<int>(v8::Array::CallbackResult::kContinue) == 2,
+              "Array::CallbackResult discriminant mismatch");
+static_assert(sizeof(v8::Array::CallbackResult) == sizeof(int),
+              "Array::CallbackResult size mismatch");
+
+// Trampoline that adapts V8's `Local<Value>`-taking iteration callback to a
+// plain pointer-based callback that can be implemented in Rust.
+namespace {
+struct ArrayIterateCallbackData {
+  v8::Array::CallbackResult (*callback)(uint32_t index,
+                                        const v8::Value* element, void* data);
+  void* data;
+};
+
+v8::Array::CallbackResult array_iterate_trampoline(uint32_t index,
+                                                   v8::Local<v8::Value> element,
+                                                   void* data) {
+  auto* wrapped = static_cast<ArrayIterateCallbackData*>(data);
+  return wrapped->callback(index, local_to_ptr(element), wrapped->data);
+}
+}  // namespace
+
+// Returns false if iteration was terminated by an exception, true otherwise.
+bool v8__Array__Iterate(
+    const v8::Array& self, const v8::Context& context,
+    v8::Array::CallbackResult (*callback)(uint32_t index,
+                                          const v8::Value* element, void* data),
+    void* callback_data) {
+  ArrayIterateCallbackData wrapped{callback, callback_data};
+  return ptr_to_local(&self)
+      ->Iterate(ptr_to_local(&context), array_iterate_trampoline, &wrapped)
+      .IsJust();
+}
+
 const v8::Date* v8__Date__New(const v8::Context& context, double time) {
   // v8::Date::New() is kind of weird in that it returns a v8::Value,
   // not a v8::Date, even though the object is always a Date object.
@@ -1933,7 +2196,31 @@ const v8::Date* v8__Date__New(const v8::Context& context, double time) {
   return maybe_local_to_ptr(maybe_date);
 }
 
+const v8::Date* v8__Date__Parse(const v8::Context& context,
+                                const v8::String& date_string) {
+  // Like v8::Date::New(), v8::Date::Parse() returns a v8::Value rather than
+  // a v8::Date, even though the resulting object is always a Date object.
+  v8::MaybeLocal<v8::Date> maybe_date;
+
+  v8::Local<v8::Value> value;
+  if (v8::Date::Parse(ptr_to_local(&context), ptr_to_local(&date_string))
+          .ToLocal(&value)) {
+    assert(value->IsDate());
+    maybe_date = value.As<v8::Date>();
+  }
+
+  return maybe_local_to_ptr(maybe_date);
+}
+
 double v8__Date__ValueOf(const v8::Date& self) { return self.ValueOf(); }
+
+const v8::String* v8__Date__ToISOString(const v8::Date& self) {
+  return local_to_ptr(self.ToISOString());
+}
+
+const v8::String* v8__Date__ToUTCString(const v8::Date& self) {
+  return local_to_ptr(self.ToUTCString());
+}
 
 const v8::External* v8__External__New(v8::Isolate* isolate, void* value) {
   return local_to_ptr(
@@ -2106,6 +2393,7 @@ struct RustAllocatorVtable {
   void* (*allocate_uninitialized)(void* handle, size_t length);
   void (*free)(void* handle, void* data, size_t length);
   void (*drop)(void* handle);
+  size_t (*max_allocation_size)(void* handle);
 };
 
 class RustAllocator : public v8::ArrayBuffer::Allocator {
@@ -2137,10 +2425,34 @@ class RustAllocator : public v8::ArrayBuffer::Allocator {
   void Free(void* data, size_t length) final {
     vtable->free(handle, data, length);
   }
+
+  size_t MaxAllocationSize() const final {
+    if (vtable->max_allocation_size != nullptr) {
+      // V8 only DCHECKs this bound, so enforce it here.
+      return std::min(vtable->max_allocation_size(handle),
+                      v8::ArrayBuffer::kMaxByteLength);
+    }
+    return v8::ArrayBuffer::Allocator::MaxAllocationSize();
+  }
 };
 
 v8::ArrayBuffer::Allocator* v8__ArrayBuffer__Allocator__NewDefaultAllocator() {
   return v8::ArrayBuffer::Allocator::NewDefaultAllocator();
+}
+
+// Returns nullptr unless V8 was built with pointer compression in multi-cage
+// mode, which is the only configuration in which V8 declares the group-scoped
+// overload.
+v8::ArrayBuffer::Allocator*
+v8__ArrayBuffer__Allocator__NewDefaultAllocator__with_group(
+    const v8::IsolateGroup& group) {
+#if defined(V8_COMPRESS_POINTERS) && \
+    !defined(V8_COMPRESS_POINTERS_IN_SHARED_CAGE)
+  return v8::ArrayBuffer::Allocator::NewDefaultAllocator(group);
+#else
+  (void)group;
+  return nullptr;
+#endif
 }
 
 v8::ArrayBuffer::Allocator* v8__ArrayBuffer__Allocator__NewRustAllocator(
@@ -2157,6 +2469,13 @@ const v8::ArrayBuffer* v8__ArrayBuffer__New__with_byte_length(
   return local_to_ptr(v8::ArrayBuffer::New(isolate, byte_length));
 }
 
+const v8::ArrayBuffer* v8__ArrayBuffer__MaybeNew(
+    v8::Isolate* isolate, size_t byte_length,
+    v8::BackingStoreInitializationMode initialization_mode) {
+  return maybe_local_to_ptr(
+      v8::ArrayBuffer::MaybeNew(isolate, byte_length, initialization_mode));
+}
+
 const v8::ArrayBuffer* v8__ArrayBuffer__New__with_backing_store(
     v8::Isolate* isolate,
     const std::shared_ptr<v8::BackingStore>& backing_store) {
@@ -2170,6 +2489,11 @@ size_t v8__ArrayBuffer__ByteLength(const v8::ArrayBuffer& self) {
 const v8::DataView* v8__DataView__New(const v8::ArrayBuffer& ab, size_t offset,
                                       size_t length) {
   return local_to_ptr(v8::DataView::New(ptr_to_local(&ab), offset, length));
+}
+
+const v8::DataView* v8__DataView__New__with_shared_buffer(
+    const v8::SharedArrayBuffer& sab, size_t offset, size_t length) {
+  return local_to_ptr(v8::DataView::New(ptr_to_local(&sab), offset, length));
 }
 
 struct InternalFieldData {
@@ -2218,18 +2542,36 @@ const v8::Object* v8__Context__Global(const v8::Context& self) {
   return local_to_ptr(ptr_to_local(&self)->Global());
 }
 
+void v8__Context__DetachGlobal(v8::Context& self) {
+  ptr_to_local(&self)->DetachGlobal();
+}
+
 uint32_t v8__Context__GetNumberOfEmbedderDataFields(const v8::Context& self) {
   return ptr_to_local(&self)->GetNumberOfEmbedderDataFields();
 }
 
-void* v8__Context__GetAlignedPointerFromEmbedderData(const v8::Context& self,
-                                                     int index) {
-  return ptr_to_local(&self)->GetAlignedPointerFromEmbedderData(index);
+// Embedder data tags cross the FFI boundary as a bare `u16`, and Rust
+// hardcodes the default tag as `Context::EMBEDDER_DATA_TAG_DEFAULT = 0` and
+// the tag count as `Context::EMBEDDER_DATA_TAG_COUNT`. Out-of-range tags make
+// v8::ToExternalPointerTag abort, so Rust range-checks against that constant;
+// if V8 raises the count, bump the Rust constant to match.
+static_assert(sizeof(v8::EmbedderDataTypeTag) == sizeof(uint16_t),
+              "EmbedderDataTypeTag size mismatch");
+static_assert(v8::kEmbedderDataTypeTagDefault == 0,
+              "kEmbedderDataTypeTagDefault mismatch");
+static_assert(V8_EMBEDDER_DATA_TAG_COUNT == 15,
+              "V8_EMBEDDER_DATA_TAG_COUNT changed; update "
+              "Context::EMBEDDER_DATA_TAG_COUNT in src/context.rs");
+
+void* v8__Context__GetAlignedPointerFromEmbedderData(
+    const v8::Context& self, int index, v8::EmbedderDataTypeTag tag) {
+  return ptr_to_local(&self)->GetAlignedPointerFromEmbedderData(index, tag);
 }
 
 void v8__Context__SetAlignedPointerInEmbedderData(v8::Context& self, int index,
-                                                  void* value) {
-  ptr_to_local(&self)->SetAlignedPointerInEmbedderData(index, value);
+                                                  void* value,
+                                                  v8::EmbedderDataTypeTag tag) {
+  ptr_to_local(&self)->SetAlignedPointerInEmbedderData(index, value, tag);
 }
 
 const v8::Value* v8__Context__GetEmbedderData(const v8::Context& self,
@@ -2260,6 +2602,13 @@ void v8__Context__SetPromiseHooks(v8::Context& self,
   ptr_to_local(&self)->SetPromiseHooks(
       ptr_to_local(init_hook), ptr_to_local(before_hook),
       ptr_to_local(after_hook), ptr_to_local(resolve_hook));
+}
+
+void v8__Context__SetTemporalHostSystemUTCEpochNanosecondsCallback(
+    v8::Context& self,
+    v8::Context::TemporalHostSystemUTCEpochNanosecondsCallback callback) {
+  ptr_to_local(&self)->SetTemporalHostSystemUTCEpochNanosecondsCallback(
+      callback);
 }
 
 const v8::Value* v8__Context__GetSecurityToken(const v8::Context& self) {
@@ -2311,8 +2660,10 @@ void v8__Context__SetContinuationPreservedEmbedderData(v8::Isolate* isolate,
 
 const v8::Value* v8__Context__GetContinuationPreservedEmbedderData(
     v8::Isolate* isolate) {
+  // Since 15.8 this returns Local<Data>. The setter only takes values, so
+  // whatever is stored is a Value (undefined by default).
   auto value = isolate->GetContinuationPreservedEmbedderData();
-  return local_to_ptr(value);
+  return local_to_ptr(value.As<v8::Value>());
 }
 
 class RustyMicrotaskQueueHandle {
@@ -2320,20 +2671,11 @@ class RustyMicrotaskQueueHandle {
   RustyMicrotaskQueueHandle(v8::Isolate* isolate, v8::MicrotasksPolicy policy)
       : queue_(v8::MicrotaskQueue::New(isolate, policy)) {}
 
-  v8::MicrotaskQueue* Get() const {
-#ifdef V8_CPPGC_MICROTASK_QUEUE
-    return queue_.Get();
-#else
-    return queue_.get();
-#endif
-  }
+  v8::MicrotaskQueue* Get() const { return queue_.Get(); }
 
  private:
-#ifdef V8_CPPGC_MICROTASK_QUEUE
+  // Microtask queues live on the cppgc heap, so hold them with a Persistent.
   cppgc::Persistent<v8::MicrotaskQueue> queue_;
-#else
-  std::unique_ptr<v8::MicrotaskQueue> queue_;
-#endif
 };
 
 RustyMicrotaskQueueHandle* v8__MicrotaskQueueHandle__New(
@@ -2353,6 +2695,21 @@ v8::MicrotaskQueue* v8__MicrotaskQueueHandle__Get(
 void v8__MicrotaskQueue__PerformCheckpoint(v8::Isolate* isolate,
                                            v8::MicrotaskQueue* self) {
   self->PerformCheckpoint(isolate);
+}
+
+// Returns whether `self` is one of `isolate`'s microtask queues. Only the
+// queues of `isolate` are looked at, never `self`, which may belong to
+// another isolate.
+bool v8__MicrotaskQueue__BelongsTo(const v8::MicrotaskQueue* self,
+                                   v8::Isolate* isolate) {
+  namespace i = v8::internal;
+  const i::MicrotaskQueue* queue = static_cast<const i::MicrotaskQueue*>(self);
+  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(isolate);
+  if (queue == i_isolate->default_microtask_queue()) return true;
+  for (const auto& weak : i_isolate->microtask_queues()) {
+    if (weak.Get() == queue) return true;
+  }
+  return false;
 }
 
 bool v8__MicrotaskQueue__IsRunningMicrotasks(v8::MicrotaskQueue* self) {
@@ -2566,6 +2923,40 @@ void v8__FunctionTemplate__RemovePrototype(const v8::FunctionTemplate& self) {
   ptr_to_local(&self)->RemovePrototype();
 }
 
+bool v8__FunctionTemplate__HasInstance(const v8::FunctionTemplate& self,
+                                       const v8::Value& object) {
+  return ptr_to_local(&self)->HasInstance(ptr_to_local(&object));
+}
+
+const v8::DictionaryTemplate* v8__DictionaryTemplate__New(
+    v8::Isolate* isolate, const char* const* names, const size_t* name_lengths,
+    size_t names_len) {
+  std::vector<std::string_view> vec;
+  vec.reserve(names_len);
+  for (size_t i = 0; i < names_len; i++) {
+    vec.emplace_back(names[i], name_lengths[i]);
+  }
+  return local_to_ptr(v8::DictionaryTemplate::New(
+      isolate, std::span<const std::string_view>(vec.data(), vec.size())));
+}
+
+const v8::Object* v8__DictionaryTemplate__NewInstance(
+    const v8::DictionaryTemplate& self, const v8::Context& context,
+    const v8::Value* const* values, size_t values_len) {
+  std::vector<v8::MaybeLocal<v8::Value>> vec;
+  vec.reserve(values_len);
+  for (size_t i = 0; i < values_len; i++) {
+    if (values[i] == nullptr) {
+      vec.emplace_back();
+    } else {
+      vec.emplace_back(ptr_to_local(values[i]));
+    }
+  }
+  return local_to_ptr(ptr_to_local(&self)->NewInstance(
+      ptr_to_local(&context),
+      std::span<v8::MaybeLocal<v8::Value>>(vec.data(), vec.size())));
+}
+
 const v8::ObjectTemplate* v8__FunctionTemplate__PrototypeTemplate(
     const v8::FunctionTemplate& self) {
   return local_to_ptr(ptr_to_local(&self)->PrototypeTemplate());
@@ -2640,7 +3031,7 @@ const v8::Value* v8__PropertyCallbackInfo__Data(
 
 const v8::Object* v8__PropertyCallbackInfo__Holder(
     const v8::PropertyCallbackInfo<v8::Value>& self) {
-  return local_to_ptr(self.HolderV2());
+  return local_to_ptr(self.Holder());
 }
 
 uintptr_t* v8__PropertyCallbackInfo__GetReturnValue(
@@ -2665,6 +3056,22 @@ const v8::Object* v8__RegExp__Exec(v8::RegExp& self, const v8::Context& context,
                                    const v8::String& subject) {
   return maybe_local_to_ptr(
       self.Exec(ptr_to_local(&context), ptr_to_local(&subject)));
+}
+
+// The largest value v8::RegExp::NewWithBacktrackLimit accepts. It ApiChecks
+// (i.e. aborts, even in release builds) that the limit is a valid Smi, and the
+// Smi range depends on whether pointer compression is enabled, so report it to
+// Rust rather than hardcoding a bound there.
+uint32_t v8__RegExp__MAX_BACKTRACK_LIMIT() {
+  return static_cast<uint32_t>(v8::internal::kSmiMaxValue);
+}
+
+const v8::RegExp* v8__RegExp__NewWithBacktrackLimit(const v8::Context& context,
+                                                    const v8::String& pattern,
+                                                    v8::RegExp::Flags flags,
+                                                    uint32_t backtrack_limit) {
+  return maybe_local_to_ptr(v8::RegExp::NewWithBacktrackLimit(
+      ptr_to_local(&context), ptr_to_local(&pattern), flags, backtrack_limit));
 }
 
 const v8::String* v8__RegExp__GetSource(const v8::RegExp& self) {
@@ -2867,6 +3274,16 @@ void v8__AllowJavascriptExecutionScope__DESTRUCT(
 EACH_TYPED_ARRAY(V)
 #undef V
 
+#define V(NAME)                                                      \
+  const v8::NAME* v8__##NAME##__New__with_shared_buffer(             \
+      const v8::SharedArrayBuffer& buf_ptr, size_t byte_offset,      \
+      size_t length) {                                               \
+    return local_to_ptr(                                             \
+        v8::NAME::New(ptr_to_local(&buf_ptr), byte_offset, length)); \
+  }
+EACH_TYPED_ARRAY(V)
+#undef V
+
 const v8::Script* v8__Script__Compile(const v8::Context& context,
                                       const v8::String& source,
                                       const v8::ScriptOrigin& origin) {
@@ -2995,6 +3412,19 @@ v8::BackingStore* v8__SharedArrayBuffer__NewBackingStore__with_byte_length(
   std::unique_ptr<v8::BackingStore> u =
       v8::SharedArrayBuffer::NewBackingStore(isolate, byte_length);
   return u.release();
+}
+
+v8::BackingStore* v8__SharedArrayBuffer__NewBackingStore__with_mode(
+    v8::Isolate* isolate, size_t byte_length,
+    v8::BackingStoreInitializationMode initialization_mode,
+    v8::BackingStoreOnFailureMode on_failure) {
+  std::unique_ptr<v8::BackingStore> u = v8::SharedArrayBuffer::NewBackingStore(
+      isolate, byte_length, initialization_mode, on_failure);
+  return u.release();
+}
+
+void* v8__SharedArrayBuffer__Data(const v8::SharedArrayBuffer& self) {
+  return ptr_to_local(&self)->Data();
 }
 
 v8::BackingStore* v8__SharedArrayBuffer__NewBackingStore__with_data(
@@ -3202,6 +3632,32 @@ void v8__Platform__CustomPlatform__BASE__PostIdleTask(void* context,
                                                       void* isolate,
                                                       v8::IdleTask* task);
 void v8__Platform__CustomPlatform__BASE__DROP(void* context);
+bool v8__Platform__CustomPlatform__BASE__OnAllocatePages(void* context,
+                                                         size_t length,
+                                                         size_t alignment,
+                                                         int permissions);
+void v8__Platform__CustomPlatform__BASE__OnPagesAllocated(void* context,
+                                                          void* address,
+                                                          size_t length,
+                                                          int permissions);
+void v8__Platform__CustomPlatform__BASE__OnFreePages(void* context,
+                                                     void* address,
+                                                     size_t length);
+void v8__Platform__CustomPlatform__BASE__OnReleasePages(void* context,
+                                                        void* address,
+                                                        size_t length,
+                                                        size_t new_length);
+bool v8__Platform__CustomPlatform__BASE__OnSetPermissions(void* context,
+                                                          void* address,
+                                                          size_t length,
+                                                          int permissions);
+bool v8__Platform__CustomPlatform__BASE__OnRecommitPages(void* context,
+                                                         void* address,
+                                                         size_t length,
+                                                         int permissions);
+void v8__Platform__CustomPlatform__BASE__OnDecommitPages(void* context,
+                                                         void* address,
+                                                         size_t length);
 }
 
 // FFI functions for running and deleting V8 tasks from Rust.
@@ -3271,6 +3727,119 @@ class CustomTaskRunner final : public v8::TaskRunner {
   v8::Isolate* isolate_;
 };
 
+// PageAllocator wrapper that delegates to DefaultPlatform's PageAllocator while
+// forwarding allocation, free, release, permission and commit changes to Rust
+// via PlatformImpl. These calls can come from any thread, including V8's
+// background GC and compiler threads.
+class CustomPageAllocator final : public v8::PageAllocator {
+ public:
+  CustomPageAllocator(v8::PageAllocator* inner, void* context)
+      : inner_(inner), context_(context) {}
+
+  size_t AllocatePageSize() override { return inner_->AllocatePageSize(); }
+  size_t CommitPageSize() override { return inner_->CommitPageSize(); }
+  void SetRandomMmapSeed(int64_t seed) override {
+    inner_->SetRandomMmapSeed(seed);
+  }
+  void* GetRandomMmapAddr() override { return inner_->GetRandomMmapAddr(); }
+
+  void* AllocatePages(void* address, size_t length, size_t alignment,
+                      Permission permissions) override {
+    if (!v8__Platform__CustomPlatform__BASE__OnAllocatePages(
+            context_, length, alignment, static_cast<int>(permissions))) {
+      return nullptr;
+    }
+    void* ptr = inner_->AllocatePages(address, length, alignment, permissions);
+    v8__Platform__CustomPlatform__BASE__OnPagesAllocated(
+        context_, ptr, length, static_cast<int>(permissions));
+    return ptr;
+  }
+
+  // Free and release are reported before unmapping, so another thread cannot
+  // be handed the same address (and report it as allocated) first.
+  bool FreePages(void* address, size_t length) override {
+    v8__Platform__CustomPlatform__BASE__OnFreePages(context_, address, length);
+    return inner_->FreePages(address, length);
+  }
+
+  bool ReleasePages(void* address, size_t length, size_t new_length) override {
+    v8__Platform__CustomPlatform__BASE__OnReleasePages(context_, address,
+                                                       length, new_length);
+    return inner_->ReleasePages(address, length, new_length);
+  }
+
+  bool SetPermissions(void* address, size_t length,
+                      Permission permissions) override {
+    if (!v8__Platform__CustomPlatform__BASE__OnSetPermissions(
+            context_, address, length, static_cast<int>(permissions))) {
+      return false;
+    }
+    return inner_->SetPermissions(address, length, permissions);
+  }
+
+  bool RecommitPages(void* address, size_t length,
+                     Permission permissions) override {
+    if (!v8__Platform__CustomPlatform__BASE__OnRecommitPages(
+            context_, address, length, static_cast<int>(permissions))) {
+      return false;
+    }
+    return inner_->RecommitPages(address, length, permissions);
+  }
+
+  bool DiscardSystemPages(void* address, size_t length) override {
+    return inner_->DiscardSystemPages(address, length);
+  }
+
+  bool DecommitPages(void* address, size_t length) override {
+    bool ok = inner_->DecommitPages(address, length);
+    if (ok) {
+      v8__Platform__CustomPlatform__BASE__OnDecommitPages(context_, address,
+                                                          length);
+    }
+    return ok;
+  }
+
+  bool SealPages(void* address, size_t length) override {
+    return inner_->SealPages(address, length);
+  }
+
+  bool CanAllocateSharedPages() override {
+    return inner_->CanAllocateSharedPages();
+  }
+
+  std::unique_ptr<SharedMemory> AllocateSharedPages(
+      size_t length, const void* original_address) override {
+    return inner_->AllocateSharedPages(length, original_address);
+  }
+
+ private:
+  v8::PageAllocator* inner_;
+  void* context_;
+};
+
+static_assert(static_cast<int>(v8::PageAllocator::kNoAccess) == 0);
+static_assert(static_cast<int>(v8::PageAllocator::kRead) == 1);
+static_assert(static_cast<int>(v8::PageAllocator::kReadWrite) == 2);
+static_assert(static_cast<int>(v8::PageAllocator::kReadWriteExecute) == 3);
+static_assert(static_cast<int>(v8::PageAllocator::kReadExecute) == 4);
+static_assert(static_cast<int>(v8::PageAllocator::kNoAccessWillJitLater) == 5);
+
+// Owns the Rust PlatformImpl context and the page allocator wrapper.
+// CustomPlatform inherits from this before DefaultPlatform, so it is destroyed
+// after ~DefaultPlatform has joined the worker threads, which may still call
+// into the page allocator or the context while shutting down.
+struct CustomPlatformContext {
+  explicit CustomPlatformContext(void* context) : platform_context_(context) {}
+
+  ~CustomPlatformContext() {
+    custom_page_allocator_.reset();
+    v8__Platform__CustomPlatform__BASE__DROP(platform_context_);
+  }
+
+  void* platform_context_;
+  std::unique_ptr<CustomPageAllocator> custom_page_allocator_;
+};
+
 // Platform subclass that wraps each isolate's TaskRunner to notify Rust
 // when foreground tasks are posted. Follows the inspector API pattern.
 //
@@ -3278,22 +3847,28 @@ class CustomTaskRunner final : public v8::TaskRunner {
 // on DefaultPlatform — V8's free function does static_cast<DefaultPlatform*>
 // and calls it directly, bypassing any override. Isolate cleanup must be
 // handled on the Rust side (e.g. in the isolate's Drop impl).
-class CustomPlatform : public v8::platform::DefaultPlatform {
+class CustomPlatform : private CustomPlatformContext,
+                       public v8::platform::DefaultPlatform {
   using IdleTaskSupport = v8::platform::IdleTaskSupport;
 
  public:
   CustomPlatform(int thread_pool_size, IdleTaskSupport idle_task_support,
-                 bool unprotected, void* context)
-      : DefaultPlatform(thread_pool_size, idle_task_support),
-        unprotected_(unprotected),
-        context_(context) {}
-
-  // SAFETY: The platform is single-owner (via unique_ptr). The destructor
-  // runs after all isolates have been disposed and no more task runner
-  // callbacks can fire, so DROP does not race with other callbacks.
-  ~CustomPlatform() override {
-    v8__Platform__CustomPlatform__BASE__DROP(context_);
+                 bool unprotected, bool wrap_page_allocator, void* context)
+      : CustomPlatformContext(context),
+        DefaultPlatform(thread_pool_size, idle_task_support),
+        unprotected_(unprotected) {
+    if (wrap_page_allocator) {
+      if (v8::PageAllocator* inner = DefaultPlatform::GetPageAllocator()) {
+        custom_page_allocator_ =
+            std::make_unique<CustomPageAllocator>(inner, context);
+      }
+    }
   }
+
+  // SAFETY: The platform is single-owner (via unique_ptr). DROP runs in
+  // ~CustomPlatformContext, after ~DefaultPlatform has joined the worker
+  // threads, so it does not race with task runner or page allocator callbacks.
+  ~CustomPlatform() override = default;
 
   std::shared_ptr<v8::TaskRunner> GetForegroundTaskRunner(
       v8::Isolate* isolate, v8::TaskPriority priority) override {
@@ -3305,8 +3880,8 @@ class CustomPlatform : public v8::platform::DefaultPlatform {
       auto runner = it->second.lock();
       if (runner) return runner;
     }
-    auto custom =
-        std::make_shared<CustomTaskRunner>(original, context_, isolate);
+    auto custom = std::make_shared<CustomTaskRunner>(
+        original, platform_context_, isolate);
     runners_[key] = custom;
     return custom;
   }
@@ -3320,9 +3895,13 @@ class CustomPlatform : public v8::platform::DefaultPlatform {
     return DefaultPlatform::GetThreadIsolatedAllocator();
   }
 
+  v8::PageAllocator* GetPageAllocator() override {
+    if (custom_page_allocator_) return custom_page_allocator_.get();
+    return DefaultPlatform::GetPageAllocator();
+  }
+
  private:
   bool unprotected_;
-  void* context_;
   std::mutex mutex_;
   // weak_ptr so runners are kept alive only while V8 holds a reference.
   // When V8 drops its shared_ptr (e.g. on isolate shutdown), the weak_ptr
@@ -3388,7 +3967,9 @@ v8::Platform* v8__Platform__NewSingleThreadedDefaultPlatform(
 
 v8::Platform* v8__Platform__NewCustomPlatform(int thread_pool_size,
                                               bool idle_task_support,
-                                              bool unprotected, void* context) {
+                                              bool unprotected,
+                                              bool wrap_page_allocator,
+                                              void* context) {
   if (thread_pool_size < 1) {
     thread_pool_size = std::thread::hardware_concurrency();
   }
@@ -3397,7 +3978,7 @@ v8::Platform* v8__Platform__NewCustomPlatform(int thread_pool_size,
              thread_pool_size,
              idle_task_support ? v8::platform::IdleTaskSupport::kEnabled
                                : v8::platform::IdleTaskSupport::kDisabled,
-             unprotected, context)
+             unprotected, wrap_page_allocator, context)
       .release();
 }
 
@@ -4710,8 +5291,6 @@ v8::CppHeap* v8__CppHeap__Create(v8::Platform* platform,
   std::unique_ptr<v8::CppHeap> heap = v8::CppHeap::Create(platform, params);
   return heap.release();
 }
-
-void v8__CppHeap__Terminate(v8::CppHeap* cpp_heap) { cpp_heap->Terminate(); }
 
 void v8__CppHeap__DELETE(v8::CppHeap* self) { delete self; }
 

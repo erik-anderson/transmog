@@ -80,7 +80,7 @@ candidate or unused dev dependency.
 
 ## Development cache maintenance
 
-The toolchain is pinned to Rust 1.100.0. Cache maintenance supports its per-unit
+The toolchain is pinned to Rust 1.100.1. Cache maintenance supports its per-unit
 `build/<package>/<hash>/{fingerprint,out,run}` layout. Final binaries remain in the
 profile directory; cleanup removes complete intermediate units and preserves
 unknown layouts.

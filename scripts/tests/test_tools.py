@@ -257,6 +257,51 @@ class NetlogBenchmarkTests(unittest.TestCase):
                     self.assertEqual(case["phases"]["import-1"]["newTemporaryNetlogDiskBytes"], 512)
 
 
+class TransportPatchTests(unittest.TestCase):
+    def setUp(self):
+        self.runner = load("test-transport-patches")
+
+    def test_features_follow_the_selected_workspace_dependency(self):
+        flags = self.runner.feature_flags
+        self.assertEqual(flags("=0.4.21"), [])
+        self.assertEqual(flags({"features": ["client", "http1"]}), ["--features", "client,http1"])
+        self.assertEqual(flags({"default-features": False, "features": ["custom-client-dcid"]}),
+                         ["--no-default-features", "--features", "custom-client-dcid"])
+
+    def test_default_selection_and_explicit_filters(self):
+        for package, requested, expected in [
+            ("hyper", None, []), ("h2", None, []), ("quiche", None, ["--", "transmog_"]),
+            ("quiche", "", []), ("hyper", "--list", ["--", "--list"]),
+        ]:
+            with self.subTest(package=package, requested=requested), patch.object(self.runner, "command") as run:
+                run.return_value = subprocess.CompletedProcess([], 0, "proto::example: test\n")
+                self.runner.run_tests(Path(package), [], requested, None, {})
+                listed, executed = [call.args[0] for call in run.call_args_list]
+                self.assertEqual(listed[listed.index("--") + 1:], ["--list", *expected])
+                self.assertEqual(executed[executed.index("--") + 1:], expected)
+
+    def test_empty_filter_result_fails_before_execution(self):
+        with patch.object(self.runner, "command") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "0 tests, 0 benchmarks\n")
+            with self.assertRaisesRegex(ValueError, "No hyper tests matched"):
+                self.runner.run_tests(Path("hyper"), [], "nonexistent", None, {})
+            run.assert_called_once()
+
+    def test_only_selected_fixture_tests_require_an_offline_repository(self):
+        environment = {"CARGO_NET_OFFLINE": "true"}
+        with tempfile.TemporaryDirectory() as directory, patch.object(self.runner, "command") as run:
+            crate = Path(directory) / "h2"
+            crate.mkdir()
+            (crate / ".cargo_vcs_info.json").write_text(json.dumps({"git": {"sha1": "a" * 40}}))
+            run.return_value = subprocess.CompletedProcess([], 0, "proto::example: test\n")
+            self.runner.run_tests(crate, [], "proto", None, environment)
+            run.reset_mock()
+            run.return_value = subprocess.CompletedProcess([], 0, "hpack::test::fixture::example: test\n")
+            with self.assertRaisesRegex(ValueError, "--h2-repository"):
+                self.runner.run_tests(crate, [], None, None, environment)
+            run.assert_called_once()
+
+
 class CryptoGraphTests(unittest.TestCase):
     def graph(self, separate_root=False):
         names = ["transmog-desktop", "tauri-plugin-updater", "rustls", "boring", "boring-sys"]
