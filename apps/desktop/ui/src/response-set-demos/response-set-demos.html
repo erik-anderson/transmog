@@ -15,12 +15,12 @@
   <p ?hidden="{{!replacingName}}">Saving replaces <strong>{{replacingName}}</strong>. Already-open playback keeps its existing snapshot.</p>
   <form @submit="{prepare(e)}"><div class="response-demo-content">
     <if condition="!review">
-      <label>Demo name <input w-ref="{nameInput}" type="text" value="{{name}}" maxlength="320" required @input="{nameChangedByUser(e)}" ?disabled="{{busy}}"></label>
+      <label>Demo name <input w-ref="{nameInput}" type="text" :value="{{name}}" maxlength="320" required @input="{nameChangedByUser(e)}" ?disabled="{{busy}}"></label>
       <h3>Captured page</h3><p role="status" ?hidden="{{!pagesLoading}}">Loading complete captured HTML pages…</p>
       <p ?hidden="{{pagesLoading || pages.length}}">No complete captured HTML pages are available. Capture the page through Transmog or import saved traffic containing its HTML response, then return here.</p>
-      <div class="response-demo-pages" role="group" aria-label="Captured page"><for each="page in pages"><label key="{{page.entryId}}"><input type="radio" name="demo-captured-page" ?checked="{{page.entryId == selectedId}}" @change="{selectPage(page.entryId)}" ?disabled="{{busy}}"><span><strong>{{page.url}}</strong><small>{{page.identity}}</small></span></label></for></div>
+      <div class="response-demo-pages" role="group" aria-label="Captured page"><for each="page in pages"><label key="{{page.entryId}}"><input type="radio" name="demo-captured-page" :checked="{{page.entryId == selectedId}}" @change="{selectPage(page.entryId)}" ?disabled="{{busy}}"><span><strong>{{page.url}}</strong><small>{{page.identity}}</small></span></label></for></div>
       <p class="field-help" ?hidden="{{!pagesMore}}">Showing up to 100 complete pages. Select an older HTML response in Traffic, then reopen Save demo to include it.</p>
-      <label>Resource source <select aria-label="Demo resource source" @change="{changeScope(e)}" ?disabled="{{busy}}"><option value="original-trace" ?selected="{{scope == 'original-trace'}}">Selected trace / current capture</option><option value="all-loaded" ?selected="{{scope == 'all-loaded'}}">All loaded traffic in this window</option></select></label>
+      <label>Resource source <select aria-label="Demo resource source" @change="{changeScope(e)}" ?disabled="{{busy}}"><option value="original-trace" :selected="{{scope == 'original-trace'}}">Selected trace / current capture</option><option value="all-loaded" :selected="{{scope == 'all-loaded'}}">All loaded traffic in this window</option></select></label>
       <p class="field-help" ?hidden="{{scope != 'all-loaded'}}">This may mix content from different captures or users. The selected HTML stays fixed.</p>
       <p class="field-help">A demo recreates captured evidence. It does not retain a complete authenticated browser session. Other uncaptured requests remain unavailable.</p>
     </if>

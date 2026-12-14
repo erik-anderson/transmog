@@ -5,7 +5,7 @@
     <form @submit="{submit(e)}">
       <fieldset w-ref="{choices}">
         <legend>File in the archive</legend>
-        <for each="member in members"><label key="{{member}}"><input type="radio" name="member" ?checked="{{member == selected}}" @change="{select(member)}"><span>{{member}}</span></label></for>
+        <for each="member in members"><label key="{{member}}"><input type="radio" name="member" :checked="{{member == selected}}" @change="{select(member)}"><span>{{member}}</span></label></for>
       </fieldset>
       <if condition="pageCount > 1"><div class="actions">
         <button type="button" class="secondary" ?disabled="{{page == 1}}" @click="{previousPage()}">Previous files</button>

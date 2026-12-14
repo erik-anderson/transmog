@@ -163,7 +163,7 @@
         </if>
         <form @submit="{submitWorkspaceDialog(e)}">
           <if condition="workspaceDialogMode == 'capture'"><h3>Save current traffic</h3></if>
-          <label>{{workspaceDialogInputLabel}}<input name="name" maxlength="100" required autocomplete="off" value="{{workspaceDialogValue}}" ?readonly="{{workspaceSavingCapture}}"></label>
+          <label>{{workspaceDialogInputLabel}}<input name="name" maxlength="100" required autocomplete="off" :value="{{workspaceDialogValue}}" ?readonly="{{workspaceSavingCapture}}"></label>
           <if condition="workspaceDialogMode == 'capture' || workspaceDialogMode == 'save-capture' || workspaceDialogInclude"><label>Traffic to keep
             <select name="scope" ?disabled="{{workspaceSavingCapture}}" @change="{changeWorkspaceCaptureScope(e)}">
               <for each="scope in workspaceDialogScopes"><option key="{{scope.value}}" value="{{scope.value}}">{{scope.label}}</option></for>
@@ -217,7 +217,7 @@
       </form>
     <inspection-copy-menu></inspection-copy-menu></dialog>
     <div id="proxy-status-tools" class="table-popover proxy-status-popover" w-ref="{routingPopover}" popover="auto"><strong class="popover-title">{{lifecycleLabel}}</strong><p data-copy-text data-copy-surface tabindex="0" class="full-value">{{listener}}</p><p>{{processScopeLabel}}<span ?hidden="{{!httpsModeLabel}}"> · {{httpsModeLabel}}</span></p><p ?hidden="{{!unresolvedProcessLabel}}">{{unresolvedProcessLabel}}</p>
-      <label>Routing for next start <select w-ref="{routingSelect}" ?disabled="{{routingSavePending || proxyPending || !proxyReady}}" @change="{changeRouting(e)}"><option value="system" ?selected="{{configureSystemProxy}}">System proxy</option><option value="manual" ?selected="{{!configureSystemProxy}}">Manual proxy</option></select></label>
+      <label>Routing for next start <select w-ref="{routingSelect}" ?disabled="{{routingSavePending || proxyPending || !proxyReady}}" @change="{changeRouting(e)}"><option value="system" :selected="{{configureSystemProxy}}">System proxy</option><option value="manual" :selected="{{!configureSystemProxy}}">Manual proxy</option></select></label>
       <if condition="workspaceHasLibrary && lifecycleKind == 'running' && activeRoutingMode == 'manual'"><button type="button" @click="{prepareWorkspaceSystemProxy()}">Use as system proxy…</button></if>
       <if condition="activeRoutingMode == 'manual'"><p>Set the HTTP and HTTPS proxy in your app to the address above. <span ?hidden="{{!listenerOnAllInterfaces}}">From another device, use this computer’s LAN address and the same port.</span></p></if><if condition="!configureSystemProxy && activeRoutingMode != 'manual'"><p>Manual proxy leaves Windows proxy settings unchanged. Set the HTTP and HTTPS proxy in the app you want to inspect.</p></if>
       <button type="button" ?hidden="{{!tunnelStartAvailable}}" ?disabled="{{proxyPending || routingSavePending || !proxyReady || settingsBusy}}" @click="{startHttpsTunnels()}" popovertarget="proxy-status-tools" popovertargetaction="hide">Start with HTTPS tunnels</button><button type="button" @click="{refreshStatus()}" popovertarget="proxy-status-tools" popovertargetaction="hide">Refresh status</button><button type="button" @click="{openConnectionSettings()}" popovertarget="proxy-status-tools" popovertargetaction="hide">Connection settings</button></div>

@@ -5,7 +5,7 @@
   <if condition="rememberedUrl"><p class="remembered-page"><strong>Remembered page</strong><br>{{rememberedUrl}}</p><p ?hidden="{{available}}">Capture unavailable. Choose a replacement to preview this set.</p></if>
   <p ?hidden="{{pages.length}}">No complete captured HTML pages are available. In Traffic, capture the page through the proxy or import saved traffic containing its HTML response, then return here.</p>
   <div class="response-page-choices" role="group" aria-label="Captured pages">
-    <for each="page in pages"><label key="{{page.entryId}}"><input type="radio" name="response-set-page" value="{{page.entryId}}" ?checked="{{page.entryId == selectedId}}" @change="{select(page.entryId)}" ?disabled="{{saving || pageSaved}}"><span><strong>{{page.url}}</strong><small>{{page.identity}}</small></span></label></for>
+    <for each="page in pages"><label key="{{page.entryId}}"><input type="radio" name="response-set-page" value="{{page.entryId}}" :checked="{{page.entryId == selectedId}}" @change="{select(page.entryId)}" ?disabled="{{saving || pageSaved}}"><span><strong>{{page.url}}</strong><small>{{page.identity}}</small></span></label></for>
   </div>
   <p ?hidden="{{!more}}">Showing up to 100 pages and any selected complete HTML response. Select an older page in Traffic, then return here to choose it.</p>
   <p role="status" class="field-error" ?hidden="{{!error}}">{{error}}</p><p role="status" ?hidden="{{!saving}}">Saving page association…</p>

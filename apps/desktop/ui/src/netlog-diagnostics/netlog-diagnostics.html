@@ -53,15 +53,15 @@
     <form class="event-search" @submit="{submitSearch(e)}">
       <label>Search events<input w-ref="{searchInput}" type="search" autocomplete="off"></label>
       <label>Event type<select aria-label="Event type" @change="{filterChanged(e)}">
-        <option value="" ?selected="{{category == ''}}">All events</option>
-        <option value=":failures" ?selected="{{category == ':failures'}}">Failure events</option>
-        <option value="dns" ?selected="{{category == 'dns'}}">Name lookups (DNS)</option>
-        <option value="dns:failures" ?selected="{{category == 'dns:failures'}}">DNS failure events</option>
-        <option value="socket" ?selected="{{category == 'socket'}}">Socket events</option>
-        <option value="tls" ?selected="{{category == 'tls'}}">TLS events</option>
-        <option value="tls:failures" ?selected="{{category == 'tls:failures'}}">TLS failure events</option>
-        <option value="request" ?selected="{{category == 'request'}}">Request events</option>
-        <option value="other" ?selected="{{category == 'other'}}">Other events</option>
+        <option value="" :selected="{{category == ''}}">All events</option>
+        <option value=":failures" :selected="{{category == ':failures'}}">Failure events</option>
+        <option value="dns" :selected="{{category == 'dns'}}">Name lookups (DNS)</option>
+        <option value="dns:failures" :selected="{{category == 'dns:failures'}}">DNS failure events</option>
+        <option value="socket" :selected="{{category == 'socket'}}">Socket events</option>
+        <option value="tls" :selected="{{category == 'tls'}}">TLS events</option>
+        <option value="tls:failures" :selected="{{category == 'tls:failures'}}">TLS failure events</option>
+        <option value="request" :selected="{{category == 'request'}}">Request events</option>
+        <option value="other" :selected="{{category == 'other'}}">Other events</option>
       </select></label>
       <label class="raw-search"><input w-ref="{originalInput}" type="checkbox">Include original JSON</label>
       <button type="submit" class="secondary">Search</button>

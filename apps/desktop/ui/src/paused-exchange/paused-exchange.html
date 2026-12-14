@@ -13,7 +13,7 @@
       <p class="pause-outcome" w-ref="{pausedOutcome}" tabindex="-1" role="status" ?hidden="{{!pauseOutcome}}">{{pauseOutcome}}</p>
       <section id="paused-url-full" class="paused-url-popover" w-ref="{pausedUrlPopover}" popover="auto" role="dialog" aria-labelledby="paused-url-heading" @beforetoggle="{urlPopoverChanging(e)}" @toggle="{urlPopoverToggled(e)}">
         <h3 id="paused-url-heading">Full URL</h3>
-        <textarea w-ref="{pausedUrlField}" aria-label="Full URL" value="{{pausedFullUrl}}" rows="4" wrap="soft" readonly autofocus></textarea>
+        <textarea w-ref="{pausedUrlField}" aria-label="Full URL" :value="{{pausedFullUrl}}" rows="4" wrap="soft" readonly autofocus></textarea>
         <div class="paused-url-actions">
           <button type="button" class="secondary compact-button" @click="{copyFullUrl()}">Copy URL</button>
           <button type="button" class="secondary compact-button" popovertarget="paused-url-full" popovertargetaction="hide">Close</button>
@@ -38,14 +38,14 @@
           <if condition="!pausedLocalOpen && !releasedRequest">
             <if condition="pausedCanFollow">
               <div class="paused-request-line">
-                <label>Method <input w-ref="{pausedMethodInput}" value="{{pausedMethod}}" spellcheck="false" autocapitalize="off" ?readonly="{{busy || expired}}" @input="{input('method',e)}"></label>
-                <label>Path and query <input value="{{pausedPath}}" spellcheck="false" autocapitalize="off" ?readonly="{{busy || expired}}" @input="{input('path',e)}"></label>
+                <label>Method <input w-ref="{pausedMethodInput}" :value="{{pausedMethod}}" spellcheck="false" autocapitalize="off" ?readonly="{{busy || expired}}" @input="{input('method',e)}"></label>
+                <label>Path and query <input :value="{{pausedPath}}" spellcheck="false" autocapitalize="off" ?readonly="{{busy || expired}}" @input="{input('path',e)}"></label>
               </div>
               <p class="paused-origin">Destination <code>{{pausedOrigin}}</code></p>
               <query-editor :value="{{pausedPath}}" ?disabled="{{busy || expired}}" @query-change="{queryChanged(e)}"></query-editor>
             </if>
             <if condition="pausedDirection == 'Response' && pausedHasHead">
-              <label class="paused-status">Status <input w-ref="{pausedStatusInput}" value="{{pausedStatus}}" inputmode="numeric" maxlength="3" ?readonly="{{busy || expired}}" @input="{input('status',e)}"></label>
+              <label class="paused-status">Status <input w-ref="{pausedStatusInput}" :value="{{pausedStatus}}" inputmode="numeric" maxlength="3" ?readonly="{{busy || expired}}" @input="{input('status',e)}"></label>
             </if>
             <if condition="pausedBodylessNotice">
               <div class="paused-body-availability">
@@ -73,8 +73,8 @@
                   <div class="paused-saved-response-picker">
                     <if condition="pauseSavedResponses.length">
                       <label>Saved response <select ?disabled="{{pauseSavedResponsesBusy || busy || expired}}" @change="{chooseSavedResponse(e)}">
-                        <option value="" ?selected="{{!pauseSavedResponseReference}}">Select a response</option>
-                        <for each="saved in pauseSavedResponses"><option key="{{saved.reference}}" value="{{saved.reference}}" ?selected="{{saved.reference == pauseSavedResponseReference}}" ?disabled="{{saved.unavailable}}">{{saved.label}}</option></for>
+                        <option value="" :selected="{{!pauseSavedResponseReference}}">Select a response</option>
+                        <for each="saved in pauseSavedResponses"><option key="{{saved.reference}}" value="{{saved.reference}}" :selected="{{saved.reference == pauseSavedResponseReference}}" ?disabled="{{saved.unavailable}}">{{saved.label}}</option></for>
                       </select></label>
                       <button type="button" class="secondary compact-button" ?disabled="{{!pauseSavedResponseCanLoad || pauseSavedResponsesBusy || busy || expired}}" @click="{loadSavedResponse()}">
                         <if condition="pauseLocalDirty">Replace local draft</if><if condition="!pauseLocalDirty">Load saved response</if>
@@ -88,7 +88,7 @@
                   </div>
                 </if>
               </div>
-              <label class="paused-status">Status <input w-ref="{pausedLocalStatusInput}" value="{{pausedLocalStatus}}" inputmode="numeric" maxlength="3" ?readonly="{{busy || expired}}" @input="{localStatusChanged(e)}"></label>
+              <label class="paused-status">Status <input w-ref="{pausedLocalStatusInput}" :value="{{pausedLocalStatus}}" inputmode="numeric" maxlength="3" ?readonly="{{busy || expired}}" @input="{localStatusChanged(e)}"></label>
               <header-editor allow-bytes label="Local response headers" :draftState="{{pausedLocalHeaders}}" ?readonly="{{busy || expired}}" w-ref="{pausedLocalHeadersEditor}" @header-change="{headersChanged(true)}" @header-view-change="{headersChanged(true)}"></header-editor>
               <paused-body-editor w-ref="{pausedBodyEditor}" label="Local response body" theme="{{theme}}" :draftState="{{pausedLocalBody}}" :contentType="{{pausedLocalBodyType}}" ?disabled="{{busy || expired || pauseSavedResponsesBusy}}" :breakpointExpandedReview="{{pausedReviewInput}}" :breakpointExpandedLocal="{{pausedLocalOpen}}" :breakpointExpandedDeadline="{{pauseDeadline}}" :breakpointExpandedOutcome="{{pauseOutcome}}" :breakpointExpandedValidation="{{pausedValidationError}}" :breakpointExpandedError="{{pauseDecisionError}}" @breakpoint-body-change="{bodyChanged(true,e)}" @breakpoint-body-decision="{bodyDecision(e)}" @breakpoint-body-expansion="{bodyExpansionChanged(e)}"></paused-body-editor>
             </section>
@@ -107,8 +107,8 @@
           <if condition="requestReference && !pausedLocalOpen && !submittedRequestInspection"><span>Prepared for server</span></if>
           <if condition="submittedRequestInspection">
             <select aria-label="Request stage" @change="{chooseRequestStage(e)}">
-              <option value="sent" ?selected="{{requestReferenceStage == 'sent'}}">Prepared for server</option>
-              <option value="submitted" ?selected="{{requestReferenceStage == 'submitted'}}">Submitted draft</option>
+              <option value="sent" :selected="{{requestReferenceStage == 'sent'}}">Prepared for server</option>
+              <option value="submitted" :selected="{{requestReferenceStage == 'submitted'}}">Submitted draft</option>
             </select>
           </if>
         </header>
@@ -139,7 +139,7 @@
         </div>
       </if>
       <if condition="!pausedLocalOpen">
-        <label class="paused-follow" ?hidden="{{!pausedCanFollow}}"><input type="checkbox" data-breakpoint-follow w-ref="{pausedFollowInput}" ?checked="{{pausedFollow}}" ?disabled="{{busy || expired}}" @change="{followChanged(e)}">Pause on this request’s response</label>
+        <label class="paused-follow" ?hidden="{{!pausedCanFollow}}"><input type="checkbox" data-breakpoint-follow w-ref="{pausedFollowInput}" :checked="{{pausedFollow}}" ?disabled="{{busy || expired}}" @change="{followChanged(e)}">Pause on this request’s response</label>
         <div class="paused-actions">
           <if condition="pausedChanged">
             <button type="button" data-breakpoint-send="edited" aria-keyshortcuts="Control+Enter" @click="{decide('edited')}" ?disabled="{{busy || expired}}">{{pausedPrimaryLabel}}<kbd aria-hidden="true">Ctrl+Enter</kbd></button>

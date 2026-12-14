@@ -2,7 +2,7 @@
 <section class="network-profile" aria-label="Network profile">
   <div class="profile-row">
     <label>Profile <select w-ref="{networkSelector}" aria-label="Network profile" @change="{choose(e)}" ?disabled="{{networkBusy || !networkLoaded}}">
-      <for each="profile in networkOptions"><option value="{{profile.id}}" ?selected="{{profile.id == networkSelectedId}}">{{profile.name}}</option></for>
+      <for each="profile in networkOptions"><option value="{{profile.id}}" :selected="{{profile.id == networkSelectedId}}">{{profile.name}}</option></for>
       <option value="create" ?disabled="{{networkProfiles.customProfiles.length >= 32}}">Create custom profile…</option>
     </select></label>
     <button type="button" class="secondary" @click="{customize()}" ?disabled="{{networkBusy || !networkLoaded}}"><if condition="networkDirty">Resume draft…</if><if condition="!networkDirty">Customize…</if></button>
@@ -33,7 +33,7 @@
       <header class="profile-editor-header"><h2 id="network-editor-heading">Custom network profile</h2><button type="button" class="secondary" @click="{closeEditor()}" ?disabled="{{networkBusy}}">Close</button></header>
       <div class="profile-editor-body">
         <fieldset ?disabled="{{networkBusy}}">
-          <label class="profile-name">Name <input name="name" value="{{networkDraft.name}}" required maxlength="80" autocomplete="off"></label>
+          <label class="profile-name">Name <input name="name" :value="{{networkDraft.name}}" required maxlength="80" autocomplete="off"></label>
           <p class="field-help">Copied from Chromium 154. Changes take effect only when you use this profile.</p>
           <div class="profile-setting" ?data-changed="{{networkChanged.protocols}}"><span>HTTP protocols <small ?hidden="{{!networkChanged.protocols}}">Changed</small></span><div class="protocols" role="group" aria-label="Profile HTTP protocols"><label><input name="http1" type="checkbox" checked> HTTP/1.1</label><label><input name="http2" type="checkbox" checked> HTTP/2</label><label><input name="http3" type="checkbox" checked> HTTP/3</label></div></div>
           <p class="field-help">Clear all three to block new outbound HTTP requests. Existing requests finish normally.</p>

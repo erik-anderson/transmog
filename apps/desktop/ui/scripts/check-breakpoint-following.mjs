@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
-import { tabTo } from "./check-breakpoint-editing.mjs";
+import { tabTo, withDelayedEditorStyles } from "./check-breakpoint-editing.mjs";
 
 const rule = { id: "wiki", name: "Wiki pages", revision: 1 };
 
@@ -59,6 +59,7 @@ async function setup(
     redactAtRelease = redactDraftHeaders,
     codedDraft = false,
     requestHeadOnly = false,
+    waitUntil = "load",
     responseHeadOnly = false,
     responseStatus = 304,
     responseBodyUnavailableReason,
@@ -69,7 +70,7 @@ async function setup(
     extraRequestHeaders = 0,
   } = {},
 ) {
-  await page.goto("https://workspace.test/");
+  await page.goto("https://workspace.test/", { waitUntil });
   await page.waitForFunction(() => document.querySelector("app-shell")?.traffic?.queryLoaded);
   await page.evaluate(
     async ({
@@ -2861,6 +2862,34 @@ async function rearmAcrossStaleStatus(page) {
   await rearm.waitFor();
 }
 
+async function nextMatchWhileBodyLoads(page) {
+  await withDelayedEditorStyles(page, async (release, held) => {
+    const workspace = await setup(page, { requestHeadOnly: true, waitUntil: "commit" });
+    await press(
+      page,
+      workspace.getByRole("button", { name: "Pause on next match for Wiki pages" }),
+    );
+    await page.evaluate(() => {
+      globalThis.__workspaceFixture.delayBreakpointDetail = 5;
+    });
+    await arrive(page, pause(5, { revision: 2, path: "/next-page" }));
+    await press(page, workspace.getByRole("button", { name: "Open next match" }));
+    await page.waitForFunction(() => globalThis.__workspaceFixture.releaseBreakpointDetail);
+    await workspace.locator(".paused-detail:focus").waitFor();
+    await page.evaluate(() => globalThis.__workspaceFixture.releaseBreakpointDetail());
+    const editor = workspace.locator("paused-exchange");
+    const heading = editor.locator("h2:focus").filter({ hasText: "/next-page" });
+    await heading.waitFor();
+    const surface = editor.locator("editor-surface");
+    await surface.waitFor({ state: "attached" });
+    assert.equal(held(), true);
+    assert.equal(await surface.isVisible(), false);
+    release();
+    await surface.waitFor();
+    assert.equal(await heading.isVisible(), true);
+  });
+}
+
 async function nextMatchExpires(page, openMatch) {
   const workspace = await setup(page);
   const editor = workspace.locator("paused-exchange");
@@ -3157,6 +3186,7 @@ export async function checkBreakpointFollowing(page, root) {
     await nextMatch(page, root, false);
     await nextMatch(page, root, true);
     await rearmAcrossStaleStatus(page);
+    await nextMatchWhileBodyLoads(page);
     await nextMatchExpires(page, false);
     await nextMatchExpires(page, true);
     await overlappingSubmittedDrafts(page, true);

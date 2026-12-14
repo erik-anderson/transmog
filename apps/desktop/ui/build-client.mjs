@@ -3,7 +3,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
-import { bundleClient, prepareBuild } from "@microsoft/webui/build.js";
+import { compileProjection, prepareBuild } from "@microsoft/webui/build.js";
 import { buildCredits } from "./scripts/build-credits.mjs";
 import { monacoCompletionLifecycle } from "./scripts/monaco-completion-lifecycle.mjs";
 
@@ -50,19 +50,77 @@ const templates = prepareBuild({
   modulesOut: join(templateOutput, "modules"),
 });
 templates.writeModules();
-const client = await bundleClient({
-  // The UI imports the shared traffic filter catalog from the Rust workspace.
-  project: projectDirectory,
-  entries: { app: relative(projectDirectory, join(workingDirectory, "src/index.ts")) },
-  outDir: outputDirectory,
-  tsconfig: relative(projectDirectory, join(workingDirectory, "tsconfig.json")),
-  chunkNames: "chunks/[name]-[hash].js",
+
+// Keep esbuild's paths relative to the UI for credits. WebUI also needs the
+// traffic filter catalog outside the UI, so its manifest spans the workspace.
+const uiKey = (path) => relative(workingDirectory, path).replaceAll("\\", "/");
+const projectKey = (path) =>
+  relative(projectDirectory, resolve(workingDirectory, path)).replaceAll("\\", "/");
+const digest = (bytes) => "sha256:" + createHash("sha256").update(bytes).digest("hex");
+const inputHashes = new Map();
+const entry = "src/index.ts";
+const client = await esbuild.build({
+  absWorkingDir: workingDirectory,
+  entryPoints: { app: entry },
+  outdir: outputDirectory,
+  tsconfig: join(workingDirectory, "tsconfig.json"),
+  chunkNames: "chunks/[name]-[hash]",
+  bundle: true,
+  format: "esm",
+  splitting: true,
+  metafile: true,
+  write: false,
   external: ["/monaco.js"],
   minify: true,
   target: "es2022",
+  define: { __WEBUI_DEV__: "false" },
+  plugins: [
+    {
+      name: "webui-projection",
+      setup(build) {
+        // Hash exactly the pre-transform bytes consumed by this bundle.
+        build.onLoad({ filter: /\.(?:[cm]?[jt]sx?|json)$/ }, async ({ path }) => {
+          const contents = await readFile(path);
+          inputHashes.set(uiKey(path), digest(contents));
+          return { contents, loader: "default" };
+        });
+      },
+    },
+  ],
 });
-for (const { code, message } of client.warnings) console.warn(`${code}: ${message}`);
-const compiled = templates.finish({ projectionManifests: [client.manifestPath] });
+const projection = await compileProjection({
+  schema: "webui.projection-input/v1",
+  project: projectDirectory,
+  manifestPath: projectKey(join(outputDirectory, "webui-projection.json")),
+  adapter: { name: "esbuild", bundler: `esbuild@${esbuild.version}` },
+  entries: [projectKey(entry)],
+  modules: Object.entries(client.metafile.inputs).map(([id, input]) => ({
+    id: projectKey(id),
+    hash: inputHashes.get(id),
+    packageName: id.startsWith("node_modules/@microsoft/webui-framework/")
+      ? "@microsoft/webui-framework"
+      : undefined,
+    opaque: id.endsWith(".json"),
+    imports: input.imports.map((edge) => ({
+      specifier: edge.original ?? edge.path,
+      resolved: edge.external ? undefined : projectKey(edge.path),
+      dynamic: edge.kind === "dynamic-import",
+      external: edge.external,
+    })),
+  })),
+  outputs: await Promise.all(
+    client.outputFiles.map(async (file) => {
+      await mkdir(dirname(file.path), { recursive: true });
+      await writeFile(file.path, file.contents);
+      const modules = Object.entries(client.metafile.outputs[uiKey(file.path)].inputs)
+        .filter(([, info]) => info.bytesInOutput > 0)
+        .map(([id]) => projectKey(id));
+      return { path: projectKey(file.path), hash: digest(file.contents), modules };
+    }),
+  ),
+});
+await writeFile(projection.manifestPath, JSON.stringify(projection.manifest) + "\n");
+const compiled = templates.finish({ projectionManifests: [projection.manifestPath] });
 if (compiled.warnings.length) throw new Error(compiled.warnings.join("\n"));
 // The browser fixtures use the same preparation whose generated modules entered the bundle.
 await writeFile(join(templateOutput, "protocol.bin"), compiled.protocol);
@@ -93,13 +151,7 @@ const monaco = await esbuild.build({
   plugins: [monacoCompletionLifecycle()],
 });
 
-const clientOutputs = Object.fromEntries(
-  Object.entries(client.metafile.outputs).map(([path, metadata]) => [
-    relative(workingDirectory, resolve(projectDirectory, path)).replaceAll("\\", "/"),
-    metadata,
-  ]),
-);
-const browserOutputs = { ...clientOutputs, ...monaco.metafile.outputs };
+const browserOutputs = { ...client.metafile.outputs, ...monaco.metafile.outputs };
 const browserInputs = { ...client.metafile.inputs, ...monaco.metafile.inputs };
 const outputs = { ...browserOutputs };
 const inputs = { ...browserInputs };

@@ -19,7 +19,7 @@
             <td role="presentation">
               <if condition="!property.editing"><span class="property-preview" data-kind="{{property.value.kind}}" title="{{property.value.display}}" @dblclick="{beginEdit(property)}">{{property.preview}}<if condition="property.value.truncated"> …</if></span></if>
               <if condition="property.editing"><form class="value-edit" @submit="{saveEdit(e,property)}">
-                <textarea aria-label="New value for {{property.name}}" rows="2" maxlength="8192" value="{{editDraft}}" ?disabled="{{editBusy}}" @input="{editInput(e)}" @keydown="{editKeydown(e,property)}"></textarea>
+                <textarea aria-label="New value for {{property.name}}" rows="2" maxlength="8192" :value="{{editDraft}}" ?disabled="{{editBusy}}" @input="{editInput(e)}" @keydown="{editKeydown(e,property)}"></textarea>
                 <small class="current-value" title="{{property.preview}}">Current: {{property.preview}}</small>
                 <div class="edit-actions"><button type="submit" ?disabled="{{editBusy || !editDraft || value.expired || value.loading}}">Apply value</button><button type="button" ?disabled="{{editBusy}}" @click="{cancelEdit(property)}">Cancel</button></div>
                 <small>{{editHint}} Enter applies; Escape cancels.</small>
@@ -39,6 +39,6 @@
     <p>{{detailKind}}</p>
     <if condition="detailShortened"><p>This preview was shortened by the runtime. Only the available text is shown.</p></if>
     <if condition="detailReadOnly"><p>This property is read-only. Accessors are not evaluated.</p></if>
-    <textarea class="full-value" aria-label="Value text" readonly value="{{detailText}}"></textarea>
+    <textarea class="full-value" aria-label="Value text" readonly :value="{{detailText}}"></textarea>
   </dialog>
 </template>

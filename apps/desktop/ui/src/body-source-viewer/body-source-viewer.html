@@ -8,7 +8,7 @@
     </div>
     <if condition="jsonEditName"><dialog class="json-value-dialog" aria-label="Edit JSON value" w-ref="{jsonEditDialog}" @cancel="{cancelJsonEdit(e)}">
       <form class="json-value-editor" @submit="{applyJsonEdit(e)}" @keydown="{jsonEditKey(e)}">
-        <label>{{jsonEditName}}<textarea rows="4" spellcheck="false" autocapitalize="off" value="{{jsonEditText}}" autofocus w-ref="{jsonEditInput}"></textarea></label>
+        <label>{{jsonEditName}}<textarea rows="4" spellcheck="false" autocapitalize="off" :value="{{jsonEditText}}" autofocus w-ref="{jsonEditInput}"></textarea></label>
         <div class="actions"><button type="submit" class="compact-button" aria-keyshortcuts="Control+Enter">Apply to draft</button><button type="button" class="secondary compact-button" @click="{closeJsonEdit()}">Cancel</button></div>
         <p class="field-error" role="status" ?hidden="{{!jsonEditError}}">{{jsonEditError}}</p>
       </form>

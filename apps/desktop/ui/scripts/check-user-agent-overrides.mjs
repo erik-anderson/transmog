@@ -55,12 +55,10 @@ export async function checkUserAgentOverrides(page, root) {
     )
     .waitFor();
   await newTrafficRule(page, "Change UA headers…");
-  assert.equal(
-    await editor.getByLabel("User-Agent preset", { exact: true }).locator("option").count(),
-    49,
-  );
-  const edge = await editor
-    .getByLabel("User-Agent preset", { exact: true })
+  const preset = editor.getByLabel("User-Agent preset", { exact: true });
+  const hintPolicy = editor.getByLabel("Client hint policy", { exact: true });
+  assert.equal(await preset.locator("option").count(), 49);
+  const edge = await preset
     .locator("option")
     .evaluateAll(
       (options) => options.find((option) => /Edge.*Windows/.test(option.textContent))?.value,
@@ -69,16 +67,18 @@ export async function checkUserAgentOverrides(page, root) {
   await field("uaName").fill("Edge desktop");
   await field("uaHost").fill("example.test");
   await field("uaPath").fill("/api");
-  await editor.getByLabel("User-Agent preset", { exact: true }).selectOption(edge);
+  // Change each live control before asking the template to update it again.
+  await preset.selectOption(edge);
+  await field("uaValue").fill("Custom/1.0");
+  assert.equal(await preset.inputValue(), "custom");
+  await hintPolicy.selectOption("strip");
+  await preset.selectOption(edge);
   assert.match(
     await field("uaValue").inputValue(),
     /Edg\/%s/,
     "Choosing a preset did not update the native textarea value",
   );
-  assert.equal(
-    await editor.getByLabel("Client hint policy", { exact: true }).inputValue(),
-    "override",
-  );
+  assert.equal(await hintPolicy.inputValue(), "override");
   await editor.getByRole("button", { name: "Save and enable", exact: true }).click();
   await settled();
   assert.equal((await sorted()).length, 1);
@@ -91,7 +91,7 @@ export async function checkUserAgentOverrides(page, root) {
   await field("uaPath").fill("/private");
   await field("uaValue").fill("Custom/5.0");
   await field("uaVersion").fill("155");
-  await editor.getByLabel("Client hint policy", { exact: true }).selectOption("strip");
+  await hintPolicy.selectOption("strip");
   await editor.getByRole("button", { name: "Save and enable", exact: true }).click();
   await settled();
   assert.equal((await sorted()).length, 2);

@@ -6,7 +6,7 @@
         <details class="breakpoint-pause-settings">
           <summary>Pause settings</summary>
           <form class="breakpoint-rule-timeout" w-ref="{timeoutForm}" @submit="{saveTimeout(e)}">
-            <label>Pause limit (seconds)<input type="number" min="1" max="300" step="0.001" required value="{{timeoutSeconds}}" @input="{changeTimeout(e)}"></label>
+            <label>Pause limit (seconds)<input type="number" min="1" max="300" step="0.001" required :value="{{timeoutSeconds}}" @input="{changeTimeout(e)}"></label>
             <button type="submit" class="secondary compact-button" ?disabled="{{rulesBusy || !timeoutDirty}}">Save pause limit</button>
           </form>
         </details>
@@ -46,12 +46,12 @@
           <fieldset class="breakpoint-rule-settings" ?disabled="{{draftBusy || dialogPrompt != 'none'}}">
             <legend class="sr-only">Pause settings</legend>
             <div class="breakpoint-rule-scope">
-              <label>Rule name<input id="breakpoint-rule-name" w-ref="{nameInput}" type="text" maxlength="120" value="{{draft.name}}" @input="{updateDraft('name',e)}" autofocus></label>
-              <label>Scope<select @change="{changeScope(e)}"><option value="conditions" ?selected="{{!allTraffic}}">Matching conditions</option><option value="all" ?selected="{{allTraffic}}">All traffic</option></select></label>
+              <label>Rule name<input id="breakpoint-rule-name" w-ref="{nameInput}" type="text" maxlength="120" :value="{{draft.name}}" @input="{updateDraft('name',e)}" autofocus></label>
+              <label>Scope<select @change="{changeScope(e)}"><option value="conditions" :selected="{{!allTraffic}}">Matching conditions</option><option value="all" :selected="{{allTraffic}}">All traffic</option></select></label>
             </div>
-            <label>Pause on<select @change="{updateDraft('direction',e)}"><option value="request" ?selected="{{draft.direction == 'request'}}">Request</option><option value="response" ?selected="{{draft.direction == 'response'}}">Response</option><option value="both" ?selected="{{draft.direction == 'both'}}">Request and its response</option></select></label>
-            <label>How often<select @change="{updateDraft('mode',e)}"><option value="next" ?selected="{{draft.mode == 'next'}}">Next match</option><option value="every" ?selected="{{draft.mode == 'every'}}">Every match</option></select></label>
-            <label>Edit<select @change="{updateDraft('capture',e)}"><option value="head" ?selected="{{draft.capture == 'head'}}">Headers</option><option value="message" ?selected="{{draft.capture == 'message'}}">Headers and body</option></select></label>
+            <label>Pause on<select @change="{updateDraft('direction',e)}"><option value="request" :selected="{{draft.direction == 'request'}}">Request</option><option value="response" :selected="{{draft.direction == 'response'}}">Response</option><option value="both" :selected="{{draft.direction == 'both'}}">Request and its response</option></select></label>
+            <label>How often<select @change="{updateDraft('mode',e)}"><option value="next" :selected="{{draft.mode == 'next'}}">Next match</option><option value="every" :selected="{{draft.mode == 'every'}}">Every match</option></select></label>
+            <label>Edit<select @change="{updateDraft('capture',e)}"><option value="head" :selected="{{draft.capture == 'head'}}">Headers</option><option value="message" :selected="{{draft.capture == 'message'}}">Headers and body</option></select></label>
             <if condition="!editing">
               <p class="breakpoint-rule-new-note">
                 <if condition="savingWhilePausingOff">Saving enables this rule. Turn on Pause new matches to start pausing.</if>
@@ -70,10 +70,10 @@
                       <div class="breakpoint-condition-field"><strong>{{condition.label}}</strong><if condition="condition.negate"><small>Excluded</small></if></div>
                       <if condition="condition.field != 'traffic-unavailable' && condition.field != 'process-instance'">
                         <div class="breakpoint-condition-inputs">
-                          <if condition="condition.named"><input type="text" aria-label="{{condition.label}} name" placeholder="Name" maxlength="256" value="{{condition.name}}" @input="{updateCondition(group.key,condition.key,'name',e)}"></if>
-                          <select id="breakpoint-condition-{{condition.key}}" aria-label="{{condition.label}} comparison" @change="{changeComparison(group.key,condition.key,e)}"><for each="comparison in condition.comparisons"><option key="{{comparison.value}}" value="{{comparison.value}}" ?selected="{{comparison.value == condition.comparison}}">{{comparison.label}}</option></for></select>
-                          <if condition="condition.op != 'present'"><input type="text" inputmode="{{condition.inputMode}}" maxlength="4096" aria-label="{{condition.label}} value" placeholder="{{condition.hint}}" value="{{condition.value}}" @input="{updateCondition(group.key,condition.key,'value',e)}"></if>
-                          <if condition="condition.op == 'range'"><input type="text" inputmode="numeric" maxlength="20" aria-label="{{condition.label}} upper value" placeholder="Upper value" value="{{condition.upper}}" @input="{updateCondition(group.key,condition.key,'upper',e)}"></if>
+                          <if condition="condition.named"><input type="text" aria-label="{{condition.label}} name" placeholder="Name" maxlength="256" :value="{{condition.name}}" @input="{updateCondition(group.key,condition.key,'name',e)}"></if>
+                          <select id="breakpoint-condition-{{condition.key}}" aria-label="{{condition.label}} comparison" @change="{changeComparison(group.key,condition.key,e)}"><for each="comparison in condition.comparisons"><option key="{{comparison.value}}" value="{{comparison.value}}" :selected="{{comparison.value == condition.comparison}}">{{comparison.label}}</option></for></select>
+                          <if condition="condition.op != 'present'"><input type="text" inputmode="{{condition.inputMode}}" maxlength="4096" aria-label="{{condition.label}} value" placeholder="{{condition.hint}}" :value="{{condition.value}}" @input="{updateCondition(group.key,condition.key,'value',e)}"></if>
+                          <if condition="condition.op == 'range'"><input type="text" inputmode="numeric" maxlength="20" aria-label="{{condition.label}} upper value" placeholder="Upper value" :value="{{condition.upper}}" @input="{updateCondition(group.key,condition.key,'upper',e)}"></if>
                         </div>
                       </if>
                       <if condition="condition.field == 'process-instance'">
@@ -84,14 +84,14 @@
                       <details class="breakpoint-condition-options">
                         <summary aria-label="Options for {{condition.label}}">Options</summary>
                         <div class="breakpoint-group-actions">
-                          <if condition="condition.field != 'traffic-unavailable'"><label class="breakpoint-negation"><input type="checkbox" aria-label="Exclude matches for {{condition.label}}" ?checked="{{condition.negate}}" @change="{updateCondition(group.key,condition.key,'negate',e)}"> Exclude matches</label></if>
+                          <if condition="condition.field != 'traffic-unavailable'"><label class="breakpoint-negation"><input type="checkbox" aria-label="Exclude matches for {{condition.label}}" :checked="{{condition.negate}}" @change="{updateCondition(group.key,condition.key,'negate',e)}"> Exclude matches</label></if>
                           <button type="button" class="secondary compact-button" aria-label="Remove {{condition.label}}" @click="{removeCondition(group.key,condition.key)}">Remove condition</button>
                         </div>
                       </details>
                       <if condition="condition.field == 'process-instance'">
                         <if condition="processTarget.key == condition.key">
                           <section class="breakpoint-field-picker breakpoint-process-picker" aria-label="Choose a running process">
-                            <div class="breakpoint-field-search"><input id="breakpoint-process-search-{{condition.key}}" type="search" aria-label="Search running processes" placeholder="Search by app name or PID" value="{{processSearch}}" @input="{searchProcesses(e)}" @keydown="{processSearchKey(e)}"><button type="button" class="secondary compact-button" @click="{openProcessPicker(group.key,condition.key)}" ?disabled="{{processStatus == 'Loading running processes…'}}">Refresh</button><button type="button" class="secondary compact-button" @click="{closeProcessPicker()}">Close</button></div>
+                            <div class="breakpoint-field-search"><input id="breakpoint-process-search-{{condition.key}}" type="search" aria-label="Search running processes" placeholder="Search by app name or PID" :value="{{processSearch}}" @input="{searchProcesses(e)}" @keydown="{processSearchKey(e)}"><button type="button" class="secondary compact-button" @click="{openProcessPicker(group.key,condition.key)}" ?disabled="{{processStatus == 'Loading running processes…'}}">Refresh</button><button type="button" class="secondary compact-button" @click="{closeProcessPicker()}">Close</button></div>
                             <p role="status">{{processStatus}}</p>
                             <if condition="processOptions.length"><div class="breakpoint-process-results"><for each="process in processOptions"><button key="{{process.instance}}" type="button" class="secondary compact-button" @click="{selectProcess(process.instance)}">{{process.label}}</button></for></div></if>
                           </section>
@@ -111,8 +111,8 @@
                     <details class="breakpoint-group-options">
                       <summary>Group options</summary>
                       <div class="breakpoint-group-actions">
-                        <label>Match<select @change="{setGroupMode(group.key,e)}"><option value="all" ?selected="{{group.mode == 'all'}}">All conditions</option><option value="any" ?selected="{{group.mode == 'any'}}">Any condition</option></select></label>
-                        <label class="breakpoint-negation"><input type="checkbox" ?checked="{{group.negate}}" @change="{setGroupNegation(group.key,e)}"> Exclude matches</label>
+                        <label>Match<select @change="{setGroupMode(group.key,e)}"><option value="all" :selected="{{group.mode == 'all'}}">All conditions</option><option value="any" :selected="{{group.mode == 'any'}}">Any condition</option></select></label>
+                        <label class="breakpoint-negation"><input type="checkbox" :checked="{{group.negate}}" @change="{setGroupNegation(group.key,e)}"> Exclude matches</label>
                         <if condition="group.level < 3"><button type="button" class="secondary compact-button" @click="{addGroup(group.key,group.level)}">Add group</button></if>
                         <if condition="group.level"><button type="button" class="secondary compact-button" @click="{removeGroup(group.key,group.parent)}">Remove group</button></if>
                       </div>
@@ -120,7 +120,7 @@
                   </div>
                   <if condition="pickerGroup == group.key">
                     <section class="breakpoint-field-picker" aria-label="Add condition">
-                      <div class="breakpoint-field-search"><input id="breakpoint-field-search-{{group.key}}" type="search" placeholder="Search conditions" aria-label="Search conditions" value="{{fieldSearch}}" @input="{searchFields(e)}" @keydown="{searchFieldsKey(group.key,e)}"><button type="button" class="secondary compact-button" @click="{closeFields(group.key)}">Close</button></div>
+                      <div class="breakpoint-field-search"><input id="breakpoint-field-search-{{group.key}}" type="search" placeholder="Search conditions" aria-label="Search conditions" :value="{{fieldSearch}}" @input="{searchFields(e)}" @keydown="{searchFieldsKey(group.key,e)}"><button type="button" class="secondary compact-button" @click="{closeFields(group.key)}">Close</button></div>
                       <div class="breakpoint-field-results">
                         <if condition="!fieldResults.length"><p>No matching conditions.</p></if>
                         <for each="category in fieldResults"><section key="{{category.label}}"><h3>{{category.label}}</h3><div><for each="field in category.fields"><button key="{{field.id}}" type="button" class="secondary compact-button" @click="{addCondition(group.key,field.id)}">{{field.label}}</button></for></div></section></for>

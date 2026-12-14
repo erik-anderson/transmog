@@ -1,7 +1,7 @@
 <template>
   <section class="certificate-inspector">
     <if condition="certificateConnections.length">
-    <label>Connection<select aria-label="Certificate connection" @change="{changeConnection(e)}" ?disabled="{{certificateBusy}}"><for each="connection in certificateConnections"><option key="{{connection.id}}" value="{{connection.id}}" ?selected="{{connection.selected}}">{{connection.title}}</option></for></select></label>
+    <label>Connection<select aria-label="Certificate connection" @change="{changeConnection(e)}" ?disabled="{{certificateBusy}}"><for each="connection in certificateConnections"><option key="{{connection.id}}" value="{{connection.id}}" :selected="{{connection.selected}}">{{connection.title}}</option></for></select></label>
     <div class="certificate-scroll">
       <if condition="certificateConnectionSummary"><p class="certificate-tls-summary" aria-label="Recorded TLS summary">{{certificateConnectionSummary}}</p></if>
       <p class="field-help">Verification and trust describe the original connection. Opening this viewer does not verify the chain against this computer’s current trust.</p>

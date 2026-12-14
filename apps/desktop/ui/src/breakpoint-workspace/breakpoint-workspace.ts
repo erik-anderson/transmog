@@ -1137,7 +1137,7 @@ export class BreakpointWorkspace extends WorkspaceElement {
         if (!current()) {
           return;
         }
-        await this.$whenRendered();
+        await this.waitForDetailMount();
       }
       const editor = this.pausedEditor;
       if (
@@ -1363,6 +1363,31 @@ export class BreakpointWorkspace extends WorkspaceElement {
     }
   }
 
+  private async waitForPaneSwitch(): Promise<void> {
+    const manager = this.breakpointManager;
+    if (!this.compactLayout() || manager.hasAttribute("data-detail") === this.detailsOpen) {
+      return this.$whenRendered();
+    }
+    // The queue and Back button are ready as soon as the pane switches. Waiting
+    // for the whole subtree here can strand focus while editor styles load.
+    const switched = Promise.withResolvers<void>();
+    const observer = new MutationObserver(() => switched.resolve());
+    observer.observe(manager, { attributeFilter: ["data-detail"] });
+    try {
+      await Promise.race([switched.promise, this.$whenRendered(() => undefined)]);
+    } finally {
+      observer.disconnect();
+    }
+  }
+
+  private async waitForDetailMount(): Promise<void> {
+    // An already mounted editor handles its own visibility, including expiry
+    // while a nested body editor is still waiting for its stylesheet.
+    if (!this.pausedEditor || this.pausedEditor.message !== this.selectedMessage) {
+      await this.$whenRendered();
+    }
+  }
+
   private async activate(key: string, keyboard: boolean): Promise<void> {
     if (!this.live(key)) {
       this.selectionRows(Date.now());
@@ -1395,7 +1420,7 @@ export class BreakpointWorkspace extends WorkspaceElement {
     };
     const canFocus = (): boolean => !fallbackBlurred && current() && intent.current();
     try {
-      await this.$whenRendered();
+      await this.waitForPaneSwitch();
       if (!canFocus()) {
         return;
       }
@@ -1439,7 +1464,7 @@ export class BreakpointWorkspace extends WorkspaceElement {
         if (!canFocus()) {
           return;
         }
-        await this.$whenRendered();
+        await this.waitForDetailMount();
       }
       if (!canFocus()) {
         return;
@@ -1479,7 +1504,7 @@ export class BreakpointWorkspace extends WorkspaceElement {
       this.detailsOpen,
       this.navigation,
     ]);
-    await this.$whenRendered();
+    await this.waitForPaneSwitch();
     if (current() && focus()) {
       this.focusQueue();
     }

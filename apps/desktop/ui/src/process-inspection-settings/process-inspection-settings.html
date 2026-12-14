@@ -2,9 +2,9 @@
 <div class="process-inspection">
   <label class="process-scope-label">Inspect traffic from
     <select aria-label="Inspect traffic from" @change="{chooseMode(e)}">
-      <option value="all" ?selected="{{processMode == 'all'}}">All processes</option>
-      <option value="only" ?selected="{{processMode == 'only'}}">Only these processes</option>
-      <option value="except" ?selected="{{processMode == 'except'}}">All except these processes</option>
+      <option value="all" :selected="{{processMode == 'all'}}">All processes</option>
+      <option value="only" :selected="{{processMode == 'only'}}">Only these processes</option>
+      <option value="except" :selected="{{processMode == 'except'}}">All except these processes</option>
     </select>
   </label>
   <div class="process-list-editor" ?hidden="{{processMode == 'all'}}">

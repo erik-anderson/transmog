@@ -340,10 +340,13 @@ export async function checkWindowShortcuts(page, root) {
       "Inspector shortcut ran in another workspace",
     );
     await page.keyboard.press("Control+o");
+    // Traffic becomes active before the shortcut finishes rendering and opens the picker.
     await page.waitForFunction(
-      () =>
+      (previous) =>
+        globalThis.__workspaceFixture.calls.pick_trace_path > previous &&
         document.querySelector("app-shell").activeView === "traffic" &&
         !document.querySelector("app-shell").traffic.pickingTrace,
+      picks,
     );
     assert.equal(await count("pick_trace_path"), picks + 1);
     await page.evaluate(

@@ -35,10 +35,10 @@
         ></span
       >
       <label class="pause-target">Pause in
-        <select aria-label="Pause target" value="{{debuggerPauseTarget}}" ?disabled="{{debuggerControlSubmitting}}" @change="{pauseTargetChanged(e)}">
-          <option value="any">Any script or extension</option>
-          <if condition="!debuggerPauseTargetAvailable"><option value="{{debuggerPauseTarget}}" disabled>Selected worker ended</option></if>
-          <for each="target in debuggerWorkerOptions"><if condition="target.state != 'Ended'"><option value="{{target.session}}">{{target.label}} · {{target.state}}</option></if></for>
+        <select aria-label="Pause target" ?disabled="{{debuggerControlSubmitting}}" @change="{pauseTargetChanged(e)}">
+          <option value="any" :selected="{{debuggerPauseTarget == 'any'}}">Any script or extension</option>
+          <if condition="!debuggerPauseTargetAvailable"><option value="{{debuggerPauseTarget}}" disabled :selected="{{!debuggerPauseTargetAvailable}}">Selected worker ended</option></if>
+          <for each="target in debuggerWorkerOptions"><if condition="target.state != 'Ended'"><option value="{{target.session}}" :selected="{{target.session == debuggerPauseTarget}}">{{target.label}} · {{target.state}}</option></if></for>
         </select>
       </label>
       <span class="debug-tool"
@@ -129,12 +129,11 @@
         <select
           aria-label="Pause on exceptions"
           ?disabled="{{debuggerClosed}}"
-          value="{{debuggerExceptions}}"
           @change="{policy(e)}"
         >
-          <option value="none">Do not pause</option>
-          <option value="uncaught">Uncaught</option>
-          <option value="all">All</option>
+          <option value="none" :selected="{{debuggerExceptions == 'none'}}">Do not pause</option>
+          <option value="uncaught" :selected="{{debuggerExceptions == 'uncaught'}}">Uncaught</option>
+          <option value="all" :selected="{{debuggerExceptions == 'all'}}">All</option>
         </select></label
       >
       <span class="spacer"></span>
@@ -216,12 +215,11 @@
         <select
           aria-label="Debugger worker"
           ?disabled="{{!debuggerWorkerOptions.length}}"
-          value="{{debuggerTarget}}"
           @change="{targetChanged(e)}"
         >
-          <option value="" ?selected="{{!debuggerTarget}}">No script running</option>
+          <option value="" :selected="{{!debuggerTarget}}">No script running</option>
           <for each="target in debuggerWorkerOptions"
-            ><option key="{{target.session}}" value="{{target.session}}" ?selected="{{target.session == debuggerTarget}}">
+            ><option key="{{target.session}}" value="{{target.session}}" :selected="{{target.session == debuggerTarget}}">
               {{target.mode}} · {{target.label}} · {{target.state}}
             </option></for
           >
@@ -332,7 +330,7 @@
                   <input
                     type="checkbox"
                     aria-label="Enable breakpoint {{point.label}}"
-                    ?checked="{{point.enabled}}"
+                    :checked="{{point.enabled}}"
                     @change="{pointChecked(point,e)}"
                   />
                   <div class="breakpoint-body">
@@ -403,11 +401,10 @@
           ><select
             aria-label="Source representation"
             ?disabled="{{!debuggerCanSwitch}}"
-            value="{{debuggerRepresentation}}"
             @change="{switchRepresentation(e)}"
           >
-            <option value="typescript">TypeScript</option>
-            <option value="javascript">JavaScript</option>
+            <option value="typescript" :selected="{{debuggerRepresentation == 'typescript'}}">TypeScript</option>
+            <option value="javascript" :selected="{{debuggerRepresentation == 'javascript'}}">JavaScript</option>
           </select>
         </header>
         <nav class="source-tabs" aria-label="Open sources" role="tablist" @keydown="{tabsKey(e)}">
@@ -507,7 +504,7 @@
               aria-label="Watch expression"
               placeholder="Add expression"
               maxlength="1024"
-              value="{{debuggerWatchInput}}"
+              :value="{{debuggerWatchInput}}"
               @input="{watchInput(e)}"
             /><button
               type="submit"
@@ -533,7 +530,7 @@
                     aria-label="Edit watch expression"
                     rows="2"
                     maxlength="1024"
-                    value="{{debuggerWatchDraft}}"
+                    :value="{{debuggerWatchDraft}}"
                     ?disabled="{{debuggerWatchSaving}}"
                     @input="{editWatchInput(e)}"
                   ></textarea>
@@ -603,22 +600,21 @@
       <header>
         <strong>Console</strong>
         <label class="console-context">Run in
-          <select aria-label="Console context" value="{{debuggerConsoleContext}}" @change="{consoleContextChanged(e)}">
-            <option value="scratch">Scratch</option><option value="worker">{{debuggerConsoleWorkerLabel}}</option>
+          <select aria-label="Console context" @change="{consoleContextChanged(e)}">
+            <option value="scratch" :selected="{{debuggerConsoleContext == 'scratch'}}">Scratch</option><option value="worker" :selected="{{debuggerConsoleContext == 'worker'}}">{{debuggerConsoleWorkerLabel}}</option>
           </select>
         </label>
         <span class="spacer"></span>
         <if condition="debuggerConsoleHidden"><small>{{debuggerConsoleHidden}}</small></if>
         <select
           aria-label="Console output"
-          value="{{debuggerConsoleFilter}}"
           @change="{consoleFilter(e)}"
         >
-          <option value="all">All contexts</option>
-          <option value="selected">Current context</option></select
+          <option value="all" :selected="{{debuggerConsoleFilter == 'all'}}">All contexts</option>
+          <option value="selected" :selected="{{debuggerConsoleFilter == 'selected'}}">Current context</option></select
         ><button type="button" class="secondary levels-trigger" popovertarget="console-levels" aria-label="Console levels">{{debuggerLevelsLabel}}</button>
         <div id="console-levels" class="table-popover console-levels" popover="auto" @keydown="{levelMenuKey(e)}">
-          <for each="item in debuggerLevelChoices"><label><input type="checkbox" ?autofocus="{{item.id == 'info'}}" ?checked="{{item.checked}}" @change="{toggleLevel(item.id)}">{{item.label}}</label></for>
+          <for each="item in debuggerLevelChoices"><label><input type="checkbox" ?autofocus="{{item.id == 'info'}}" :checked="{{item.checked}}" @change="{toggleLevel(item.id)}">{{item.label}}</label></for>
         </div
         ><button type="button" class="secondary" @click="{clearConsole()}">Clear output</button>
         <if condition="debuggerConsoleContext == 'scratch'"><button type="button" class="secondary" title="Clear Scratch variables; keep output and history" ?disabled="{{debuggerScratchBusy}}" @click="{resetScratch()}">Reset scratch</button></if>
@@ -705,7 +701,7 @@
             placeholder="Run JavaScript · Enter to execute, Shift+Enter for a new line"
             rows="1"
             maxlength="8192"
-            value="{{debuggerInput}}"
+            :value="{{debuggerInput}}"
             @input="{consoleInput(e)}"
             @keydown="{consoleKey(e)}"
             @blur="{closeCompletions()}"
@@ -743,7 +739,7 @@
       aria-label="Source query"
       autofocus
       maxlength="256"
-      value="{{debuggerNavigationQuery}}"
+      :value="{{debuggerNavigationQuery}}"
       @input="{navigationInputChanged(e)}"
       @keydown="{navigationKey(e)}"
     />
@@ -776,11 +772,10 @@
         >Action<select
           aria-label="Breakpoint action"
           ?disabled="{{debuggerConditionSaving}}"
-          value="{{debuggerConditionKind}}"
           @change="{conditionKindChanged(e)}"
         >
-          <option value="pause">Pause</option>
-          <option value="log">Log</option>
+          <option value="pause" :selected="{{debuggerConditionKind == 'pause'}}">Pause</option>
+          <option value="log" :selected="{{debuggerConditionKind == 'log'}}">Log</option>
         </select></label
       ><label
         >Condition (optional)<input
@@ -788,7 +783,7 @@
           ?disabled="{{debuggerConditionSaving}}"
           autofocus
           maxlength="4096"
-          value="{{debuggerCondition}}"
+          :value="{{debuggerCondition}}"
           @input="{conditionInput(e)}" /></label
       ><if condition="debuggerConditionKind == 'log'"
         ><label
@@ -797,7 +792,7 @@
             ?disabled="{{debuggerConditionSaving}}"
             maxlength="4096"
             placeholder='"value: " + value'
-            value="{{debuggerLogExpression}}"
+            :value="{{debuggerLogExpression}}"
             @input="{logExpressionInput(e)}" /></label
       ></if>
       <p>Leave the condition empty to match every hit. Expressions must be free of side effects.</p>

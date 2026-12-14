@@ -7,7 +7,7 @@
           <button type="button" id="breakpoint-paused-tab" role="tab" aria-controls="breakpoint-paused-panel" aria-selected="{{pausedTabSelected}}" tabindex="{{pausedTabIndex}}" w-ref="{pausedTab}" @click="{chooseTab(false)}">Paused traffic <span>{{pausedExchanges.length}}</span></button>
           <button type="button" id="breakpoint-rules-tab" role="tab" aria-controls="breakpoint-rules-panel" aria-selected="{{rulesTabSelected}}" tabindex="{{rulesTabIndex}}" w-ref="{rulesTab}" @click="{chooseTab(true)}">Rules <span>{{breakpointRuleSummary.count}}</span></button>
         </nav>
-        <label class="breakpoint-admission"><input type="checkbox" ?checked="{{breakpointAccepting}}" ?disabled="{{admissionDisabled}}" aria-disabled="{{admissionUnavailable}}" @change="{togglePausing(e)}"> <if condition="breakpointAdmissionKnown">Pause new matches</if><if condition="!breakpointAdmissionKnown">Checking pause settings…</if></label>
+        <label class="breakpoint-admission"><input type="checkbox" :checked="{{breakpointAccepting}}" ?disabled="{{admissionDisabled}}" aria-disabled="{{admissionUnavailable}}" @change="{togglePausing(e)}"> <if condition="breakpointAdmissionKnown">Pause new matches</if><if condition="!breakpointAdmissionKnown">Checking pause settings…</if></label>
       </header>
       <div class="breakpoint-feedback">
         <p class="field-error" role="status" ?hidden="{{!breakpointError}}">{{breakpointError}}</p>

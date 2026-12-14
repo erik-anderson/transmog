@@ -80,9 +80,9 @@
         <div class="actions"><if condition="publicCertificateAvailable"><button type="button" class="secondary" ?disabled="{{proxyPending}}" @click="{copyPublicCertificatePath()}">Copy public certificate path</button><button type="button" class="secondary" aria-disabled="{{windowsCertificateTrusted}}" ?disabled="{{proxyPending}}" @click="{installCa()}"><if condition="windowsCertificateTrusted">Trusted for this Windows account</if><if condition="!windowsCertificateTrusted">Trust for my Windows account…</if></button></if>
          <if condition="!publicCertificateAvailable && !certificateRecovery"><button type="button" ?disabled="{{proxyPending}}" @click="{setupCa()}"><if condition="connectionUsesSystemProxy">Set up interception certificate</if><if condition="!connectionUsesSystemProxy">Create interception certificate</if></button></if><button type="button" class="secondary" ?disabled="{{proxyPending}}" @click="{removeCa()}">Remove exact CA</button><button type="button" class="secondary" ?disabled="{{proxyPending || proxyLifecycle == 'running' || proxyLifecycle == 'draining' || proxyLifecycle == 'stopping'}}" @click="{resetCa()}">Reset certificate and set up again</button>
         </div>
-        <label>Public CA certificate <input value="{{certificatePath}}" name="certificate" ?readonly="{{proxyPending}}" required></label>
-        <label>CA private key <input value="{{privateKeyPath}}" name="privateKey" ?readonly="{{proxyPending}}" required></label>
-        <label>CA SHA-256 <input value="{{caSha256}}" name="thumbprint" ?readonly="{{proxyPending}}" pattern="[0-9A-Fa-f]{64}" placeholder="Recorded certificate thumbprint"></label>
+        <label>Public CA certificate <input :value="{{certificatePath}}" name="certificate" ?readonly="{{proxyPending}}" required></label>
+        <label>CA private key <input :value="{{privateKeyPath}}" name="privateKey" ?readonly="{{proxyPending}}" required></label>
+        <label>CA SHA-256 <input :value="{{caSha256}}" name="thumbprint" ?readonly="{{proxyPending}}" pattern="[0-9A-Fa-f]{64}" placeholder="Recorded certificate thumbprint"></label>
        </details>
        </fieldset>
       </form>

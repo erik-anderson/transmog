@@ -40,6 +40,7 @@ export async function checkBreakpointEditing(page, root) {
   await page.setViewportSize({ width: 800, height: 600 });
   await checkTrafficBreakpointPresentation(page);
   await checkBodyEditorEntry(page, { preloaded: false });
+  await checkBodyEditorEntry(page, { preloaded: false, expire: "styles" });
   await checkBodyEditorEntry(page, { preloaded: true, expire: "styles" });
   await checkBodyEditorEntry(page, { preloaded: false, expire: "detail" });
   await checkBodyEditorEntry(page, { preloaded: false, expire: "detail", returnToBack: true });
@@ -549,7 +550,7 @@ async function checkTrafficBreakpointPresentation(page) {
   }
 }
 
-async function checkBodyEditorEntry(page, { preloaded, expire, returnToBack = false }) {
+export async function withDelayedEditorStyles(page, check) {
   const stylesheet = /\/editor-surface-[^/]+\.css$/;
   const stylesheetReady = Promise.withResolvers();
   let stylesheetHeld = false;
@@ -560,6 +561,18 @@ async function checkBodyEditorEntry(page, { preloaded, expire, returnToBack = fa
   };
   await page.route(stylesheet, holdStyles);
   try {
+    await check(
+      () => stylesheetReady.resolve(),
+      () => stylesheetHeld,
+    );
+  } finally {
+    stylesheetReady.resolve();
+    await page.unroute(stylesheet, holdStyles);
+  }
+}
+
+async function checkBodyEditorEntry(page, { preloaded, expire, returnToBack = false }) {
+  await withDelayedEditorStyles(page, async (release, held) => {
     await page.goto("https://workspace.test/", { waitUntil: "commit" });
     await page.waitForFunction(() => document.querySelector("app-shell")?.traffic?.queryLoaded);
     await page.evaluate(async (preloaded) => {
@@ -609,6 +622,13 @@ async function checkBodyEditorEntry(page, { preloaded, expire, returnToBack = fa
     }
     await row.press("Enter");
     await back.and(workspace.locator("button:focus")).waitFor();
+    if (preloaded) {
+      // Both panes must remain keyboard accessible while editor styles are pending.
+      await page.keyboard.press("Enter");
+      await row.and(workspace.locator("tr:focus")).waitFor();
+      await page.keyboard.press("Enter");
+      await back.and(workspace.locator("button:focus")).waitFor();
+    }
     if (!preloaded) {
       await page.waitForFunction(() => globalThis.__workspaceFixture.releaseBreakpointDetail);
       if (expire === "deadline-before-detail") {
@@ -647,7 +667,7 @@ async function checkBodyEditorEntry(page, { preloaded, expire, returnToBack = fa
         getComputedStyle(surface).visibility === "hidden"
       );
     });
-    assert.equal(stylesheetHeld, true);
+    assert.equal(held(), true);
     assert.equal(await back.evaluate((element) => element.matches(":focus")), true);
     if (expire === "styles") {
       await expirePause(page, 100);
@@ -658,7 +678,7 @@ async function checkBodyEditorEntry(page, { preloaded, expire, returnToBack = fa
       );
     }
 
-    stylesheetReady.resolve();
+    release();
     await surface.waitFor();
     if (expire === "styles") {
       assert.equal(await outcome.isVisible(), true);
@@ -669,10 +689,7 @@ async function checkBodyEditorEntry(page, { preloaded, expire, returnToBack = fa
         .and(editor.locator(":focus"))
         .waitFor();
     }
-  } finally {
-    stylesheetReady.resolve();
-    await page.unroute(stylesheet, holdStyles);
-  }
+  });
 }
 
 async function checkDetailAfterDeadline(page, workspace, editor) {
@@ -803,7 +820,8 @@ async function checkDecisionWhileLoading(page, workspace, breakpoints, back, dec
       await page.waitForFunction(
         () => document.querySelector("app-shell").breakpoints.selectedExpired,
       );
-      await page.evaluate(() => document.querySelector("app-shell").breakpoints.$whenRendered());
+      // $whenRendered() also waits for the descendant stylesheet held by this fixture.
+      await outcome.waitFor({ state: "attached" });
     });
   }
   await outcome.and(workspace.locator(":focus")).waitFor();
