@@ -9,7 +9,7 @@ for target in "${targets[@]}"; do
     corpora=("fuzz/seeds/$target")
     if [[ -d "fuzz/corpus/$target" ]]; then corpora+=("fuzz/corpus/$target"); fi
     replay_log="$(mktemp)"
-    if ! cargo +nightly-2026-10-01 fuzz coverage \
+    if ! cargo +nightly-2026-12-14 fuzz coverage \
         --target-dir "$target_dir" \
         "$target" \
         "${corpora[@]}" -- \
@@ -22,7 +22,7 @@ for target in "${targets[@]}"; do
     rm -f "$replay_log"
 done
 
-llvm_cov="$(rustc +nightly-2026-10-01 --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-cov"
+llvm_cov="$(rustc +nightly-2026-12-14 --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-cov"
 if [[ ! -x "$llvm_cov" ]]; then
     echo 'llvm-tools-preview is required for fuzz coverage reporting.' >&2
     exit 2

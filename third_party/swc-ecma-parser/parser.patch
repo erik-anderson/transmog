@@ -10,7 +10,7 @@ diff --git a/src/error.rs b/src/error.rs
      Eof,
      DeclNotAllowed,
  
-@@ -307,6 +309,7 @@
+@@ -308,6 +310,7 @@
      #[inline(never)]
      pub fn msg(&self) -> Cow<'static, str> {
          match self {
@@ -21,7 +21,7 @@ diff --git a/src/error.rs b/src/error.rs
 diff --git a/src/lib.rs b/src/lib.rs
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -290,3 +290,16 @@
+@@ -291,3 +291,16 @@
  fn maybe_grow<R, F: FnOnce() -> R>(red_zone: usize, stack_size: usize, callback: F) -> R {
      stacker::maybe_grow(red_zone, stack_size, callback)
  }
@@ -41,7 +41,7 @@ diff --git a/src/lib.rs b/src/lib.rs
 diff --git a/src/parser/expr.rs b/src/parser/expr.rs
 --- a/src/parser/expr.rs
 +++ b/src/parser/expr.rs
-@@ -1276,7 +1276,7 @@
+@@ -1311,7 +1311,7 @@
          let syntax = self.input().syntax();
  
          if !syntax.typescript() {
@@ -50,23 +50,23 @@ diff --git a/src/parser/expr.rs b/src/parser/expr.rs
                  expr = match self
                      .parse_subscript_without_type_args::<NO_COMPUTED>(expr, no_call, syntax)?
                  {
-@@ -1286,13 +1286,14 @@
+@@ -1321,13 +1321,14 @@
              }
          } else {
              let start = expr.span_lo();
 -            loop {
 +            for _ in 0..128 {
-                 expr = match self.parse_subscript::<NO_COMPUTED>(start, expr, no_call)? {
-                     (expr, false) => return Ok(expr),
-                     (expr, true) => expr,
+                 expr = match self.parse_subscript::<NO_COMPUTED>(start, expr, context)? {
+                     PostfixStep::Continue(expr) => expr,
+                     PostfixStep::Finish(parsed) => return Ok(parsed),
                  }
              }
          }
 +        syntax_error!(self, SyntaxError::ResourceLimit)
      }
  
-     /// returned bool is true if this method should be called again.
-@@ -2122,7 +2123,7 @@
+     /// Continue a postfix chain or return a constructor-owned type argument
+@@ -2156,7 +2157,7 @@
          mut left: Box<Expr>,
          mut min_prec: u8,
      ) -> PResult<Box<Expr>> {
@@ -75,7 +75,7 @@ diff --git a/src/parser/expr.rs b/src/parser/expr.rs
              let (next_left, next_prec) = self.parse_bin_op_recursively_inner(left, min_prec)?;
  
              let Some(next_prec) = next_prec else {
-@@ -2132,6 +2133,7 @@
+@@ -2166,6 +2167,7 @@
              min_prec = next_prec;
              left = next_left;
          }
@@ -83,7 +83,7 @@ diff --git a/src/parser/expr.rs b/src/parser/expr.rs
      }
  
      /// Returns `(left, Some(next_prec))` or `(expr, None)`.
-@@ -2172,7 +2174,12 @@
+@@ -2207,7 +2209,12 @@
                  let mut node = left;
                  let mut cur = cur;
  
@@ -99,7 +99,7 @@ diff --git a/src/parser/expr.rs b/src/parser/expr.rs
 diff --git a/src/parser/input.rs b/src/parser/input.rs
 --- a/src/parser/input.rs
 +++ b/src/parser/input.rs
-@@ -118,6 +118,13 @@
+@@ -145,6 +145,13 @@
      pub cur: TokenAndSpan,
      /// Peeked token
      pub next: Option<NextTokenAndSpan>,
@@ -113,7 +113,7 @@ diff --git a/src/parser/input.rs b/src/parser/input.rs
  }
  
  impl<I: Tokens> Buffer<I> {
-@@ -256,6 +263,9 @@
+@@ -283,6 +290,9 @@
              cur: TokenAndSpan::new(Token::Eof, prev_span, false),
              prev_span,
              next: None,
@@ -123,7 +123,7 @@ diff --git a/src/parser/input.rs b/src/parser/input.rs
          }
      }
  
-@@ -379,6 +389,33 @@
+@@ -407,6 +417,33 @@
  
      /// IdentifierName permits escaped reserved words, unlike keyword syntax.
      pub(crate) fn bump_without_escape_check(&mut self) {
@@ -157,7 +157,7 @@ diff --git a/src/parser/input.rs b/src/parser/input.rs
          let next = if self.next.is_none() {
              self.iter.next_token()
          } else {
-@@ -390,6 +427,18 @@
+@@ -418,6 +455,18 @@
          };
          self.prev_span = self.cur.span;
          self.set_cur(next);
@@ -190,7 +190,7 @@ diff --git a/src/parser/stmt.rs b/src/parser/stmt.rs
 diff --git a/src/parser/typescript.rs b/src/parser/typescript.rs
 --- a/src/parser/typescript.rs
 +++ b/src/parser/typescript.rs
-@@ -1072,7 +1072,12 @@
+@@ -1157,7 +1157,12 @@
              self.emit_err(dot_span, SyntaxError::TS1005)
          }
          let mut entity = TsEntityName::Ident(init.into());
@@ -203,7 +203,7 @@ diff --git a/src/parser/typescript.rs b/src/parser/typescript.rs
              let dot_start = self.input().cur_pos();
              let cur = self.input().cur();
              if cur != Token::Hash && !cur.is_word() {
-@@ -3642,6 +3647,7 @@
+@@ -3708,6 +3713,7 @@
  
          let mut ty = self.parse_ts_non_array_type()?;
  
@@ -211,7 +211,7 @@ diff --git a/src/parser/typescript.rs b/src/parser/typescript.rs
          while !self.input().had_line_break_before_cur() {
              let has_index = if self.input_mut().eat(Token::LBracket) {
                  true
-@@ -3674,6 +3680,10 @@
+@@ -3740,6 +3746,10 @@
                  break;
              }
  

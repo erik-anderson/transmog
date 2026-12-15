@@ -21,7 +21,7 @@ COMMIT = "a" * 40
 
 
 def sdk(root, architecture="x64"):
-    vc = root / "VC/Tools/MSVC/14.51.36231"
+    vc = root / "VC/Tools/MSVC/14.52.37025"
     kit = root / "Windows Kits/10"
     includes = [vc / "include", *[kit / "Include/10.0.26100.0" / part for part in ("ucrt", "shared", "um", "winrt")]]
     markers = (("vcruntime.h", "yvals_core.h"), ("corecrt.h",), ("sdkddkver.h",), ("windows.h",), ())
@@ -84,6 +84,22 @@ class CrossToolchainTests(unittest.TestCase):
             cross.configure(self.environment, cross.ARM64, root=self.root, host=cross.X64)
         self.assertEqual(self.environment["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")[0], r"-Clink-arg=C:\owned\library.lib")
 
+    def test_cross_refresh_preserves_custom_tools_and_library_precedence(self):
+        custom = self.root / ".tools/llvm/custom/bin/clang-cl.exe"
+        old = self.root / ".tools/msvc-18.11.3/VC/Tools/MSVC/14.51.36231/lib/arm64"
+        crt, ucrt, um = self.environment["LIB"].split(";")
+        self.environment.update({
+            "LIB": ";".join([ucrt, um, crt]),
+            "CC_AARCH64_PC_WINDOWS_MSVC": str(custom),
+            "CARGO_ENCODED_RUSTFLAGS": "-Lnative=" + str(old) + "\x1f-Clto",
+        })
+        with patch.object(cross.shutil, "which", side_effect=lambda name, **_: "C:/native/" + name + ".exe"):
+            cross.configure(self.environment, cross.ARM64, root=self.root, host=cross.X64)
+        self.assertEqual(self.environment["CC_AARCH64_PC_WINDOWS_MSVC"], str(custom))
+        flags = self.environment["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
+        self.assertEqual(flags[:2], ["-Lnative=" + str(Path(crt).parent / "arm64"), "-Clto"])
+        self.assertEqual(len(flags), 4)
+
     def test_missing_arm64_toolset_fails_before_compilation(self):
         path = cross.target_libraries(self.environment, cross.ARM64)[0]
         for child in path.iterdir():
@@ -136,7 +152,7 @@ class CrossToolchainTests(unittest.TestCase):
         results = []
         for name in ("x64-checkout-on-D", "arm64-checkout-on-C"):
             root = self.root / name
-            directory = root / ".tools/llvm/bin"
+            directory = root / ".tools/llvm-23.1.7/bin"
             directory.mkdir(parents=True)
             (directory / "libclang.dll").write_bytes(b"pinned host-specific tool")
             with patch.dict(os.environ, {value: "" for value in engine.ABI_ENV}), patch.dict(os.environ, LIBCLANG_PATH=str(directory)):

@@ -15,6 +15,7 @@ if sys.version_info < (3, 11):
     raise SystemExit("Transmog development requires Python 3.11 or newer.")
 
 ROOT = Path(__file__).resolve().parent.parent
+WINDOWS_LLVM_BIN = Path(".tools/llvm-23.1.7/bin")
 
 
 def executable(name: str, environment: dict[str, str] | None = None) -> str:
@@ -112,15 +113,17 @@ def development_environment(*, root=ROOT, environment=None, platform=None, targe
         raise ValueError("Windows target configuration requires a Windows host")
     bins = []
     if windows:
+        import windows_cross as cross
+
         architecture = "arm64" if host_platform.machine().lower() in {"arm64", "aarch64"} else "x64"
         cmake_architecture = "arm64" if architecture == "arm64" else "x86_64"
-        bins = [root / ".tools/llvm/bin", root / f".tools/cmake/cmake-4.4.4-windows-{cmake_architecture}/bin",
+        bins = [root / WINDOWS_LLVM_BIN, root / f".tools/cmake/cmake-4.5.1-windows-{cmake_architecture}/bin",
                 root / ".tools/ninja", root / ".tools/nasm/nasm-3.02"]
         bins = [directory for directory in bins if directory.is_dir()]
         vswhere = Path(env.get("ProgramFiles(x86)", "C:/Program Files (x86)")) / "Microsoft Visual Studio/Installer/vswhere.exe"
         vc = None
         sdk = Path(env.get("ProgramFiles(x86)", "C:/Program Files (x86)")) / "Windows Kits/10"
-        pinned_installation = root / ".tools/msvc"
+        pinned_installation = root / ".tools/msvc-18.13.1"
         if not pinned_installation.exists() and vswhere.is_file():
             installation = subprocess.run(
                 [str(vswhere), "-latest", "-products", "*", "-requires",
@@ -129,12 +132,14 @@ def development_environment(*, root=ROOT, environment=None, platform=None, targe
             if installation:
                 tools = Path(installation) / "VC/Tools/MSVC"
                 vc = max((p for p in tools.iterdir() if p.is_dir()), key=version_key, default=None)
+                if vc:
+                    cross.clear_private_msvc(env, root)
         # Hosted builds install one fixed catalog privately. A runner-image
         # update must not select a newer MSVC toolset between engine production
         # and native validation. Local checkouts without this installation keep
         # using their configured Visual Studio tools.
         if pinned_installation.exists():
-            vc = pinned_installation / "VC/Tools/MSVC/14.51.36231"
+            vc = pinned_installation / "VC/Tools/MSVC/14.52.37025"
             host_tools = "Hostarm64" if architecture == "arm64" else "Hostx64"
             if not (vc / f"bin/{host_tools}/{architecture}/link.exe").is_file():
                 raise RuntimeError("The fixed MSVC installation is incomplete; rerun scripts/setup-windows-msvc.ps1.")
@@ -158,7 +163,8 @@ def development_environment(*, root=ROOT, environment=None, platform=None, targe
             bins += [vc / f"bin/{host_tools}/{architecture}", sdk / f"bin/{version}/{architecture}"]
             if pinned_installation.exists():
                 suffix = "AARCH64_PC_WINDOWS_MSVC" if architecture == "arm64" else "X86_64_PC_WINDOWS_MSVC"
-                env.setdefault("CARGO_TARGET_" + suffix + "_LINKER", str(vc / f"bin/{host_tools}/{architecture}/link.exe"))
+                cross.set_tool(env, "CARGO_TARGET_" + suffix + "_LINKER",
+                               vc / f"bin/{host_tools}/{architecture}/link.exe", root, cross.MSVC_LINKER)
             env["LIB"] = ";".join(map(str, [vc / f"lib/{architecture}", sdk / f"Lib/{version}/ucrt/{architecture}", sdk / f"Lib/{version}/um/{architecture}"]))
             env["INCLUDE"] = ";".join(map(str, [vc / "include", *[sdk / f"Include/{version}/{part}" for part in ("ucrt", "shared", "um", "winrt")]]))
         elif not vc and architecture == "x64":
@@ -193,16 +199,14 @@ def development_environment(*, root=ROOT, environment=None, platform=None, targe
         executable(tool, env)
     env["CMAKE_GENERATOR"] = "Ninja"
     env["CMAKE_MAKE_PROGRAM"] = executable("ninja", env)
-    if windows and not env.get("LIBCLANG_PATH"):
+    if windows:
         clang_dir = Path(executable("clang", env)).parent
         if (clang_dir / "libclang.dll").is_file():
-            env["LIBCLANG_PATH"] = str(clang_dir)
+            cross.set_tool(env, "LIBCLANG_PATH", clang_dir, root, cross.LLVM_BIN)
     env["TRANSMOG_PYTHON"] = sys.executable
     if windows:
-        from windows_cross import configure
-        configure(env, target or env.get("CARGO_BUILD_TARGET") or
-                  ("aarch64-pc-windows-msvc" if architecture == "arm64" else "x86_64-pc-windows-msvc"),
-                  root=root, host="aarch64-pc-windows-msvc" if architecture == "arm64" else "x86_64-pc-windows-msvc")
+        host = cross.ARM64 if architecture == "arm64" else cross.X64
+        cross.configure(env, target or env.get("CARGO_BUILD_TARGET") or host, root=root, host=host)
     return env
 
 

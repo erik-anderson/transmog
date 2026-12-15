@@ -35,7 +35,7 @@ evolve_target() {
     fi
     cp -a "fuzz/seeds/$target/." "$work/"
 
-    cargo +nightly-2026-10-01 fuzz run "$target" "$work" -- \
+    cargo +nightly-2026-12-14 fuzz run "$target" "$work" -- \
         -len_control=0 \
         -max_len="$max_len" \
         -rss_limit_mb=2048 \
@@ -43,7 +43,7 @@ evolve_target() {
         -verbosity=0 \
         "$(campaign_limit)" \
         "$@"
-    cargo +nightly-2026-10-01 fuzz cmin "$target" "$work" -- \
+    cargo +nightly-2026-12-14 fuzz cmin "$target" "$work" -- \
         -max_len="$max_len" \
         -verbosity=0 \
         "$@"

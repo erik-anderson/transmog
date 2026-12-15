@@ -29,21 +29,21 @@ runs:
     - name: Check for a checkpoint published by another producer
       id: existing
       if: inputs.enabled == 'true' && inputs.restored != 'true'
-      uses: actions/cache/restore@a7833574556fa59680c1b7cb190c1735db73ebf0 # v5.0.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ inputs.path }}
         key: ${{ inputs.key }}
         lookup-only: true
     - name: Attempt cache upload only when absent
       if: inputs.enabled == 'true' && inputs.restored != 'true' && steps.existing.outputs.cache-hit != 'true'
-      uses: actions/cache/save@a7833574556fa59680c1b7cb190c1735db73ebf0 # v5.0.0
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ inputs.path }}
         key: ${{ inputs.key }}
     - name: Confirm exact cache availability
       id: confirmed
       if: inputs.enabled == 'true'
-      uses: actions/cache/restore@a7833574556fa59680c1b7cb190c1735db73ebf0 # v5.0.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ inputs.path }}
         key: ${{ inputs.key }}

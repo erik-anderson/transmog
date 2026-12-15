@@ -71,13 +71,13 @@ foreign-types = "=0.5.0"
 brotli = "=9.1.5"
 bytes = { version = "1.11.1", features = ["serde"] }
 stacker = "=0.1.25"
-swc_common = { version = "=26.0.0", features = ["sourcemap"] }
-swc_ecma_ast = "=29.0.2"
-swc_ecma_parser = "=46.1.2"
-swc_ecma_codegen = "=32.0.5"
-swc_ecma_transforms_base = { version = "=50.0.3", features = ["inline-helpers"] }
-swc_ecma_transforms_typescript = "=56.0.1"
-swc_ecma_visit = "=29.0.0"
+swc_common = { version = "=28.0.0", features = ["sourcemap"] }
+swc_ecma_ast = "=31.0.1"
+swc_ecma_parser = "=48.1.1"
+swc_ecma_codegen = "=34.0.2"
+swc_ecma_transforms_base = { version = "=52.0.4", features = ["inline-helpers"] }
+swc_ecma_transforms_typescript = "=58.0.0"
+swc_ecma_visit = "=31.0.0"
 url = "=2.5.9"
 v8 = { version = "=158.1.0", default-features = false, features = ["simdutf"] }
 crc32fast = "1.5.3"

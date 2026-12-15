@@ -4,14 +4,14 @@ param([switch]$VerifyDownloadsOnly)
 $ErrorActionPreference = 'Stop'
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
 $downloadsRoot = Join-Path $repositoryRoot '.tools/downloads'
-$installation = Join-Path $repositoryRoot '.tools/msvc'
-$version = '14.51.36231'
-$bootstrapper = Join-Path $downloadsRoot 'vs_BuildTools-18.11.3.exe'
-$expectedHash = 'EA54B67BFAC576B6DD097F84EEAF6893780D2A613F90448FF038E8A2777A0AFB'
+$installation = Join-Path $repositoryRoot '.tools/msvc-18.13.1'
+$version = '14.52.37025'
+$bootstrapper = Join-Path $downloadsRoot 'vs_BuildTools-18.13.1.exe'
+$expectedHash = '28426B5F52CC45337C18ABF02DC712AD6A95FF2DD409B885AE82988267954E78'
 # Fixed-version bootstrapper from Microsoft's Visual Studio release history.
 # Its catalog, rather than the runner image's rolling Latest component, selects
 # the headers, CRT libraries and native linker for both architectures.
-$url = 'https://download.visualstudio.microsoft.com/download/pr/5f474104-723f-4007-bf4c-92e42a23dcc6/ea54b67bfac576b6dd097f84eeaf6893780d2a613f90448ff038e8a2777a0afb/vs_BuildTools.exe'
+$url = 'https://download.visualstudio.microsoft.com/download/pr/18746c57-ad0d-4e09-afa4-bf2531c3244f/28426b5f52cc45337c18abf02dc712ad6a95ff2dd409b885ae82988267954e78/vs_BuildTools.exe'
 New-Item -ItemType Directory -Force -Path $downloadsRoot | Out-Null
 if (-not (Test-Path -LiteralPath $bootstrapper)) {
     Invoke-WebRequest -Uri $url -OutFile $bootstrapper
@@ -32,7 +32,7 @@ if (-not (Test-Path -LiteralPath $toolset)) {
     # image's Visual Studio installation or following its moving channel.
     $arguments = @('--quiet', '--wait', '--norestart', '--nocache',
         '--installPath', ('"' + $installation + '"'),
-        # These Latest components belong to the fixed 18.11.3 catalog, not the
+        # These Latest components belong to the fixed 18.13.1 catalog, not the
         # rolling runner catalog, and include the generic vcvarsall entry point.
         '--add', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
         '--add', 'Microsoft.VisualStudio.Component.VC.Tools.ARM64')
@@ -61,7 +61,7 @@ $hostTools = if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -e
 if (-not (Test-Path -LiteralPath (Join-Path $toolset "bin/$hostTools/link.exe") -PathType Leaf)) {
     throw 'Fixed MSVC native linker is missing.'
 }
-Write-Host "Verified fixed MSVC $version from Visual Studio Build Tools 18.11.3."
+Write-Host "Verified fixed MSVC $version from Visual Studio Build Tools 18.13.1."
 $files = @{}
 foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $toolset 'include') -File | Where-Object Name -In @('vcruntime.h', 'yvals_core.h')) +
         @(Get-Item -LiteralPath (Join-Path $toolset "bin/$hostTools/link.exe"))) {
@@ -69,6 +69,6 @@ foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $toolset 'include') -F
 }
 $report = Join-Path $repositoryRoot 'artifacts/windows-msvc.json'
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $report) | Out-Null
-@{ Version = $version; Distribution = '18.11.3'; BootstrapperSha256 = $expectedHash.ToLowerInvariant();
+@{ Version = $version; Distribution = '18.13.1'; BootstrapperSha256 = $expectedHash.ToLowerInvariant();
     Installation = $installation; HostTools = $hostTools; Files = $files } |
     ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $report -Encoding utf8

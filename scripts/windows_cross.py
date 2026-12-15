@@ -2,10 +2,61 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import shutil
 
 X64 = "x86_64-pc-windows-msvc"
 ARM64 = "aarch64-pc-windows-msvc"
+
+# Match only the layouts written by development_environment. A custom
+# compiler under the same .tools tree must survive repeated setup.
+LLVM_BIN = r"llvm(?:-\d+\.\d+\.\d+)?/bin"
+MSVC_INSTALL = r"msvc(?:-\d+\.\d+\.\d+)?"
+MSVC_TOOLS = MSVC_INSTALL + r"/VC/Tools/MSVC/\d+\.\d+\.\d+"
+MSVC_LINKER = MSVC_TOOLS + r"/bin/Host(x64|arm64)/\1/link\.exe"
+
+
+def managed_path(root, value, pattern):
+    """Recognize paths set by this checkout, including earlier tool releases."""
+    if not value:
+        return False
+    try:
+        relative = Path(value).relative_to(root / ".tools")
+    except ValueError:
+        return False
+    return re.fullmatch(pattern, relative.as_posix(), re.I) is not None
+
+
+def set_tool(environment, name, value, root, pattern):
+    # A repeated dev-env invocation should refresh its own defaults only.
+    # Windows uppercases imported environment keys, including target triples.
+    if name not in environment and name.upper() in environment:
+        name = name.upper()
+    current = environment.get(name)
+    if not current or managed_path(root, current, pattern):
+        environment[name] = str(value)
+
+
+def clear_private_msvc(environment, root):
+    # Restore normal discovery between private installs. Writing the system
+    # linker into Cargo's override would mask the next private toolset.
+    defaults = {
+        "VSINSTALLDIR": MSVC_INSTALL,
+        "GYP_MSVS_OVERRIDE_PATH": MSVC_INSTALL,
+        "VS2026_INSTALL": MSVC_INSTALL,
+        "VCINSTALLDIR": MSVC_INSTALL + "/VC",
+        "VCTOOLSINSTALLDIR": MSVC_TOOLS,
+        "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER": MSVC_LINKER,
+        "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER": MSVC_LINKER,
+    }
+    for name in list(environment):
+        pattern = defaults.get(name.upper())
+        if pattern and managed_path(root, environment[name], pattern):
+            path = Path(environment.pop(name))
+            if name.upper() == "VCTOOLSINSTALLDIR":
+                for key in ("VCToolsVersion", "VCTOOLSVERSION"):
+                    if environment.get(key) == path.name:
+                        del environment[key]
 
 
 def target_libraries(environment, target):
@@ -36,6 +87,14 @@ def configure(environment, target, *, root, host):
     # Cargo applies these encoded rustflags only to the explicitly selected target.
     flags = environment.get("CARGO_ENCODED_RUSTFLAGS")
     flags = flags.split("\x1f") if flags else environment.get("RUSTFLAGS", "").split()
+    # Replace a previous toolset's CRT search path in place, preserving its
+    # precedence relative to the SDK and any additional user-supplied paths.
+    crt = next((path for path in libraries if path.match("VC/Tools/MSVC/*/lib/arm64")), None)
+    for index, flag in enumerate(flags):
+        if flag.startswith("-Lnative=") and managed_path(root, flag.removeprefix("-Lnative="), MSVC_TOOLS + "/lib/arm64"):
+            if crt is None:
+                raise ValueError("Cannot identify the replacement MSVC ARM64 library directory")
+            flags[index] = "-Lnative=" + str(crt)
     for directory in libraries:
         argument = "-Lnative=" + str(directory)
         if argument not in flags:
@@ -47,9 +106,9 @@ def configure(environment, target, *, root, host):
     archiver = shutil.which("llvm-lib", path=environment["PATH"])
     if not clang or not archiver:
         raise ValueError("Native clang-cl and llvm-lib are required for cross-compilation")
-    environment.setdefault("CC_" + suffix, clang)
-    environment.setdefault("CXX_" + suffix, clang)
-    environment.setdefault("AR_" + suffix, archiver)
+    set_tool(environment, "CC_" + suffix, clang, root, LLVM_BIN + r"/clang-cl\.exe")
+    set_tool(environment, "CXX_" + suffix, clang, root, LLVM_BIN + r"/clang-cl\.exe")
+    set_tool(environment, "AR_" + suffix, archiver, root, LLVM_BIN + r"/llvm-lib\.exe")
     environment.setdefault("CFLAGS_" + suffix, "--target=" + target)
     environment.setdefault("CXXFLAGS_" + suffix, "--target=" + target)
     # CMake's checks link executables before Rust links the final application.

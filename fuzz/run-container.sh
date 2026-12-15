@@ -24,7 +24,7 @@ run_target() {
     local max_len="$2"
     shift 2
     prepare_corpus "$target"
-    cargo +nightly-2026-10-01 fuzz run "$target" "$corpus_root/$target" -- \
+    cargo +nightly-2026-12-14 fuzz run "$target" "$corpus_root/$target" -- \
         -len_control=0 \
         -max_len="$max_len" \
         -rss_limit_mb=2048 \

@@ -6,7 +6,11 @@ $environmentJson = & (Get-TransmogPython) (Join-Path $PSScriptRoot 'dev-env.py')
 if ($LASTEXITCODE -ne 0) { throw 'Development environment configuration failed.' }
 $environment = ($environmentJson -join "`n") | ConvertFrom-Json -AsHashtable
 foreach ($entry in $environment.GetEnumerator()) {
-    [Environment]::SetEnvironmentVariable($entry.Key, [string]$entry.Value, 'Process')
+    if ($null -eq $entry.Value) {
+        Remove-Item -LiteralPath "Env:$($entry.Key)"
+    } else {
+        [Environment]::SetEnvironmentVariable($entry.Key, [string]$entry.Value, 'Process')
+    }
 }
 if ($Check) {
     Invoke-TransmogPython 'dev-env.py' (@('--check') + $targetArguments)

@@ -1,6 +1,6 @@
 # Pinned SWC parser safety patch
 
-This directory preserves the published `swc_ecma_parser` 46.1.2 crate, with a
+This directory preserves the published `swc_ecma_parser` 48.1.1 crate, with a
 narrow resource-safety patch. The archive and every local file are SHA-256
 recorded in `transmog-snapshot.json`; `parser.patch` contains the complete diff
 against the published archive. Do not edit the Cargo registry cache.

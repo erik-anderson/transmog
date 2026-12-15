@@ -9,9 +9,16 @@ use crate::{
     error::SyntaxError,
     input::Tokens,
     lexer::Token,
-    parser::{util::IsSimpleParameterList, BoundaryContext, FunctionKind, TypeContext},
+    parser::{
+        util::IsSimpleParameterList, BoundaryContext, FunctionKind, TsSpeculationKind, TypeContext,
+    },
     Context, PResult, Parser,
 };
+
+mod flow;
+pub(super) mod lookahead;
+
+use lookahead::ParameterStart;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParsingContext {
@@ -20,6 +27,17 @@ enum ParsingContext {
     TupleElementTypes,
     TypeMembers,
     TypeParametersOrArguments,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TsMethodSignatureKind {
+    Method,
+    Get,
+    Set,
+}
+
+fn can_follow_accessor_keyword(token: Token) -> bool {
+    token.is_word() || matches!(token, Token::LBracket | Token::Str | Token::Num | Token::At)
 }
 
 /// Expression type arguments cannot split a comparison or shift operator.
@@ -33,6 +51,21 @@ enum AngleClose {
 enum UnionOrIntersection {
     Union,
     Intersection,
+}
+
+/// How identifier-led parameters are classified when looking for an anonymous
+/// Flow signature parameter such as the `T` in `(x: number, T) => void`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlowAnonParamWords {
+    /// Only generic references such as `Array<T>` start an anonymous type; a
+    /// bare word is left to the binding-pattern parser. Used for formal
+    /// parameters of `declare` signatures and for function-type lookahead,
+    /// where a word may still be a binding or a contextual keyword operand.
+    GenericOnly,
+    /// Any word that is not followed by `:`, `?`, or `=` starts an anonymous
+    /// type. Used by the shared Flow function-type signature parser, where
+    /// every parameter is either named or a type.
+    UnlessNamed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -529,6 +562,57 @@ impl<I: Tokens> Parser<I> {
         }))
     }
 
+    /// Parses a Flow inline interface type after its `interface` keyword.
+    ///
+    /// `interface { ... }` is represented as its body type literal. The AST has
+    /// no type node with a heritage list, so `interface extends A, B.C<T> { ...
+    /// }` is represented as the parenthesized intersection `(A & B.C<T> & {
+    /// ... })`: the base type references in source order, followed by the
+    /// body. This keeps every heritage name, its type arguments, and the body
+    /// members.
+    fn parse_flow_inline_interface_type(&mut self, start: BytePos) -> PResult<TsType> {
+        if !self.input_mut().eat(Token::Extends) {
+            return self.parse_ts_type_lit().map(TsType::from);
+        }
+
+        let mut types = Vec::with_capacity(2);
+        loop {
+            // Like interface declaration heritage, a base is a (qualified) type
+            // name with optional type arguments.
+            let base_start = self.cur_pos();
+            let type_name = self.parse_ts_entity_name(/* allow_reserved_words */ true)?;
+            // `Base<<T>() => T>` lexes its adjacent opening angles as `<<`.
+            let type_params = if self.is_ts_type_args_start() {
+                Some(self.parse_ts_type_args()?)
+            } else {
+                None
+            };
+            types.push(Box::new(TsType::TsTypeRef(TsTypeRef {
+                span: self.span(base_start),
+                type_name,
+                type_params,
+            })));
+
+            if !self.input_mut().eat(Token::Comma) {
+                break;
+            }
+        }
+
+        types.push(Box::new(TsType::TsTypeLit(self.parse_ts_type_lit()?)));
+
+        let span = self.span(start);
+        // The source is a single primary type, so the synthesized intersection
+        // is wrapped in parentheses. Otherwise a following postfix or prefix
+        // operator (`interface extends A {}[]`, `keyof interface extends A {}`)
+        // would apply only to the body when the AST is printed.
+        Ok(TsType::TsParenthesizedType(TsParenthesizedType {
+            span,
+            type_ann: Box::new(TsType::TsUnionOrIntersectionType(
+                TsUnionOrIntersectionType::TsIntersectionType(TsIntersectionType { span, types }),
+            )),
+        }))
+    }
+
     fn parse_flow_component_type(&mut self, start: BytePos) -> PResult<TsType> {
         let type_params = self.try_parse_ts_type_params(false, true)?;
         let component_params = self.parse_flow_component_params(false, false, true)?;
@@ -724,8 +808,8 @@ impl<I: Tokens> Parser<I> {
         debug_assert!(self.input().syntax().typescript());
         let mut buf = Vec::with_capacity(8);
         while !self.is_ts_list_terminator(kind) {
-            // Skipping "parseListElement" from the TS source since that's just for error
-            // handling.
+            // Skipping "parseListElement" from the TS source since that's just
+            // for error handling.
             buf.push(parse_element(self)?);
         }
         Ok(buf)
@@ -909,7 +993,8 @@ impl<I: Tokens> Parser<I> {
 
         debug_assert!(self.input().syntax().typescript());
 
-        let start = self.input().cur_pos(); // include the leading operator in the start
+        let start = self.input().cur_pos(); // include the leading operator in
+                                            // the start
         self.input_mut().eat(operator);
         trace_cur!(self, parse_ts_union_or_intersection_type__first_type);
 
@@ -1211,9 +1296,9 @@ impl<I: Tokens> Parser<I> {
                 })
             }
         })?;
-        // This reads the next token after the `>` too, so do this in the enclosing
-        // context. But be sure not to parse a regex in the jsx expression
-        // `<C<number> />`, so set exprAllowed = false
+        // This reads the next token after the `>` too, so do this in the
+        // enclosing context. But be sure not to parse a regex in the
+        // jsx expression `<C<number> />`, so set exprAllowed = false
         self.input_mut().set_expr_allowed(false);
         if close == AngleClose::Exact {
             self.expect_without_advance(Token::Gt)?;
@@ -1441,7 +1526,8 @@ impl<I: Tokens> Parser<I> {
                         })
                     };
                     if !should_treat_as_modifier {
-                        // `in` / `out` can be identifiers in Flow type parameters.
+                        // `in` / `out` can be identifiers in Flow type
+                        // parameters.
                         break;
                     }
 
@@ -1590,8 +1676,9 @@ impl<I: Tokens> Parser<I> {
                     if param.default.is_some() {
                         saw_default = true;
                     } else if saw_default {
-                        // Flow requires all subsequent parameters to provide defaults once
-                        // one default is introduced.
+                        // Flow requires all subsequent parameters to provide
+                        // defaults once one default is
+                        // introduced.
                         p.emit_err(param.span, SyntaxError::TS1005);
                     }
                 }
@@ -1769,51 +1856,30 @@ impl<I: Tokens> Parser<I> {
         }
     }
 
-    #[cfg_attr(
-        all(debug_assertions, feature = "tracing-spans"),
-        tracing::instrument(level = "debug", skip_all)
-    )]
-    pub(super) fn try_parse_ts_type_args(&mut self) -> Option<Box<TsTypeParamInstantiation>> {
-        trace_cur!(self, try_parse_ts_type_args);
-        debug_assert!(self.input().syntax().typescript());
-
-        self.try_parse_ts(|p| {
-            let type_args = p.parse_ts_type_args_in_expr()?;
-            let cur = p.input().cur();
-            if matches!(
-                cur,
-                Token::Lt
-                    | Token::Gt
-                    | Token::Eq
-                    | Token::RShift
-                    | Token::ZeroFillRShift
-                    | Token::RShiftEq
-                    | Token::ZeroFillRShiftEq
-                    | Token::GtEq
-                    | Token::Plus
-                    | Token::Minus
-                    | Token::LParen
-                    | Token::NoSubstitutionTemplateLiteral
-                    | Token::TemplateHead
-                    | Token::BackQuote
-            )
-            // these should be type
-            // arguments in function
-            // call or template, not
-            // instantiation
-            // expression
-            {
-                Ok(None)
-            } else if p.input().had_line_break_before_cur()
+    pub(super) fn can_follow_ts_instantiation(&mut self) -> bool {
+        let cur = self.input().cur();
+        // Calls and tagged templates own their type arguments; these tokens
+        // cannot follow a standalone instantiation expression.
+        !matches!(
+            cur,
+            Token::Lt
+                | Token::Gt
+                | Token::Eq
+                | Token::RShift
+                | Token::ZeroFillRShift
+                | Token::RShiftEq
+                | Token::ZeroFillRShiftEq
+                | Token::GtEq
+                | Token::Plus
+                | Token::Minus
+                | Token::LParen
+                | Token::NoSubstitutionTemplateLiteral
+                | Token::TemplateHead
+                | Token::BackQuote
+        ) && (self.input().had_line_break_before_cur()
                 || cur.is_bin_op()
                 // Unlike other assignments, `/=` can start a regexp on the same line.
-                || (cur != Token::DivEq && !p.is_start_of_expr())
-            {
-                Ok(Some(type_args))
-            } else {
-                Ok(None)
-            }
-        })
+                || (cur != Token::DivEq && !self.is_start_of_expr()))
     }
 
     /// `tsTryParseType`
@@ -2108,10 +2174,10 @@ impl<I: Tokens> Parser<I> {
         debug_assert!(self.input().syntax().typescript());
 
         let start = self.cur_pos();
-        // TypeScript allows computed property names with literal expressions in enums.
-        // Non-literal computed properties (like ["a" + "b"]) are rejected.
-        // We normalize literal computed properties (["\t"] → "\t") to keep AST simple.
-        // See https://github.com/swc-project/swc/issues/11160
+        // TypeScript allows computed property names with literal expressions in
+        // enums. Non-literal computed properties (like ["a" + "b"]) are
+        // rejected. We normalize literal computed properties (["\t"] →
+        // "\t") to keep AST simple. See https://github.com/swc-project/swc/issues/11160
         let cur = self.input().cur();
         let id = if cur == Token::Str {
             TsEnumMemberId::Str(self.parse_str_lit())
@@ -2148,7 +2214,8 @@ impl<I: Tokens> Parser<I> {
                     TsEnumMemberId::Str(str_lit)
                 }
                 Expr::Tpl(mut tpl) if tpl.exprs.is_empty() => {
-                    // Template literal without substitution: [`hello`] → "hello"
+                    // Template literal without substitution: [`hello`] →
+                    // "hello"
 
                     let tpl = mem::take(tpl.quasis.first_mut().unwrap());
 
@@ -2391,115 +2458,25 @@ impl<I: Tokens> Parser<I> {
         Ok(heritage)
     }
 
-    /// `tsSkipParameterStart`
-    fn skip_ts_parameter_start(&mut self) -> PResult<bool> {
-        debug_assert!(self.input().syntax().typescript());
-
-        let _ = self.eat_any_ts_modifier()?;
-
-        let cur = self.input().cur();
-
-        if cur == Token::Void {
-            Ok(false)
-        } else if cur.is_word() || cur == Token::This {
-            self.bump();
-            Ok(true)
-        } else if (cur == Token::LBrace || cur == Token::LBracket)
-            && self.parse_binding_pat_or_ident(false).is_ok()
-        {
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-
-    /// `tsIsUnambiguouslyStartOfFunctionType`
-    fn is_ts_unambiguously_start_of_fn_type(&mut self) -> PResult<bool> {
-        debug_assert!(self.input().syntax().typescript());
-
-        let disallow_flow_anon_fn_type = self.is_flow_syntax()
-            && self
-                .type_ctx()
-                .contains(TypeContext::DisallowFlowAnonFnType);
-
+    /// Recognize TypeScript parameters without parsing their initializers.
+    fn is_function_type_after_pattern(&mut self) -> PResult<bool> {
         self.assert_and_bump(Token::LParen);
-        let starts_with_parenthesized_object_or_array =
-            matches!(self.input().cur(), Token::LBrace | Token::LBracket);
-
-        let cur = self.input().cur();
-        let starts_with_flow_renders = self.input().syntax().flow()
-            && cur.is_word()
-            && cur.take_word(&self.input) == atom!("renders");
-        if cur == Token::RParen || cur == Token::DotDotDot {
-            // ( )
-            // ( ...
+        if matches!(self.input().cur(), Token::RParen | Token::DotDotDot) {
             return Ok(true);
         }
-        if self.skip_ts_parameter_start()? {
-            let cur = self.input().cur();
-            if cur == Token::QuestionMark
-                && !(self.is_flow_syntax()
-                    && peek!(self).is_some_and(|peek| {
-                        !matches!(
-                            peek,
-                            Token::Colon | Token::Comma | Token::Eq | Token::RParen
-                        )
-                    }))
-            {
-                return Ok(true);
+        match self.probe_parameter_start()? {
+            ParameterStart::Initializer => Ok(true),
+            ParameterStart::Pattern => {
+                if matches!(
+                    self.input().cur(),
+                    Token::QuestionMark | Token::Colon | Token::Comma | Token::Eq
+                ) {
+                    return Ok(true);
+                }
+                Ok(self.input_mut().eat(Token::RParen) && self.input().is(Token::Arrow))
             }
-
-            if matches!(cur, Token::Colon | Token::Comma | Token::Eq) {
-                // ( xxx :
-                // ( xxx ,
-                // ( xxx ?
-                // ( xxx =
-                if starts_with_flow_renders && cur == Token::Comma {
-                    return Ok(false);
-                }
-                if disallow_flow_anon_fn_type && starts_with_parenthesized_object_or_array {
-                    return Ok(false);
-                }
-                return Ok(true);
-            }
-            if self.input_mut().eat(Token::RParen) && self.input().cur() == Token::Arrow {
-                if starts_with_flow_renders {
-                    return Ok(false);
-                }
-                if disallow_flow_anon_fn_type {
-                    // In arrow return type context, `(T) => U` should bind to
-                    // the outer arrow unless the function type is parenthesized.
-                    return Ok(false);
-                }
-                // ( xxx ) =>
-                return Ok(true);
-            }
+            ParameterStart::None => Ok(false),
         }
-
-        if self.is_flow_syntax()
-            && self
-                .try_parse_ts(|p| p.try_parse_flow_anon_signature_param(0))
-                .is_some()
-        {
-            if self.input().is(Token::Comma) {
-                if disallow_flow_anon_fn_type && starts_with_parenthesized_object_or_array {
-                    return Ok(false);
-                }
-                return Ok(true);
-            }
-
-            if self.input_mut().eat(Token::RParen) && self.input().cur() == Token::Arrow {
-                if disallow_flow_anon_fn_type {
-                    // In arrow return type context, `(T) => U` should bind to
-                    // the outer arrow unless the function type is parenthesized.
-                    return Ok(false);
-                }
-
-                return Ok(true);
-            }
-        }
-
-        Ok(false)
     }
 
     fn is_ts_start_of_fn_type(&mut self) -> bool {
@@ -2509,10 +2486,13 @@ impl<I: Tokens> Parser<I> {
             return true;
         }
 
-        self.input().cur() == Token::LParen
-            && self
-                .ts_look_ahead(Self::is_ts_unambiguously_start_of_fn_type)
-                .unwrap_or_default()
+        !self.is_flow_syntax()
+            && self.input().cur() == Token::LParen
+            && self.ts_look_ahead(|p| {
+                p.with_computed_key_lookahead(|p| {
+                    p.is_function_type_after_pattern().unwrap_or_default()
+                })
+            })
     }
 
     /// `tsIsUnambiguouslyIndexSignature`
@@ -2716,56 +2696,38 @@ impl<I: Tokens> Parser<I> {
 
         debug_assert!(self.input().syntax().typescript());
 
-        fn pat_to_ts_fn_param<I: Tokens>(p: &mut Parser<I>, pat: Pat) -> PResult<TsFnParam> {
-            let item = match pat {
-                Pat::Ident(pat) => {
-                    if p.input().syntax().flow() && &*pat.id.sym == "static" {
-                        p.emit_err(
-                            pat.span(),
-                            SyntaxError::InvalidIdentInStrict(atom!("static")),
-                        );
-                    }
-
-                    TsFnParam::Ident(pat)
-                }
-                Pat::Array(pat) => TsFnParam::Array(pat),
-                Pat::Object(pat) => TsFnParam::Object(pat),
-                Pat::Rest(pat) => TsFnParam::Rest(pat),
-                _ => unexpected!(
-                    p,
-                    "an identifier, [ for an array pattern, { for an object patter or ... for a \
-                     rest pattern"
-                ),
-            };
-
-            Ok(item)
-        }
-
         if self.input().syntax().flow() && self.type_ctx().contains(TypeContext::InType) {
-            let list = self.parse_parameter_list(|p, index| {
-                if p.flow_starts_like_anon_signature_param() {
-                    if let Some(param) =
-                        p.try_parse_ts(|p| p.try_parse_flow_anon_signature_param(index))
-                    {
-                        return Ok(param);
-                    }
-                }
-                let pat_start = p.cur_pos();
-                let pat = if p.input_mut().eat(Token::DotDotDot) {
-                    p.parse_rest_parameter(pat_start)?
-                } else {
-                    p.parse_formal_param_pat()?
-                };
-                pat_to_ts_fn_param(p, pat)
-            })?;
+            let list = self.parse_parameter_list(Self::parse_flow_signature_param)?;
 
             expect!(self, Token::RParen);
             return Ok(list);
         }
 
-        let list = self.parse_formal_params_inner(|p, param| pat_to_ts_fn_param(p, param.pat))?;
+        let list = self.parse_formal_params_inner(|p, param| p.ts_fn_param_from_pat(param.pat))?;
         expect!(self, Token::RParen);
         Ok(list)
+    }
+
+    fn ts_fn_param_from_pat(&mut self, pat: Pat) -> PResult<TsFnParam> {
+        Ok(match pat {
+            Pat::Ident(pat) => {
+                if self.syntax().flow() && pat.id.sym == *"static" {
+                    self.emit_err(
+                        pat.span(),
+                        SyntaxError::InvalidIdentInStrict(atom!("static")),
+                    );
+                }
+                TsFnParam::Ident(pat)
+            }
+            Pat::Array(pat) => TsFnParam::Array(pat),
+            Pat::Object(pat) => TsFnParam::Object(pat),
+            Pat::Rest(pat) => TsFnParam::Rest(pat),
+            _ => unexpected!(
+                self,
+                "an identifier, [ for an array pattern, { for an object patter or ... for a rest \
+                 pattern"
+            ),
+        })
     }
 
     /// `tsIsStartOfMappedType`
@@ -3004,8 +2966,9 @@ impl<I: Tokens> Parser<I> {
             )?
         };
 
-        // No required elements may follow optional elements. Named elements store
-        // their optional/rest markers on the label instead of the type.
+        // No required elements may follow optional elements. Named elements
+        // store their optional/rest markers on the label instead of the
+        // type.
         let mut seen_optional_element = false;
 
         for elem in elems.iter() {
@@ -3031,11 +2994,85 @@ impl<I: Tokens> Parser<I> {
     }
 
     /// `tsParseMappedType`
-    fn parse_ts_mapped_type(&mut self) -> PResult<TsMappedType> {
+    ///
+    /// In Flow, a mapped member is just one kind of object type member, so an
+    /// object type that starts with `{ [K in ...]` may continue with ordinary
+    /// properties, spreads, indexers or more mapped members. See
+    /// [`Self::parse_flow_object_type_starting_with_mapped_member`].
+    fn parse_ts_mapped_type(&mut self) -> PResult<TsType> {
         debug_assert!(self.input().syntax().typescript());
+
+        if self.input().syntax().flow() {
+            // Braces delimit every member type, so unparenthesized Flow
+            // function types are allowed inside them, as in
+            // `parse_ts_object_type_members`.
+            return self.do_outside_of_type_context(
+                TypeContext::DisallowFlowAnonFnType,
+                Self::parse_flow_object_type_starting_with_mapped_member,
+            );
+        }
 
         let start = self.cur_pos();
         expect!(self, Token::LBrace);
+        let mut mapped = self.parse_ts_mapped_type_member(start)?;
+        self.expect_general_semi()?;
+        expect!(self, Token::RBrace);
+        mapped.span = self.span(start);
+
+        Ok(mapped.into())
+    }
+
+    /// Parses a Flow object type whose first member is a mapped member.
+    ///
+    /// A lone mapped member keeps the TypeScript-compatible [`TsMappedType`]
+    /// representation (with an optional trailing `,` or `;`), so existing
+    /// consumers of `{ [K in keyof O]: T }` see no change. When more members
+    /// follow, the already parsed mapped member is lowered with
+    /// [`Self::make_flow_mapped_member`] and the remaining members are parsed
+    /// like any other inexact object type, producing a [`TsTypeLit`] that is
+    /// identical to the one produced when the mapped member is not first.
+    fn parse_flow_object_type_starting_with_mapped_member(&mut self) -> PResult<TsType> {
+        debug_assert!(self.input().syntax().flow());
+
+        let start = self.cur_pos();
+        expect!(self, Token::LBrace);
+        let member_start = self.cur_pos();
+        let mut mapped = self.parse_ts_mapped_type_member(member_start)?;
+        if !self.input_mut().eat(Token::Comma) {
+            self.expect_general_semi()?;
+        }
+
+        if self.input_mut().eat(Token::RBrace) {
+            mapped.span = self.span(start);
+            return Ok(mapped.into());
+        }
+
+        // Like the members parsed by `parse_ts_type_member`, the lowered member
+        // spans its separator.
+        mapped.span = self.span(member_start);
+        let mut members = Vec::with_capacity(8);
+        members.push(Self::make_flow_mapped_member(mapped));
+        while !self.is_ts_list_terminator(ParsingContext::TypeMembers) {
+            members.push(self.parse_ts_type_member()?);
+        }
+        self.check_flow_inexact_object_members(&members, false);
+        expect!(self, Token::RBrace);
+
+        Ok(TsTypeLit {
+            span: self.span(start),
+            members,
+        }
+        .into())
+    }
+
+    /// Parses a mapped type after its `{`, up to (but excluding) the member
+    /// separator: `[+-]readonly? [K in T as N] [+-]?: U`.
+    ///
+    /// The span of the returned node starts at `start` and ends at the value
+    /// type; callers adjust it to cover the delimiters they consume.
+    fn parse_ts_mapped_type_member(&mut self, start: BytePos) -> PResult<TsMappedType> {
+        debug_assert!(self.input().syntax().typescript());
+
         let mut readonly = None;
         let cur = self.input().cur();
         if cur == Token::Plus || cur == Token::Minus {
@@ -3059,27 +3096,8 @@ impl<I: Tokens> Parser<I> {
         };
         expect!(self, Token::RBracket);
 
-        let mut optional = None;
-        let cur = self.input().cur();
-        if cur == Token::Plus || cur == Token::Minus {
-            optional = Some(if cur == Token::Plus {
-                TruePlusMinus::Plus
-            } else {
-                TruePlusMinus::Minus
-            });
-            self.bump(); // +, -
-            expect!(self, Token::QuestionMark);
-        } else if self.input_mut().eat(Token::QuestionMark) {
-            optional = Some(TruePlusMinus::True);
-        }
-
+        let optional = self.parse_ts_mapped_type_optional()?;
         let type_ann = self.try_parse_ts_type()?;
-
-        if !(self.input().syntax().flow() && self.input_mut().eat(Token::Comma)) {
-            self.expect_general_semi()?;
-        }
-
-        expect!(self, Token::RBrace);
 
         Ok(TsMappedType {
             span: self.span(start),
@@ -3091,6 +3109,83 @@ impl<I: Tokens> Parser<I> {
         })
     }
 
+    /// Parses the optionality modifier that follows the `]` of a mapped type:
+    /// `?`, `+?` or `-?`. A sign must be followed by `?`.
+    fn parse_ts_mapped_type_optional(&mut self) -> PResult<Option<TruePlusMinus>> {
+        debug_assert!(self.input().syntax().typescript());
+
+        let cur = self.input().cur();
+        if cur == Token::Plus || cur == Token::Minus {
+            self.bump(); // +, -
+            expect!(self, Token::QuestionMark);
+            return Ok(Some(if cur == Token::Plus {
+                TruePlusMinus::Plus
+            } else {
+                TruePlusMinus::Minus
+            }));
+        }
+
+        Ok(self
+            .input_mut()
+            .eat(Token::QuestionMark)
+            .then_some(TruePlusMinus::True))
+    }
+
+    /// Lowers a Flow mapped member that shares an object type with other
+    /// members.
+    ///
+    /// [`TsTypeElement`] has no mapped-member variant, so the member is
+    /// represented as a synthetic `__flow_mapped` property, like the
+    /// `__flow_spread` property used for spreads. Its annotation is the mapped
+    /// type itself, which keeps the type parameter and the `+?`/`-?` modifier.
+    /// The property's `readonly` and `optional` flags mirror those modifiers
+    /// for consumers that only inspect property signatures: `?` and `+?` are
+    /// optional, while `-?` and no modifier are required.
+    fn make_flow_mapped_member(mapped: TsMappedType) -> TsTypeElement {
+        let span = mapped.span;
+        TsPropertySignature {
+            span,
+            computed: false,
+            readonly: matches!(
+                mapped.readonly,
+                Some(TruePlusMinus::True | TruePlusMinus::Plus)
+            ),
+            key: Box::new(Expr::Ident(Ident::new_no_ctxt(
+                atom!("__flow_mapped"),
+                span,
+            ))),
+            optional: matches!(
+                mapped.optional,
+                Some(TruePlusMinus::True | TruePlusMinus::Plus)
+            ),
+            type_ann: Some(Box::new(TsTypeAnn {
+                span,
+                type_ann: Box::new(TsType::TsMappedType(mapped)),
+            })),
+        }
+        .into()
+    }
+
+    /// Returns `true` if the parser is at `[K in` inside a Flow object type.
+    ///
+    /// Neither indexers (`[K: T]`, `[T]`) nor computed keys can contain an
+    /// identifier directly followed by `in`, so this commits to a mapped member
+    /// without speculative parsing.
+    ///
+    /// `K` is an IdentifierName, as in [`Self::parse_ts_mapped_type_param`], so
+    /// reserved words such as `in` are accepted (`[in in keyof O]: T`).
+    fn is_flow_start_of_mapped_member(&mut self) -> bool {
+        debug_assert!(self.input().syntax().flow());
+
+        self.bump(); // [
+        if !self.input().cur().is_word() {
+            return false;
+        }
+        self.bump();
+
+        self.input().is(Token::In)
+    }
+
     /// `tsParseParenthesizedType`
     fn parse_ts_parenthesized_type(&mut self) -> PResult<TsParenthesizedType> {
         debug_assert!(self.input().syntax().typescript());
@@ -3098,14 +3193,7 @@ impl<I: Tokens> Parser<I> {
 
         let start = self.cur_pos();
         expect!(self, Token::LParen);
-        let type_ann = if self.input().syntax().flow() {
-            self.do_outside_of_type_context(
-                TypeContext::DisallowFlowAnonFnType,
-                Self::parse_ts_type,
-            )?
-        } else {
-            self.parse_ts_type()?
-        };
+        let type_ann = self.parse_ts_type()?;
         expect!(self, Token::RParen);
         Ok(TsParenthesizedType {
             span: self.span(start),
@@ -3289,8 +3377,25 @@ impl<I: Tokens> Parser<I> {
         }
     }
 
-    fn flow_starts_like_anon_signature_param_type(&mut self) -> bool {
+    /// Returns `true` if the current token can start the type of an anonymous
+    /// Flow signature parameter.
+    ///
+    /// This is a cheap prefix filter evaluated before saving a speculative
+    /// checkpoint; `words` controls how identifier-led parameters are treated.
+    fn flow_starts_like_anon_signature_param_type(&mut self, words: FlowAnonParamWords) -> bool {
         let cur = self.input().cur();
+
+        if cur.is_word() {
+            // `name:`, `name?:`, `name?` and `name =` always introduce a named
+            // parameter, even when `name` is a type keyword such as `string`.
+            // Rejecting them here avoids a speculative type parse that would be
+            // discarded anyway.
+            if words == FlowAnonParamWords::UnlessNamed {
+                return !peek!(self).is_some_and(|peek| {
+                    matches!(peek, Token::Colon | Token::QuestionMark | Token::Eq)
+                });
+            }
+        }
 
         if matches!(
             cur,
@@ -3341,11 +3446,15 @@ impl<I: Tokens> Parser<I> {
 
     /// Reject named parameters before saving a speculative parser checkpoint.
     /// Rest parameters still need speculation after consuming the spread token.
-    fn flow_starts_like_anon_signature_param(&mut self) -> bool {
-        self.input().is(Token::DotDotDot) || self.flow_starts_like_anon_signature_param_type()
+    fn flow_starts_like_anon_signature_param(&mut self, words: FlowAnonParamWords) -> bool {
+        self.input().is(Token::DotDotDot) || self.flow_starts_like_anon_signature_param_type(words)
     }
 
-    fn try_parse_flow_anon_signature_param(&mut self, index: usize) -> PResult<Option<TsFnParam>> {
+    fn try_parse_flow_anon_signature_param(
+        &mut self,
+        index: usize,
+        words: FlowAnonParamWords,
+    ) -> PResult<Option<TsFnParam>> {
         if !self.input().syntax().flow() || !self.type_ctx().contains(TypeContext::InType) {
             return Ok(None);
         }
@@ -3357,7 +3466,7 @@ impl<I: Tokens> Parser<I> {
             None
         };
 
-        if !self.flow_starts_like_anon_signature_param_type() {
+        if !self.flow_starts_like_anon_signature_param_type(words) {
             return Ok(None);
         }
 
@@ -3388,80 +3497,20 @@ impl<I: Tokens> Parser<I> {
             return Ok(None);
         }
 
-        if !self.flow_starts_like_anon_signature_param() {
+        if !self.flow_starts_like_anon_signature_param(FlowAnonParamWords::GenericOnly) {
             return Ok(None);
         }
 
-        // Flow declare signatures allow anonymous function type parameters where
-        // normal formal parameters still require a binding pattern.
+        // Flow declare signatures allow anonymous function type parameters
+        // where normal formal parameters still require a binding
+        // pattern.
         Ok(self
-            .try_parse_ts(|p| p.in_type(|p| p.try_parse_flow_anon_signature_param(index)))
+            .try_parse_ts(|p| {
+                p.in_type(|p| {
+                    p.try_parse_flow_anon_signature_param(index, FlowAnonParamWords::GenericOnly)
+                })
+            })
             .map(Self::flow_anon_fn_param_to_pat))
-    }
-
-    fn try_parse_flow_anon_fn_type(&mut self) -> PResult<Option<TsFnType>> {
-        if !self.input().syntax().flow()
-            || self
-                .type_ctx()
-                .contains(TypeContext::DisallowFlowAnonFnType)
-            || !self.input().is(Token::LParen)
-        {
-            return Ok(None);
-        }
-
-        let start = self.cur_pos();
-        expect!(self, Token::LParen);
-
-        // `() =>` is handled by the regular function type parser.
-        if self.input().is(Token::RParen) {
-            return Ok(None);
-        }
-
-        let mut params = Vec::new();
-
-        loop {
-            let param_start = self.cur_pos();
-            let dot3_token = if self.input_mut().eat(Token::DotDotDot) {
-                Some(self.input().prev_span())
-            } else {
-                None
-            };
-            let ty = self.parse_ts_type()?;
-
-            // Named parameters are handled by the regular signature parser.
-            if matches!(
-                self.input().cur(),
-                Token::Colon | Token::QuestionMark | Token::Eq
-            ) {
-                return Ok(None);
-            }
-            if Self::is_flow_bare_renders_type(&ty) {
-                return Ok(None);
-            }
-
-            params.push(self.make_flow_anon_fn_param(param_start, params.len(), dot3_token, ty));
-
-            if !self.input_mut().eat(Token::Comma) {
-                break;
-            }
-
-            if self.input().is(Token::RParen) {
-                break;
-            }
-        }
-
-        expect!(self, Token::RParen);
-        if !self.input().is(Token::Arrow) {
-            return Ok(None);
-        }
-
-        let type_ann = self.parse_ts_type_or_type_predicate_ann(Token::Arrow)?;
-        Ok(Some(TsFnType {
-            span: self.span(start),
-            params,
-            type_params: None,
-            type_ann,
-        }))
     }
 
     /// `tsParseUnionTypeOrHigher`
@@ -3581,17 +3630,7 @@ impl<I: Tokens> Parser<I> {
         let start = self.cur_pos();
         expect!(self, Token::Infer);
         let type_param_name = self.parse_ident_name_with_escape_check()?;
-        let constraint = self.try_parse_ts(|p| {
-            expect!(p, Token::Extends);
-            let constraint = p.parse_ts_non_conditional_type();
-            if p.type_ctx().contains(TypeContext::DisallowConditionalTypes)
-                || !p.input().is(Token::QuestionMark)
-            {
-                constraint.map(Some)
-            } else {
-                Ok(None)
-            }
-        });
+        let constraint = self.parse_infer_constraint();
         let type_param = TsTypeParam {
             span: type_param_name.span(),
             name: type_param_name.into(),
@@ -3607,19 +3646,46 @@ impl<I: Tokens> Parser<I> {
         })
     }
 
+    fn parse_infer_constraint(&mut self) -> Option<Box<TsType>> {
+        if !self.input().is(Token::Extends) {
+            return None;
+        }
+        let conditional_allowed = !self
+            .type_ctx()
+            .contains(TypeContext::DisallowConditionalTypes);
+        let key = if conditional_allowed {
+            self.ts_speculation_key(TsSpeculationKind::InferConstraint)
+        } else {
+            None
+        };
+        if key
+            .as_ref()
+            .is_some_and(|key| self.has_rejected_ts_speculation(key))
+        {
+            return None;
+        }
+        let mut rejected = false;
+        let constraint = self.try_parse_ts(|p| {
+            p.bump(); // extends
+            let constraint = p.parse_ts_non_conditional_type()?;
+            if conditional_allowed && p.input().is(Token::QuestionMark) {
+                rejected = true;
+                Ok(None)
+            } else {
+                Ok(Some(constraint))
+            }
+        });
+        if rejected {
+            self.reject_ts_speculation(key);
+        }
+        constraint
+    }
+
     /// `tsParseNonConditionalType`
     fn parse_ts_non_conditional_type(&mut self) -> PResult<Box<TsType>> {
         trace_cur!(self, parse_ts_non_conditional_type);
 
         debug_assert!(self.input().syntax().typescript());
-
-        if self.is_flow_syntax() {
-            if let Some(fn_type) = self.try_parse_ts(Self::try_parse_flow_anon_fn_type) {
-                return Ok(Box::new(TsType::TsFnOrConstructorType(
-                    TsFnOrConstructorType::TsFnType(fn_type),
-                )));
-            }
-        }
 
         if self.is_ts_start_of_fn_type() {
             return self
@@ -3793,11 +3859,12 @@ impl<I: Tokens> Parser<I> {
                 }))),
             )
         } else if self.input_mut().eat(Token::LBracket) {
-            let key = self.parse_assignment_expr()?;
+            let key = self.parse_computed_key_expression()?;
             expect!(self, Token::RBracket);
             (true, key)
         } else {
-            // We check if it's valid for it to be a private name when we push it.
+            // We check if it's valid for it to be a private name when we push
+            // it.
             let cur = self.input().cur();
 
             let key = if cur == Token::Num || cur == Token::Str {
@@ -3821,41 +3888,85 @@ impl<I: Tokens> Parser<I> {
         Ok((computed, key))
     }
 
-    /// `tsParsePropertyOrMethodSignature`
-    fn parse_ts_property_or_method_signature(
+    fn parse_property_or_method_signature(
         &mut self,
         start: BytePos,
         readonly: bool,
-    ) -> PResult<Either<TsPropertySignature, TsMethodSignature>> {
-        debug_assert!(self.input().syntax().typescript());
-
+    ) -> PResult<TsTypeElement> {
+        let mut kind = TsMethodSignatureKind::Method;
+        let head = self.input().cur_span();
+        if matches!(self.input().cur(), Token::Get | Token::Set)
+            && peek!(self).is_some_and(can_follow_accessor_keyword)
+        {
+            kind = if self.input_mut().eat(Token::Get) {
+                TsMethodSignatureKind::Get
+            } else {
+                self.bump();
+                TsMethodSignatureKind::Set
+            };
+            if readonly {
+                syntax_error!(self, head, SyntaxError::GetterSetterCannotBeReadonly);
+            }
+        }
         let (computed, key) = self.parse_ts_property_name()?;
-
-        if self.input().syntax().flow() && readonly && computed && matches!(*key, Expr::Array(..)) {
+        if self.syntax().flow() && readonly && computed && matches!(*key, Expr::Array(..)) {
             self.emit_err(key.span(), SyntaxError::TS1003);
         }
-
         let optional = self.input_mut().eat(Token::QuestionMark);
-
-        let cur = self.input().cur();
-        if matches!(cur, Token::LParen | Token::Lt) {
-            if readonly {
+        if kind != TsMethodSignatureKind::Method
+            || matches!(self.input().cur(), Token::LParen | Token::Lt)
+        {
+            if kind == TsMethodSignatureKind::Method && readonly {
                 syntax_error!(self, SyntaxError::ReadOnlyMethod);
             }
+            if kind != TsMethodSignatureKind::Method && optional {
+                syntax_error!(
+                    self,
+                    self.input().prev_span(),
+                    SyntaxError::GetterSetterCannotBeOptional
+                );
+            }
+            return self.parse_method_signature_body(start, key, kind, computed, optional);
+        }
+        let type_ann = self.try_parse_ts_type_ann()?;
+        if self.syntax().flow() && type_ann.is_none() {
+            self.emit_err(self.span(start), SyntaxError::TS1003);
+        }
+        self.parse_ts_type_member_semicolon()?;
+        Ok(TsPropertySignature {
+            span: self.span(start),
+            computed,
+            readonly,
+            key,
+            optional,
+            type_ann,
+        }
+        .into())
+    }
 
-            let type_params = self.try_parse_ts_type_params(false, true)?;
-            expect!(self, Token::LParen);
-            let params = self.parse_ts_binding_list_for_signature()?;
-            let type_ann = if self.input().is(Token::Colon) {
-                self.parse_ts_type_or_type_predicate_ann(Token::Colon)
-                    .map(Some)?
-            } else {
-                None
-            };
-            // -----
-
-            self.parse_ts_type_member_semicolon()?;
-            Ok(Either::Right(TsMethodSignature {
+    fn parse_method_signature_body(
+        &mut self,
+        start: BytePos,
+        key: Box<Expr>,
+        kind: TsMethodSignatureKind,
+        computed: bool,
+        optional: bool,
+    ) -> PResult<TsTypeElement> {
+        let type_params = if kind == TsMethodSignatureKind::Method {
+            self.try_parse_ts_type_params(false, true)?
+        } else {
+            None
+        };
+        expect!(self, Token::LParen);
+        let params = self.parse_ts_binding_list_for_signature()?;
+        let type_ann = if self.input().is(Token::Colon) {
+            Some(self.parse_ts_type_or_type_predicate_ann(Token::Colon)?)
+        } else {
+            None
+        };
+        self.parse_ts_type_member_semicolon()?;
+        Ok(match kind {
+            TsMethodSignatureKind::Method => TsMethodSignature {
                 span: self.span(start),
                 computed,
                 key,
@@ -3863,24 +3974,45 @@ impl<I: Tokens> Parser<I> {
                 type_params,
                 params,
                 type_ann,
-            }))
-        } else {
-            let type_ann = self.try_parse_ts_type_ann()?;
-
-            if self.input().syntax().flow() && type_ann.is_none() {
-                self.emit_err(self.span(start), SyntaxError::TS1003);
             }
-
-            self.parse_ts_type_member_semicolon()?;
-            Ok(Either::Left(TsPropertySignature {
-                span: self.span(start),
-                computed,
-                readonly,
-                key,
-                optional,
-                type_ann,
-            }))
-        }
+            .into(),
+            TsMethodSignatureKind::Get => {
+                if !params.is_empty() {
+                    syntax_error!(self, self.span(start), SyntaxError::GetterParam);
+                }
+                TsGetterSignature {
+                    span: self.span(start),
+                    computed,
+                    key,
+                    type_ann,
+                }
+                .into()
+            }
+            TsMethodSignatureKind::Set => {
+                if !self.syntax().flow() {
+                    if let Some(type_ann) = &type_ann {
+                        syntax_error!(self, type_ann.span, SyntaxError::SetterReturnType);
+                    }
+                }
+                if params.len() > 1 {
+                    if self.syntax().flow() {
+                        self.emit_err(key.span(), SyntaxError::SetterParam);
+                    } else {
+                        syntax_error!(self, self.span(start), SyntaxError::SetterParam);
+                    }
+                }
+                let Some(param) = params.into_iter().next() else {
+                    syntax_error!(self, self.span(start), SyntaxError::SetterParamRequired);
+                };
+                TsSetterSignature {
+                    span: self.span(start),
+                    computed,
+                    key,
+                    param,
+                }
+                .into()
+            }
+        })
     }
 
     /// `tsParseTypeMember`
@@ -3921,33 +4053,27 @@ impl<I: Tokens> Parser<I> {
             }
         }
 
-        if self.input().syntax().flow() && self.input().is(Token::LBracket) {
-            if let Some(mapped_member) = self.try_parse_ts(|p| {
-                let start = p.cur_pos();
-                expect!(p, Token::LBracket);
-                let _ = p.parse_ts_mapped_type_param()?;
-                expect!(p, Token::RBracket);
+        if self.input().syntax().flow()
+            && self.input().is(Token::LBracket)
+            && self.ts_look_ahead(Self::is_flow_start_of_mapped_member)
+        {
+            let start = self.cur_pos();
+            expect!(self, Token::LBracket);
+            let type_param = self.parse_ts_mapped_type_param()?;
+            expect!(self, Token::RBracket);
 
-                let optional = p.input_mut().eat(Token::QuestionMark);
-                let type_ann = Some(p.parse_ts_type_or_type_predicate_ann(Token::Colon)?);
-                p.parse_ts_type_member_semicolon()?;
+            let optional = self.parse_ts_mapped_type_optional()?;
+            let type_ann = self.parse_ts_type_or_type_predicate_ann(Token::Colon)?;
+            self.parse_ts_type_member_semicolon()?;
 
-                Ok(Some(TsTypeElement::TsPropertySignature(
-                    TsPropertySignature {
-                        span: p.span(start),
-                        computed: false,
-                        readonly,
-                        key: Box::new(Expr::Ident(Ident::new_no_ctxt(
-                            atom!("__flow_mapped"),
-                            p.span(start),
-                        ))),
-                        optional,
-                        type_ann,
-                    },
-                )))
-            }) {
-                return Ok(mapped_member);
-            }
+            return Ok(Self::make_flow_mapped_member(TsMappedType {
+                span: self.span(start),
+                readonly: readonly.then_some(TruePlusMinus::True),
+                optional,
+                type_param,
+                name_type: None,
+                type_ann: Some(type_ann.type_ann),
+            }));
         }
 
         if self.input().syntax().flow() && self.input_mut().eat(Token::DotDotDot) {
@@ -3997,70 +4123,11 @@ impl<I: Tokens> Parser<I> {
             return Ok(idx.into());
         }
 
-        if let Some(v) = self.try_parse_ts(|p| {
-            let start = p.input().cur_pos();
-
-            if readonly {
-                syntax_error!(p, SyntaxError::GetterSetterCannotBeReadonly)
-            }
-
-            let is_get = if p.input_mut().eat(Token::Get) {
-                true
-            } else {
-                expect!(p, Token::Set);
-                false
-            };
-
-            let (computed, key) = p.parse_ts_property_name()?;
-
-            if is_get {
-                expect!(p, Token::LParen);
-                expect!(p, Token::RParen);
-                let type_ann = p.try_parse_ts_type_ann()?;
-
-                p.parse_ts_type_member_semicolon()?;
-
-                Ok(Some(TsTypeElement::TsGetterSignature(TsGetterSignature {
-                    span: p.span(start),
-                    key,
-                    computed,
-                    type_ann,
-                })))
-            } else {
-                expect!(p, Token::LParen);
-                let params = p.parse_ts_binding_list_for_signature()?;
-                if params.is_empty() {
-                    syntax_error!(p, SyntaxError::SetterParamRequired)
-                }
-                let param = params.into_iter().next().unwrap();
-
-                if p.input().syntax().flow() && p.input().is(Token::Colon) {
-                    let _ = p.parse_ts_type_or_type_predicate_ann(Token::Colon)?;
-                }
-
-                p.parse_ts_type_member_semicolon()?;
-
-                Ok(Some(TsTypeElement::TsSetterSignature(TsSetterSignature {
-                    span: p.span(start),
-                    key,
-                    computed,
-                    param,
-                })))
-            }
-        }) {
-            return Ok(v);
+        let member = self.parse_property_or_method_signature(start, readonly)?;
+        if flow_minus_variance && matches!(member, TsTypeElement::TsMethodSignature(..)) {
+            self.emit_err(member.span(), SyntaxError::TS1003);
         }
-
-        self.parse_ts_property_or_method_signature(start, readonly)
-            .map(|e| match e {
-                Either::Left(e) => e.into(),
-                Either::Right(e) => {
-                    if flow_minus_variance {
-                        self.emit_err(e.span, SyntaxError::TS1003);
-                    }
-                    e.into()
-                }
-            })
+        Ok(member)
     }
 
     /// `tsParseObjectTypeMembers`
@@ -4103,32 +4170,39 @@ impl<I: Tokens> Parser<I> {
         };
 
         if self.input().syntax().flow() {
-            let is_flow_inexact = |member: &TsTypeElement| {
-                matches!(
-                    member,
-                    TsTypeElement::TsPropertySignature(TsPropertySignature {
-                        computed: false,
-                        key,
-                        type_ann: None,
-                        ..
-                    }) if matches!(&**key, Expr::Ident(Ident { sym, .. }) if &**sym == "__flow_spread")
-                )
-            };
-
-            let inexact_positions = members
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, member)| is_flow_inexact(member).then_some(idx))
-                .collect::<Vec<_>>();
-
-            if let Some(first_idx) = inexact_positions.first().copied() {
-                if exact || inexact_positions.len() > 1 || first_idx + 1 != members.len() {
-                    self.emit_err(members[first_idx].span(), SyntaxError::TS1003);
-                }
-            }
+            self.check_flow_inexact_object_members(&members, exact);
         }
         expect!(self, Token::RBrace);
         Ok(members)
+    }
+
+    /// Reports a misplaced Flow explicit-inexact marker (`...`), which may only
+    /// appear once, as the last member of an inexact object type.
+    fn check_flow_inexact_object_members(&mut self, members: &[TsTypeElement], exact: bool) {
+        debug_assert!(self.input().syntax().flow());
+
+        let is_flow_inexact = |member: &TsTypeElement| {
+            matches!(
+                member,
+                TsTypeElement::TsPropertySignature(TsPropertySignature {
+                    computed: false,
+                    key,
+                    type_ann: None,
+                    ..
+                }) if matches!(&**key, Expr::Ident(Ident { sym, .. }) if &**sym == "__flow_spread")
+            )
+        };
+
+        let mut inexact_positions = members
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, member)| is_flow_inexact(member).then_some(idx));
+
+        if let Some(first_idx) = inexact_positions.next() {
+            if exact || inexact_positions.next().is_some() || first_idx + 1 != members.len() {
+                self.emit_err(members[first_idx].span(), SyntaxError::TS1003);
+            }
+        }
     }
 
     /// `tsParseTypeLiteral`
@@ -4218,9 +4292,9 @@ impl<I: Tokens> Parser<I> {
             self.emit_err(self.span(start), SyntaxError::ReservedTypeAssertion);
         }
 
-        // Not actually necessary to set state.inType because we never reach here if JSX
-        // plugin is enabled, but need `tsInType` to satisfy the assertion in
-        // `tsParseType`.
+        // Not actually necessary to set state.inType because we never reach
+        // here if JSX plugin is enabled, but need `tsInType` to satisfy
+        // the assertion in `tsParseType`.
         let type_ann = self.in_type(Self::parse_ts_type)?;
         self.expect_ts_type_gt()?;
         let expr = self.parse_unary_expr()?;
@@ -4331,7 +4405,8 @@ impl<I: Tokens> Parser<I> {
         };
 
         // Imports already consume their own type arguments. Other queries
-        // require a separate `<` token; `<<` belongs to the enclosing expression.
+        // require a separate `<` token; `<<` belongs to the enclosing
+        // expression.
         let type_args = if self.input().is(Token::Lt)
             && !self.input().had_line_break_before_cur()
             && !matches!(expr_name, TsTypeQueryExpr::Import(..))
@@ -4364,7 +4439,8 @@ impl<I: Tokens> Parser<I> {
             enter_grammar_context!(&mut self.grammar_context, ?Yield, ?Await, ~Return);
 
         // Module blocks inherit Yield and Await but clear Return. Apply and
-        // restore parser state directly around the shared module-item body loop.
+        // restore parser state directly around the shared module-item body
+        // loop.
         self.set_type_ctx(
             outer_type_ctx | TypeContext::TsModuleBlock | TypeContext::TsContainerBody,
         );
@@ -4479,9 +4555,11 @@ impl<I: Tokens> Parser<I> {
 
         let cur = self.input().cur();
         if self.input().syntax().flow() {
-            if cur == Token::Interface && peek!(self).is_some_and(|peek| peek == Token::LBrace) {
+            if cur == Token::Interface
+                && peek!(self).is_some_and(|peek| matches!(peek, Token::LBrace | Token::Extends))
+            {
                 self.bump();
-                return self.parse_ts_type_lit().map(TsType::from).map(Box::new);
+                return self.parse_flow_inline_interface_type(start).map(Box::new);
             }
 
             if let Some(render_ty) = self.try_parse_ts(|p| {
@@ -4663,32 +4741,11 @@ impl<I: Tokens> Parser<I> {
         } else if self.input().syntax().flow() && cur == Token::QuestionMark {
             self.bump();
 
-            // Flow's nullable type (`?T`) is represented as `T | null | undefined`.
-            // Only use the non-conditional parser for actual function forms
-            // (`?() =>`, `?(x: T) =>`, `?(...A) =>`) so non-function grouped
-            // types keep their original precedence (`?(T)[]` etc.).
-            let is_nullable_fn_type = self.input().is(Token::LParen)
-                && self.ts_look_ahead(|p| {
-                    p.try_parse_ts(|p| {
-                        let ty = p.parse_ts_non_conditional_type()?;
-
-                        if matches!(
-                            &*ty,
-                            TsType::TsFnOrConstructorType(TsFnOrConstructorType::TsFnType(..))
-                        ) {
-                            Ok(Some(()))
-                        } else {
-                            Ok(None)
-                        }
-                    })
-                    .is_some()
-                });
-
-            let inner_type = if is_nullable_fn_type {
-                self.parse_ts_non_conditional_type()?
-            } else {
-                self.parse_ts_non_array_type()?
-            };
+            // Parenthesized Flow types decide their function form while
+            // parsing. Include postfixes in the nullable operand:
+            // `?T[]` is a nullable array, whereas `(?T)[]` is an
+            // array of nullable elements.
+            let inner_type = self.parse_ts_array_type_or_higher(false)?;
             let span = self.span(start);
 
             let null_type = Box::new(TsType::TsKeywordType(TsKeywordType {
@@ -4728,13 +4785,16 @@ impl<I: Tokens> Parser<I> {
             return self.parse_ts_type_query();
         } else if cur == Token::LBrace {
             return if self.ts_look_ahead(Self::is_ts_start_of_mapped_type) {
-                self.parse_ts_mapped_type().map(TsType::from).map(Box::new)
+                self.parse_ts_mapped_type().map(Box::new)
             } else {
                 self.parse_ts_type_lit().map(TsType::from).map(Box::new)
             };
         } else if cur == Token::LBracket {
             return self.parse_ts_tuple_type().map(TsType::from).map(Box::new);
         } else if cur == Token::LParen {
+            if self.is_flow_syntax() {
+                return self.parse_flow_parenthesized_type();
+            }
             return self
                 .parse_ts_parenthesized_type()
                 .map(TsType::from)
@@ -4765,8 +4825,9 @@ impl<I: Tokens> Parser<I> {
 
         match &*expr.sym {
             "declare" => {
-                // A line break after `declare` terminates the expression statement, so the
-                // following declaration is not ambient.
+                // A line break after `declare` terminates the expression
+                // statement, so the following declaration is
+                // not ambient.
                 if !self.syntax().flow() && self.input().had_line_break_before_cur() {
                     return Ok(None);
                 }
@@ -4779,10 +4840,10 @@ impl<I: Tokens> Parser<I> {
                 }
             }
             "global" => {
-                // `global { }` (with no `declare`) may appear inside an ambient module
-                // declaration.
-                // Would like to use tsParseAmbientExternalModuleDeclaration here, but already
-                // ran past "global".
+                // `global { }` (with no `declare`) may appear inside an ambient
+                // module declaration.
+                // Would like to use tsParseAmbientExternalModuleDeclaration
+                // here, but already ran past "global".
                 if self.input().is(Token::LBrace) {
                     let global = true;
                     let id = TsModuleName::Ident(expr);
@@ -5306,12 +5367,12 @@ impl<I: Tokens> Parser<I> {
 
         let cur = self.input().cur();
         let res = if cur == Token::Lt || cur == Token::JSXTagStart {
-            self.try_parse_ts(|p| {
+            self.try_parse_arrow(true, None, None, |p| {
                 let type_params = p.parse_ts_type_params(false, false)?;
 
                 // In TSX mode, type parameters that could be mistaken for JSX
-                // (single param without constraint and no trailing comma) are not
-                // allowed.
+                // (single param without constraint and no trailing comma) are
+                // not allowed.
                 if p.input().syntax().jsx()
                     && !p.input().syntax().flow()
                     && type_params.params.len() == 1
@@ -5327,7 +5388,8 @@ impl<I: Tokens> Parser<I> {
                     }
                 }
 
-                // Don't use overloaded parseFunctionParams which would look for "<" again.
+                // Don't use overloaded parseFunctionParams which would look for
+                // "<" again.
                 expect!(p, Token::LParen);
                 let params = p.parse_formal_param_patterns()?;
                 expect!(p, Token::RParen);

@@ -3,7 +3,7 @@ $PSNativeCommandUseErrorActionPreference = $true
 
 function Get-WindowsSymbolEvidence {
     param([Parameter(Mandatory)][string]$Binary, [Parameter(Mandatory)][string]$Pdb)
-    $toolDirectory = Join-Path (Split-Path -Parent $PSScriptRoot) '.tools/llvm/bin'
+    $toolDirectory = Join-Path (Split-Path -Parent $PSScriptRoot) '.tools/llvm-23.1.7/bin'
     $readObject = Join-Path $toolDirectory 'llvm-readobj.exe'
     $pdbUtility = Join-Path $toolDirectory 'llvm-pdbutil.exe'
     if (-not (Test-Path -LiteralPath $readObject)) { $readObject = (Get-Command llvm-readobj -ErrorAction Stop).Source }

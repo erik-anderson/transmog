@@ -1,6 +1,6 @@
 services:
   nginx:
-    image: nginx:1.28.0-alpine@sha256:30f1c0d78e0ad60901648be663a710bdadf19e4c10ac6782c235200619158284
+    image: nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
     init: true
     ports:
       - "127.0.0.1::80"
@@ -24,7 +24,7 @@ services:
     restart: "no"
 
   caddy:
-    image: caddy:2.10.2-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     init: true
     ports:
       - "127.0.0.1:${TRANSMOG_INTEROP_TLS_PORT:?set TRANSMOG_INTEROP_TLS_PORT}:443/tcp"
@@ -49,7 +49,7 @@ services:
     restart: "no"
 
   apache:
-    image: httpd:2.4.65-alpine@sha256:07b2fabb7029a0b8aeb2e0fd02651c28fe22c21c5b5a59d6ff5b022791fcd89e
+    image: httpd:2.4.72-alpine@sha256:d56f7c9ec6781bb0b96170115dab2dc88bebfa6e24122594622af19877fc3175
     init: true
     ports:
       - "127.0.0.1::80"

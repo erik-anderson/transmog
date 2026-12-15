@@ -155,7 +155,7 @@ class NativeConsumerTests(unittest.TestCase):
         for label, host in (("producer", cross.X64), ("consumer", cross.ARM64)):
             root = self.root / label
             environment = sdk(root / "sdk", "x64" if host == cross.X64 else "arm64")
-            libclang = root / ".tools/llvm/bin"
+            libclang = root / ".tools/llvm-23.1.7/bin"
             libclang.mkdir(parents=True)
             (libclang / "libclang.dll").touch()
             environment["LIBCLANG_PATH"] = str(libclang)

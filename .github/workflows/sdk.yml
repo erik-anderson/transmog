@@ -12,6 +12,10 @@ on:
       - 'scripts/tests/test_sdk_tools.py'
       - 'scripts/build-dotnet-sample.py'
       - 'scripts/repo_tools.py'
+      - 'scripts/setup-windows-ci.ps1'
+      - 'scripts/setup-windows-msvc.ps1'
+      - 'scripts/windows_cross.py'
+      - 'scripts/dev-env.ps1'
       - 'scripts/dev-env.py'
       - 'scripts/tls_dependencies.py'
       - 'scripts/transport_dependencies.py'
@@ -37,20 +41,25 @@ jobs:
       PYTHONUTF8: '1'
       CARGO_TARGET_DIR: .local/sdk/rust-target
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.13'
-      - uses: dtolnay/rust-toolchain@stable
+          python-version: '3.15'
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: 1.100.1
           components: rustfmt, clippy
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
-      - uses: llvm/actions/setup-clang@v1
-      - uses: seanmiddleditch/gha-setup-ninja@v5
-      - uses: ilammy/setup-nasm@v1
+      - name: Install pinned Windows build tools
+        if: runner.os == 'Windows'
+        run: ./scripts/setup-windows-ci.ps1
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev llvm cmake ninja-build nasm
       - name: Check environment
         run: python scripts/dev-env.py --check
       - name: Format SDK

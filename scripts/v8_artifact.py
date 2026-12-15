@@ -11,7 +11,7 @@ import struct
 import subprocess
 import tomllib
 
-from repo_tools import ROOT, main_guard
+from repo_tools import ROOT, WINDOWS_LLVM_BIN, main_guard
 from windows_cross import target_libraries
 
 TARGETS = ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc")
@@ -146,7 +146,7 @@ def abi(target, root=ROOT):
     # GitHub's x64 and ARM64 checkouts use different drives. The pinned host
     # libclang installation is tooling provenance, independent of target layout.
     libclang = result["LIBCLANG_PATH"]
-    pinned = root / ".tools/llvm/bin"
+    pinned = root / WINDOWS_LLVM_BIN
     if libclang and Path(libclang).resolve() == pinned.resolve() and (pinned / "libclang.dll").is_file():
         result["LIBCLANG_PATH"] = "@pinned-llvm/bin"
     for name in ("CFLAGS", "CXXFLAGS"):

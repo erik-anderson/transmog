@@ -27,7 +27,9 @@ def main():
     if args.emit_env:
         from build_cache import automatic
         automatic(env)
-        print(json.dumps({key: value for key, value in env.items() if os.environ.get(key) != value}))
+        changes = {key: value for key, value in env.items() if os.environ.get(key) != value}
+        changes.update({key: None for key in os.environ if key not in env})
+        print(json.dumps(changes))
     elif args.run:
         result = command(args.run, env=env, check=False)
         raise SystemExit(result.returncode)

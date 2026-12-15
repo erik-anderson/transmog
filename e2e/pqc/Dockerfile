@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=transmog-linux-tools:rust-1.100.1-nightly-2026-10-01
+ARG BASE_IMAGE=transmog-linux-tools:rust-1.100.1-nightly-2026-12-14
 FROM node:24-bookworm-slim AS node-runtime
 FROM ${BASE_IMAGE}
 

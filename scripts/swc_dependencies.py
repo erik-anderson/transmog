@@ -8,8 +8,8 @@ from pathlib import Path
 from dependency_snapshots import snapshot_file
 from repo_tools import ROOT, main_guard
 
-VERSION = "46.1.2"
-ARCHIVE_SHA256 = "a032f869f6690d4eddd6e67757c8d849f2c8219d8c5f3bb05a7ec8b456867642"
+VERSION = "48.1.1"
+ARCHIVE_SHA256 = "2b352190f9cd75f6b7fb4eeb3db97d820961f2a7b40390e07080ba6af3dfa87e"
 DIRECTORY = "third_party/swc-ecma-parser"
 ARCHIVE_URL = f"https://static.crates.io/crates/swc_ecma_parser/swc_ecma_parser-{VERSION}.crate"
 

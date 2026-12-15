@@ -9,7 +9,6 @@ Transmog includes the following third-party software.
 | aes | 0.8.4 | MIT OR Apache-2.0 | https://github.com/RustCrypto/block-ciphers |
 | aes | 0.9.4 | MIT OR Apache-2.0 | https://github.com/RustCrypto/block-ciphers |
 | aes-gcm | 0.11.1 | Apache-2.0 OR MIT | https://github.com/RustCrypto/AEADs |
-| ahash | 0.8.17 | MIT OR Apache-2.0 | https://github.com/tkaitchuck/ahash |
 | aho-corasick | 1.1.5 | Unlicense OR MIT | https://github.com/BurntSushi/aho-corasick |
 | alloc-no-stdlib | 3.0.0 | BSD-3-Clause | https://github.com/dropbox/rust-alloc-no-stdlib |
 | alloc-stdlib | 0.3.0 | BSD-3-Clause | https://github.com/dropbox/rust-alloc-no-stdlib |
@@ -21,7 +20,7 @@ Transmog includes the following third-party software.
 | argon2 | 0.6.0 | MIT OR Apache-2.0 | https://github.com/RustCrypto/password-hashes |
 | array-const-fn-init | 0.1.1 | MIT/Apache-2.0 | https://github.com/haraldh/array-const-fn-init |
 | ascii | 1.1.0 | Apache-2.0 OR MIT | https://github.com/tomprogrammer/rust-ascii |
-| ast_node | 7.0.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
+| ast_node | 8.0.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
 | async-broadcast | 0.7.2 | MIT OR Apache-2.0 | https://github.com/smol-rs/async-broadcast |
 | async-channel | 2.5.0 | Apache-2.0 OR MIT | https://github.com/smol-rs/async-channel |
 | async-compression | 0.4.54 | MIT OR Apache-2.0 | https://github.com/Nullus157/async-compression |
@@ -42,7 +41,7 @@ Transmog includes the following third-party software.
 | base64 | 0.23.1 | MIT OR Apache-2.0 | https://github.com/marshallpierce/rust-base64 |
 | base64-simd | 0.8.0 | MIT | https://github.com/Nugine/simd |
 | base64ct | 1.8.3 | Apache-2.0 OR MIT | https://github.com/RustCrypto/formats |
-| better_scoped_tls | 1.0.1 | Apache-2.0 | https://github.com/swc-project/swc.git |
+| better_scoped_tls | 2.0.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
 | bindgen | 0.72.1 | BSD-3-Clause | https://github.com/rust-lang/rust-bindgen |
 | bit-set | 0.11.1 | Apache-2.0 OR MIT | https://github.com/contain-rs/bit-vec |
 | bit-vec | 0.10.2 | Apache-2.0 OR MIT | https://github.com/contain-rs/bit-vec |
@@ -91,7 +90,6 @@ Transmog includes the following third-party software.
 | color_quant | 1.1.0 | MIT | https://github.com/image-rs/color_quant.git |
 | combine | 4.6.10 | MIT | https://github.com/Marwes/combine |
 | compact_str | 0.10.0 | MIT | https://github.com/ParkMyCar/compact_str |
-| compact_str | 0.7.1 | MIT | https://github.com/ParkMyCar/compact_str |
 | compression-codecs | 0.4.49 | MIT OR Apache-2.0 | https://github.com/Nullus157/async-compression |
 | compression-core | 0.4.34 | MIT OR Apache-2.0 | https://github.com/Nullus157/async-compression |
 | concurrent-queue | 2.5.0 | Apache-2.0 OR MIT | https://github.com/smol-rs/concurrent-queue |
@@ -172,7 +170,7 @@ Transmog includes the following third-party software.
 | foreign-types-macros | 0.2.4 | MIT/Apache-2.0 | https://github.com/sfackler/foreign-types |
 | foreign-types-shared | 0.3.1 | MIT/Apache-2.0 | https://github.com/sfackler/foreign-types |
 | form_urlencoded | 1.2.3 | MIT OR Apache-2.0 | https://github.com/servo/rust-url |
-| from_variant | 3.0.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
+| from_variant | 4.0.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
 | fs_extra | 1.3.0 | MIT | https://github.com/webdesus/fs_extra |
 | fslock | 0.2.1 | MIT | https://github.com/brunoczim/fslock |
 | funty | 2.0.0 | MIT | https://github.com/myrrlyn/funty |
@@ -223,7 +221,7 @@ Transmog includes the following third-party software.
 | hmac | 0.12.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/MACs |
 | hmac | 0.13.0 | MIT OR Apache-2.0 | https://github.com/RustCrypto/MACs |
 | home | 0.5.12 | MIT OR Apache-2.0 | https://github.com/rust-lang/cargo |
-| hstr | 4.0.3 | Apache-2.0 | https://github.com/swc-project/swc.git |
+| hstr | 5.1.1 | Apache-2.0 | https://github.com/swc-project/swc.git |
 | html-escape | 0.2.15 | MIT | https://github.com/magiclen/html-escape |
 | html5ever | 0.40.1 | MIT OR Apache-2.0 | https://github.com/servo/html5ever |
 | http | 1.6.0 | MIT OR Apache-2.0 | https://github.com/hyperium/http |
@@ -408,17 +406,13 @@ Transmog includes the following third-party software.
 | pbkdf2 | 0.13.0 | MIT OR Apache-2.0 | https://github.com/RustCrypto/password-hashes |
 | percent-encoding | 2.3.2 | MIT OR Apache-2.0 | https://github.com/servo/rust-url/ |
 | phc | 0.6.1 | Apache-2.0 OR MIT | https://github.com/RustCrypto/formats |
-| phf | 0.11.3 | MIT | https://github.com/rust-phf/rust-phf |
 | phf | 0.13.1 | MIT | https://github.com/rust-phf/rust-phf |
 | phf | 0.14.0 | MIT | https://github.com/rust-phf/rust-phf |
 | phf_codegen | 0.13.1 | MIT | https://github.com/rust-phf/rust-phf |
 | phf_codegen | 0.14.0 | MIT | https://github.com/rust-phf/rust-phf |
-| phf_generator | 0.11.3 | MIT | https://github.com/rust-phf/rust-phf |
 | phf_generator | 0.13.1 | MIT | https://github.com/rust-phf/rust-phf |
 | phf_generator | 0.14.0 | MIT | https://github.com/rust-phf/rust-phf |
-| phf_macros | 0.11.3 | MIT | https://github.com/rust-phf/rust-phf |
 | phf_macros | 0.14.0 | MIT | https://github.com/rust-phf/rust-phf |
-| phf_shared | 0.11.3 | MIT | https://github.com/rust-phf/rust-phf |
 | phf_shared | 0.13.1 | MIT | https://github.com/rust-phf/rust-phf |
 | phf_shared | 0.14.0 | MIT | https://github.com/rust-phf/rust-phf |
 | pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | https://github.com/taiki-e/pin-project-lite |
@@ -482,7 +476,6 @@ Transmog includes the following third-party software.
 | rustls-platform-verifier-android | 0.2.0 | MIT OR Apache-2.0 | https://github.com/rustls/rustls-platform-verifier |
 | rustls-webpki | 0.103.17 | ISC | https://github.com/rustls/webpki |
 | rustversion | 1.0.23 | MIT OR Apache-2.0 | https://github.com/dtolnay/rustversion |
-| ryu | 1.0.23 | Apache-2.0 OR BSL-1.0 | https://github.com/dtolnay/ryu |
 | same-file | 1.0.6 | Unlicense/MIT | https://github.com/BurntSushi/same-file |
 | schannel | 0.1.31 | MIT | https://github.com/steffengy/schannel-rs |
 | schemars | 0.8.22 | MIT | https://github.com/GREsau/schemars |
@@ -525,7 +518,6 @@ Transmog includes the following third-party software.
 | simd_cesu8 | 1.2.1 | Apache-2.0 OR MIT | https://github.com/seancroach/simd_cesu8 |
 | simd-adler32 | 0.3.10 | MIT | https://github.com/mcountryman/simd-adler32 |
 | simdutf8 | 0.1.5 | MIT OR Apache-2.0 | https://github.com/rusticstuff/simdutf8 |
-| siphasher | 0.3.11 | MIT/Apache-2.0 | https://github.com/jedisct1/rust-siphash |
 | siphasher | 1.0.5 | MIT OR Apache-2.0 | https://github.com/jedisct1/rust-siphash |
 | slab | 0.4.12 | MIT | https://github.com/tokio-rs/slab |
 | smallvec | 1.16.6 | MIT OR Apache-2.0 | https://github.com/smallvec/smallvec |
@@ -543,28 +535,27 @@ Transmog includes the following third-party software.
 | string_cache | 0.9.0 | MIT OR Apache-2.0 | https://github.com/servo/string-cache |
 | string_cache_codegen | 0.11.2 | MIT OR Apache-2.0 | https://github.com/servo/string-cache |
 | string_cache_codegen | 0.6.1 | MIT OR Apache-2.0 | https://github.com/servo/string-cache |
-| string_enum | 1.0.2 | Apache-2.0 | https://github.com/swc-project/swc.git |
+| string_enum | 2.0.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
 | strsim | 0.11.1 | MIT | https://github.com/rapidfuzz/strsim-rs |
 | subtle | 2.6.1 | BSD-3-Clause | https://github.com/dalek-cryptography/subtle |
-| swc_allocator | 5.0.1 | Apache-2.0 | https://github.com/swc-project/swc.git |
-| swc_atoms | 10.0.1 | Apache-2.0 | https://github.com/swc-project/swc.git |
-| swc_common | 26.0.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
-| swc_config | 6.0.1 | Apache-2.0 | https://github.com/swc-project/swc.git |
-| swc_config_macro | 1.0.1 | Apache-2.0 | https://github.com/swc-project/swc.git |
-| swc_ecma_ast | 29.0.2 | Apache-2.0 | https://github.com/swc-project/swc.git |
-| swc_ecma_codegen | 32.0.5 | Apache-2.0 | https://github.com/swc-project/swc.git |
-| swc_ecma_codegen_macros | 2.0.2 | Apache-2.0 | https://github.com/swc-project/swc.git |
-| swc_ecma_hooks | 1.0.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
-| swc_ecma_parser | 46.1.2 | Apache-2.0 | https://static.crates.io/crates/swc_ecma_parser/swc_ecma_parser-46.1.2.crate |
-| swc_ecma_transforms_base | 50.0.3 | Apache-2.0 | https://github.com/swc-project/swc.git |
-| swc_ecma_transforms_react | 56.0.1 | Apache-2.0 | https://github.com/swc-project/swc.git |
-| swc_ecma_transforms_typescript | 56.0.1 | Apache-2.0 | https://github.com/swc-project/swc.git |
-| swc_ecma_utils | 35.1.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
-| swc_ecma_visit | 29.0.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
-| swc_eq_ignore_macros | 1.0.1 | Apache-2.0 | https://github.com/swc-project/swc.git |
+| swc_atoms | 11.0.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
+| swc_common | 28.0.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
+| swc_config | 7.0.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
+| swc_config_macro | 2.0.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
+| swc_ecma_ast | 31.0.1 | Apache-2.0 | https://github.com/swc-project/swc.git |
+| swc_ecma_codegen | 34.0.2 | Apache-2.0 | https://github.com/swc-project/swc.git |
+| swc_ecma_codegen_macros | 3.0.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
+| swc_ecma_hooks | 3.0.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
+| swc_ecma_parser | 48.1.1 | Apache-2.0 | https://static.crates.io/crates/swc_ecma_parser/swc_ecma_parser-48.1.1.crate |
+| swc_ecma_transforms_base | 52.0.4 | Apache-2.0 | https://github.com/swc-project/swc.git |
+| swc_ecma_transforms_react | 58.0.1 | Apache-2.0 | https://github.com/swc-project/swc.git |
+| swc_ecma_transforms_typescript | 58.0.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
+| swc_ecma_utils | 37.1.2 | Apache-2.0 | https://github.com/swc-project/swc.git |
+| swc_ecma_visit | 31.0.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
+| swc_eq_ignore_macros | 2.0.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
 | swc_macros_common | 1.0.2 | Apache-2.0 | https://github.com/swc-project/swc.git |
 | swc_sourcemap | 10.0.5 | BSD-3-Clause | https://github.com/swc-project/swc.git |
-| swc_visit | 2.0.2 | Apache-2.0 | https://github.com/swc-project/swc.git |
+| swc_visit | 3.0.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
 | swift-rs | 1.0.9 | MIT OR Apache-2.0 | https://github.com/Brendonovich/swift-rs |
 | syn | 2.0.119 | MIT OR Apache-2.0 | https://github.com/dtolnay/syn |
 | syn | 3.0.10 | MIT OR Apache-2.0 | https://github.com/dtolnay/syn |
@@ -771,7 +762,7 @@ The registry archives below are vendored with local patches. Original license an
 | h2 | b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8 | [third_party/rust-transport/patches/h2.patch](third_party/rust-transport/patches/h2.patch) | 23360cafdd6440138cc93cea999ddc93a3b8df770b428215c3601ec0fa9e1252 |
 | hyper | 0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c | [third_party/rust-transport/patches/hyper.patch](third_party/rust-transport/patches/hyper.patch) | 62b25a3371e409bc5fedb9a4a19f41b7dbde7459708d6b18dad61da5cf7ac395 |
 | quiche | 8ba5af7b73277657f07f47615a3440f6920bf1b747fecd7ca5e9957ff77c5b98 | [third_party/rust-transport/patches/quiche.patch](third_party/rust-transport/patches/quiche.patch) | 275922e636979aa75df6879ee239bd8a331598c4df3c44b8e2b639dbd3231f84 |
-| swc_ecma_parser | a032f869f6690d4eddd6e67757c8d849f2c8219d8c5f3bb05a7ec8b456867642 | [third_party/swc-ecma-parser/parser.patch](third_party/swc-ecma-parser/parser.patch) | 7fb96a5ca82d3c6398819742d37a012a3777182bf3b7e00f331d21608dda9d1e |
+| swc_ecma_parser | 2b352190f9cd75f6b7fb4eeb3db97d820961f2a7b40390e07080ba6af3dfa87e | [third_party/swc-ecma-parser/parser.patch](third_party/swc-ecma-parser/parser.patch) | 0bb32bc50b59ac911406a46e6ce362b34eb1cb4ebe1fd08c96fa3b16382f1e30 |
 | v8 | 9d75077d9df3edb43e4826380649c15c228af8f3d4b4fa1f9565341e8bff6d0f | [third_party/rusty-v8/bindings.patch](third_party/rusty-v8/bindings.patch) | d7ef3c6613e265fdc03bf5e23d29a143089981132472a8ca1fc5b931cc67f6fa |
 
 ## Desktop npm production packages

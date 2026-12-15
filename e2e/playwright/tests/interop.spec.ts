@@ -27,15 +27,15 @@ const origins: Origin[] = [
     name: "Nginx",
     url: requiredEnvironment("TRANSMOG_NGINX_URL"),
     marker: "nginx",
-    serverHeader: /^server:\s*nginx\/1\.28\.0\s*$/im,
-    serverValue: /^nginx\/1\.28\.0$/i,
+    serverHeader: /^server:\s*nginx\/1\.30\.9\s*$/im,
+    serverValue: /^nginx\/1\.30\.9$/i,
   },
   {
     name: "Apache HTTP Server",
     url: requiredEnvironment("TRANSMOG_APACHE_URL"),
     marker: "apache",
-    serverHeader: /^server:\s*Apache\/2\.4\.65(?:\s+\([^)]*\))?\s*$/im,
-    serverValue: /^Apache\/2\.4\.65(?:\s+\([^)]*\))?$/i,
+    serverHeader: /^server:\s*Apache\/2\.4\.72(?:\s+\([^)]*\))?\s*$/im,
+    serverValue: /^Apache\/2\.4\.72(?:\s+\([^)]*\))?$/i,
   },
 ];
 

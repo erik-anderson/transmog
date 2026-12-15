@@ -1,5 +1,6 @@
 use std::mem;
 
+use swc_atoms::Atom;
 use swc_common::Span;
 
 use crate::{
@@ -85,8 +86,16 @@ impl<I: Tokens> Tokens for Capturing<I> {
         self.inner.checkpoint_load(checkpoint.inner);
     }
 
+    fn try_load_lookahead(&mut self, checkpoint: Self::Checkpoint) -> bool {
+        self.inner.try_load_lookahead(checkpoint.inner)
+    }
+
     fn read_string(&self, span: Span) -> &str {
         self.inner.read_string(span)
+    }
+
+    fn read_atom(&self, span: Span) -> Atom {
+        self.inner.read_atom(span)
     }
 
     fn rescan_type_gt(&mut self, span: Span) -> TokenAndSpan {
@@ -157,6 +166,10 @@ impl<I: Tokens> Tokens for Capturing<I> {
 
     fn set_defer_comments(&mut self, defer: bool) {
         self.inner.set_defer_comments(defer);
+    }
+
+    fn swap_defer_comments(&mut self, defer: bool) -> Option<bool> {
+        self.inner.swap_defer_comments(defer)
     }
 
     fn finalize_comments(&mut self) {

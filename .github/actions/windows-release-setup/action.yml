@@ -13,17 +13,17 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
-        node-version: '24.22.1'
+        node-version: '24.24.0'
         package-manager-cache: false
     - name: Restore native tool archives
       id: native
       if: inputs.use-cache == 'true'
-      uses: actions/cache/restore@a7833574556fa59680c1b7cb190c1735db73ebf0 # v5.0.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: .tools/downloads
-        key: native-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup-windows-ci.ps1') }}
+        key: native-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup-windows-ci.ps1', 'scripts/setup-windows-msvc.ps1') }}
     - name: Install and verify pinned native tools
       shell: pwsh
       run: |
@@ -51,7 +51,7 @@ runs:
         report: artifacts/native-tools-cache-checkpoint.json
     - name: Restore Cargo downloads with best-effort cache saving
       if: inputs.use-cache == 'true'
-      uses: actions/cache@a7833574556fa59680c1b7cb190c1735db73ebf0 # v5.0.0
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/.cargo/registry/index

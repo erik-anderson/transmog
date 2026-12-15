@@ -23,6 +23,15 @@ def load(name):
 
 
 class CommandTests(unittest.TestCase):
+    def test_emit_environment_reports_removals_to_reused_shells(self):
+        module = load("dev-env")
+        with patch.object(sys, "argv", ["dev-env.py", "--emit-env"]), \
+             patch.dict(os.environ, {"VSINSTALLDIR": "obsolete", "CI": "true"}, clear=True), \
+             patch.object(module, "development_environment", return_value={"CI": "true", "PATH": "fresh"}), \
+             patch("builtins.print") as output:
+            module.main()
+        self.assertEqual(json.loads(output.call_args.args[0]), {"VSINSTALLDIR": None, "PATH": "fresh"})
+
     def test_dev_environment_forwards_child_separator_and_flags_literally(self):
         module = load("dev-env")
         child = ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"]
@@ -55,7 +64,7 @@ class CommandTests(unittest.TestCase):
     def test_windows_environment_repairs_duplicate_paths_and_repeated_setup_is_stable(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            tool = root / ".tools/llvm/bin"
+            tool = root / ".tools/llvm-23.1.7/bin"
             tool.mkdir(parents=True)
             inherited = ";".join([str(tool).upper().replace("\\", "/") + "/"] * 40 +
                                  [r"C:\Node", r"C:\Other\bin", r"c:/node/", "", ""])

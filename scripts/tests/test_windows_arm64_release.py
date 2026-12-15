@@ -16,7 +16,7 @@ class WindowsArm64ReleaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             directories = {
-                architecture: root / f".tools/cmake/cmake-4.4.4-windows-{architecture}/bin"
+                architecture: root / f".tools/cmake/cmake-4.5.1-windows-{architecture}/bin"
                 for architecture in ("x86_64", "arm64")
             }
             for directory in directories.values():

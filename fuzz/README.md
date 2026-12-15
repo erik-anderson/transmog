@@ -105,9 +105,9 @@ shell and should not be modified.
 Install the pinned tools and native build prerequisites:
 
 ```bash
-rustup toolchain install nightly-2026-10-01 --profile minimal \
+rustup toolchain install nightly-2026-12-14 --profile minimal \
   --component llvm-tools-preview
-cargo +nightly-2026-10-01 install cargo-fuzz --version 0.13.2 --locked
+cargo +nightly-2026-12-14 install cargo-fuzz --version 0.13.2 --locked
 export CC=clang CXX=clang++ CMAKE_GENERATOR=Ninja
 export CFLAGS='-fsanitize=address -fno-omit-frame-pointer -fsanitize-coverage=inline-8bit-counters,pc-table,trace-cmp'
 export CXXFLAGS="$CFLAGS"
@@ -201,10 +201,10 @@ After installing the tools above (including Clang's ASan runtime), run:
 mkdir -p /tmp/tmcap-reader /tmp/tmcap-crypto
 cp -a fuzz/seeds/capture_reader/. /tmp/tmcap-reader/
 cp -a fuzz/seeds/capture_crypto/. /tmp/tmcap-crypto/
-cargo +nightly-2026-10-01 fuzz run capture_reader /tmp/tmcap-reader -- \
+cargo +nightly-2026-12-14 fuzz run capture_reader /tmp/tmcap-reader -- \
   -len_control=0 -max_len=65537 -rss_limit_mb=2048 -timeout=10 \
   -max_total_time=300 -seed=314159 -print_final_stats=1
-cargo +nightly-2026-10-01 fuzz run capture_crypto /tmp/tmcap-crypto -- \
+cargo +nightly-2026-12-14 fuzz run capture_crypto /tmp/tmcap-crypto -- \
   -len_control=0 -max_len=256 -rss_limit_mb=2048 -timeout=10 \
   -runs=100000 -seed=161803 -print_final_stats=1
 bash fuzz/verify-native-sanitizers.sh capture
@@ -212,7 +212,7 @@ bash fuzz/verify-native-sanitizers.sh capture
 
 Use disposable corpus directories for ordinary campaigns. Preserve failures
 from `fuzz/artifacts/<target>/` and replay with
-`cargo +nightly-2026-10-01 fuzz run <target> <reproducer>`. The general Docker
+`cargo +nightly-2026-12-14 fuzz run <target> <reproducer>`. The general Docker
 smoke runner includes both capture targets. To evolve only their checked-in
 corpora, use `FUZZ_TARGETS="capture_reader capture_crypto"` with
 `fuzz/update-corpus.sh`. The existing source-coverage floors in

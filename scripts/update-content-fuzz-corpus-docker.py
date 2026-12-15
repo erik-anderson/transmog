@@ -9,7 +9,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=100000)
     parser.add_argument("--target", nargs="+", choices=targets, default=list(targets))
-    parser.add_argument("--image", default="transmog-content-fuzz:nightly-2026-10-01")
+    parser.add_argument("--image", default="transmog-content-fuzz:nightly-2026-12-14")
     args = parser.parse_args()
     if not 1 <= args.runs <= 1000000000:
         parser.error("--runs must be between 1 and 1000000000")

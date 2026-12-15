@@ -67,6 +67,7 @@ pub enum SyntaxError {
     GetterSetterCannotBeOptional,
     GetterParam,
     SetterParam,
+    SetterReturnType,
 
     TopLevelAwaitInScript,
 
@@ -587,6 +588,9 @@ impl SyntaxError {
             }
             SyntaxError::GetterParam => "A `get` accessor cannot have parameters".into(),
             SyntaxError::SetterParam => "A `set` accessor must have exactly one parameter".into(),
+            SyntaxError::SetterReturnType => {
+                "A `set` accessor cannot have a return type annotation".into()
+            }
             SyntaxError::RestPatInSetter => "Rest pattern is not allowed in setter".into(),
 
             SyntaxError::GeneratorConstructor => "A constructor cannot be generator".into(),
@@ -815,7 +819,9 @@ impl Error {
     }
 }
 
+/// `Error` boxes its payload, so it must stay pointer-sized on every target
+/// (4 bytes on 32-bit targets, 8 bytes on 64-bit targets).
 #[test]
 fn size_of_error() {
-    assert_eq!(std::mem::size_of::<Error>(), 8);
+    assert_eq!(std::mem::size_of::<Error>(), std::mem::size_of::<usize>());
 }

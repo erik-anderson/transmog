@@ -1,4 +1,4 @@
-FROM rustlang/rust:nightly-bookworm@sha256:91f0dc0a9033b793e10c04fe157b55c4189b57f11a266cdaec6e8d5ed7e68576
+FROM rustlang/rust:nightly-bookworm@sha256:1cffc8abb35856fc24974e058999dbaabc29a0f0e78d8a03174c457c375ae69e
 
 ENV PATH="/usr/local/cargo/bin:${PATH}"
 
@@ -16,11 +16,11 @@ RUN apt-get update \
         python3 \
     && rm -rf /var/lib/apt/lists/*
 
-RUN rustup toolchain install nightly-2026-10-01 --profile minimal \
-    && rustup component add llvm-tools-preview --toolchain nightly-2026-10-01 \
+RUN rustup toolchain install nightly-2026-12-14 --profile minimal \
+    && rustup component add llvm-tools-preview --toolchain nightly-2026-12-14 \
     && rustup toolchain install 1.100.1 --profile minimal \
         --component clippy,rustfmt \
-    && cargo +nightly-2026-10-01 install cargo-fuzz --version 0.13.2 --locked
+    && cargo +nightly-2026-12-14 install cargo-fuzz --version 0.13.2 --locked
 
 ENV CC=clang \
     CXX=clang++ \

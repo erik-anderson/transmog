@@ -16,6 +16,17 @@ pub(crate) enum ParsedJSXElement {
     Tsrx(Box<Expr>),
 }
 
+impl From<ParsedJSXElement> for Box<Expr> {
+    fn from(element: ParsedJSXElement) -> Self {
+        match element {
+            ParsedJSXElement::Fragment(fragment) => fragment.into(),
+            ParsedJSXElement::Element(element) => element.into(),
+            #[cfg(feature = "tsrx")]
+            ParsedJSXElement::Tsrx(expr) => expr,
+        }
+    }
+}
+
 impl<I: Tokens> Parser<I> {
     /// Parses JSX expression enclosed into curly brackets.
     pub(super) fn parse_jsx_expr_container(&mut self) -> PResult<JSXExprContainer> {
@@ -68,7 +79,7 @@ impl<I: Tokens> Parser<I> {
         debug_assert!(cur == Token::JSXText);
 
         let value = self.input.expect_jsx_text_token_value();
-        let raw = Atom::new(self.input.cur_string());
+        let raw = self.input.cur_atom();
 
         self.input.scan_jsx_token();
         let span = self.input().prev_span();
@@ -200,16 +211,24 @@ impl<I: Tokens> Parser<I> {
         Ok(JSXClosingFragment { span })
     }
 
-    pub(super) fn parse_jsx_children(&mut self) -> Vec<JSXElementChild> {
+    /// Parses JSX children until the closing tag (`</`) of the enclosing
+    /// element or fragment.
+    ///
+    /// `parse_jsx_child` returns `Ok(None)` for the closing-tag sentinel (or
+    /// EOF), which ends the list. Any error from a child (e.g. a mismatched
+    /// closing tag of a nested element) is propagated instead of being
+    /// treated as the end of the list, so the child is never silently
+    /// dropped from the AST.
+    pub(super) fn parse_jsx_children(&mut self) -> PResult<Vec<JSXElementChild>> {
         let mut list = Vec::with_capacity(8);
         loop {
             self.input_mut().rescan_jsx_token();
-            let Ok(Some(child)) = self.parse_jsx_child(self.input().get_cur().token) else {
+            let Some(child) = self.parse_jsx_child(self.input().get_cur().token)? else {
                 break;
             };
             list.push(child);
         }
-        list
+        Ok(list)
     }
 
     fn parse_jsx_child(&mut self, t: Token) -> PResult<Option<JSXElementChild>> {
@@ -275,9 +294,10 @@ impl<I: Tokens> Parser<I> {
                 })
             })),
             Token::JSXText => Ok(Some(JSXElementChild::JSXText(self.parse_jsx_text()))),
-            Token::Eof => {
-                unexpected!(self, "< (jsx tag start), jsx text or {")
-            }
+            // An unterminated child list ends at EOF. The caller's closing-tag
+            // parser then reports the missing `</`, which points at the actual
+            // problem (the enclosing element is never closed).
+            Token::Eof => Ok(None),
             _ => unreachable!(),
         }
     }
@@ -403,8 +423,9 @@ impl<I: Tokens> Parser<I> {
         self.expect(Token::Lt)?;
 
         // Handle JSX fragment opening followed by '=': '<>='
-        // When lexer sees '>=' it combines into GtEq, but JSX fragment only needs '>'
-        // Use rescan_jsx_open_el_terminal_token to split >= back into >
+        // When lexer sees '>=' it combines into GtEq, but JSX fragment only
+        // needs '>' Use rescan_jsx_open_el_terminal_token to split >= back into
+        // >
         self.input_mut().rescan_jsx_open_el_terminal_token();
 
         #[cfg(feature = "tsrx")]
@@ -420,7 +441,7 @@ impl<I: Tokens> Parser<I> {
             let opening = JSXOpeningFragment {
                 span: self.span(start),
             };
-            let children = self.parse_jsx_children();
+            let children = self.parse_jsx_children()?;
             let closing = self.parse_jsx_closing_fragment(in_expr_context)?;
             let span = self.span(start);
             Ok(ParsedJSXElement::Fragment(JSXFragment {
@@ -458,7 +479,7 @@ impl<I: Tokens> Parser<I> {
 
                 // <xxxxx>xxxxx</xxxxx>
                 self.input_mut().scan_jsx_token();
-                let children = self.parse_jsx_children();
+                let children = self.parse_jsx_children()?;
                 let closing = self.parse_jsx_closing_element(in_expr_context, &opening.name)?;
                 let span = if in_expr_context {
                     Span::new_with_checked(start, self.last_pos())
@@ -476,8 +497,9 @@ impl<I: Tokens> Parser<I> {
                 self.expect(Token::Slash)?;
 
                 // Handle JSX self-closing tag followed by '=': '<tag/>='
-                // When lexer sees '>=' it combines into GtEq, but JSX only needs '>'
-                // Use rescan_jsx_open_el_terminal_token to split >= back into >
+                // When lexer sees '>=' it combines into GtEq, but JSX only
+                // needs '>' Use rescan_jsx_open_el_terminal_token to split >=
+                // back into >
                 self.input_mut().rescan_jsx_open_el_terminal_token();
                 self.expect_without_advance(Token::Gt)?;
 

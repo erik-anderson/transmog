@@ -2,7 +2,7 @@ use std::mem::take;
 
 use swc_atoms::{
     wtf8::{CodePoint, Wtf8, Wtf8Buf},
-    Wtf8Atom,
+    Atom, Wtf8Atom,
 };
 use swc_common::{BytePos, Span, Spanned};
 use swc_ecma_ast::EsVersion;
@@ -84,10 +84,26 @@ impl crate::input::Tokens for Lexer<'_> {
         }
     }
 
+    fn try_load_lookahead(&mut self, checkpoint: LexerCheckpoint) -> bool {
+        // The surrounding probe owns buffered comments. Only restore lexical
+        // state here; skipped comments will be read by the committed parse.
+        self.state = checkpoint.state;
+        self.ctx = checkpoint.ctx;
+        unsafe { self.input.reset_to(checkpoint.input_last_pos) };
+        true
+    }
+
     #[inline]
     fn read_string(&self, span: Span) -> &str {
         assert!(span.lo >= self.input.start_pos() && span.hi <= self.input.end_pos());
         unsafe { self.input_slice_str(span.lo, span.hi) }
+    }
+
+    /// Interns the text in the lexer's local atom store, not in the global
+    /// store, so the allocation is freed when the AST and the lexer drop it.
+    #[inline]
+    fn read_atom(&self, span: Span) -> Atom {
+        self.atoms.atom(self.read_string(span))
     }
 
     #[inline]
@@ -173,6 +189,10 @@ impl crate::input::Tokens for Lexer<'_> {
     #[inline]
     fn set_defer_comments(&mut self, defer: bool) {
         self.defer_comments = defer;
+    }
+
+    fn swap_defer_comments(&mut self, defer: bool) -> Option<bool> {
+        Some(std::mem::replace(&mut self.defer_comments, defer))
     }
 
     #[inline]
@@ -350,8 +370,8 @@ impl crate::input::Tokens for Lexer<'_> {
             let mut value = String::new();
             if token.is_known_ident() || token.is_keyword() {
                 let prefix = unsafe {
-                    // Safety: start and end are valid position because we got them from
-                    // `self.input`
+                    // Safety: start and end are valid position because we got
+                    // them from `self.input`
                     self.input_slice_str(start, prefix_end)
                 };
                 value.reserve(prefix.len() + v.len());
@@ -361,8 +381,8 @@ impl crate::input::Tokens for Lexer<'_> {
                 value.push_str(&prefix);
             } else {
                 let prefix = unsafe {
-                    // Safety: start and end are valid position because we got them from
-                    // `self.input`
+                    // Safety: start and end are valid position because we got
+                    // them from `self.input`
                     self.input_slice_str(start, prefix_end)
                 };
                 value.reserve(prefix.len() + v.len());
@@ -372,8 +392,8 @@ impl crate::input::Tokens for Lexer<'_> {
             self.atom(value)
         } else if token.is_known_ident() || token.is_keyword() {
             let prefix = unsafe {
-                // Safety: start and end are valid position because we got them from
-                // `self.input`
+                // Safety: start and end are valid position because we got them
+                // from `self.input`
                 self.input_slice_str(start, prefix_end)
             };
             self.atom(prefix)
@@ -460,14 +480,15 @@ impl Lexer<'_> {
     #[inline]
     fn jsx_text_allows_raw_gt(&self, start: BytePos, pos: BytePos) -> bool {
         let prefix = unsafe {
-            // Safety: `start..pos` is within the current token and `pos` comes from a
-            // JSX-safe search boundary.
+            // Safety: `start..pos` is within the current token and `pos` comes
+            // from a JSX-safe search boundary.
             self.input_slice_str(start, pos)
         };
 
-        // Only allow raw `>` when it is already part of in-text arrow prose like `->`.
-        // A leading raw `>` immediately after the opening tag must keep producing the
-        // legacy JSX error from `tests/jsx/errors/issue-10635/index.js`.
+        // Only allow raw `>` when it is already part of in-text arrow prose
+        // like `->`. A leading raw `>` immediately after the opening
+        // tag must keep producing the legacy JSX error from
+        // `tests/jsx/errors/issue-10635/index.js`.
         prefix.as_bytes().last().copied() == Some(b'-')
     }
 
@@ -588,8 +609,8 @@ impl Lexer<'_> {
                 };
 
                 let s = unsafe {
-                    // Safety: start and end are valid position because we got them from
-                    // `self.input`
+                    // Safety: start and end are valid position because we got
+                    // them from `self.input`
                     self.input_slice_str(start, self.cur_pos())
                 };
 
@@ -704,8 +725,8 @@ impl Lexer<'_> {
                     }
 
                     let chunk = unsafe {
-                        // Safety: start and end are valid position because we got them from
-                        // `self.input`.
+                        // Safety: start and end are valid position because we
+                        // got them from `self.input`.
                         self.input_slice_str(chunk_start, self.cur_pos())
                     };
                     v.push_str(chunk);
