@@ -42,6 +42,76 @@ decoding failures exit 1. A runtime failure writes `failure.json` and retains
 fixture logs and completed per-leg captures; it does not produce a passing
 report. The gate compares observed fields, not a compatibility allowlist.
 
+## Chrome 159 comparison
+
+### After the serialization changes
+
+We ran three sets of ten fresh pairs per protocol using the same Linux Chrome
+159.0.8154.58 image. The second run included the handshake callback fix and
+the expanded HPACK checks. The third included per-stream trailer handling,
+which the GET requests do not exercise. We rechecked all three runs' saved
+HPACK blocks with the expanded checks. The Chromium profile version and
+advertised capabilities stayed the same. JA4, negotiated TLS and normalized
+request headers matched in all 90 pairs. TCP SYN inputs matched in all 60 TCP pairs.
+
+| Signal | Result |
+| --- | --- |
+| HTTP/2 HPACK | All 30 request blocks matched byte for byte outside the fixture's varying `:authority` port. The encoder now uses Huffman coding only when it saves bytes. |
+| QUIC transport parameters | Each client sent 30 distinct orders after grouping reserved IDs. Both clients sent reserved payloads ranging from 0 to 14 bytes within the intended 0–15 byte range. |
+| Reserved HTTP/3 setting | Both clients sent IDs using 34–37 bits. Direct values used 19–32 bits and proxied values used 29–32 bits. Both now use a 32-bit draw for the reserved ID multiplier and a separate 32-bit value. |
+
+The QUIC changes follow QUICHE's [transport parameter serialization](https://github.com/google/quiche/blob/main/quiche/quic/core/crypto/transport_parameters.cc)
+and [HTTP/3 control stream](https://github.com/google/quiche/blob/main/quiche/quic/core/http/quic_send_control_stream.cc).
+The samples show variation, with too few observations to establish identical
+distributions.
+
+The strict gate returned 2 in all three runs. In all 30 H2 pairs Transmog sent a
+SETTINGS ACK before HEADERS and Chrome did not. The ACK preceded WINDOW_UPDATE
+23 times and followed it seven times. All 30 H3 pairs still differed on dynamic
+QPACK and datagram support. The remaining differences were variable ECH payload
+lengths (20/30 H1, 21/30 H2 and 21/30 H3) and QUIC version GREASE order (13/30).
+
+### Before the serialization changes
+
+On December 14, 2026 we ran `python scripts/compare-chromium.py --samples 10`
+on clean commit `25a1532e` with Linux Chrome 159.0.8154.58. We repeated it
+with the expanded parser and `--require-match`, then rechecked the original
+HPACK blocks. Both runs completed. The strict gate returned 2 for the observed
+differences. The wire profile still targets Chromium 154.0.8037.99.
+
+**No new persistent direct/proxied difference appeared** relative to the
+earlier Chrome 159 development capture
+(based on `3097a00a` with local changes) or Chrome 155.0.8059.79 on clean
+`520e02e6`. Each baseline covered three pairs per protocol.
+The browser upgrade changed the User-Agent and the brands, order and versions
+in `sec-ch-ua` equally on both paths.
+
+JA4, negotiated TLS and normalized ordered request headers and values matched
+in all 60 pairs across both runs. TCP SYN inputs matched in all 40 TCP pairs.
+
+| Fresh GET | Direct Chrome | Through Transmog |
+| --- | --- | --- |
+| HTTP/1.1 | GREASE ECH payload length varied | The only differing field, in 17/20 pairs |
+| HTTP/2 startup | SETTINGS, WINDOW_UPDATE, HEADERS | SETTINGS ACK before HEADERS in 20/20 pairs, before WINDOW_UPDATE in 14 and after it in 6 |
+| HTTP/2 HPACK | Four short values sent as plain strings | The same values Huffman-coded in 20/20 pairs, with identical encoded lengths |
+| HTTP/3 QPACK | 65,536-byte dynamic table and 100 blocked streams | Both settings absent in 20/20 pairs |
+| HTTP/3 datagrams | `H3_DATAGRAM=1` and QUIC `max_datagram_frame_size=65536` | Both absent in 20/20 pairs |
+
+The earlier three-pair Chrome 159 run saw the ACK only before WINDOW_UPDATE. An older
+Chrome 155 run on `ac9d6ea1` already showed both orders. The stable distinction
+is the ACK before the first HEADERS. The HPACK check now distinguishes
+`sec-ch-ua-mobile`, `sec-ch-ua-platform`, `upgrade-insecure-requests` and
+`sec-fetch-user`. Rechecking the archived header blocks found the same four
+encoding differences in both baselines.
+
+Chrome sent 20 distinct QUIC parameter orders and reserved payloads spanning
+0–15 bytes. Transmog sent one order and empty reserved payloads. Chrome's
+reserved H3 setting IDs used 34–37 bits and values used 25–32 bits, compared
+with 59–62 and 54–62 bits respectively through Transmog. Both baselines showed
+the same pattern. These are observed ranges of decoded integers. ECH payload
+length also differed in 13/20 H2 and 13/20 H3 pairs, and the position of GREASE
+among available QUIC versions differed in 15/20. Both paths varied across samples.
+
 ## Measurement and coverage
 
 Every navigation must return a unique proof token. Browser DevTools identifies
@@ -61,7 +131,7 @@ explicitly disabled for proxied navigations.
 | JA4 / TLS | Published JA4 hash and its inputs: TLS version, SNI presence, cipher/extension counts, ALPN, sorted cipher/extension lists and ordered signature algorithms. Full public ClientHello bytes retain extension order and payloads. Decoded comparisons also include groups, key-share algorithms/lengths, TLS versions, compression, GREASE presence/positions, padding, ECH offer shape, and negotiated TLS version/cipher/ALPN. |
 | JA4H inputs / HTTP | Method, HTTP version, complete ordered header names **and values**, original casing for H1.1, pseudo-header order, cookie presence/names/values, Referer and Accept-Language. A separately named SHA-256 digest covers the normalized HTTP signals. |
 | JA4T inputs / TCP | Actual origin connection SYN: receive window, ordered options, MSS and window scale, plus IP TTL, option values and raw packet. Matched using both endpoints' addresses and ports. H3 explicitly reports TCP as not applicable because QUIC uses UDP. |
-| H2 additional evidence | Decrypted client preface and frame bytes through the first request, ordered SETTINGS, connection WINDOW_UPDATE, frame order/flags/lengths, HEADERS priority fields and decoded HPACK header order. |
+| H2 additional evidence | Decrypted client preface and frame bytes through the first request, ordered SETTINGS, connection WINDOW_UPDATE, frame order/flags/lengths, HEADERS priority fields, decoded header order, HPACK name and value encodings, indexing modes and indices, and dynamic table size updates. |
 | H3 additional evidence | Ordered peer SETTINGS including unknown entries, decoded QPACK header order, raw/decoded QUIC transport parameters, initial datagram size/version and connection-ID lengths. |
 | Attribution | Actual browser product/version, User-Agent/client hints in the request, effective proxy profile, direct/proxied certificate issuer and production egress evidence. |
 
@@ -88,6 +158,13 @@ HTTP header order remain significant. Reserved H3 SETTINGS values are normalized
 while their position and presence remain visible. The report lists fields that
 varied within one client across samples; a single-pair delta in such a field is
 not sufficient evidence of a systematic difference.
+
+The HTML summary counts differing pairs per field and groups HTTP/2 startup
+sequences by client. It also reports distinct QUIC parameter orders with
+reserved IDs grouped, reserved parameter payload lengths and reserved H3
+setting bit lengths. These distribution summaries stay outside `--require-match`.
+The gate includes HPACK name and value encodings, indexing decisions and table
+size updates even when the decoded text and block length match.
 
 Chrome uses an SPKI-scoped allowance for the two ephemeral fixture CAs. Transmog
 still verifies the origin using the shared production verifier and only the
@@ -125,6 +202,13 @@ HTTP/2 uses Chromium 154's 64 KiB HPACK table, 6 MiB stream receive window,
 origin client (Auto and forced H2) and the extended-CONNECT WebSocket client
 apply that policy. The default 16 KiB frame size is implicit, matching Chrome's
 omission of `SETTINGS_MAX_FRAME_SIZE`.
+
+Transmog applies the HPACK size rule to both initial request headers and
+trailers on the same stream. Only the initial block carries priority. A
+[local TLS test](../crates/proxy-http/tests/alps.rs) checks the trailing
+HEADERS frame on a POST. A second test interleaves two requests on one HTTP/2
+connection and verifies that each stream keeps its own Huffman policy through
+its trailers. The Chrome comparison above covers fresh GETs only.
 
 HTTP/3 uses the same 6/15 MiB stream/connection receive credits, a 256 KiB
 field-section limit, and initial peer stream credits of 100 bidirectional and

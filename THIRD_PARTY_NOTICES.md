@@ -759,9 +759,9 @@ The registry archives below are vendored with local patches. Original license an
 
 | Package | Archive SHA-256 | Local patch | Patch SHA-256 |
 |---|---|---|---|
-| h2 | b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8 | [third_party/rust-transport/patches/h2.patch](third_party/rust-transport/patches/h2.patch) | 23360cafdd6440138cc93cea999ddc93a3b8df770b428215c3601ec0fa9e1252 |
+| h2 | b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8 | [third_party/rust-transport/patches/h2.patch](third_party/rust-transport/patches/h2.patch) | 5a3e8c4442eaadb2d7af0e5621fef6d86de754620c1086c8b6284f34241fae23 |
 | hyper | 0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c | [third_party/rust-transport/patches/hyper.patch](third_party/rust-transport/patches/hyper.patch) | 62b25a3371e409bc5fedb9a4a19f41b7dbde7459708d6b18dad61da5cf7ac395 |
-| quiche | 8ba5af7b73277657f07f47615a3440f6920bf1b747fecd7ca5e9957ff77c5b98 | [third_party/rust-transport/patches/quiche.patch](third_party/rust-transport/patches/quiche.patch) | 275922e636979aa75df6879ee239bd8a331598c4df3c44b8e2b639dbd3231f84 |
+| quiche | 8ba5af7b73277657f07f47615a3440f6920bf1b747fecd7ca5e9957ff77c5b98 | [third_party/rust-transport/patches/quiche.patch](third_party/rust-transport/patches/quiche.patch) | 62fe147d31595b9d71359439c400487e2d126674c99a32c70ec66bfa8939cb83 |
 | swc_ecma_parser | 2b352190f9cd75f6b7fb4eeb3db97d820961f2a7b40390e07080ba6af3dfa87e | [third_party/swc-ecma-parser/parser.patch](third_party/swc-ecma-parser/parser.patch) | 0bb32bc50b59ac911406a46e6ce362b34eb1cb4ebe1fd08c96fa3b16382f1e30 |
 | v8 | 9d75077d9df3edb43e4826380649c15c228af8f3d4b4fa1f9565341e8bff6d0f | [third_party/rusty-v8/bindings.patch](third_party/rusty-v8/bindings.patch) | d7ef3c6613e265fdc03bf5e23d29a143089981132472a8ca1fc5b931cc67f6fa |
 

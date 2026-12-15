@@ -2,8 +2,15 @@
 
 These are complete registry source archives, with small opt-in extensions for
 Chromium serialization, isolated HTTP/1 response testing, and HTTP/3 TLS
-application settings. The BoringSSL
-provider remains the single pinned provider in the workspace.
+application settings. The workspace uses a single pinned BoringSSL provider.
+
+The HTTP/2 request extension selects plain HPACK strings for headers and
+trailers whenever Huffman coding would tie or expand the input. The quiche
+client option shuffles local transport parameters before TLS and uses two
+32-bit draws for the reserved HTTP/3 setting. The H3 adapter supplies the
+reserved parameter payload.
+See the [Chrome comparison](../../docs/chromium-comparison.md#after-the-serialization-changes)
+for measured results and the remaining protocol differences.
 
 `sources.json` pins each registry version and the archive checksum from the
 original Cargo.lock. Original licensing and copyright files remain in each

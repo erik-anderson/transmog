@@ -90,6 +90,30 @@ class TlsTests(unittest.TestCase):
 
 
 class HttpTests(unittest.TestCase):
+    def test_hpack_encodings_preserve_duplicates_and_table_updates(self):
+        # Table update, indexed field, incremental literal, never-indexed
+        # literal with indexed name, then a long literal without indexing.
+        block = (bytes.fromhex("3fe11f 82 4001780131 1f2f810f 0001797f01") + b"a" * 128)
+        headers = [(":method", "GET"), ("x", "1"), ("x", "1"), ("y", "a" * 128)]
+        encodings = fp.hpack_encodings(block, headers)
+        self.assertEqual(encodings["hpack_table_size_updates"], [4096])
+        self.assertEqual(encodings["hpack_indexing"],
+                         [[":method", ["indexed", 2]], ["x", ["incremental", 0]],
+                          ["x", ["never", 62]], ["y", ["without", 0]]])
+        self.assertEqual(encodings["hpack_value_encodings"],
+                         [[":method", "indexed"], ["x", "plain"], ["x", "huffman"], ["y", "plain"]])
+        for invalid in (block[:-1], block + b"\x82", b"\xff" + b"\x80" * 6):
+            with self.assertRaises(ValueError):
+                fp.hpack_encodings(invalid, headers)
+
+    def test_hpack_equal_length_literal_names_are_compared(self):
+        # Both blocks decode to a: 1, differing only in the name's Huffman flag and bytes.
+        plain = fp.hpack_encodings(bytes.fromhex("4001610131"), [("a", "1")])
+        huffman = fp.hpack_encodings(bytes.fromhex("40811f0131"), [("a", "1")])
+        self.assertEqual(fp.differences(plain, huffman), [
+            {"field": "hpack_name_encodings", "direct": [["a", "plain"]], "proxied": [["a", "huffman"]]}
+        ])
+
     def test_h2_continuation_padding_priority_and_window(self):
         wire = (fp.PREFACE + frame(4, 0, 0, b"\x00\x01\0\x01\0\0") + frame(8, 0, 0, b"\0\0\x10\0")
                 + frame(1, 0x28, 1, b"\x02\x80\0\0\0\xffabc\0\0") + frame(9, 4, 1, b"def"))
@@ -153,6 +177,45 @@ class TcpAndReportTests(unittest.TestCase):
         self.assertEqual(capture.find({"protocol":"h3"})["status"], "not-applicable")
         with self.assertRaisesRegex(ValueError, "SYN"):
             capture.find({"protocol":"h2", "peer":"p", "local":"l"})
+
+    def test_summary_distinguishes_repeated_deltas_from_changing_values(self):
+        def case(a, b):
+            settings = {"type": 4, "flags": 0}
+            ack = {"type": 4, "flags": 1}
+            window = {"type": 8, "flags": 0}
+            return {"protocol": "h2", "direct": {"h2": {"frames": [settings, window]}},
+                    "proxied": {"h2": {"frames": [settings, ack, window] if a == 1 else [settings, window, ack]}},
+                    "differences": fp.differences(
+                {"fixed": [1], "changing": a, "sometimes": a},
+                {"fixed": [2], "changing": b, "sometimes": 1})}
+
+        first, second = case(1, 2), case(2, 1)
+        report = "".join(fp.report_summary([first, second, {"protocol": "h1", "differences": []}]))
+        self.assertIn("fixed</code><td>2/2<td>Same difference in every pair", report)
+        self.assertIn("changing</code><td>2/2<td>Varies across pairs", report)
+        self.assertIn("sometimes</code><td>1/2<td>Varies across pairs", report)
+        self.assertIn("No normalized differences", report)
+        self.assertIn("SETTINGS → WINDOW_UPDATE<td>2/2", report)
+        self.assertIn("SETTINGS → SETTINGS ACK → WINDOW_UPDATE<td>1/2", report)
+        self.assertIn("SETTINGS → WINDOW_UPDATE → SETTINGS ACK<td>1/2", report)
+        self.assertIn("Single pair", "".join(fp.report_summary([first])))
+
+    def test_quic_observations_group_reserved_ids_but_keep_order_and_empty_values(self):
+        def sample(wire, settings):
+            return {"tls": {"quic": fp.quic_parameters(bytes.fromhex(wire))}, "h3": {"settings": settings}}
+
+        first = sample("010101 1b00", [[1, 65536], [33, 255]])
+        second = sample("010101 3a02abcd", [[64, 256]])
+        reversed_order = sample("1b00 010101", [])
+        report = "".join(fp.report_summary([
+            {"protocol": "h3", "direct": first, "proxied": reversed_order, "differences": []},
+            {"protocol": "h3", "direct": second, "proxied": second, "differences": []},
+        ]))
+        self.assertIn("1 of 2<td>2 of 2", report)
+        self.assertIn("0, 2<td>0, 2", report)
+        self.assertIn("6–7", report)
+        self.assertIn("8–9", report)
+        self.assertIn("absent", fp.quic_observations([sample("010101", [])]).values())
 
     def test_report_escapes_wire_values_and_preserves_evidence(self):
         result = {"environment":{"browser":"155"}, "within_client_variation":{}, "comparisons":[{"protocol":"h1", "sample":0,

@@ -1,3 +1,4 @@
+from functools import partial
 import io
 import json
 import os
@@ -43,7 +44,14 @@ class TransportSnapshots(unittest.TestCase):
             data = output.getvalue()
             (root / "h2-1.0.0.crate").write_bytes(data)
             sources = {"h2": {"version": "1.0.0", "archiveSha256": transport.digest(data)}}
-            with patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.autocrlf", "GIT_CONFIG_VALUE_0": "true"}):
+            # Restoring os.environ with patch.dict drops empty Git config
+            # values on Windows. Scope the override to the child processes.
+            env = os.environ.copy()
+            index = int(env.get("GIT_CONFIG_COUNT", "0"))
+            env["GIT_CONFIG_COUNT"] = str(index + 1)
+            env[f"GIT_CONFIG_KEY_{index}"] = "core.autocrlf"
+            env[f"GIT_CONFIG_VALUE_{index}"] = "true"
+            with patch.object(transport.subprocess, "run", partial(subprocess.run, env=env)):
                 transport.regenerate(sources, root)
             self.assertEqual((root / "vendor/h2/file").read_bytes(), b"y\n")
             transport.check(sources)

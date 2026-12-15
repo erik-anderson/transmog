@@ -11,6 +11,9 @@ use std::fmt;
 pub struct RequestWirePreferences {
     /// Encode `:authority` before `:scheme`.
     pub authority_first: bool,
+    /// Use plain strings for request headers and trailers when Huffman coding
+    /// would not save bytes.
+    pub huffman_only_if_smaller: bool,
     /// Add a dependency on stream zero, with wire weight (0..255) and exclusivity.
     pub root_priority: Option<(u8, bool)>,
 }

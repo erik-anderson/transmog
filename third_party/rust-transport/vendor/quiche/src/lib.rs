@@ -585,6 +585,7 @@ pub struct Config {
     application_protos: Vec<Vec<u8>>,
 
     grease: bool,
+    chromium_wire_format: bool,
 
     cc_algorithm: CongestionControlAlgorithm,
     custom_bbr_params: Option<BbrParams>,
@@ -671,6 +672,7 @@ impl Config {
             tls_ctx,
             application_protos: Vec::new(),
             grease: true,
+            chromium_wire_format: false,
             cc_algorithm: CongestionControlAlgorithm::CUBIC,
             custom_bbr_params: None,
             initial_congestion_window_packets:
@@ -991,6 +993,12 @@ impl Config {
     /// Omits ACK transport parameters only when they equal protocol defaults.
     pub fn omit_default_ack_parameters(&mut self, enabled: bool) {
         self.local_transport_params.omit_default_ack_parameters = enabled;
+    }
+
+    /// Permutes client transport parameters and uses Chromium's HTTP/3
+    /// reserved setting distribution. Does not enable GREASE or datagrams.
+    pub fn enable_chromium_wire_format(&mut self) {
+        self.chromium_wire_format = true;
     }
 
     /// Offers RFC 9368 version information for the configured version and a
@@ -1649,6 +1657,7 @@ where
 
     /// Whether to send GREASE.
     grease: bool,
+    chromium_wire_format: bool,
 
     /// Whether to send STREAMS_BLOCKED frames when bidi or uni stream quota
     /// exhausted.
@@ -2307,6 +2316,7 @@ impl<F: BufFactory> Connection<F> {
             timed_out: false,
 
             grease: config.grease,
+            chromium_wire_format: config.chromium_wire_format && !is_server,
 
             enable_send_streams_blocked: config.enable_send_streams_blocked,
 
@@ -2843,6 +2853,7 @@ impl<F: BufFactory> Connection<F> {
         Self::set_transport_parameters_in_hanshake(
             ex_data.local_transport_params.clone(),
             ex_data.is_server,
+            ex_data.chromium_wire_format,
             ssl,
         )
     }
@@ -2888,13 +2899,15 @@ impl<F: BufFactory> Connection<F> {
         Self::set_transport_parameters_in_hanshake(
             ex_data.local_transport_params.clone(),
             ex_data.is_server,
+            ex_data.chromium_wire_format,
             ssl,
         )
     }
 
     #[cfg(feature = "boringssl-boring-crate")]
     fn set_transport_parameters_in_hanshake(
-        params: TransportParams, is_server: bool, ssl: &mut boring::ssl::SslRef,
+        params: TransportParams, is_server: bool, chromium_wire_format: bool,
+        ssl: &mut boring::ssl::SslRef,
     ) -> Result<()> {
         use foreign_types_shared::ForeignTypeRef;
         use std::mem::ManuallyDrop;
@@ -2912,7 +2925,7 @@ impl<F: BufFactory> Connection<F> {
             tls::Handshake::from_ptr(ssl.as_ptr() as _)?
         });
 
-        handshake.set_quic_transport_params(&params, is_server)
+        handshake.set_quic_transport_params(&params, is_server, chromium_wire_format)
     }
 
     /// Sets the `use_initial_max_data_as_flow_control_win` flag during SSL
@@ -8146,6 +8159,7 @@ impl<F: BufFactory> Connection<F> {
         self.handshake.set_quic_transport_params(
             &self.local_transport_params,
             self.is_server,
+            self.chromium_wire_format,
         )
     }
 
@@ -8292,6 +8306,7 @@ impl<F: BufFactory> Connection<F> {
             pmtud: None,
 
             is_server: self.is_server,
+            chromium_wire_format: self.chromium_wire_format,
         };
 
         if self.handshake_completed {

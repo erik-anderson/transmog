@@ -3,7 +3,7 @@
     "version": "0.4.21",
     "archiveSha256": "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
   },
-  "patchSha256": "23360cafdd6440138cc93cea999ddc93a3b8df770b428215c3601ec0fa9e1252",
+  "patchSha256": "5a3e8c4442eaadb2d7af0e5621fef6d86de754620c1086c8b6284f34241fae23",
   "files": {
     ".cargo_vcs_info.json": "deca6ff6776b7078fdffac07a872a497ac01e88583b54d5aac38681f92b2d637",
     ".github/FUNDING.yml": "f1b6ab0526242e2b5e8833ce7887b4926ddd0f4d29fca04e827a0187aa2ae8b8",
@@ -27,11 +27,11 @@
     "src/codec/framed_write.rs": "032aab4c8c9108082e915885d0d582871bf4cdd95cd485bdcd7b717087c8ec35",
     "src/codec/mod.rs": "806fc32706d789f8e48a6867df014d945c438334e981205ff8f43d5b7f8ce0ef",
     "src/error.rs": "b05dc52f36a29b29b1b3e0705a3f1ecf102a89896e173356f3e5fb1165dd6090",
-    "src/ext.rs": "1d41b40e2e9367e8c501708a329ffad5f01adc9276fa2fd6d8e33b14b089bece",
+    "src/ext.rs": "7e4830161e13fa5e307bd21f6235f2a47ff6c49404be25eed2616d1178fad1ac",
     "src/frame/data.rs": "8db7229fdaf0b3f750fce26a2e29a6facacb95622b6d36dfe186c42c8a2d2f73",
     "src/frame/go_away.rs": "dc5755b4b14e619c65d92ebae85603b41ce165e628ac973daccf9112cb3e5faf",
     "src/frame/head.rs": "4073eb70a8ed9ec0ca460e18fb470fca1dbe6900c1ac08d66397ab4d75414e4c",
-    "src/frame/headers.rs": "24e628aec04a006fcce2e4f2ea797ad63f8b0552c77fb1a2b9e0b565403ad0ff",
+    "src/frame/headers.rs": "5d5956cac2427c3907e4776ca14a8a0d2b325d2b5bc6338caa854e22152dbf37",
     "src/frame/mod.rs": "29d789f9b1f39292fe42c85fc2e7f7fc559e05cda748ca118d022d9dc3de77a1",
     "src/frame/ping.rs": "ff4e4059101300e7b03c23d271026b058da4315c3bd68280422e144c2aa1b9e6",
     "src/frame/priority.rs": "cce9cec7b31ef9e3adf7eba28ec78e7d008d02f87a5cb509b3d7e7ac7f056e65",
@@ -43,7 +43,7 @@
     "src/frame/window_update.rs": "05c1b84478208802d09154f5d6fb5eb886d45397f43ccc6ccbf40bf3be912819",
     "src/fuzz_bridge.rs": "c1570c12528effecbb65b1046d0756cb4b213ee0cfa17bccb44801f30bf304ca",
     "src/hpack/decoder.rs": "1013f226a9d115eb6cff16a0fd5f60eb4ba95b944a23bbc37f4ee959fd5f3115",
-    "src/hpack/encoder.rs": "961eec51dea54a8649ec43f1b96f6ea893a99185202261cf1c89c328e5f03ff5",
+    "src/hpack/encoder.rs": "e79fc26b6efecf2b2fa0df9ca283dc23360696ae4786faeea15f68f7f8fed67c",
     "src/hpack/header.rs": "b41158784403037c347bfecb7de41b63acb46c825a9c15c4011859c418dc540d",
     "src/hpack/huffman/decode.rs": "e21a2bf8c13c5fd917337ba3038a6de17b650ab03a3e749aa0ef25f523f78f22",
     "src/hpack/huffman/encode.rs": "b383612dafb501c2ec37418cff5c855ae9baf997bbc2e5e4e49d2b5385da4a5f",
@@ -71,8 +71,8 @@
     "src/proto/streams/send.rs": "ee355358b86ea048fd0e64642595e7be6e7f03a39d96745e74503cba2f1b08ef",
     "src/proto/streams/state.rs": "8c9748a039e010a6c3a6f326c3a74eefe3542500dc2ee62d57ee875cdc96638b",
     "src/proto/streams/store.rs": "cbce79b0c680b20a5b98fdd5b886c41caca0c773edb526d11caf4896b55dcff3",
-    "src/proto/streams/stream.rs": "7877e908844029fbed873f26461234ab0ffcb6bc56d3c50eeca0d79b08d74049",
-    "src/proto/streams/streams.rs": "ce01d293e76628dfe4c547a9b6f0d7b727e5a03d420fba1dea4c4b9b6f312426",
+    "src/proto/streams/stream.rs": "b5cdd147fed892f9380b1ef0e3a5fcca1e42c8d9d66cb4c5d8c634e0f30f7ccd",
+    "src/proto/streams/streams.rs": "b988d92d637b5e782877a707096c74702eb4a135f5e8c9a7d9d1292b8b365305",
     "src/server.rs": "1376c63bbb5b42aa1ea9daa0fe7ca73fda859cd9a5dfddb0fc1484f16c0dce87",
     "src/share.rs": "e313c11a24b649d4c9da937fb37e5c2cc7c689c53f6afd2470fd40fd030237c5"
   }

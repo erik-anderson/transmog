@@ -324,6 +324,7 @@ where
         let mut headers =
             client::Peer::convert_send_message(stream_id, request, protocol, end_of_stream)?;
         if let Some(wire) = wire {
+            stream.huffman_only_if_smaller = wire.huffman_only_if_smaller;
             headers.set_wire_preferences(wire);
         }
 
@@ -1237,7 +1238,12 @@ impl<B> StreamRef<B> {
 
         me.counts.transition(stream, |counts, stream| {
             // Create the trailers frame
-            let frame = frame::Headers::trailers(stream.id, trailers);
+            let mut frame = frame::Headers::trailers(stream.id, trailers);
+            // Priority and pseudo-header ordering apply only to the initial block.
+            frame.set_wire_preferences(crate::ext::RequestWirePreferences {
+                huffman_only_if_smaller: stream.huffman_only_if_smaller,
+                ..Default::default()
+            });
 
             // Send the trailers frame
             actions

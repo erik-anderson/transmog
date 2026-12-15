@@ -150,6 +150,30 @@ impl<'a> Iterator for UnknownTransportParameterIterator<'a> {
     }
 }
 
+// Only locally encoded, bounded parameters enter this function. Shuffle
+// complete TLVs once before TLS takes ownership of the extension bytes.
+pub(crate) fn permute(
+    encoded: &mut [u8], mut choose: impl FnMut(u64) -> u64,
+) -> Result<()> {
+    let source = encoded.to_vec();
+    let mut input = octets::Octets::with_slice(&source);
+    let mut parameters = Vec::new();
+    while input.cap() > 0 {
+        let start = input.off();
+        input.get_varint()?;
+        input.get_bytes_with_varint_length()?;
+        parameters.push(&source[start..input.off()]);
+    }
+    for i in (1..parameters.len()).rev() {
+        parameters.swap(i, choose(i as u64 + 1) as usize);
+    }
+    let mut output = octets::OctetsMut::with_slice(encoded);
+    for parameter in parameters {
+        output.put_bytes(parameter)?;
+    }
+    Ok(())
+}
+
 /// QUIC Transport Parameters
 #[derive(Clone, Debug, PartialEq)]
 pub struct TransportParams {
@@ -203,6 +227,18 @@ pub struct TransportParams {
 #[cfg(test)]
 mod transmog_tests {
     use super::*;
+
+    #[test]
+    fn transmog_permute_preserves_complete_parameters() {
+        // Includes a zero-length parameter and a two-byte ID and length.
+        let mut wire = vec![1, 0, 0x71, 0x28, 0x40, 0x04, 1, 2, 3, 4, 27, 1, 9];
+        permute(&mut wire, |_| 0).unwrap();
+        assert_eq!(wire, [0x71, 0x28, 0x40, 0x04, 1, 2, 3, 4, 27, 1, 9, 1, 0]);
+        let original = wire.clone();
+        permute(&mut wire, |limit| limit - 1).unwrap();
+        assert_eq!(wire, original);
+        assert!(permute(&mut [1, 2, 3], |_| 0).is_err());
+    }
 
     #[test]
     fn transmog_ack_defaults_are_omitted_without_changing_zero_values() {

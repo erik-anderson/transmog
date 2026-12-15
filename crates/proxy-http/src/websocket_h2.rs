@@ -164,6 +164,7 @@ impl Pool {
             .extensions_mut()
             .insert(h2::ext::RequestWirePreferences {
                 authority_first: true,
+                huffman_only_if_smaller: true,
                 root_priority: Some((255, true)),
             });
         outgoing

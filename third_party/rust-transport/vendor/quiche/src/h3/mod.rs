@@ -2676,10 +2676,12 @@ impl Connection {
             q.add_event_data_now(ev_data).ok();
         });
 
-        let grease = if conn.grease {
-            Some((grease_value(), grease_value()))
-        } else {
+        let grease = if !conn.grease {
             None
+        } else if conn.chromium_wire_format {
+            Some(chromium_grease_setting(crate::rand::rand_u64()))
+        } else {
+            Some((grease_value(), grease_value()))
         };
 
         let frame = frame::Frame::Settings {
@@ -3547,6 +3549,11 @@ impl Connection {
     }
 }
 
+// QUICHE draws independent 32-bit integers for the reserved ID and value.
+fn chromium_grease_setting(random: u64) -> (u64, u64) {
+    (31 * (random >> 32) + 33, random & u64::from(u32::MAX))
+}
+
 /// Generates an HTTP/3 GREASE variable length integer.
 pub fn grease_value() -> u64 {
     let n = super::rand::rand_u64_uniform(148_764_065_110_560_899);
@@ -3959,6 +3966,13 @@ mod tests {
     use super::*;
 
     use super::testing::*;
+
+    #[test]
+    fn transmog_chromium_grease_setting_uses_two_32_bit_draws() {
+        let max = u64::from(u32::MAX);
+        assert_eq!(chromium_grease_setting(max), (33, max));
+        assert_eq!(chromium_grease_setting(max << 32), (31 * max + 33, 0));
+    }
 
     #[test]
     /// Make sure that random GREASE values is within the specified limit.

@@ -1,4 +1,4 @@
-//! Real TLS peers verify the ALPS offer, settings application and wire ACKs.
+//! Wire tests for HTTP/2 startup, ALPS and request header encoding.
 mod support;
 use boring::ssl::{AlpnError, ExtensionType, Ssl, SslAcceptor, SslMethod, select_next_proto};
 use std::{
@@ -10,7 +10,7 @@ use tokio::{
     net::TcpListener,
 };
 use transmog_core::{
-    BodyFrame, CanonicalRequest, HeaderField, network_profile::NetworkProfileSnapshot,
+    BodyFrame, CanonicalRequest, HeaderBlock, HeaderField, network_profile::NetworkProfileSnapshot,
 };
 use transmog_http::{HyperEgressMode, HyperOriginClient};
 use transmog_tls::{
@@ -97,6 +97,16 @@ async fn preface(io: &mut (impl AsyncRead + Unpin)) {
     let (kind, flags, stream, _) = read_frame(io).await;
     assert_eq!((kind, flags, stream), (4, 0, 0));
 }
+async fn next_headers(io: &mut (impl AsyncRead + Unpin)) -> (u8, u32, Vec<u8>) {
+    loop {
+        let (kind, flags, stream, payload) = read_frame(io).await;
+        match kind {
+            1 => return (flags, stream, payload),
+            0 | 4 | 8 => {} // DATA, SETTINGS, WINDOW_UPDATE.
+            _ => panic!("unexpected frame type {kind} on stream {stream}"),
+        }
+    }
+}
 async fn headers_without_alps_ack(io: &mut (impl AsyncRead + Unpin)) -> (u32, Vec<u8>) {
     loop {
         let (kind, flags, stream, payload) = read_frame(io).await;
@@ -172,6 +182,91 @@ async fn chromium_settings_and_receive_credit_are_sent_in_auto_and_forced_h2() {
             .unwrap();
         origin.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn chromium_hpack_policy_applies_to_request_trailers_without_repeating_priority() {
+    let (client, listener, acceptor, _) = fixture(false).await;
+    let port = listener.local_addr().unwrap().port();
+    let origin = async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut io = tokio_boring::accept(&acceptor, tcp).await.unwrap();
+        preface(&mut io).await;
+        io.write_all(&settings(&[])).await.unwrap();
+        io.flush().await.unwrap();
+        let (flags, stream, _) = next_headers(&mut io).await;
+        assert_eq!(flags, 0x24); // END_HEADERS | PRIORITY.
+        let (flags, id, payload) = next_headers(&mut io).await;
+        assert_eq!(id, stream);
+        assert_eq!(flags, 0x05); // END_HEADERS | END_STREAM, no PRIORITY.
+        // Huffman coding would take one byte each for 'x' and '1'.
+        assert_eq!(payload, b"\x40\x01x\x011");
+        respond(&mut io, stream).await;
+    };
+    let mut request = support::request(port);
+    request.head.method = "POST".into();
+    request.body = vec![
+        BodyFrame::Data(vec![1, 2, 3].into()),
+        BodyFrame::Trailers(HeaderBlock::from_fields(vec![
+            HeaderField::try_new("x", "1").unwrap(),
+        ])),
+    ];
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, ()) = tokio::join!(execute(&client, request), origin);
+        result.unwrap();
+    })
+    .await
+    .expect("timed out exchanging request trailers");
+}
+
+#[tokio::test]
+async fn hpack_policy_stays_with_each_stream_when_requests_overlap() {
+    let (io, mut peer) = tokio::io::duplex(4096);
+    let (mut sender, connection) = h2::client::handshake(io).await.unwrap();
+    let driver = tokio::spawn(connection);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        preface(&mut peer).await;
+        peer.write_all(&settings(&[])).await.unwrap();
+
+        // Never index the test field so every block has to encode it again.
+        let mut value = http::HeaderValue::from_static("1");
+        value.set_sensitive(true);
+        let mut fields = http::HeaderMap::new();
+        fields.insert("x", value);
+        let plain = b"\x10\x01x\x011";
+        let huffman = b"\x10\x81\xf3\x81\x0f";
+        let mut streams = Vec::new();
+        for (opt_in, expected) in [(true, plain), (false, huffman)] {
+            let mut request = http::Request::post("https://localhost/").body(()).unwrap();
+            *request.headers_mut() = fields.clone();
+            if opt_in {
+                request
+                    .extensions_mut()
+                    .insert(h2::ext::RequestWirePreferences {
+                        huffman_only_if_smaller: true,
+                        ..Default::default()
+                    });
+            }
+            sender = sender.ready().await.unwrap();
+            let (response, stream) = sender.send_request(request, false).unwrap();
+            let (_, id, block) = next_headers(&mut peer).await;
+            assert_eq!(id, stream.stream_id().as_u32());
+            assert!(block.ends_with(expected), "headers: {block:?}");
+            streams.push((response, stream, expected));
+        }
+        // Each trailer follows a header block encoded with the opposite policy.
+        for (response, mut stream, expected) in streams {
+            stream.send_trailers(fields.clone()).unwrap();
+            let (flags, id, block) = next_headers(&mut peer).await;
+            assert_eq!((flags, id), (0x05, stream.stream_id().as_u32()));
+            assert_eq!(block, expected);
+            respond(&mut peer, id).await;
+            assert_eq!(response.await.unwrap().status(), 200);
+        }
+    })
+    .await
+    .expect("timed out waiting for interleaved HEADERS");
+    driver.abort();
 }
 
 #[tokio::test]

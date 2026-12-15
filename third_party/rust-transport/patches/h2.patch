@@ -1,6 +1,6 @@
 --- a/src/ext.rs
 +++ b/src/ext.rs
-@@ -4,6 +4,16 @@
+@@ -4,6 +4,19 @@
  
  use bytes::Bytes;
  use std::fmt;
@@ -11,6 +11,9 @@
 +pub struct RequestWirePreferences {
 +    /// Encode `:authority` before `:scheme`.
 +    pub authority_first: bool,
++    /// Use plain strings for request headers and trailers when Huffman coding
++    /// would not save bytes.
++    pub huffman_only_if_smaller: bool,
 +    /// Add a dependency on stream zero, with wire weight (0..255) and exclusivity.
 +    pub root_priority: Option<(u8, bool)>,
 +}
@@ -27,20 +30,22 @@
      /// Pseudo headers
      pseudo: Option<Pseudo>,
  
-@@ -88,6 +89,7 @@
+@@ -88,6 +89,8 @@
  
  #[derive(Debug, PartialEq, Eq)]
  struct HeaderBlock {
++    huffman_only_if_smaller: bool,
 +    authority_first: bool,
      /// The decoded header fields
      fields: HeaderMap,
  
-@@ -116,12 +118,20 @@
+@@ -116,12 +119,22 @@
  // ===== impl Headers =====
  
  impl Headers {
 +    pub(crate) fn set_wire_preferences(&mut self, wire: crate::ext::RequestWirePreferences) {
 +        self.header_block.authority_first = wire.authority_first;
++        self.header_block.huffman_only_if_smaller = wire.huffman_only_if_smaller;
 +        if let Some((weight, exclusive)) = wire.root_priority {
 +            self.stream_dep = Some(StreamDependency::new(StreamId::zero(), weight, exclusive));
 +            self.flags.0 |= PRIORITY;
@@ -53,26 +58,29 @@
              stream_dep: None,
              header_block: HeaderBlock {
 +                authority_first: false,
++                huffman_only_if_smaller: false,
                  field_size: calculate_headermap_size(&fields),
                  fields,
                  is_over_size: false,
-@@ -139,6 +149,7 @@
+@@ -139,6 +152,8 @@
              stream_id,
              stream_dep: None,
              header_block: HeaderBlock {
 +                authority_first: false,
++                huffman_only_if_smaller: false,
                  field_size: calculate_headermap_size(&fields),
                  fields,
                  is_over_size: false,
-@@ -204,6 +215,7 @@
+@@ -204,6 +219,8 @@
              stream_id: head.stream_id(),
              stream_dep,
              header_block: HeaderBlock {
 +                authority_first: false,
++                huffman_only_if_smaller: false,
                  fields: HeaderMap::with_capacity(capacity),
                  field_size: 0,
                  is_over_size: false,
-@@ -287,7 +299,11 @@
+@@ -287,7 +304,11 @@
  
          self.header_block
              .into_encoding(encoder)
@@ -85,23 +93,25 @@
      }
  
      fn head(&self) -> Head {
-@@ -364,6 +380,7 @@
+@@ -364,6 +385,8 @@
          PushPromise {
              flags: PushPromiseFlag::default(),
              header_block: HeaderBlock {
 +                authority_first: false,
++                huffman_only_if_smaller: false,
                  field_size: calculate_headermap_size(&fields),
                  fields,
                  is_over_size: false,
-@@ -455,6 +472,7 @@
+@@ -455,6 +478,8 @@
          let frame = PushPromise {
              flags,
              header_block: HeaderBlock {
 +                authority_first: false,
++                huffman_only_if_smaller: false,
                  fields: HeaderMap::with_capacity(capacity),
                  field_size: 0,
                  is_over_size: false,
-@@ -719,6 +737,12 @@
+@@ -719,6 +744,12 @@
          if let Some(ref mut pseudo) = self.pseudo {
              if let Some(method) = pseudo.method.take() {
                  return Some(Method(method));
@@ -114,7 +124,7 @@
              }
  
              if let Some(scheme) = pseudo.scheme.take() {
-@@ -993,6 +1017,7 @@
+@@ -993,10 +1024,13 @@
          let mut hpack = encoder.take_scratch();
          hpack.clear();
          let headers = Iter {
@@ -122,6 +132,12 @@
              pseudo: Some(self.pseudo),
              fields: self.fields.into_iter(),
          };
+ 
++        // Set this on every block, including trailers on a reused connection.
++        encoder.huffman_only_if_smaller = self.huffman_only_if_smaller;
+         encoder.encode(headers, &mut hpack);
+ 
+         EncodingHeaderBlock { hpack }
 --- a/src/frame/priority.rs
 +++ b/src/frame/priority.rs
 @@ -44,6 +44,11 @@
@@ -136,6 +152,185 @@
      pub fn new(dependency_id: StreamId, weight: u8, is_exclusive: bool) -> Self {
          StreamDependency {
              dependency_id,
+--- a/src/hpack/encoder.rs
++++ b/src/hpack/encoder.rs
+@@ -8,6 +8,7 @@
+ 
+ #[derive(Debug)]
+ pub struct Encoder {
++    pub(crate) huffman_only_if_smaller: bool,
+     table: Table,
+     max_allowed_size: usize,
+     size_update: Option<SizeUpdate>,
+@@ -34,6 +35,7 @@
+             table: Table::new(max_size, capacity),
+             max_allowed_size: DEFAULT_MAX_ALLOWED_SIZE,
+             size_update: None,
++            huffman_only_if_smaller: false,
+             scratch: BytesMut::new(),
+         }
+     }
+@@ -160,7 +162,10 @@
+             Index::Name(idx, _) => {
+                 let header = self.table.resolve(index);
+ 
+-                encode_not_indexed(idx, header.value_slice(), header.is_sensitive(), dst);
++                encode_not_indexed(
++                    idx, header.value_slice(), header.is_sensitive(),
++                    self.huffman_only_if_smaller, dst,
++                );
+             }
+             Index::Inserted(_) => {
+                 let header = self.table.resolve(index);
+@@ -169,8 +174,8 @@
+ 
+                 dst.put_u8(0b0100_0000);
+ 
+-                encode_str(header.name().as_slice(), dst);
+-                encode_str(header.value_slice(), dst);
++                encode_str(header.name().as_slice(), self.huffman_only_if_smaller, dst);
++                encode_str(header.value_slice(), self.huffman_only_if_smaller, dst);
+             }
+             Index::InsertedValue(idx, _) => {
+                 let header = self.table.resolve(index);
+@@ -178,7 +183,7 @@
+                 assert!(!header.is_sensitive());
+ 
+                 encode_int(idx, 6, 0b0100_0000, dst);
+-                encode_str(header.value_slice(), dst);
++                encode_str(header.value_slice(), self.huffman_only_if_smaller, dst);
+             }
+             Index::NotIndexed(_) => {
+                 let header = self.table.resolve(index);
+@@ -187,6 +192,7 @@
+                     header.name().as_slice(),
+                     header.value_slice(),
+                     header.is_sensitive(),
++                    self.huffman_only_if_smaller,
+                     dst,
+                 );
+             }
+@@ -206,7 +212,10 @@
+             | Index::InsertedValue(..) => {
+                 let idx = self.table.resolve_idx(last);
+ 
+-                encode_not_indexed(idx, value.as_ref(), value.is_sensitive(), dst);
++                encode_not_indexed(
++                    idx, value.as_ref(), value.is_sensitive(),
++                    self.huffman_only_if_smaller, dst,
++                );
+             }
+             Index::NotIndexed(_) => {
+                 let last = self.table.resolve(last);
+@@ -215,6 +224,7 @@
+                     last.name().as_slice(),
+                     value.as_ref(),
+                     value.is_sensitive(),
++                    self.huffman_only_if_smaller,
+                     dst,
+                 );
+             }
+@@ -232,28 +242,28 @@
+     encode_int(val, 5, 0b0010_0000, dst)
+ }
+ 
+-fn encode_not_indexed(name: usize, value: &[u8], sensitive: bool, dst: &mut BytesMut) {
++fn encode_not_indexed(name: usize, value: &[u8], sensitive: bool, only_if_smaller: bool, dst: &mut BytesMut) {
+     if sensitive {
+         encode_int(name, 4, 0b10000, dst);
+     } else {
+         encode_int(name, 4, 0, dst);
+     }
+ 
+-    encode_str(value, dst);
+-}
+-
+-fn encode_not_indexed2(name: &[u8], value: &[u8], sensitive: bool, dst: &mut BytesMut) {
++    encode_str(value, only_if_smaller, dst);
++}
++
++fn encode_not_indexed2(name: &[u8], value: &[u8], sensitive: bool, only_if_smaller: bool, dst: &mut BytesMut) {
+     if sensitive {
+         dst.put_u8(0b10000);
+     } else {
+         dst.put_u8(0);
+     }
+ 
+-    encode_str(name, dst);
+-    encode_str(value, dst);
+-}
+-
+-fn encode_str(val: &[u8], dst: &mut BytesMut) {
++    encode_str(name, only_if_smaller, dst);
++    encode_str(value, only_if_smaller, dst);
++}
++
++fn encode_str(val: &[u8], only_if_smaller: bool, dst: &mut BytesMut) {
+     if !val.is_empty() {
+         let idx = position(dst);
+ 
+@@ -264,6 +274,13 @@
+         huffman::encode(val, dst);
+ 
+         let huff_len = position(dst) - (idx + 1);
++
++        if only_if_smaller && huff_len >= val.len() {
++            dst.truncate(idx);
++            encode_int(val.len(), 7, 0, dst);
++            dst.put_slice(val);
++            return;
++        }
+ 
+         if encode_int_one_byte(huff_len, 7) {
+             // Write the string head
+@@ -339,6 +356,27 @@
+ #[cfg(test)]
+ mod test {
+     use super::*;
++
++    #[test]
++    fn transmog_huffman_requires_a_strict_size_win() {
++        for value in [b"?0".as_slice(), b"\"Linux\"", b"1", b"?1", b"~"] {
++            let mut dst = BytesMut::from(&b"prefix"[..]);
++            encode_str(value, true, &mut dst);
++            assert_eq!(&dst[..6], b"prefix");
++            assert_eq!(dst[6], value.len() as u8);
++            assert_eq!(&dst[7..], value);
++        }
++        let mut dst = BytesMut::new();
++        encode_str(&[b'~'; 128], true, &mut dst);
++        assert_eq!(&dst[..2], &[127, 1]);
++        assert_eq!(&dst[2..], &[b'~'; 128]);
++        dst.clear();
++        encode_str(b"www.example.com", true, &mut dst);
++        assert_ne!(dst[0] & 0x80, 0);
++        dst.clear();
++        encode_str(b"?0", false, &mut dst);
++        assert_ne!(dst[0] & 0x80, 0);
++    }
+     use http::*;
+ 
+     #[test]
+--- a/src/proto/streams/stream.rs
++++ b/src/proto/streams/stream.rs
+@@ -38,6 +38,9 @@
+     /// Set to true when the stream is pending accept
+     pub is_pending_send: bool,
+ 
++    /// Preserve this request's HPACK policy for its trailing HEADERS.
++    pub huffman_only_if_smaller: bool,
++
+     /// Send data flow control
+     pub send_flow: FlowControl,
+ 
+@@ -173,6 +176,7 @@
+             // ===== Fields related to sending =====
+             next_pending_send: None,
+             is_pending_send: false,
++            huffman_only_if_smaller: false,
+             send_flow,
+             requested_send_capacity: 0,
+             buffered_send_data: 0,
 --- a/src/proto/streams/streams.rs
 +++ b/src/proto/streams/streams.rs
 @@ -272,6 +272,7 @@
@@ -146,7 +341,7 @@
  
          // Clear before taking lock, incase extensions contain a StreamRef.
          request.extensions_mut().clear();
-@@ -320,8 +321,11 @@
+@@ -320,8 +321,12 @@
          }
  
          // Convert the message
@@ -154,8 +349,23 @@
 +        let mut headers =
              client::Peer::convert_send_message(stream_id, request, protocol, end_of_stream)?;
 +        if let Some(wire) = wire {
++            stream.huffman_only_if_smaller = wire.huffman_only_if_smaller;
 +            headers.set_wire_preferences(wire);
 +        }
  
          let mut stream = me.store.insert(stream.id, stream);
  
+@@ -1233,7 +1238,12 @@
+ 
+         me.counts.transition(stream, |counts, stream| {
+             // Create the trailers frame
+-            let frame = frame::Headers::trailers(stream.id, trailers);
++            let mut frame = frame::Headers::trailers(stream.id, trailers);
++            // Priority and pseudo-header ordering apply only to the initial block.
++            frame.set_wire_preferences(crate::ext::RequestWirePreferences {
++                huffman_only_if_smaller: stream.huffman_only_if_smaller,
++                ..Default::default()
++            });
+ 
+             // Send the trailers frame
+             actions

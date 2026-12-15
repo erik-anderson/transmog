@@ -473,11 +473,18 @@ impl Handshake {
 
     pub fn set_quic_transport_params(
         &mut self, params: &crate::TransportParams, is_server: bool,
+        permute: bool,
     ) -> Result<()> {
         let mut raw_params = [0; 2048];
 
         let raw_params =
             crate::TransportParams::encode(params, is_server, &mut raw_params)?;
+        if permute {
+            crate::transport_params::permute(
+                raw_params,
+                crate::rand::rand_u64_uniform,
+            )?;
+        }
 
         let rc = unsafe {
             SSL_set_quic_transport_params(
@@ -729,6 +736,8 @@ pub struct ExData<'a> {
     pub pmtud: Option<(bool, u8)>,
 
     pub is_server: bool,
+
+    pub chromium_wire_format: bool,
 }
 
 impl<'a> ExData<'a> {

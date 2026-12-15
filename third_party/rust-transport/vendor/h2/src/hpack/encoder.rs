@@ -8,6 +8,7 @@ const DEFAULT_MAX_ALLOWED_SIZE: usize = 4 * 1024;
 
 #[derive(Debug)]
 pub struct Encoder {
+    pub(crate) huffman_only_if_smaller: bool,
     table: Table,
     max_allowed_size: usize,
     size_update: Option<SizeUpdate>,
@@ -34,6 +35,7 @@ impl Encoder {
             table: Table::new(max_size, capacity),
             max_allowed_size: DEFAULT_MAX_ALLOWED_SIZE,
             size_update: None,
+            huffman_only_if_smaller: false,
             scratch: BytesMut::new(),
         }
     }
@@ -160,7 +162,10 @@ impl Encoder {
             Index::Name(idx, _) => {
                 let header = self.table.resolve(index);
 
-                encode_not_indexed(idx, header.value_slice(), header.is_sensitive(), dst);
+                encode_not_indexed(
+                    idx, header.value_slice(), header.is_sensitive(),
+                    self.huffman_only_if_smaller, dst,
+                );
             }
             Index::Inserted(_) => {
                 let header = self.table.resolve(index);
@@ -169,8 +174,8 @@ impl Encoder {
 
                 dst.put_u8(0b0100_0000);
 
-                encode_str(header.name().as_slice(), dst);
-                encode_str(header.value_slice(), dst);
+                encode_str(header.name().as_slice(), self.huffman_only_if_smaller, dst);
+                encode_str(header.value_slice(), self.huffman_only_if_smaller, dst);
             }
             Index::InsertedValue(idx, _) => {
                 let header = self.table.resolve(index);
@@ -178,7 +183,7 @@ impl Encoder {
                 assert!(!header.is_sensitive());
 
                 encode_int(idx, 6, 0b0100_0000, dst);
-                encode_str(header.value_slice(), dst);
+                encode_str(header.value_slice(), self.huffman_only_if_smaller, dst);
             }
             Index::NotIndexed(_) => {
                 let header = self.table.resolve(index);
@@ -187,6 +192,7 @@ impl Encoder {
                     header.name().as_slice(),
                     header.value_slice(),
                     header.is_sensitive(),
+                    self.huffman_only_if_smaller,
                     dst,
                 );
             }
@@ -206,7 +212,10 @@ impl Encoder {
             | Index::InsertedValue(..) => {
                 let idx = self.table.resolve_idx(last);
 
-                encode_not_indexed(idx, value.as_ref(), value.is_sensitive(), dst);
+                encode_not_indexed(
+                    idx, value.as_ref(), value.is_sensitive(),
+                    self.huffman_only_if_smaller, dst,
+                );
             }
             Index::NotIndexed(_) => {
                 let last = self.table.resolve(last);
@@ -215,6 +224,7 @@ impl Encoder {
                     last.name().as_slice(),
                     value.as_ref(),
                     value.is_sensitive(),
+                    self.huffman_only_if_smaller,
                     dst,
                 );
             }
@@ -232,28 +242,28 @@ fn encode_size_update(val: usize, dst: &mut BytesMut) {
     encode_int(val, 5, 0b0010_0000, dst)
 }
 
-fn encode_not_indexed(name: usize, value: &[u8], sensitive: bool, dst: &mut BytesMut) {
+fn encode_not_indexed(name: usize, value: &[u8], sensitive: bool, only_if_smaller: bool, dst: &mut BytesMut) {
     if sensitive {
         encode_int(name, 4, 0b10000, dst);
     } else {
         encode_int(name, 4, 0, dst);
     }
 
-    encode_str(value, dst);
+    encode_str(value, only_if_smaller, dst);
 }
 
-fn encode_not_indexed2(name: &[u8], value: &[u8], sensitive: bool, dst: &mut BytesMut) {
+fn encode_not_indexed2(name: &[u8], value: &[u8], sensitive: bool, only_if_smaller: bool, dst: &mut BytesMut) {
     if sensitive {
         dst.put_u8(0b10000);
     } else {
         dst.put_u8(0);
     }
 
-    encode_str(name, dst);
-    encode_str(value, dst);
+    encode_str(name, only_if_smaller, dst);
+    encode_str(value, only_if_smaller, dst);
 }
 
-fn encode_str(val: &[u8], dst: &mut BytesMut) {
+fn encode_str(val: &[u8], only_if_smaller: bool, dst: &mut BytesMut) {
     if !val.is_empty() {
         let idx = position(dst);
 
@@ -264,6 +274,13 @@ fn encode_str(val: &[u8], dst: &mut BytesMut) {
         huffman::encode(val, dst);
 
         let huff_len = position(dst) - (idx + 1);
+
+        if only_if_smaller && huff_len >= val.len() {
+            dst.truncate(idx);
+            encode_int(val.len(), 7, 0, dst);
+            dst.put_slice(val);
+            return;
+        }
 
         if encode_int_one_byte(huff_len, 7) {
             // Write the string head
@@ -339,6 +356,27 @@ fn position(buf: &BytesMut) -> usize {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn transmog_huffman_requires_a_strict_size_win() {
+        for value in [b"?0".as_slice(), b"\"Linux\"", b"1", b"?1", b"~"] {
+            let mut dst = BytesMut::from(&b"prefix"[..]);
+            encode_str(value, true, &mut dst);
+            assert_eq!(&dst[..6], b"prefix");
+            assert_eq!(dst[6], value.len() as u8);
+            assert_eq!(&dst[7..], value);
+        }
+        let mut dst = BytesMut::new();
+        encode_str(&[b'~'; 128], true, &mut dst);
+        assert_eq!(&dst[..2], &[127, 1]);
+        assert_eq!(&dst[2..], &[b'~'; 128]);
+        dst.clear();
+        encode_str(b"www.example.com", true, &mut dst);
+        assert_ne!(dst[0] & 0x80, 0);
+        dst.clear();
+        encode_str(b"?0", false, &mut dst);
+        assert_ne!(dst[0] & 0x80, 0);
+    }
     use http::*;
 
     #[test]

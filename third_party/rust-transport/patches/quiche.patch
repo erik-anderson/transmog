@@ -296,7 +296,23 @@
  
          let overhead = octets::varint_len(frame::HEADERS_FRAME_TYPE_ID) +
              octets::varint_len(header_block.len() as u64);
-@@ -3098,7 +3243,7 @@
+@@ -2531,10 +2676,12 @@
+             q.add_event_data_now(ev_data).ok();
+         });
+ 
+-        let grease = if conn.grease {
++        let grease = if !conn.grease {
++            None
++        } else if conn.chromium_wire_format {
++            Some(chromium_grease_setting(crate::rand::rand_u64()))
++        } else {
+             Some((grease_value(), grease_value()))
+-        } else {
+-            None
+         };
+ 
+         let frame = frame::Frame::Settings {
+@@ -3098,7 +3245,7 @@
                  raw,
                  ..
              } => {
@@ -305,7 +321,7 @@
                      max_field_section_size,
                      qpack_max_table_capacity,
                      qpack_blocked_streams,
-@@ -3106,7 +3251,7 @@
+@@ -3106,7 +3253,7 @@
                      h3_datagram,
                      additional_settings,
                      raw,
@@ -314,7 +330,33 @@
  
                  if let Some(1) = h3_datagram {
                      // The peer MUST have also enabled DATAGRAM with a TP
-@@ -6118,6 +6263,10 @@
+@@ -3400,6 +3547,11 @@
+                 .decoder_stream_bytes,
+         }
+     }
++}
++
++// QUICHE draws independent 32-bit integers for the reserved ID and value.
++fn chromium_grease_setting(random: u64) -> (u64, u64) {
++    (31 * (random >> 32) + 33, random & u64::from(u32::MAX))
+ }
+ 
+ /// Generates an HTTP/3 GREASE variable length integer.
+@@ -3814,6 +3966,13 @@
+     use super::*;
+ 
+     use super::testing::*;
++
++    #[test]
++    fn transmog_chromium_grease_setting_uses_two_32_bit_draws() {
++        let max = u64::from(u32::MAX);
++        assert_eq!(chromium_grease_setting(max), (33, max));
++        assert_eq!(chromium_grease_setting(max << 32), (31 * max + 33, 0));
++    }
+ 
+     #[test]
+     /// Make sure that random GREASE values is within the specified limit.
+@@ -6118,6 +6277,10 @@
  
          s.handshake().unwrap();
  
@@ -325,13 +367,10 @@
          let req = vec![
              Header::new(b":method", b"GET"),
              Header::new(b":scheme", b"https"),
-@@ -6904,6 +7053,83 @@
+@@ -6907,6 +7070,83 @@
+     }
  
-         assert!(s.client.peer_settings_raw().is_some());
-         assert!(s.server.peer_settings_raw().is_some());
-+    }
-+
-+    #[test]
+     #[test]
 +    fn transmog_alps_validation_and_wire_settings_merge() {
 +        let mut config = Config::new().unwrap();
 +        // Unknown extension followed by SETTINGS and an empty ACCEPT_CH frame.
@@ -406,9 +445,12 @@
 +            Connection::with_transport(&mut session.pipe.client, &config),
 +            Err(Error::SettingsError)
 +        ));
-     }
- 
-     #[test]
++    }
++
++    #[test]
+     /// Tests that receiving a H3_DATAGRAM setting is ok.
+     fn dgram_setting() {
+         let mut config = crate::Config::new(crate::PROTOCOL_VERSION).unwrap();
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -575,6 +575,7 @@
@@ -419,7 +461,15 @@
      local_transport_params: TransportParams,
  
      version: u32,
-@@ -664,6 +665,7 @@
+@@ -584,6 +585,7 @@
+     application_protos: Vec<Vec<u8>>,
+ 
+     grease: bool,
++    chromium_wire_format: bool,
+ 
+     cc_algorithm: CongestionControlAlgorithm,
+     custom_bbr_params: Option<BbrParams>,
+@@ -664,11 +666,13 @@
          }
  
          Ok(Config {
@@ -427,7 +477,13 @@
              local_transport_params: TransportParams::default(),
              version,
              tls_ctx,
-@@ -977,6 +979,60 @@
+             application_protos: Vec::new(),
+             grease: true,
++            chromium_wire_format: false,
+             cc_algorithm: CongestionControlAlgorithm::CUBIC,
+             custom_bbr_params: None,
+             initial_congestion_window_packets:
+@@ -977,6 +981,66 @@
          self.max_send_udp_payload_size = cmp::max(v, MAX_SEND_UDP_PAYLOAD_SIZE);
      }
  
@@ -443,6 +499,12 @@
 +    /// Omits ACK transport parameters only when they equal protocol defaults.
 +    pub fn omit_default_ack_parameters(&mut self, enabled: bool) {
 +        self.local_transport_params.omit_default_ack_parameters = enabled;
++    }
++
++    /// Permutes client transport parameters and uses Chromium's HTTP/3
++    /// reserved setting distribution. Does not enable GREASE or datagrams.
++    pub fn enable_chromium_wire_format(&mut self) {
++        self.chromium_wire_format = true;
 +    }
 +
 +    /// Offers RFC 9368 version information for the configured version and a
@@ -488,7 +550,7 @@
      /// Sets the `initial_max_data` transport parameter.
      ///
      /// When set to a non-zero value quiche will only allow at most `v` bytes of
-@@ -1414,6 +1470,7 @@
+@@ -1414,6 +1478,7 @@
  
      /// Local transport parameters.
      local_transport_params: TransportParams,
@@ -496,7 +558,15 @@
  
      /// TLS handshake state.
      handshake: tls::Handshake,
-@@ -2147,6 +2204,7 @@
+@@ -1592,6 +1657,7 @@
+ 
+     /// Whether to send GREASE.
+     grease: bool,
++    chromium_wire_format: bool,
+ 
+     /// Whether to send STREAMS_BLOCKED frames when bidi or uni stream quota
+     /// exhausted.
+@@ -2147,6 +2213,7 @@
                  .track_unknown_transport_params,
  
              local_transport_params: config.local_transport_params.clone(),
@@ -504,7 +574,49 @@
  
              handshake: tls,
  
-@@ -4123,8 +4181,8 @@
+@@ -2249,6 +2316,7 @@
+             timed_out: false,
+ 
+             grease: config.grease,
++            chromium_wire_format: config.chromium_wire_format && !is_server,
+ 
+             enable_send_streams_blocked: config.enable_send_streams_blocked,
+ 
+@@ -2785,6 +2853,7 @@
+         Self::set_transport_parameters_in_hanshake(
+             ex_data.local_transport_params.clone(),
+             ex_data.is_server,
++            ex_data.chromium_wire_format,
+             ssl,
+         )
+     }
+@@ -2830,13 +2899,15 @@
+         Self::set_transport_parameters_in_hanshake(
+             ex_data.local_transport_params.clone(),
+             ex_data.is_server,
++            ex_data.chromium_wire_format,
+             ssl,
+         )
+     }
+ 
+     #[cfg(feature = "boringssl-boring-crate")]
+     fn set_transport_parameters_in_hanshake(
+-        params: TransportParams, is_server: bool, ssl: &mut boring::ssl::SslRef,
++        params: TransportParams, is_server: bool, chromium_wire_format: bool,
++        ssl: &mut boring::ssl::SslRef,
+     ) -> Result<()> {
+         use foreign_types_shared::ForeignTypeRef;
+         use std::mem::ManuallyDrop;
+@@ -2854,7 +2925,7 @@
+             tls::Handshake::from_ptr(ssl.as_ptr() as _)?
+         });
+ 
+-        handshake.set_quic_transport_params(&params, is_server)
++        handshake.set_quic_transport_params(&params, is_server, chromium_wire_format)
+     }
+ 
+     /// Sets the `use_initial_max_data_as_flow_control_win` flag during SSL
+@@ -4123,8 +4194,8 @@
              return Err(Error::Done);
          }
  
@@ -515,7 +627,7 @@
  
              // Fill padding area with null bytes, to avoid leaking information
              // in case the application reuses the packet buffer.
-@@ -6876,7 +6934,7 @@
+@@ -6876,7 +6947,7 @@
  
          // Allow for 1200 bytes (minimum QUIC packet size) during the
          // handshake.
@@ -524,7 +636,14 @@
      }
  
      /// Schedule an ack-eliciting packet on the active path.
-@@ -8094,6 +8152,13 @@
+@@ -8088,12 +8159,20 @@
+         self.handshake.set_quic_transport_params(
+             &self.local_transport_params,
+             self.is_server,
++            self.chromium_wire_format,
+         )
+     }
+ 
      fn parse_peer_transport_params(
          &mut self, peer_params: TransportParams,
      ) -> Result<()> {
@@ -538,12 +657,37 @@
          // Validate initial_source_connection_id.
          match &peer_params.initial_source_connection_id {
              Some(v) if v != &self.destination_id() =>
+@@ -8227,6 +8306,7 @@
+             pmtud: None,
+ 
+             is_server: self.is_server,
++            chromium_wire_format: self.chromium_wire_format,
+         };
+ 
+         if self.handshake_completed {
 --- a/src/tests.rs
 +++ b/src/tests.rs
-@@ -32,6 +32,38 @@
+@@ -32,6 +32,55 @@
  
  use rstest::rstest;
  
++#[test]
++fn transmog_chromium_wire_format_stays_client_only_on_reencode() {
++    let mut config = test_utils::Pipe::default_config("cubic").unwrap();
++    assert!(!config.chromium_wire_format);
++    config.enable_chromium_wire_format();
++    config.grease(false);
++    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
++    assert!(pipe.client.chromium_wire_format);
++    assert!(!pipe.server.chromium_wire_format);
++    assert!(!pipe.client.grease);
++    pipe.client.set_max_idle_timeout(12345).unwrap();
++    pipe.handshake().unwrap();
++    let params = pipe.server.peer_transport_params().unwrap();
++    assert_eq!(params.max_idle_timeout, 12345);
++    assert_eq!(params.initial_max_streams_bidi, 3);
++}
++
 +#[test]
 +fn transmog_initial_size_and_authenticated_version_information() {
 +    let mut config = Config::new(PROTOCOL_VERSION).unwrap();
@@ -579,7 +723,7 @@
  /// Pick a numeric expectation based on the active `boring` major version.
  ///
  /// `boring` 5.x ships BoringSSL with post-quantum (X25519MLKEM768) key
-@@ -78,6 +110,9 @@
+@@ -78,6 +127,9 @@
  fn transport_params() {
      // Server encodes, client decodes.
      let tp = TransportParams {
@@ -589,7 +733,7 @@
          original_destination_connection_id: None,
          max_idle_timeout: 30,
          stateless_reset_token: Some(u128::from_be_bytes([0xba; 16])),
-@@ -108,6 +143,9 @@
+@@ -108,6 +160,9 @@
  
      // Client encodes, server decodes.
      let tp = TransportParams {
@@ -601,18 +745,65 @@
          stateless_reset_token: None,
 --- a/src/tls/mod.rs
 +++ b/src/tls/mod.rs
-@@ -474,7 +474,7 @@
+@@ -473,11 +473,18 @@
+ 
      pub fn set_quic_transport_params(
          &mut self, params: &crate::TransportParams, is_server: bool,
++        permute: bool,
      ) -> Result<()> {
 -        let mut raw_params = [0; 128];
 +        let mut raw_params = [0; 2048];
  
          let raw_params =
              crate::TransportParams::encode(params, is_server, &mut raw_params)?;
++        if permute {
++            crate::transport_params::permute(
++                raw_params,
++                crate::rand::rand_u64_uniform,
++            )?;
++        }
+ 
+         let rc = unsafe {
+             SSL_set_quic_transport_params(
+@@ -729,6 +736,8 @@
+     pub pmtud: Option<(bool, u8)>,
+ 
+     pub is_server: bool,
++
++    pub chromium_wire_format: bool,
+ }
+ 
+ impl<'a> ExData<'a> {
 --- a/src/transport_params.rs
 +++ b/src/transport_params.rs
-@@ -153,6 +153,12 @@
+@@ -150,9 +150,39 @@
+     }
+ }
+ 
++// Only locally encoded, bounded parameters enter this function. Shuffle
++// complete TLVs once before TLS takes ownership of the extension bytes.
++pub(crate) fn permute(
++    encoded: &mut [u8], mut choose: impl FnMut(u64) -> u64,
++) -> Result<()> {
++    let source = encoded.to_vec();
++    let mut input = octets::Octets::with_slice(&source);
++    let mut parameters = Vec::new();
++    while input.cap() > 0 {
++        let start = input.off();
++        input.get_varint()?;
++        input.get_bytes_with_varint_length()?;
++        parameters.push(&source[start..input.off()]);
++    }
++    for i in (1..parameters.len()).rev() {
++        parameters.swap(i, choose(i as u64 + 1) as usize);
++    }
++    let mut output = octets::OctetsMut::with_slice(encoded);
++    for parameter in parameters {
++        output.put_bytes(parameter)?;
++    }
++    Ok(())
++}
++
  /// QUIC Transport Parameters
  #[derive(Clone, Debug, PartialEq)]
  pub struct TransportParams {
@@ -625,13 +816,25 @@
      /// Value of Destination CID field from first Initial packet sent by client
      pub original_destination_connection_id: Option<ConnectionId<'static>>,
      /// The maximum idle timeout.
-@@ -194,9 +200,45 @@
+@@ -194,9 +224,57 @@
      // pub preferred_address: ...,
  }
  
 +#[cfg(test)]
 +mod transmog_tests {
 +    use super::*;
++
++    #[test]
++    fn transmog_permute_preserves_complete_parameters() {
++        // Includes a zero-length parameter and a two-byte ID and length.
++        let mut wire = vec![1, 0, 0x71, 0x28, 0x40, 0x04, 1, 2, 3, 4, 27, 1, 9];
++        permute(&mut wire, |_| 0).unwrap();
++        assert_eq!(wire, [0x71, 0x28, 0x40, 0x04, 1, 2, 3, 4, 27, 1, 9, 1, 0]);
++        let original = wire.clone();
++        permute(&mut wire, |limit| limit - 1).unwrap();
++        assert_eq!(wire, original);
++        assert!(permute(&mut [1, 2, 3], |_| 0).is_err());
++    }
 +
 +    #[test]
 +    fn transmog_ack_defaults_are_omitted_without_changing_zero_values() {
@@ -671,7 +874,7 @@
              original_destination_connection_id: None,
              max_idle_timeout: 0,
              stateless_reset_token: None,
-@@ -370,6 +412,21 @@
+@@ -370,6 +448,21 @@
                      tp.retry_source_connection_id = Some(val.to_vec().into());
                  },
  
@@ -693,7 +896,7 @@
                  0x0020 => {
                      tp.max_datagram_frame_size = Some(val.get_varint()?);
                  },
-@@ -500,7 +557,7 @@
+@@ -500,7 +593,7 @@
              b.put_varint(tp.initial_max_streams_uni)?;
          }
  
@@ -702,7 +905,7 @@
              assert!(tp.ack_delay_exponent <= MAX_ACK_DELAY_EXPONENT);
              TransportParams::encode_param(
                  &mut b,
-@@ -510,7 +567,7 @@
+@@ -510,7 +603,7 @@
              b.put_varint(tp.ack_delay_exponent)?;
          }
  
@@ -711,7 +914,7 @@
              assert!(tp.max_ack_delay <= octets::MAX_VAR_INT);
              TransportParams::encode_param(
                  &mut b,
-@@ -558,6 +615,15 @@
+@@ -558,6 +651,15 @@
              b.put_varint(max_datagram_frame_size)?;
          }
  

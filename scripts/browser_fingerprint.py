@@ -3,6 +3,7 @@
 JA4 follows FoxIO's published TLS specification. HTTP and TCP inputs are reported
 directly rather than bundling the separately licensed JA4H/JA4T implementations.
 """
+from collections import Counter
 import hashlib
 import html
 import json
@@ -82,6 +83,14 @@ def varint(r):
     return ((first & 63) << (8 * (size - 1))) | r.uint(size - 1)
 
 
+def reserved_parameter(key):
+    return key % 31 == 27  # RFC 9000 reserved transport parameters.
+
+
+def reserved_setting(key):
+    return key >= 0x21 and (key - 0x21) % 31 == 0
+
+
 def quic_parameters(data):
     r = Reader(data)
     raw, normalized, seen = [], {}, set()
@@ -92,7 +101,7 @@ def quic_parameters(data):
             raise ValueError("Duplicate QUIC transport parameter")
         seen.add(key)
         raw.append({"id": key, "value": value.hex()})
-        if key % 31 == 27:  # RFC 9000 reserved transport parameters.
+        if reserved_parameter(key):
             continue
         if key in (0, 2, 15, 16):
             normalized[str(key)] = {"length": len(value)}  # random CIDs/reset token
@@ -110,7 +119,7 @@ def quic_parameters(data):
             v.done()
         else:
             normalized[str(key)] = value.hex()
-    return {"wire_order": raw, "parameters": normalized, "grease_count": sum(v["id"] % 31 == 27 for v in raw)}
+    return {"wire_order": raw, "parameters": normalized, "grease_count": sum(reserved_parameter(v["id"]) for v in raw)}
 
 
 def client_hello(data, transport="t"):
@@ -246,6 +255,50 @@ def h2_frames(data):
     return frames, bytes(block)
 
 
+def hpack_encodings(block, headers):
+    """Read RFC 7541 field representations after Decoder has validated the block."""
+    r = Reader(block)
+
+    def integer(first, mask):
+        value = first & mask
+        if value == mask:
+            for shift in range(0, 32, 7):
+                byte = r.uint(1)
+                value += (byte & 127) << shift
+                if not byte & 128:
+                    break
+            else:
+                raise ValueError("Oversized HPACK integer")
+        return value
+
+    def string_encoding():
+        first = r.uint(1)
+        r.take(integer(first, 0x7f))
+        return "huffman" if first & 0x80 else "plain"
+
+    names, values, indexing, sizes = [], [], [], []
+    while r.remaining():
+        first = r.uint(1)
+        if first & 0x80:
+            indexing.append(["indexed", integer(first, 0x7f)])
+            names.append("indexed")
+            values.append("indexed")
+        elif first & 0xe0 == 0x20:
+            sizes.append(integer(first, 0x1f))
+        else:
+            mode = "incremental" if first & 0x40 else "never" if first & 0x10 else "without"
+            index = integer(first, 0x3f if first & 0x40 else 0x0f)
+            indexing.append([mode, index])
+            names.append("indexed" if index else string_encoding())
+            values.append(string_encoding())
+
+    def fields(encodings):
+        return [[name, encoding] for (name, _), encoding in zip(headers, encodings, strict=True)]
+
+    return {"hpack_name_encodings": fields(names), "hpack_value_encodings": fields(values),
+            "hpack_indexing": fields(indexing), "hpack_table_size_updates": sizes}
+
+
 def http_signals(protocol, headers, method, target, authority):
     normal = [(name.lower(), value) for name, value in headers]
     # Dynamic listener ports are fixture routing, not a fingerprint difference.
@@ -291,7 +344,8 @@ def application(record):
     pairs = dict(headers)
     result = {"http": http_signals(protocol, headers, pairs[":method"], pairs[":path"], authority)}
     if frames is not None:
-        result["h2"] = {"frames": frames, "settings": [setting for frame in frames if frame["type"] == 4 and not frame["flags"] & 1 for setting in frame["settings"]],
+        result["h2"] = {"frames": frames, **hpack_encodings(block, headers),
+                        "settings": [setting for frame in frames if frame["type"] == 4 and not frame["flags"] & 1 for setting in frame["settings"]],
                         "connection_window_increments": [f["window_increment"] for f in frames if f["type"] == 8 and f["stream"] == 0]}
     else:
         if record["settings"] is None:
@@ -407,7 +461,7 @@ def comparison_fields(measurement):
         if layer in measurement:
             result[layer] = measurement[layer]
     if "h3" in result:
-        result["h3"] = {**result["h3"], "settings":[["GREASE", "GREASE"] if key >= 0x21 and (key - 0x21) % 31 == 0 else [key, value] for key, value in result["h3"]["settings"]]}
+        result["h3"] = {**result["h3"], "settings":[["GREASE", "GREASE"] if reserved_setting(key) else [key, value] for key, value in result["h3"]["settings"]]}
     return result
 
 
@@ -426,6 +480,81 @@ def differences(left, right):
     return [{"field": key, "direct": a.get(key), "proxied": b.get(key)} for key in sorted(a.keys() | b.keys()) if a.get(key) != b.get(key)]
 
 
+def h2_startup(frames):
+    names = {1: "HEADERS", 4: "SETTINGS", 8: "WINDOW_UPDATE", 9: "CONTINUATION"}
+    return " → ".join("SETTINGS ACK" if frame["type"] == 4 and frame["flags"] & 1
+                      else names.get(frame["type"], str(frame["type"])) for frame in frames)
+
+
+def quic_observations(samples):
+    """Describe the observed distribution without scoring random draws as mismatches."""
+    orders, lengths, setting_ids, setting_values = set(), set(), [], []
+    for sample in samples:
+        params = sample["tls"]["quic"]["wire_order"]
+        orders.add(tuple("GREASE" if reserved_parameter(p["id"]) else p["id"] for p in params))
+        lengths.update(len(p["value"]) // 2 for p in params if reserved_parameter(p["id"]))
+        for key, value in sample["h3"]["settings"]:
+            if reserved_setting(key):
+                setting_ids.append(key.bit_length())
+                setting_values.append(value.bit_length())
+
+    def span(values):
+        if not values:
+            return "absent"
+        return str(min(values)) if min(values) == max(values) else f"{min(values)}–{max(values)}"
+
+    return {
+        "Distinct QUIC parameter orders (reserved IDs grouped)": f"{len(orders)} of {len(samples)}",
+        "Reserved parameter payload lengths (bytes)": ", ".join(map(str, sorted(lengths))) or "absent",
+        "Reserved H3 setting ID bit lengths": span(setting_ids),
+        "Reserved H3 setting value bit lengths": span(setting_values),
+    }
+
+
+def report_summary(comparisons):
+    parts = ["<h2>Differences across samples</h2>",
+             "<table><tr><th>Protocol<th>Field<th>Pairs differing<th>Observed values"]
+    for protocol in sorted({case["protocol"] for case in comparisons}):
+        cases = [case for case in comparisons if case["protocol"] == protocol]
+        fields = {}
+        for case in cases:
+            for delta in case["differences"]:
+                fields.setdefault(delta["field"], []).append(delta)
+        name = html.escape(protocol)
+        if not fields:
+            parts.append(f"<tr><td>{name}<td colspan=3>No normalized differences in {len(cases)} pairs")
+        for field, rows in sorted(fields.items()):
+            if len(cases) == 1:
+                label = "Single pair"
+            elif len(rows) == len(cases) and all(row == rows[0] for row in rows):
+                label = "Same difference in every pair"
+            else:
+                label = "Varies across pairs"
+            parts.append(f"<tr><td>{name}<td><code>{html.escape(field)}</code><td>{len(rows)}/{len(cases)}<td>{label}")
+    parts.append("</table>")
+
+    h2 = [case for case in comparisons if case["protocol"] == "h2"]
+    if h2:
+        parts += ["<h2>HTTP/2 startup</h2>", "<table><tr><th>Client<th>Frame order<th>Samples"]
+        for leg in ("direct", "proxied"):
+            orders = Counter(h2_startup(case[leg]["h2"]["frames"]) for case in h2)
+            for order, count in orders.most_common():
+                parts.append(f"<tr><td>{leg}<td>{html.escape(order)}<td>{count}/{len(h2)}")
+        parts.append("</table>")
+
+    h3 = [case for case in comparisons if case["protocol"] == "h3"]
+    if h3:
+        direct = quic_observations([case["direct"] for case in h3])
+        proxied = quic_observations([case["proxied"] for case in h3])
+        parts += ["<h2>QUIC and HTTP/3 variation</h2>",
+                  "<p>These observations are outside the pairwise gate. Bit lengths describe decoded integers, excluding wire encoding overhead.</p>",
+                  "<table><tr><th>Observation<th>Direct Chromium<th>Through Transmog"]
+        for key, value in direct.items():
+            parts.append(f"<tr><td>{key}<td>{value}<td>{proxied[key]}")
+        parts.append("</table>")
+    return parts
+
+
 def write_report(directory, result):
     directory = Path(directory)
     (directory / "results.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
@@ -435,7 +564,8 @@ def write_report(directory, result):
              "<pre>" + html.escape(json.dumps(result["environment"], indent=2)) + "</pre>",
              "<p>HTTP and TCP input signals cover the JA4H/JA4T surfaces without importing their separately licensed implementations. WAF scores, browser similarity, public-IP/ASN/geolocation: not applicable to this isolated local comparison.</p>"]
     parts += ["<details><summary>Fields that varied within the same client across samples</summary><pre>" + html.escape(json.dumps(result["within_client_variation"], indent=2)) + "</pre></details>"]
-    parts.append("<table><tr><th>Protocol / sample<th>Direct JA4<th>Proxied JA4<th>Differing fields")
+    parts.extend(report_summary(result["comparisons"]))
+    parts.append("<h2>Individual samples</h2><table><tr><th>Protocol / sample<th>Direct JA4<th>Proxied JA4<th>Differing fields")
     for case in result["comparisons"]:
         parts.append(f"<tr><td>{html.escape(case['protocol'])} / {case['sample']}<td><code>{html.escape(case['direct']['tls']['ja4'])}</code><td><code>{html.escape(case['proxied']['tls']['ja4'])}</code><td>{len(case['differences'])}")
     parts.append("</table>")

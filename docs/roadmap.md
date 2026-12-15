@@ -74,10 +74,12 @@ the result to the breakpoint draft for explicit sending.
 
 ## Chromium transport alignment
 
-The built-in profiles target Chromium 154.0.8037.99. Chromium 155 uses the same
-wire targets covered here. Use the [local comparison harness](chromium-comparison.md)
-to qualify changes; a matching JA4 hash alone does not establish transport or
-certificate-verification equivalence.
+The built-in profiles target Chromium 154.0.8037.99. The
+[Chrome 159 comparison](chromium-comparison.md#chrome-159-comparison) records
+the measured changes and remaining gaps on fresh GETs. Use the
+[local comparison harness](chromium-comparison.md) to qualify changes.
+A matching JA4 hash alone cannot establish transport or certificate-verification
+equivalence.
 
 Current offers and connection policy are documented in
 [Chromium negotiation](chromium-negotiation.md), [ALPS](alps.md), and
@@ -94,11 +96,11 @@ a single random value difference is not a compatibility defect.
 
 ### HTTP/2 startup ordering
 
-The initial SETTINGS values, header order, priority and HPACK output match the
-target in the fresh-request case. A real SETTINGS ACK still precedes the initial
-WINDOW_UPDATE and HEADERS. A peer-settings bootstrap API must preserve flow
-control, concurrency limits and ALPS settings before request allocation. Prefer
-an upstreamable encoder/connection API; do not rewrite encoded HPACK bytes.
+The initial SETTINGS values, decoded headers, priority and HPACK encodings
+match on fresh requests. Transmog sends a SETTINGS ACK before HEADERS, on
+either side of WINDOW_UPDATE. A peer-settings bootstrap API must preserve
+flow control, concurrency limits and ALPS settings before request allocation.
+Prefer an upstreamable connection API. Avoid rewriting encoded HPACK bytes.
 
 Qualify uploads, trailers, connection reuse and extended CONNECT alongside any
 startup-order change.

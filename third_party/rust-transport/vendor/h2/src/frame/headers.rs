@@ -89,6 +89,7 @@ pub struct Iter {
 
 #[derive(Debug, PartialEq, Eq)]
 struct HeaderBlock {
+    huffman_only_if_smaller: bool,
     authority_first: bool,
     /// The decoded header fields
     fields: HeaderMap,
@@ -120,6 +121,7 @@ const ALL: u8 = END_STREAM | END_HEADERS | PADDED | PRIORITY;
 impl Headers {
     pub(crate) fn set_wire_preferences(&mut self, wire: crate::ext::RequestWirePreferences) {
         self.header_block.authority_first = wire.authority_first;
+        self.header_block.huffman_only_if_smaller = wire.huffman_only_if_smaller;
         if let Some((weight, exclusive)) = wire.root_priority {
             self.stream_dep = Some(StreamDependency::new(StreamId::zero(), weight, exclusive));
             self.flags.0 |= PRIORITY;
@@ -132,6 +134,7 @@ impl Headers {
             stream_dep: None,
             header_block: HeaderBlock {
                 authority_first: false,
+                huffman_only_if_smaller: false,
                 field_size: calculate_headermap_size(&fields),
                 fields,
                 is_over_size: false,
@@ -150,6 +153,7 @@ impl Headers {
             stream_dep: None,
             header_block: HeaderBlock {
                 authority_first: false,
+                huffman_only_if_smaller: false,
                 field_size: calculate_headermap_size(&fields),
                 fields,
                 is_over_size: false,
@@ -216,6 +220,7 @@ impl Headers {
             stream_dep,
             header_block: HeaderBlock {
                 authority_first: false,
+                huffman_only_if_smaller: false,
                 fields: HeaderMap::with_capacity(capacity),
                 field_size: 0,
                 is_over_size: false,
@@ -381,6 +386,7 @@ impl PushPromise {
             flags: PushPromiseFlag::default(),
             header_block: HeaderBlock {
                 authority_first: false,
+                huffman_only_if_smaller: false,
                 field_size: calculate_headermap_size(&fields),
                 fields,
                 is_over_size: false,
@@ -473,6 +479,7 @@ impl PushPromise {
             flags,
             header_block: HeaderBlock {
                 authority_first: false,
+                huffman_only_if_smaller: false,
                 fields: HeaderMap::with_capacity(capacity),
                 field_size: 0,
                 is_over_size: false,
@@ -1022,6 +1029,8 @@ impl HeaderBlock {
             fields: self.fields.into_iter(),
         };
 
+        // Set this on every block, including trailers on a reused connection.
+        encoder.huffman_only_if_smaller = self.huffman_only_if_smaller;
         encoder.encode(headers, &mut hpack);
 
         EncodingHeaderBlock { hpack }

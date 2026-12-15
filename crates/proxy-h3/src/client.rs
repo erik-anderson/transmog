@@ -900,16 +900,21 @@ impl H3ConnectionDriver {
         config.set_initial_packet_size(1_250)?;
         config.omit_default_ack_parameters(true);
         config.enable_version_information();
+        config.enable_chromium_wire_format();
         // Zero-length local CIDs already prohibit peer migration. The UDP
         // socket remains pinned, without adding Chrome's omitted migration TP.
         config.set_disable_active_migration(false);
         let mut random = [0_u8; 8];
         rand_bytes(&mut random)?;
         let reserved = 31 * (u64::from_le_bytes(random) % ((1_u64 << 62) / 31 - 1)) + 27;
+        // Chromium chooses a fresh 0–15 byte GREASE value for each handshake.
+        let mut grease = [0_u8; 16];
+        rand_bytes(&mut grease)?;
+        let grease_len = usize::from(grease[0] & 0x0f);
         config.set_additional_transport_parameters(vec![
             quiche::UnknownTransportParameter {
                 id: reserved,
-                value: Vec::new(),
+                value: grease[1..][..grease_len].to_vec(),
             },
             // Requests the optional ORIGIN frame experiment. Unknown H3 frames
             // are safely consumed; advertised origins do not authorize reuse.

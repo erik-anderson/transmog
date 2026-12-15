@@ -38,6 +38,9 @@ pub(super) struct Stream {
     /// Set to true when the stream is pending accept
     pub is_pending_send: bool,
 
+    /// Preserve this request's HPACK policy for its trailing HEADERS.
+    pub huffman_only_if_smaller: bool,
+
     /// Send data flow control
     pub send_flow: FlowControl,
 
@@ -173,6 +176,7 @@ impl Stream {
             // ===== Fields related to sending =====
             next_pending_send: None,
             is_pending_send: false,
+            huffman_only_if_smaller: false,
             send_flow,
             requested_send_capacity: 0,
             buffered_send_data: 0,

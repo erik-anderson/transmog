@@ -33,6 +33,23 @@ use crate::Header;
 use rstest::rstest;
 
 #[test]
+fn transmog_chromium_wire_format_stays_client_only_on_reencode() {
+    let mut config = test_utils::Pipe::default_config("cubic").unwrap();
+    assert!(!config.chromium_wire_format);
+    config.enable_chromium_wire_format();
+    config.grease(false);
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert!(pipe.client.chromium_wire_format);
+    assert!(!pipe.server.chromium_wire_format);
+    assert!(!pipe.client.grease);
+    pipe.client.set_max_idle_timeout(12345).unwrap();
+    pipe.handshake().unwrap();
+    let params = pipe.server.peer_transport_params().unwrap();
+    assert_eq!(params.max_idle_timeout, 12345);
+    assert_eq!(params.initial_max_streams_bidi, 3);
+}
+
+#[test]
 fn transmog_initial_size_and_authenticated_version_information() {
     let mut config = Config::new(PROTOCOL_VERSION).unwrap();
     config.set_application_protos(&[b"h3"]).unwrap();
