@@ -86,7 +86,7 @@ def main():
         return function
     pointer, size = ctypes.c_void_p, ctypes.c_size_t
     version = bind("abi_version", [], ctypes.c_uint32)
-    require(version() == 6, "Expected application SDK ABI 6")
+    require(version() == 7, "Expected application SDK ABI 7")
     create = bind("application_create", [], pointer)
     create_with_bodies = bind("application_create_with_body_store", [pointer, size], pointer)
     valid = bind("application_valid", [pointer], ctypes.c_int32)
@@ -261,6 +261,14 @@ def main():
             disabled = call(default_app, "read_body_range", {
                 "sessionId": "0" * 32, "boundary": "client-response", "offset": "0", "maxBytes": 1}, expected=False)
             require(disabled["category"] == "unavailable", "Default application must keep body retention opt-in")
+            for inputs in ((None, 1, b"client-response", 15), (b"0" * 32, 32, None, 1)):
+                page = body_range(default_app, *inputs, 0, 1)
+                try:
+                    require(page and not body_succeeded(page) and
+                            models.read("ErrorCategory", body_error(page).category) == "invalid-input",
+                            "Missing body inputs must be rejected even when retention is disabled")
+                finally:
+                    free_body(page)
         finally: free_app(default_app)
         state = call(app, "product_state")
         state["preferences"]["decryptHttps"] = False
@@ -291,6 +299,8 @@ def main():
                     "Expected the shared AppError model")
         require(read(operations["query_sessions"](app, None))[1]["category"] == "invalid-input",
                 "Null typed input must return an error")
+        require(read(operations["release_traffic_view"](app, None, 1))[1]["category"] == "invalid-input",
+                "A missing view ID must not become a successful release")
         for _ in range(3):
             send(listener, url + "/ok")
         deadline = time.monotonic() + 10
@@ -303,6 +313,10 @@ def main():
         session_id = page["sessions"][0]["id"]
         detail = call(app, "session_detail", session_id.encode())
         require(detail["id"] == session_id, "Inspection did not use the catalog's exchange ID")
+        # Truncating at NUL would look up a real session and incorrectly succeed.
+        for raw, category in ((session_id.encode() + b"\x00\xff", "invalid-input"), (b"x" * 262145, "limit")):
+            require(call(app, "session_detail", raw, expected=False)["category"] == category,
+                    "Crubit must preserve the full input slice for UTF-8 and length validation")
         body_request = {"sessionId": session_id, "boundary": "client-response", "offset": "0", "maxBytes": 4}
         body_page = call(app, "read_body_range", body_request)
         require(body_page["bytes"] == BODY[:4]
@@ -314,6 +328,7 @@ def main():
                                  ({"offset": "18446744073709551615"}, "unavailable"),
                                  ({"sessionId": b"\xff"}, "invalid-input"), ({"boundary": b"\xff"}, "invalid-input"),
                                  ({"sessionId": b"x" * 262145}, "limit"),
+                                 ({"sessionId": b"x" * 262144}, "limit"),
                                  ({"boundary": "not-a-boundary"}, "invalid-input")):
             require(call(app, "read_body_range", dict(body_request, **change), expected=False)["category"] == category,
                     "Body range validation differs from the application")

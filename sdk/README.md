@@ -5,10 +5,11 @@ the desktop. C++ hosts use `transmog::Application`; .NET calls C exports that
 delegate to that public C++ implementation. Crubit and Rust adapters are private
 build inputs. The opt-in SDK workspace adds no app or CLI dependency.
 
-This is a **same-build evaluation interface, ABI revision 6**. Revision 6
-assigns `TlsGrease::Disabled` the value `1`. Rebuild the consumer and library
-together. Native consumers need only the staged headers and library from this
-repository and a compatible platform runtime.
+This is a **same-build evaluation interface, ABI revision 7**. C++ body pages
+now expose `BodyPageView::bytes` as a `std::span<const std::uint8_t>`. Use
+`.data()` and `.size()` or iterate over the span directly. Rebuild C, C++, and
+.NET consumers with the matching native library. Native consumers need only
+the staged headers and library and a compatible platform runtime.
 Release packaging and compatibility across SDK builds remain deferred.
 
 ## Build and consume
@@ -34,8 +35,17 @@ transport/TLS dependency selections are checked. The SDK has a separate lockfile
 app manifests, compiler configuration, and build flags are unaffected.
 The first build downloads compiler components and builds the pinned Crubit tools
 under `.tools/`; SDK build outputs are cached under `.local/sdk/`.
-Modified or mismatched `.tools/sdk-crubit` checkouts are preserved and rejected;
-interrupted downloads can be retried.
+Each Crubit revision gets its own checkout and Cargo build directory under
+`.tools/sdk-crubit-<prefix>` and `.tools/crubit/<prefix>`. The prefix
+is the first 12 characters of the commit hash. The build verifies the full
+commit and rejects modified or mismatched sources. Switching pins leaves
+older checkouts intact.
+
+Crubit generates the private bindings for borrowed byte slices, body views,
+and structured errors. It checks field layouts and carries optional values
+across the boundary, including present but empty text. The build checks
+`generated/crubit-report.json` beside the generated header for binding errors.
+When adding a facade operation, inspect that report for diagnostics.
 
 The script prints `SDK_OUTPUT`, normally
 `.local/sdk/<host-triple>/<Debug-or-Release>/install`:
@@ -77,10 +87,10 @@ not yet include a managed assembly or NuGet package.
 builds the repository's managed projects and copies the native library beside
 the sample, using the existing installation without native build tools.
 
-Windows x64 Clang/LLVM with the MSVC ABI and Linux x64 Debian 12 with Clang 14
-are locally qualified in Debug and Release. Linux runs through Docker Desktop's
-WSL2 backend with native Linux processes. Ubuntu 24.04 CI is a separate,
-unverified configuration; macOS, GCC, and other configurations are unqualified.
+The Windows x64 build uses Clang/LLVM with the MSVC ABI. The Linux x64
+Docker build uses Debian 12 and Clang 19 for Crubit's C++20 support headers.
+The relocated consumer check uses Debian's default Clang 14 with the staged
+public headers. Ubuntu 24.04 CI is separate. macOS and GCC are unqualified.
 
 ## Application contract
 
@@ -131,7 +141,11 @@ own HTTP client traffic through the listener and perform no host proxy/trust set
 
 ```cpp
 auto app = transmog::Application::create();
-if (!app.valid()) { /* inspect app.status().error() */ return; }
+if (!app.valid()) {
+  auto status = app.status();
+  auto error = status.error(); // Read the message while status is alive.
+  return;
+}
 auto defaults = transmog::Application::default_session_query_input();
 if (!defaults.succeeded()) { /* inspect defaults.error() */ return; }
 auto query = *defaults.get(); // Borrowed fields still belong to defaults.
@@ -155,10 +169,12 @@ payload fields. C++ aliases these types under
 variants become C++/C# enum values; Rust snake_case fields become PascalCase
 properties in C#. C++ keyword fields use a trailing underscore.
 
-`TypedResult<T>::get()` returns a borrowed `const T*`, or null on failure;
-check success before using `operator->`. Copying a view copies pointers, not
-their storage. Keep the result and any replacement input buffers alive until
-the operation returns. The operation validates and copies inputs before return.
+`TypedResult<T>::get()` returns a borrowed `const T*`, or null on failure.
+Store the result in a variable before using `get()`, `operator->`, or `error()`.
+These operations borrow data and cannot be called on temporary results.
+Check success before using `operator->`. A copied view still points into its
+owner. Keep the result and any replacement input buffers alive until the
+operation returns. The operation validates and copies inputs before return.
 The root view, array storage, and UTF-8 text share a 256 KiB aggregate input
 budget. Nonempty slices with null or misaligned pointers, invalid UTF-8, and
 invalid boolean, optional-flag, or enum values return typed errors. Zero-length
@@ -252,8 +268,10 @@ directory after application and subscription owners have been released.
 auto app = transmog::Application::create_with_body_store("/owned/body-cache");
 auto page = app.read_body_range({session_id, "client-response", 0, 65536});
 if (page.succeeded()) {
-  auto view = page.view(); // raw Bytes, uint64_t offset/total_bytes, metadata
-  // Consume view.bytes while page remains alive.
+  auto view = page.view();
+  for (std::uint8_t byte : view.bytes) {
+    // Consume the borrowed bytes while page remains alive.
+  }
 } else {
   auto error = page.error(); // typed category, borrowed message, retryable
 }
@@ -267,10 +285,12 @@ desktop adapts the same raw result to a Tauri `ArrayBuffer` response with a
 metadata header and byte payload. Transport encoding stays outside the shared
 Application operation.
 
-`BodyPage` is a move-only owner that can outlive Application. Its `view()` and
-`content_coding(index)` return borrowed byte/text/metadata views, valid until the
-page is destroyed or replaced. Optional metadata distinguishes absence from an
-empty string. `error()` projects the original AppError without serialization.
+`BodyPage` is a move-only owner that can outlive Application. Store the page in a
+variable before calling `view()`, `content_coding(index)`, or `error()`. C++
+rejects these calls on temporary pages because the returned bytes, metadata,
+and error text borrow storage from the page. Keep the page alive until you
+finish reading them. Optional metadata distinguishes absence from an empty
+string. `error()` projects the original AppError without serialization.
 The C API uses an opaque `transmog_sdk_body_page`, fixed-layout view/error
 structs, explicit 32-bit enum/boolean values, and `body_page_free`. Every buffer
 belongs to that page. Callers never free a borrowed pointer.

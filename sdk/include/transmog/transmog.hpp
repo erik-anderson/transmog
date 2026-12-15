@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string_view>
 
 namespace transmog {
@@ -14,12 +15,6 @@ enum class Status : std::uint32_t {
   internal_error = 3,
   no_result = 4
 };
-// Bytes borrowed from their owning result; never free this pointer.
-struct Bytes {
-  const std::uint8_t *data;
-  std::size_t size;
-};
-
 using ErrorCategory = models::ErrorCategory;
 struct Error {
   ErrorCategory category;
@@ -50,7 +45,7 @@ struct BodyMetadata {
   std::optional<std::string_view> reason;
 };
 struct BodyPageView {
-  Bytes bytes;
+  std::span<const std::uint8_t> bytes;
   std::uint64_t offset;
   std::uint64_t total_bytes;
   std::size_t read_limit;
@@ -69,9 +64,13 @@ public:
   BodyPage &operator=(const BodyPage &) = delete;
   Status status() const noexcept;
   bool succeeded() const noexcept;
-  Error error() const noexcept;
-  BodyPageView view() const noexcept;
-  std::string_view content_coding(std::size_t index) const noexcept;
+  // Keep the owner alive while borrowing bytes, metadata, or error text.
+  Error error() const & noexcept;
+  BodyPageView view() const & noexcept;
+  std::string_view content_coding(std::size_t index) const & noexcept;
+  Error error() const && = delete;
+  BodyPageView view() const && = delete;
+  std::string_view content_coding(std::size_t) const && = delete;
 
 private:
   friend class Application;
@@ -84,8 +83,8 @@ class Application;
 class SessionUpdates;
 using SessionUpdateCallback = void (*)(void *context,
                                        const models::SessionHint *hint);
-// Owns a Rust value and its generated C-compatible projection. Pointers
-// returned by get() are borrowed until this owner is destroyed or replaced.
+// Owns a Rust value and its generated C-compatible projection. Model pointers
+// and error text are borrowed until this owner is destroyed or replaced.
 class TRANSMOG_API Result {
 public:
   Result() noexcept;
@@ -96,10 +95,12 @@ public:
   Result &operator=(const Result &) = delete;
   Status status() const noexcept;
   bool succeeded() const noexcept;
-  Error error() const noexcept;
-  template <class T> const T *get() const noexcept {
+  Error error() const & noexcept;
+  Error error() const && = delete;
+  template <class T> const T *get() const & noexcept {
     return static_cast<const T *>(model(detail::model_kind<T>::value));
   }
+  template <class T> const T *get() const && = delete;
 
 private:
   friend class Application;
@@ -118,8 +119,10 @@ public:
   TypedResult() noexcept = default;
   TypedResult(TypedResult &&) noexcept = default;
   TypedResult &operator=(TypedResult &&) noexcept = default;
-  const T *get() const noexcept { return Result::get<T>(); }
-  const T *operator->() const noexcept { return get(); }
+  const T *get() const & noexcept { return Result::get<T>(); }
+  const T *get() const && = delete;
+  const T *operator->() const & noexcept { return get(); }
+  const T *operator->() const && = delete;
 
 private:
   friend class Application;

@@ -85,7 +85,7 @@ fn generated_inputs_preserve_nested_models_and_exact_values() {
 }
 
 #[test]
-fn abi_6_grease_values_roundtrip() {
+fn grease_values_roundtrip() {
     use transmog_app::TlsGrease;
     for (setting, value) in [(TlsGrease::Chromium, 0), (TlsGrease::Disabled, 1)] {
         assert_eq!(Projected::new(setting).unwrap().view, value);
@@ -286,7 +286,7 @@ fn traffic_view_uses_shared_validation_and_release() {
         let request = Projected::new(SessionQueryInput::default()).unwrap();
         let result = query_traffic_view(app, (&raw const request.view).cast());
         let id = text(view::<transmog_app::TrafficView>(result).id);
-        let rows = traffic_view_rows(app, id.as_ptr(), id.len(), 0, 1);
+        let rows = traffic_view_rows(app, id.as_bytes(), 0, 1);
         assert_eq!(view::<Vec<transmog_app::SessionSummary>>(rows).size, 0);
         release(rows);
         let expected = state(app)
@@ -294,13 +294,13 @@ fn traffic_view_uses_shared_validation_and_release() {
             .application
             .traffic_view_rows(&id, 0, 0)
             .unwrap_err();
-        let invalid = traffic_view_rows(app, id.as_ptr(), id.len(), 0, 0);
+        let invalid = traffic_view_rows(app, id.as_bytes(), 0, 0);
         assert_eq!(text(view::<AppError>(invalid).message), expected.message);
         release(invalid);
-        let released = release_traffic_view(app, id.as_ptr(), id.len());
+        let released = release_traffic_view(app, id.as_bytes());
         assert_eq!(succeeded(released), 1);
         release(released);
-        let expired = traffic_view_rows(app, id.as_ptr(), id.len(), 0, 1);
+        let expired = traffic_view_rows(app, id.as_bytes(), 0, 1);
         assert_eq!(view::<AppError>(expired).category, 8);
         release(expired);
         release(result);
@@ -349,7 +349,7 @@ fn contains_recoverable_panics_and_preserves_body_opt_in() {
         ErrorCategory::Internal
     );
     unsafe {
-        let bad = application_create_with_body_store(b"\xff".as_ptr(), 1);
+        let bad = application_create_with_body_store(b"\xff");
         assert_eq!(application_valid(bad), 0);
         let failure = status(bad);
         assert_eq!(view::<AppError>(failure).category, 3);
@@ -359,14 +359,12 @@ fn contains_recoverable_panics_and_preserves_body_opt_in() {
         assert!(state(app).unwrap().application.body_store().is_none());
         let page = read_body_range(
             app,
-            b"00000000000000000000000000000000".as_ptr(),
-            32,
-            b"client-response".as_ptr(),
-            15,
+            b"00000000000000000000000000000000",
+            b"client-response",
             0,
             1,
         );
-        assert_eq!(body_page_number(page, 10), 8);
+        assert!(matches!(&(*page).value, Err(e) if e.category == ErrorCategory::Unavailable));
         body_page_release(page);
         application_release(app);
     }

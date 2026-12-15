@@ -158,12 +158,16 @@ def is_cargo_target(path: Path, root: Path) -> bool:
 
 
 def registered_targets(root: Path) -> list[Path]:
-    """Include independent Cargo experiments directly inside workspace target/."""
+    """Include independent Cargo experiments and per-revision Crubit caches."""
     root = root.resolve()
     targets = [checked(root / name, root) for name in REGISTERED_TARGETS]
-    parent = checked(root / "target", root)
-    if parent.is_dir():
+    for name in ("target", ".tools/crubit"):
+        parent = checked(root / name, root)
+        if not parent.is_dir():
+            continue
         for child in sorted(parent.iterdir()):
+            if name != "target" and not re.fullmatch(r"[0-9a-f]{12}", child.name):
+                continue
             try:
                 if is_cargo_target(child, root) and related_profiles(child, root):
                     targets.append(child)

@@ -233,6 +233,18 @@ class DiskCleanupTests(unittest.TestCase):
         self.assertEqual(profiles.count(str((independent / "debug").relative_to(self.root))), 1)
         self.assertTrue(all(path.exists() for group in unknown_groups for path in group))
 
+    def test_discovers_only_marked_crubit_revision_caches(self):
+        parent = self.root / ".tools/crubit"
+        cache = self.target(parent / "0123456789ab")
+        other = self.target(parent / "unrelated")
+        unmarked = parent / "abcdef012345"
+        for directory in (cache, other, unmarked):
+            self.variants(directory, "x86_64-pc-windows-msvc/release")
+        targets = build_cache.registered_targets(self.root)
+        self.assertIn(cache, targets)
+        self.assertNotIn(other, targets)
+        self.assertNotIn(unmarked, targets)
+
     def test_pins_and_active_leases_survive_deep_cleanup(self):
         target = self.target("target/debugger-qualification")
         groups = self.variants(target)

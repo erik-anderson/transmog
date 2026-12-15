@@ -4094,6 +4094,7 @@ dependencies = [
 name = "transmog-sdk-facade"
 version = "0.1.36"
 dependencies = [
+ "transmog-app",
  "transmog-sdk-engine",
 ]
 

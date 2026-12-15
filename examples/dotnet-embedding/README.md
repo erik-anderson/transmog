@@ -68,9 +68,8 @@ matching `transmog_sdk.dll` (Windows) or `libtransmog_sdk.so` (Linux) beside the
 host's managed output. Native SDK installations currently contain headers and
 libraries; the managed project is supplied as source, without a NuGet package.
 
-Locally qualified configurations are Windows x64 Clang/LLVM (MSVC ABI) and Linux x64
-Debian 12/Clang 14, both Debug and Release. Linux qualification runs through
-Docker Desktop's WSL2 backend; Ubuntu CI remains a separate, unverified check.
+See the [SDK build instructions](../../sdk/README.md#build-and-consume) for
+the native toolchains and Linux Docker qualification steps.
 
 The demo accepts HTTP URLs, follows no redirects, and preserves binary and
 content-encoded bytes. It limits the response to 16 MiB and requires
@@ -186,6 +185,6 @@ origin completion. It also checks binary, empty, compressed, and incomplete
 responses, output overwrite protection, and deterministic iterator cancellation
 and retention failures.
 
-This is a same-build demonstration, ABI revision 6. General AppConfig, host
+This is a same-build demonstration, ABI revision 7. General AppConfig, host
 integration callbacks, interception, replay, and package distribution remain
 deferred. The app and CLI continue using their Rust API directly.

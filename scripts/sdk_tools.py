@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tomllib
 
@@ -11,6 +12,35 @@ from repo_tools import ROOT, command, executable
 
 SDK = ROOT / "sdk"
 PIN = json.loads((SDK / "toolchain.json").read_text(encoding="utf-8"))
+
+
+def crubit_prefix():
+    revision = PIN["crubit_revision"]
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("Expected a full Crubit commit hash")
+    return revision[:12]
+
+
+def crubit_source():
+    """Keep different pinned revisions independent across rolls and branches."""
+    return ROOT / ".tools" / ("sdk-crubit-" + crubit_prefix())
+
+
+def verify_crubit_report(path):
+    """Fail on unsupported facade items even if Crubit emitted a partial header."""
+    items = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(items, list) or not any(
+        item.get("name", "").startswith("transmog_sdk_facade::") for item in items
+    ):
+        raise ValueError(f"Missing SDK facade in Crubit report {path}")
+    # Crubit omits full_error when the format string is already the message.
+    failures = []
+    for item in items:
+        for error in item.get("errors", []):
+            message = error.get("full_error") or error.get("fmt") or json.dumps(error)
+            failures.append(f"{item['name']}: {message}")
+    if failures:
+        raise ValueError(f"Crubit failed to bind SDK items ({path})\n" + "\n".join(failures))
 
 
 def dependency_search_arguments(receipts):
@@ -54,9 +84,23 @@ def verify_selections():
 
 def ensure_crubit_source(source, environment):
     """Resume an interrupted fetch without resetting an existing checkout."""
-    if not source.exists():
+    # A build launched from a Git hook may inherit the caller's worktree and
+    # index. Keep configuration (including credentials) but isolate this repo.
+    environment = dict(environment)
+    for name in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+                 "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SHALLOW_FILE"):
+        environment.pop(name, None)
+    if not source.exists() or not any(source.iterdir()):
         command(["git", "init", source], env=environment)
-    if command(["git", "-C", source, "status", "--porcelain"],
+    else:
+        # An incomplete .git directory can still make Git discover the parent
+        # repository. Verify the worktree before any fetch or checkout.
+        top = command(["git", "-C", source, "rev-parse", "--show-toplevel"],
+                      env=environment, capture=True, check=False)
+        if top.returncode or Path(top.stdout.rstrip("\r\n")).resolve() != source.resolve():
+            raise ValueError(f"Expected a Crubit checkout in {source}")
+    # A user's status.showUntrackedFiles setting must not hide local headers.
+    if command(["git", "-C", source, "status", "--porcelain", "--untracked-files=all"],
                env=environment, capture=True).stdout.strip():
         raise ValueError("SDK Crubit source must be clean")
     revision = command(["git", "-C", source, "rev-parse", "--verify", "HEAD"],
@@ -64,7 +108,8 @@ def ensure_crubit_source(source, environment):
     if revision.returncode:
         command(["git", "-C", source, "fetch", "--depth", "1", PIN["crubit_repository"],
                  PIN["crubit_revision"]], env=environment)
-        command(["git", "-C", source, "checkout", "--detach", "FETCH_HEAD"], env=environment)
+        command(["git", "-C", source, "checkout", "--no-overwrite-ignore", "--detach", "FETCH_HEAD"],
+                env=environment)
         revision = command(["git", "-C", source, "rev-parse", "HEAD"], env=environment, capture=True)
     if revision.stdout.strip() != PIN["crubit_revision"]:
         raise ValueError(f"Expected Crubit {PIN['crubit_revision']}, found {revision.stdout.strip()} in {source}")
@@ -72,7 +117,14 @@ def ensure_crubit_source(source, environment):
 
 def generator_environment(environment, compiler):
     """Confine compiler-private linkage and bootstrap flags to Crubit."""
-    env = dict(environment, RUSTC_BOOTSTRAP="1", CARGO_TARGET_DIR=str(ROOT / ".tools/sdk-crubit-target"))
+    # Cargo can reuse artifacts across workspace roots with identical relative
+    # paths, even when the two checkouts contain different source code.
+    # Keep this short for MSVC's linker and Cargo's per-unit library paths.
+    target = str(ROOT / ".tools/crubit" / crubit_prefix())
+    # Cargo looks up the literal toolchain directory to fingerprint rustc.
+    # A version alone disables its cache and omits .rustc_info.json.
+    env = dict(environment, RUSTC_BOOTSTRAP="1", RUSTUP_TOOLCHAIN=compiler.name,
+               CARGO_TARGET_DIR=target, CARGO_BUILD_BUILD_DIR=target)
     if os.name != "nt":
         library = str(compiler / "lib")
         env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (library, environment.get("LD_LIBRARY_PATH", ""))))
@@ -86,7 +138,7 @@ def generator_environment(environment, compiler):
 
 def bootstrap(environment):
     """Build just cc_bindings_from_rs with a compiler-private SDK-local sysroot."""
-    source = ROOT / ".tools/sdk-crubit"
+    source = crubit_source()
     rustup_home = ROOT / ".tools/sdk-rustup"
     compiler_details = command(["rustc", "-vV"], env=environment, capture=True).stdout
     host = next(line.split(": ", 1)[1] for line in compiler_details.splitlines() if line.startswith("host:"))

@@ -7,9 +7,9 @@ from repo_tools import ROOT, command, main_guard, write_json
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", default=LINUX_TOOLS_IMAGE)
+    parser.add_argument("--image", default=LINUX_TOOLS_IMAGE + "-sdk")
     args = parser.parse_args()
-    docker = build_image(args.image)
+    docker = build_image(args.image, target="sdk")
     reports = ROOT / ".local/sdk-linux-qualification"
     reports.mkdir(parents=True, exist_ok=True)
     image = command([docker, "image", "inspect", args.image, "--format", "{{.Id}}"], capture=True).stdout.strip()

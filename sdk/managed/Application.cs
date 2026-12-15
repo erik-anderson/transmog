@@ -117,8 +117,8 @@ public sealed unsafe class Application : IDisposable
     private static readonly UTF8Encoding Utf8 = new(false, true);
     private static void RequireAbiVersion()
     {
-        if (NativeMethods.AbiVersion() != 6)
-            throw new InvalidOperationException("The native application SDK requires ABI revision 6.");
+        if (NativeMethods.AbiVersion() != 7)
+            throw new InvalidOperationException("The native application SDK requires ABI revision 7.");
     }
     private delegate ResultHandle InputOperation(ApplicationHandle app, byte* input, nuint length);
     private ResultHandle Input(InputOperation operation, string text)

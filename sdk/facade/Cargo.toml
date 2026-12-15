@@ -9,5 +9,8 @@ publish.workspace = true
 [dependencies]
 transmog-sdk-engine = { path = "../engine" }
 
+[dev-dependencies]
+transmog-app.workspace = true
+
 [lints]
 workspace = true

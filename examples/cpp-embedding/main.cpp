@@ -18,7 +18,7 @@ static bool check(const transmog::Result &result) {
 }
 
 static int self_test(Application &app) {
-  if (transmog::abi_version() != 6 || transmog_c_header_version() != 6)
+  if (transmog::abi_version() != 7 || transmog_c_header_version() != 7)
     return 1;
   auto query = Application::default_session_query_input();
   auto start = Application::default_proxy_start_request();
@@ -30,12 +30,17 @@ static int self_test(Application &app) {
     return 3;
   auto invalid = *start.get();
   invalid.route = static_cast<models::ProxyRoute>(999);
-  if (app.start_proxy(invalid).error().category !=
-      transmog::ErrorCategory::InvalidInput)
+  const auto rejected = app.start_proxy(invalid);
+  if (rejected.error().category != transmog::ErrorCategory::InvalidInput)
     return 4;
   auto invalid_cache = Application::create_with_body_store({});
+  const auto invalid_page = app.read_body_range({});
+  const auto page_error = invalid_page.error();
   if (invalid_cache.valid() || invalid_cache.status().succeeded() ||
-      app.read_body_range({}).succeeded())
+      invalid_page.succeeded() ||
+      page_error.category != transmog::ErrorCategory::InvalidInput ||
+      page_error.message.empty() || !invalid_page.view().bytes.empty() ||
+      !invalid_page.content_coding(0).empty())
     return 5;
   auto view = app.query_traffic_view(*query.get());
   if (!check(view) || !check(app.traffic_view_rows(view->id.text(), 0, 1)) ||

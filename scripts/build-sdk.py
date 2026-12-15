@@ -9,8 +9,8 @@ import shlex
 import sys
 
 from repo_tools import ROOT, command, development_environment, executable, main_guard, write_json
-from sdk_tools import (SDK, PIN, bootstrap, cargo_build, dependency_search_arguments,
-                       verify_selections, write_response_file)
+from sdk_tools import (SDK, PIN, bootstrap, cargo_build, crubit_source, dependency_search_arguments,
+                       verify_crubit_report, verify_selections, write_response_file)
 
 
 def main():
@@ -42,26 +42,16 @@ def main():
                     and item["target"]["name"] == "transmog_sdk_facade")
     rlib = Path(next(path for path in artifact["filenames"] if path.endswith(".rlib")))
     header, glue = generated / "sdk_generated.hpp", generated / "glue.rs"
+    report = generated / "crubit-report.json"
     # Per-unit paths in Cargo 1.100 can exceed Windows' command-line limit.
     response = write_response_file(generated / "crubit.rsp", ["--h-out", header, "--rs-out", glue,
-             "--crubit-support-path-format", "<support/{header}>",
+             "--error-report-out", report, "--crubit-support-path-format", "<support/{header}>",
              "--crate-feature", "self=supported", "--portable-abi-compatible",
              "--crate-namespace", "self=transmog_sdk_rust", "--enable-rmeta-interface=true",
              "--source-crate-name", "transmog_sdk_facade", "--target", host,
              "--extern", f"transmog_sdk_facade={rlib}", *dependency_search_arguments(receipts)])
     command([generator, response], cwd=SDK, env=generator_env)
-    # Fail before compiling C++ if a required facade operation was omitted.
-    errors = header.read_text(encoding="utf-8")
-    for name in ("application_create", "application_create_with_body_store", "application_release", "application_valid",
-                 "status", "product_state", "save_product_state", "start_proxy", "stop_proxy",
-                 "shutdown", "query_sessions", "query_traffic_view", "traffic_view_rows",
-                 "release_traffic_view", "subscribe_session_updates", "session_updates_valid",
-                 "session_updates_status", "session_updates_release", "session_detail", "read_body_range", "release", "succeeded",
-                 "result_model", "model_layout", "default_proxy_start_request", "default_session_query_input",
-                 "body_page_succeeded", "body_page_release", "body_page_number", "body_page_data",
-                 "body_page_data_length", "body_page_coding", "body_page_coding_length"):
-        if not re.search(rf"\b{name}\s*\(", errors):
-            raise ValueError(f"Crubit omitted required SDK operation {name}: inspect {header}")
+    verify_crubit_report(report)
     env["TRANSMOG_SDK_GLUE"] = str(glue)
     bindings = cargo_build(["-p", "transmog-sdk-bindings", "--target", host, *profile], env)
     receipts += bindings
@@ -81,11 +71,13 @@ def main():
     extension = ".lib" if os.name == "nt" else ".a"
     rust_lib = Path(next(path for path in artifact["filenames"] if path.endswith(extension)))
     build, install = output / "cmake", output / "install"
-    command(["cmake", "-S", SDK, "-B", build, "-G", "Ninja",
+    # A compiler change can make CMake discard the SDK paths supplied on the
+    # command line during automatic reconfiguration. Both trees are script-owned.
+    command(["cmake", "--fresh", "-S", SDK, "-B", build, "-G", "Ninja",
              f"-DCMAKE_BUILD_TYPE={args.configuration}", f"-DCMAKE_INSTALL_PREFIX={install.as_posix()}",
              f"-DCMAKE_CXX_COMPILER={executable(env['CXX'], env)}",
              f"-DTRANSMOG_RUST_LIBRARY={rust_lib.as_posix()}", f"-DTRANSMOG_GENERATED_DIR={generated.as_posix()}",
-             f"-DTRANSMOG_CRUBIT_ROOT={(ROOT / '.tools/sdk-crubit').as_posix()}",
+             f"-DTRANSMOG_CRUBIT_ROOT={crubit_source().as_posix()}",
              f"-DTRANSMOG_NATIVE_LIBS={';'.join(native_libs)}",
              "-DTRANSMOG_NATIVE_DIRS=" + ";".join(path.replace("\\", "/") for path in native_dirs),
              f"-DBUILD_TESTING={'ON' if args.test else 'OFF'}"], env=env)
@@ -101,7 +93,7 @@ def main():
     if args.test:
         command(["ctest", "--test-dir", build, "--output-on-failure"], env=env)
         consumer = output / "consumer"
-        command(["cmake", "-S", ROOT / "examples/cpp-embedding", "-B", consumer, "-G", "Ninja",
+        command(["cmake", "--fresh", "-S", ROOT / "examples/cpp-embedding", "-B", consumer, "-G", "Ninja",
                  f"-DCMAKE_BUILD_TYPE={args.configuration}", f"-DCMAKE_PREFIX_PATH={install}",
                  f"-DCMAKE_CXX_COMPILER={executable(env['CXX'], env)}"], env=env)
         command(["cmake", "--build", consumer], env=env)

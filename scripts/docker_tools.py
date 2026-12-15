@@ -5,9 +5,10 @@ from repo_tools import ROOT, command, executable
 LINUX_TOOLS_IMAGE = "transmog-linux-tools:rust-1.100.1-nightly-2026-12-14"
 
 
-def build_image(image):
+def build_image(image, *, target=None):
     docker = executable("docker")
-    command([docker, "build", "--file", ROOT / "fuzz/Dockerfile", "--tag", image, ROOT / "fuzz"])
+    stage = ["--target", target] if target else []
+    command([docker, "build", "--file", ROOT / "fuzz/Dockerfile", *stage, "--tag", image, ROOT / "fuzz"])
     return docker
 
 

@@ -27,6 +27,8 @@ void require(bool condition, const char *message) {
 }
 using transmog::Application;
 using transmog::BodyPage;
+static_assert(std::is_same_v<decltype(transmog::BodyPageView::bytes),
+                             std::span<const std::uint8_t>>);
 using transmog::Result;
 using transmog::SessionUpdates;
 using transmog::Status;
@@ -72,9 +74,15 @@ static_assert(noexcept(transmog_sdk_application_read_body_range(
     nullptr, nullptr, 0, nullptr, 0, 0, 0)));
 static_assert(noexcept(std::declval<BodyPage &>().status()));
 static_assert(noexcept(std::declval<BodyPage &>().succeeded()));
-static_assert(noexcept(std::declval<BodyPage &>().error()));
-static_assert(noexcept(std::declval<BodyPage &>().view()));
-static_assert(noexcept(std::declval<BodyPage &>().content_coding(0)));
+static_assert(noexcept(std::declval<const BodyPage &>().error()));
+static_assert(noexcept(std::declval<const BodyPage &>().view()));
+static_assert(noexcept(std::declval<const BodyPage &>().content_coding(0)));
+template <class Page>
+concept BorrowsFromTemporary = requires { Page{}.view(); } || requires {
+  Page{}.content_coding(0);
+} || requires { Page{}.error(); };
+static_assert(!BorrowsFromTemporary<BodyPage>);
+static_assert(noexcept(BodyPage{}.succeeded()));
 static_assert(noexcept(transmog_sdk_body_page_succeeded(nullptr)));
 static_assert(noexcept(transmog_sdk_body_page_error(nullptr)));
 static_assert(noexcept(transmog_sdk_body_page_get_view(nullptr)));
@@ -93,10 +101,20 @@ static_assert(noexcept(transmog_sdk_application_subscribe_session_updates(
 static_assert(noexcept(transmog_sdk_session_updates_valid(nullptr)));
 static_assert(noexcept(transmog_sdk_session_updates_status(nullptr)));
 static_assert(noexcept(transmog_sdk_session_updates_free(nullptr)));
-static_assert(noexcept(std::declval<Result &>().error()));
+using StatusResult = transmog::TypedResult<transmog::models::AppStatus>;
+template <class Owner>
+concept BorrowsTemporaryResult = requires { Owner{}.error(); } || requires {
+  Owner{}.template get<transmog::models::AppStatus>();
+} || requires { Owner{}.get(); } || requires { Owner{}.operator->(); };
+static_assert(!BorrowsTemporaryResult<Result>);
+static_assert(!BorrowsTemporaryResult<StatusResult>);
+static_assert(noexcept(std::declval<const StatusResult &>().get()));
+static_assert(noexcept(std::declval<const StatusResult &>().operator->()));
+static_assert(noexcept(std::declval<const Result &>().error()));
+static_assert(noexcept(std::declval<StatusResult>().succeeded()));
 static_assert(noexcept(transmog_sdk_result_error(nullptr)));
-static_assert(
-    noexcept(std::declval<Result &>().get<transmog::models::AppStatus>()));
+static_assert(noexcept(
+    std::declval<const Result &>().get<transmog::models::AppStatus>()));
 static_assert(noexcept(Application::default_proxy_start_request()));
 static_assert(noexcept(Application::default_session_query_input()));
 static_assert(noexcept(transmog_sdk_default_proxy_start_request()));
@@ -152,7 +170,8 @@ int main() {
                   page.error().category == transmog::ErrorCategory::None &&
                   view.offset == 9007199254740994ULL &&
                   view.total_bytes == 9007199254741009ULL &&
-                  view.bytes.size == 3 && view.bytes.data[1] == 255 &&
+                  view.bytes.size() == 3 &&
+                  view.bytes.subspan(1).front() == 255 &&
                   view.metadata.length_known &&
                   view.metadata.availability ==
                       transmog::BodyAvailability::Complete &&
@@ -167,13 +186,13 @@ int main() {
               "typed pages preserve exact numbers, binary bytes, and optional "
               "metadata");
       retained_page = std::move(page);
-      require(!page.succeeded() && page.view().bytes.data == nullptr,
+      require(!page.succeeded() && page.view().bytes.data() == nullptr,
               "moved-from typed page is safe");
       auto *alias = &retained_page;
       retained_page = std::move(*alias);
     }
-    require(retained_page.view().bytes.data[1] == 255 &&
-                fake::applications == 0 && fake::results == 1,
+    require(retained_page.view().bytes[1] == 255 && fake::applications == 0 &&
+                fake::results == 1,
             "typed page outlives its application");
     auto app = Application::create();
     for (auto failure : {fake::Failure::allocation, fake::Failure::exception,
@@ -183,7 +202,7 @@ int main() {
       require(!failed.succeeded() &&
                   failed.error().category ==
                       transmog::ErrorCategory::Internal &&
-                  failed.view().bytes.data == nullptr,
+                  failed.view().bytes.data() == nullptr,
               "typed read exceptions/failures stay inspectable");
     }
     fake::failure = fake::Failure::none;

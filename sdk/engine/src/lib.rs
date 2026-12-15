@@ -8,6 +8,7 @@ mod abi;
 mod body;
 mod models;
 pub use body::*;
+pub use models::{body_availability_number, error_category_number};
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -120,15 +121,9 @@ pub fn application_create() -> *mut ApplicationHandle {
 }
 
 /// Creates an application with the product body store at a caller-owned cache path.
-///
-/// # Safety
-/// The `length` UTF-8 path bytes must remain readable throughout the call.
-pub unsafe fn application_create_with_body_store(
-    pointer: *const u8,
-    length: usize,
-) -> *mut ApplicationHandle {
+pub fn application_create_with_body_store(bytes: &[u8]) -> *mut ApplicationHandle {
     create_application(|| {
-        let path = std::str::from_utf8(unsafe { input(pointer, length) }?)
+        let path = std::str::from_utf8(input(bytes)?)
             .map_err(|_| error(ErrorCategory::InvalidInput, "body cache path must be UTF-8"))?;
         if path.is_empty() {
             return Err(error(
@@ -220,20 +215,14 @@ unsafe fn state<'a>(handle: *const ApplicationHandle) -> Result<&'a State, AppEr
     })
 }
 
-unsafe fn input<'a>(pointer: *const u8, length: usize) -> Result<&'a [u8], AppError> {
-    if length > MAX_INPUT_BYTES {
+fn input(bytes: &[u8]) -> Result<&[u8], AppError> {
+    if bytes.len() > MAX_INPUT_BYTES {
         return Err(error(
             ErrorCategory::Limit,
             "SDK input exceeds 262144 bytes",
         ));
     }
-    if pointer.is_null() {
-        return Err(error(
-            ErrorCategory::InvalidInput,
-            "SDK input pointer is null",
-        ));
-    }
-    Ok(unsafe { std::slice::from_raw_parts(pointer, length) })
+    Ok(bytes)
 }
 
 unsafe fn model_input<T: FromAbi>(pointer: *const u8) -> Result<T, AppError> {
@@ -308,25 +297,30 @@ typed_input!(
     |app, request| { app.query_traffic_view(&request) }
 );
 
-unsafe fn view_id<'a>(pointer: *const u8, length: usize) -> Result<&'a str, AppError> {
-    std::str::from_utf8(unsafe { input(pointer, length) }?)
+fn view_id(bytes: &[u8]) -> Result<&str, AppError> {
+    if bytes.is_empty() {
+        return Err(error(
+            ErrorCategory::InvalidInput,
+            "traffic view ID is empty",
+        ));
+    }
+    std::str::from_utf8(input(bytes)?)
         .map_err(|_| error(ErrorCategory::InvalidInput, "traffic view ID must be UTF-8"))
 }
 
 /// Reads current rows in an existing application's traffic ordering.
 ///
 /// # Safety
-/// Handle and the `length` input bytes must remain live throughout the call.
+/// The application handle must remain live throughout the call.
 pub unsafe fn traffic_view_rows(
     handle: *const ApplicationHandle,
-    pointer: *const u8,
-    length: usize,
+    bytes: &[u8],
     offset: usize,
     limit: usize,
 ) -> *mut OperationResult {
     result(|| {
         let state = unsafe { state(handle) }?;
-        let id = unsafe { view_id(pointer, length) }?;
+        let id = view_id(bytes)?;
         state
             .runtime
             .block_on(async { state.application.traffic_view_rows(id, offset, limit) })
@@ -336,15 +330,14 @@ pub unsafe fn traffic_view_rows(
 /// Releases an application traffic ordering; repeated release is accepted.
 ///
 /// # Safety
-/// Handle and the `length` input bytes must remain live throughout the call.
+/// The application handle must remain live throughout the call.
 pub unsafe fn release_traffic_view(
     handle: *const ApplicationHandle,
-    pointer: *const u8,
-    length: usize,
+    bytes: &[u8],
 ) -> *mut OperationResult {
     result(|| {
         let state = unsafe { state(handle) }?;
-        let id = unsafe { view_id(pointer, length) }?;
+        let id = view_id(bytes)?;
         state.runtime.block_on(async {
             state.application.release_traffic_view(id);
             Ok(())
@@ -485,12 +478,11 @@ pub unsafe fn session_updates_release(handle: *mut SessionUpdatesHandle) {
 /// Handle and input must be live/readable throughout the call.
 pub unsafe fn session_detail(
     handle: *const ApplicationHandle,
-    pointer: *const u8,
-    length: usize,
+    bytes: &[u8],
 ) -> *mut OperationResult {
     result(|| {
         let state = unsafe { state(handle) }?;
-        let id = std::str::from_utf8(unsafe { input(pointer, length) }?)
+        let id = std::str::from_utf8(input(bytes)?)
             .map_err(|_| error(ErrorCategory::InvalidInput, "session ID must be UTF-8"))?;
         state
             .runtime

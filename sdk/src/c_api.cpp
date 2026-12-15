@@ -41,7 +41,10 @@ transmog_sdk_bytes bytes(std::string_view text) noexcept {
 }
 transmog_sdk_bytes
 optional_text(std::optional<std::string_view> text) noexcept {
-  return text ? bytes(*text) : transmog_sdk_bytes{};
+  // C represents absence with null, even when the length is zero.
+  if (!text)
+    return {};
+  return bytes(text->empty() ? std::string_view("") : *text);
 }
 } // namespace
 extern "C" {
@@ -172,7 +175,9 @@ transmog_sdk_body_page_succeeded(const transmog_sdk_body_page *page) noexcept {
 }
 transmog_sdk_error
 transmog_sdk_body_page_error(const transmog_sdk_body_page *page) noexcept {
-  const auto error = page ? page->value.error() : transmog::BodyPage{}.error();
+  if (!page)
+    return transmog_sdk_result_error(nullptr);
+  const auto error = page->value.error();
   return {static_cast<uint32_t>(error.category), bytes(error.message),
           error.retryable ? 1u : 0u};
 }
@@ -182,7 +187,7 @@ transmog_sdk_body_page_get_view(const transmog_sdk_body_page *page) noexcept {
     return {};
   const auto value = page->value.view();
   const auto &meta = value.metadata;
-  return {{value.bytes.data, value.bytes.size},
+  return {{value.bytes.data(), value.bytes.size()},
           value.offset,
           value.total_bytes,
           value.read_limit,
@@ -300,8 +305,8 @@ const transmog_sdk_slice_session_summary *transmog_sdk_result_as_session_rows(
 }
 transmog_sdk_error
 transmog_sdk_result_error(const transmog_sdk_result *result) noexcept {
-  const auto error =
-      result ? result->value.error() : transmog::Result{}.error();
+  const transmog::Result empty;
+  const auto error = (result ? result->value : empty).error();
   return {static_cast<uint32_t>(error.category), bytes(error.message),
           error.retryable ? 1u : 0u};
 }

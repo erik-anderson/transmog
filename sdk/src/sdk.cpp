@@ -39,7 +39,7 @@ bool Result::succeeded() const noexcept { return status() == Status::success; }
 const void *Result::model(std::uint32_t kind) const noexcept {
   return handle_ ? transmog_sdk_rust::result_model(handle_, kind) : nullptr;
 }
-Error Result::error() const noexcept {
+Error Result::error() const & noexcept {
   if (const auto *value = get<models::AppError>())
     return {static_cast<ErrorCategory>(value->category), value->message.text(),
             value->retryable != 0};
@@ -84,32 +84,19 @@ bool BodyPage::succeeded() const noexcept {
   return status() == Status::success;
 }
 namespace {
-// Private projection field IDs match engine/src/body.rs. Only primitive
-// accessors cross Crubit, so no generated/Rust layout becomes public ABI.
-Bytes body_data(std::uint8_t *handle, std::uint32_t field) noexcept {
-  return {transmog_sdk_rust::body_page_data(handle, field),
-          transmog_sdk_rust::body_page_data_length(handle, field)};
-}
-std::string_view body_text(std::uint8_t *handle, std::uint32_t field) noexcept {
-  const auto bytes = body_data(handle, field);
-  return bytes.data
-             ? std::string_view(reinterpret_cast<const char *>(bytes.data),
-                                bytes.size)
-             : std::string_view{};
-}
-std::optional<std::string_view>
-optional_body_text(std::uint8_t *handle, std::uint32_t field) noexcept {
-  return transmog_sdk_rust::body_page_data(handle, field)
-             ? std::optional{body_text(handle, field)}
-             : std::nullopt;
+// Crubit's slice conversion preserves length, including embedded NULs.
+// Presence is carried separately because an empty slice may have null data.
+std::optional<std::string_view> optional_text(const auto &value) noexcept {
+  if (!value.has_value())
+    return std::nullopt;
+  return std::string_view(*value);
 }
 } // namespace
-Error BodyPage::error() const noexcept {
+Error BodyPage::error() const & noexcept {
   if (handle_) {
-    return {static_cast<ErrorCategory>(
-                transmog_sdk_rust::body_page_number(handle_, 10)),
-            body_text(handle_, 7),
-            transmog_sdk_rust::body_page_number(handle_, 11) != 0};
+    const auto error = transmog_sdk_rust::body_page_error(handle_);
+    return {static_cast<ErrorCategory>(error.category), error.message,
+            error.retryable};
   }
   switch (failure_) {
   case Status::out_of_memory:
@@ -121,31 +108,26 @@ Error BodyPage::error() const noexcept {
             false};
   }
 }
-BodyPageView BodyPage::view() const noexcept {
+BodyPageView BodyPage::view() const & noexcept {
   if (!succeeded())
     return {};
-  const auto number = [this](std::uint32_t field) noexcept {
-    return transmog_sdk_rust::body_page_number(handle_, field);
-  };
-  return {body_data(handle_, 0),
-          number(0),
-          number(1),
-          static_cast<std::size_t>(number(2)),
-          {number(4) != 0, body_text(handle_, 1), body_text(handle_, 2),
-           number(5), number(7) ? std::optional{number(8)} : std::nullopt,
-           number(6), static_cast<BodyAvailability>(number(3)),
-           optional_body_text(handle_, 3), optional_body_text(handle_, 4),
-           static_cast<std::size_t>(number(9)), optional_body_text(handle_, 5),
-           optional_body_text(handle_, 6)}};
+  auto page = transmog_sdk_rust::body_page_view(handle_);
+  return {page.bytes,
+          page.offset,
+          page.total_bytes,
+          page.read_limit,
+          {page.length_known, page.exchange_id, page.boundary,
+           page.observed_bytes, std::move(page.wire_body_bytes),
+           page.retained_bytes,
+           static_cast<BodyAvailability>(page.availability),
+           optional_text(page.media_type), optional_text(page.charset),
+           page.content_coding_count, optional_text(page.sha256),
+           optional_text(page.reason)}};
 }
-std::string_view BodyPage::content_coding(std::size_t index) const noexcept {
+std::string_view BodyPage::content_coding(std::size_t index) const & noexcept {
   if (!succeeded())
     return {};
-  const auto *data = transmog_sdk_rust::body_page_coding(handle_, index);
-  return data ? std::string_view(
-                    reinterpret_cast<const char *>(data),
-                    transmog_sdk_rust::body_page_coding_length(handle_, index))
-              : std::string_view{};
+  return transmog_sdk_rust::body_page_coding(handle_, index);
 }
 Application::Application() noexcept
     : handle_(nullptr), failure_(Status::no_result) {}
@@ -185,8 +167,7 @@ Application::create_with_body_store(std::string_view path) noexcept {
     if (!compatible_layout())
       return Application(nullptr, Status::internal_error);
     return Application(
-        transmog_sdk_rust::application_create_with_body_store(
-            reinterpret_cast<const std::uint8_t *>(path.data()), path.size()),
+        transmog_sdk_rust::application_create_with_body_store(path),
         Status::out_of_memory);
   } catch (const std::bad_alloc &) {
     return Application(nullptr, Status::out_of_memory);
@@ -208,72 +189,62 @@ bool Application::valid() const noexcept {
     return ResultType(nullptr, Status::internal_error);                        \
   }
 TypedResult<models::AppStatus> Application::status() const noexcept {
-    TRANSMOG_INVOKE(
-        TypedResult<models::AppStatus>,
-        transmog_sdk_rust::status(
-            handle_))} TypedResult<models::ProductState> Application::
-    product_state() const noexcept {TRANSMOG_INVOKE(
-        TypedResult<models::ProductState>,
-        transmog_sdk_rust::product_state(
-            handle_))} TypedResult<models::AppStatus> Application::
-        stop_proxy() noexcept {
-            TRANSMOG_INVOKE(TypedResult<models::AppStatus>,
-                            transmog_sdk_rust::stop_proxy(handle_))} Result
-    Application::shutdown() noexcept {TRANSMOG_INVOKE(
-        Result, transmog_sdk_rust::shutdown(
-                    handle_))} TypedResult<models::ProductState> Application::
-        save_product_state(const models::ProductState &input) noexcept {
-            TRANSMOG_INVOKE(
-                TypedResult<models::ProductState>,
-                transmog_sdk_rust::save_product_state(
-                    handle_,
-                    reinterpret_cast<const std::uint8_t *>(
-                        &input)))} TypedResult<models::AppStatus> Application::
-            start_proxy(const models::ProxyStartRequest &input) noexcept {
-                TRANSMOG_INVOKE(
-                    TypedResult<models::AppStatus>,
-                    transmog_sdk_rust::start_proxy(
-                        handle_,
-                        reinterpret_cast<const std::uint8_t *>(
-                            &input)))} TypedResult<models::
-                                                       SessionPage> Application::
-                query_sessions(const models::SessionQueryInput &input) const
-    noexcept {TRANSMOG_INVOKE(
-        TypedResult<models::SessionPage>,
-        transmog_sdk_rust::query_sessions(
-            handle_,
-            reinterpret_cast<const std::uint8_t *>(
-                &input)))} TypedResult<models::TrafficView> Application::
-        query_traffic_view(const models::SessionQueryInput &input) const
-    noexcept {TRANSMOG_INVOKE(
-        TypedResult<models::TrafficView>,
-        transmog_sdk_rust::query_traffic_view(
-            handle_,
-            reinterpret_cast<const std::uint8_t *>(
-                &input)))} TypedResult<models::SessionDetail> Application::
-        session_detail(std::string_view input) const noexcept {TRANSMOG_INVOKE(
-            TypedResult<models::SessionDetail>,
-            transmog_sdk_rust::session_detail(
-                handle_, reinterpret_cast<const std::uint8_t *>(input.data()),
-                input.size()))} Result
-    Application::release_traffic_view(std::string_view input) noexcept {
-        TRANSMOG_INVOKE(
-            Result,
-            transmog_sdk_rust::release_traffic_view(
-                handle_, reinterpret_cast<const std::uint8_t *>(input.data()),
-                input
-                    .size()))} TypedResult<models::
-                                               SliceSessionSummary> Application::
-        traffic_view_rows(std::string_view id, std::size_t offset,
-                          std::size_t limit) const noexcept {
-            TRANSMOG_INVOKE(
-                TypedResult<models::SliceSessionSummary>,
-                transmog_sdk_rust::traffic_view_rows(
-                    handle_, reinterpret_cast<const std::uint8_t *>(id.data()),
-                    id.size(), offset, limit))}
+  TRANSMOG_INVOKE(TypedResult<models::AppStatus>,
+                  transmog_sdk_rust::status(handle_));
+}
+TypedResult<models::ProductState> Application::product_state() const noexcept {
+  TRANSMOG_INVOKE(TypedResult<models::ProductState>,
+                  transmog_sdk_rust::product_state(handle_));
+}
+TypedResult<models::AppStatus> Application::stop_proxy() noexcept {
+  TRANSMOG_INVOKE(TypedResult<models::AppStatus>,
+                  transmog_sdk_rust::stop_proxy(handle_));
+}
+Result Application::shutdown() noexcept {
+  TRANSMOG_INVOKE(Result, transmog_sdk_rust::shutdown(handle_));
+}
+TypedResult<models::ProductState>
+Application::save_product_state(const models::ProductState &input) noexcept {
+  TRANSMOG_INVOKE(TypedResult<models::ProductState>,
+                  transmog_sdk_rust::save_product_state(
+                      handle_, reinterpret_cast<const std::uint8_t *>(&input)));
+}
+TypedResult<models::AppStatus>
+Application::start_proxy(const models::ProxyStartRequest &input) noexcept {
+  TRANSMOG_INVOKE(TypedResult<models::AppStatus>,
+                  transmog_sdk_rust::start_proxy(
+                      handle_, reinterpret_cast<const std::uint8_t *>(&input)));
+}
+TypedResult<models::SessionPage> Application::query_sessions(
+    const models::SessionQueryInput &input) const noexcept {
+  TRANSMOG_INVOKE(TypedResult<models::SessionPage>,
+                  transmog_sdk_rust::query_sessions(
+                      handle_, reinterpret_cast<const std::uint8_t *>(&input)));
+}
+TypedResult<models::TrafficView> Application::query_traffic_view(
+    const models::SessionQueryInput &input) const noexcept {
+  TRANSMOG_INVOKE(TypedResult<models::TrafficView>,
+                  transmog_sdk_rust::query_traffic_view(
+                      handle_, reinterpret_cast<const std::uint8_t *>(&input)));
+}
+TypedResult<models::SessionDetail>
+Application::session_detail(std::string_view id) const noexcept {
+  TRANSMOG_INVOKE(TypedResult<models::SessionDetail>,
+                  transmog_sdk_rust::session_detail(handle_, id));
+}
+Result Application::release_traffic_view(std::string_view id) noexcept {
+  TRANSMOG_INVOKE(Result, transmog_sdk_rust::release_traffic_view(handle_, id));
+}
+TypedResult<models::SliceSessionSummary>
+Application::traffic_view_rows(std::string_view id, std::size_t offset,
+                               std::size_t limit) const noexcept {
+  TRANSMOG_INVOKE(
+      TypedResult<models::SliceSessionSummary>,
+      transmog_sdk_rust::traffic_view_rows(handle_, id, offset, limit));
+}
 #undef TRANSMOG_INVOKE
-TypedResult<models::ProxyStartRequest> Application::
-    default_proxy_start_request() noexcept {
+TypedResult<models::ProxyStartRequest>
+Application::default_proxy_start_request() noexcept {
   using Value = TypedResult<models::ProxyStartRequest>;
   try {
     if (!compatible_layout())
@@ -306,14 +277,10 @@ Application::read_body_range(const BodyRangeRequest &request) const noexcept {
   if (!handle_)
     return BodyPage(nullptr, failure_);
   try {
-    return BodyPage(
-        transmog_sdk_rust::read_body_range(
-            handle_,
-            reinterpret_cast<const std::uint8_t *>(request.session_id.data()),
-            request.session_id.size(),
-            reinterpret_cast<const std::uint8_t *>(request.boundary.data()),
-            request.boundary.size(), request.offset, request.max_bytes),
-        Status::out_of_memory);
+    return BodyPage(transmog_sdk_rust::read_body_range(
+                        handle_, request.session_id, request.boundary,
+                        request.offset, request.max_bytes),
+                    Status::out_of_memory);
   } catch (const std::bad_alloc &) {
     return BodyPage(nullptr, Status::out_of_memory);
   } catch (...) {
@@ -403,5 +370,5 @@ Application::subscribe_session_updates(SessionUpdateCallback callback,
     return SessionUpdates(nullptr, Status::internal_error);
   }
 }
-std::uint32_t abi_version() noexcept { return 6; }
+std::uint32_t abi_version() noexcept { return 7; }
 } // namespace transmog

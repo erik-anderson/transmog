@@ -213,7 +213,8 @@ recovered under the same locks.
 
 `--registered` visits roots declared in [build_cache.py](../scripts/build_cache.py)
 and discovers independent Cargo caches immediately inside workspace `target/`
-using their cache signature, compiler metadata and profile layout. Experiments
+and per-revision caches in `.tools/crubit/` using their cache
+signature, compiler metadata and profile layout. Experiments
 elsewhere need an explicit `--target-dir`. Targeted release cleanup also requires
 `--profile release`. Add `--apply` to any preview command to perform deletion.
 
