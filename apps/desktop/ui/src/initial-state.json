@@ -153,6 +153,7 @@
   "extensionsWarning": "",
   "extensionsBlocked": false,
   "converterMode": false,
+  "captureMode": false,
   "converterTheme": "system",
   "converterInput": "",
   "converterOperation": "",

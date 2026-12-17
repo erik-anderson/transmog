@@ -1,0 +1,25 @@
+:host {
+  color-scheme:light dark;
+  --text:light-dark(#20242b,#f1f3f6); --muted:light-dark(#5f6873,#b9c3ce);
+  --panel:light-dark(#fff,#20242b); --panel-subtle:light-dark(#f8f9fb,#292e36);
+  --line:light-dark(#d8dce3,#505862); --accent-soft:light-dark(#d8f1eb,#10473e);
+  --accent-strong:light-dark(#006452,#95e7d7); --danger:light-dark(#b42318,#ffb4aa);
+  display:block; height:100dvh; color:var(--text); background:var(--panel);
+  font:14px/1.45 "Segoe UI Variable","Segoe UI",sans-serif;
+}
+* {box-sizing:border-box;}
+main {height:100%;overflow:auto;padding:1rem 1.25rem;overflow-wrap:anywhere;}
+h1 {font-size:1.3rem;margin:0;}
+h1,h1 + .field-help {display:inline-block;margin:0 .65rem 0 0;}
+netlog-diagnostics {--event-overhead:9rem;}
+h2 {font-size:1.1rem;}
+p {margin:.25rem 0 .5rem;}
+.field-help {color:var(--muted);font-size:.82rem;}
+button,select,input {font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:.3rem .55rem;}
+button,summary {cursor:pointer;}
+button:hover {background:var(--accent-soft);}
+button:disabled {opacity:.6;cursor:default;}
+button {font-weight:600;font-size:.82rem;}
+main > details {border-top:1px solid var(--line);padding:.7rem 0;}
+pre {max-height:45dvh; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere;}
+[role="alert"] {position:sticky;top:0;padding:.4rem;color:var(--danger);background:var(--panel);z-index:1;}

@@ -4,6 +4,8 @@
 mod auth;
 #[path = "breakpoint_rules.rs"]
 mod breakpoint_rules;
+#[path = "capture_windows.rs"]
+mod capture_windows;
 #[path = "captured_preview.rs"]
 mod captured_preview;
 #[path = "comparison.rs"]
@@ -434,7 +436,11 @@ impl<'de> tauri::ipc::CommandArg<'de, tauri::Wry> for WorkspaceState {
     ) -> Result<Self, tauri::ipc::InvokeError> {
         let webview = command.message.webview_ref();
         let state = webview.state::<DesktopState>();
-        Self::resolve(&state, webview.label()).map_err(tauri::ipc::InvokeError::from)
+        let owner = webview
+            .state::<capture_windows::CaptureWindows>()
+            .owner(webview.label());
+        Self::resolve(&state, owner.as_deref().unwrap_or(webview.label()))
+            .map_err(tauri::ipc::InvokeError::from)
     }
 }
 
@@ -966,6 +972,9 @@ async fn clear_traffic(
     let mut cleared = app
         .clear_traffic_replacing_undo(superseded_undo.as_deref().unwrap_or_default())
         .await?;
+    window
+        .state::<capture_windows::CaptureWindows>()
+        .cleared(window.label(), &app, &cleared);
     let cleared_count = cleared.ids.len();
     // Irreversible clears need no per-entry undo history. A large list of IDs
     // can exceed the WebView's JSON string length after the clear commits.
@@ -991,10 +1000,12 @@ async fn remove_traffic_entries(
     window: tauri::WebviewWindow,
     state: WorkspaceState,
 ) -> Result<Vec<String>, AppError> {
-    state
-        .window_application(&window)?
-        .remove_traffic_entries(&ids, restore)
-        .await
+    let app = state.window_application(&window)?;
+    let changed = app.remove_traffic_entries(&ids, restore).await?;
+    window
+        .state::<capture_windows::CaptureWindows>()
+        .request_links_changed(window.label(), &app, &changed);
+    Ok(changed)
 }
 
 #[tauri::command]
@@ -1003,10 +1014,14 @@ async fn undo_traffic_removal(
     window: tauri::WebviewWindow,
     state: WorkspaceState,
 ) -> Result<transmog_app::TrafficRemovalResult, AppError> {
-    state
-        .window_application(&window)?
-        .undo_traffic_removal(&ids)
-        .await
+    let app = state.window_application(&window)?;
+    let result = app.undo_traffic_removal(&ids).await?;
+    window
+        .state::<capture_windows::CaptureWindows>()
+        .changed(window.label(), &result, || {
+            app.affected_capture_ids(&result.ids)
+        });
+    Ok(result)
 }
 
 #[tauri::command]
@@ -1016,10 +1031,14 @@ async fn redo_traffic_clear(
     window: tauri::WebviewWindow,
     state: WorkspaceState,
 ) -> Result<transmog_app::TrafficRemovalResult, AppError> {
-    state
-        .window_application(&window)?
-        .redo_traffic_clear_with_sources(&ids, timed)
-        .await
+    let app = state.window_application(&window)?;
+    let result = app.redo_traffic_clear_with_sources(&ids, timed).await?;
+    window
+        .state::<capture_windows::CaptureWindows>()
+        .changed(window.label(), &result, || {
+            app.affected_capture_ids(&result.ids)
+        });
+    Ok(result)
 }
 
 #[tauri::command]
@@ -1028,10 +1047,12 @@ async fn remove_unselected_traffic_entries(
     window: tauri::WebviewWindow,
     state: WorkspaceState,
 ) -> Result<Vec<String>, AppError> {
-    state
-        .window_application(&window)?
-        .remove_unselected_traffic_entries(&ids)
-        .await
+    let app = state.window_application(&window)?;
+    let changed = app.remove_unselected_traffic_entries(&ids).await?;
+    window
+        .state::<capture_windows::CaptureWindows>()
+        .request_links_changed(window.label(), &app, &changed);
+    Ok(changed)
 }
 
 #[tauri::command]
@@ -2597,7 +2618,7 @@ async fn netlog_events(
     window: tauri::WebviewWindow,
     state: WorkspaceState,
 ) -> Result<transmog_app::netlog_evidence::NetlogEventPage, AppError> {
-    let application = state.window_application(&window)?;
+    let application = capture_windows::application(&state, &window, &trace_id)?;
     application.search_netlog_events(trace_id, query).await
 }
 
@@ -2610,7 +2631,7 @@ async fn netlog_raw_event(
     window: tauri::WebviewWindow,
     state: WorkspaceState,
 ) -> Result<transmog_app::netlog_evidence::NetlogRawEvent, AppError> {
-    let application = state.window_application(&window)?;
+    let application = capture_windows::application(&state, &window, &trace_id)?;
     application
         .netlog_event_page(trace_id, index, offset, search_id)
         .await
@@ -2670,7 +2691,19 @@ async fn capture_text_page(
     window: tauri::WebviewWindow,
     state: WorkspaceState,
 ) -> Result<transmog_app::CaptureTextPage, AppError> {
-    let app = state.window_application(&window)?;
+    let app = if window
+        .state::<capture_windows::CaptureWindows>()
+        .contains(window.label())
+    {
+        let CaptureTextSource::Metadata { id } = &source else {
+            return Err(unavailable_workbench(
+                "Only this capture's metadata is available.",
+            ));
+        };
+        capture_windows::application(&state, &window, id)?
+    } else {
+        state.window_application(&window)?
+    };
     tauri::async_runtime::spawn_blocking(move || match source {
         CaptureTextSource::Comparison { id, index, right } => {
             app.comparison_value_page(&id, index, right, offset)
@@ -2705,8 +2738,7 @@ fn netlog_cancel_search(
     window: tauri::WebviewWindow,
     state: WorkspaceState,
 ) -> Result<(), AppError> {
-    state
-        .window_application(&window)?
+    capture_windows::application(&state, &window, &trace_id)?
         .cancel_netlog_search(&trace_id, &search_id);
     Ok(())
 }
@@ -2736,6 +2768,17 @@ async fn netlog_request_context(
     application
         .load_netlog_request_context(trace_id, original_id, id, search_id)
         .await
+}
+
+#[tauri::command]
+async fn netlog_available_requests(
+    trace_id: String,
+    original_ids: Vec<String>,
+    window: tauri::WebviewWindow,
+    state: WorkspaceState,
+) -> Result<Vec<String>, AppError> {
+    let application = capture_windows::application(&state, &window, &trace_id)?;
+    Ok(application.available_netlog_requests(&trace_id, &original_ids))
 }
 
 #[tauri::command]
@@ -3521,17 +3564,19 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updates)
+        .manage(capture_windows::CaptureWindows::default())
         .manage(format_converter::ConverterWindows::new())
         .manage(debugger_workspace::DebuggerWindows::default())
         .manage(desktop_state)
         .manage(agent_state)
         .register_uri_scheme_protocol("transmog-ui", move |context, request: Request<Vec<u8>>| {
             let state = context.app_handle().state::<DesktopState>();
+            let capture_mode = context.app_handle().state::<capture_windows::CaptureWindows>().contains(context.webview_label());
             let converter_mode = context.app_handle().state::<format_converter::ConverterWindows>().contains(context.webview_label());
             let debugger_app = context.app_handle().state::<debugger_workspace::DebuggerWindows>().application(context.webview_label());
             let debugger_mode = context.webview_label().starts_with("debugger-") && debugger_app.is_some();
             let application = state.application_for_label(context.webview_label());
-            let application = if debugger_mode { Ok(debugger_app.unwrap()) } else if converter_mode { Ok(state.application.clone()) } else { application };
+            let application = if debugger_mode { Ok(debugger_app.unwrap()) } else if converter_mode || capture_mode { Ok(state.application.clone()) } else { application };
             let Ok(application) = application else {
                 return Response::builder()
                     .status(404)
@@ -3543,6 +3588,8 @@ pub fn run() {
             if view.active_routing_mode.is_none() && !view.configure_system_proxy {
                 view.routing_label = "Manual proxy";
             }
+            view.capture_mode = capture_mode;
+            if capture_mode { view.page_title = "Capture details — Transmog"; }
             view.converter_mode = converter_mode;
             view.debugger_mode = debugger_mode;
             if debugger_mode {view.page_title="Debugger — Transmog";}
@@ -3607,6 +3654,10 @@ pub fn run() {
                 format_converter::convert_format,
                 format_converter::auth_conversion_catalog,
                 format_converter::cancel_format_conversion,
+                capture_windows::open_capture_window,
+                capture_windows::capture_window_data,
+                capture_windows::capture_window_ready,
+                capture_windows::capture_window_request,
                 format_converter::open_converter_window,
                 format_converter::take_converter_draft,
                 format_converter::acknowledge_converter_window,
@@ -3672,6 +3723,7 @@ pub fn run() {
                 netlog_raw_event,
                 capture_text_page,
                 capture_body_page,
+                netlog_available_requests,
                 netlog_request_link,
                 netlog_cancel_search,
                 netlog_request_context,
@@ -3895,7 +3947,8 @@ pub fn run() {
                 let label = window.label();
                 let converters = window.state::<format_converter::ConverterWindows>();
                 let debugger_windows=window.state::<debugger_workspace::DebuggerWindows>();
-                let allowed = if debugger_windows.contains(label) {debugger_workspace::command_allowed(invoke.message.command())} else if converters.contains(label) { format_converter::command_allowed(invoke.message.command()) } else { state
+                let captures = window.state::<capture_windows::CaptureWindows>();
+                let allowed = if captures.contains(label) { capture_windows::command_allowed(invoke.message.command()) } else if debugger_windows.contains(label) {debugger_workspace::command_allowed(invoke.message.command())} else if converters.contains(label) { format_converter::command_allowed(invoke.message.command()) } else { state
                     .application_for_label(label)
                     .is_ok()
                     && (is_workbench(label)
@@ -3960,6 +4013,7 @@ pub fn run() {
         })
         .on_window_event(move |window, event| {
             if matches!(event,tauri::WindowEvent::Destroyed) {
+                window.state::<capture_windows::CaptureWindows>().release(window.label(), window.app_handle());
                 window.state::<debugger_workspace::DebuggerWindows>().release(window.label(),window.app_handle());
                 window.state::<debugger_workspace::DebuggerWindows>().forget_layout(window.label());
             }

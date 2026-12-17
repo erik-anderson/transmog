@@ -45,6 +45,18 @@ traffic-workspace { display:contents; }
 .trace-metadata-dialog { width:min(64rem,calc(100vw - 3rem)); max-height:calc(100vh - 3rem); overflow:auto; }
 .trace-metadata-dialog select { width:100%; }
 .capture-details-dialog[open] { box-sizing:border-box; width:min(53rem,calc(100vw - 2rem)); max-height:calc(100dvh - 2rem); display:flex; flex-direction:column; gap:.6rem; overflow:hidden; }
+.capture-details-dialog[open]:has(netlog-diagnostics) {width:min(94rem,calc(100vw - 2rem));}
+/* Filtering or inspecting a short history should not move the search controls. */
+.capture-details-dialog[open]:has(netlog-diagnostics [data-tab="Events"]) {height:calc(100dvh - 2rem);}
+.capture-details-scroll:has(netlog-diagnostics) > h3:first-child,
+.capture-details-scroll:has(netlog-diagnostics) > :is(h3,label):first-child + .field-help {display:inline-block;margin:0 .65rem 0 0;}
+@media (min-width:48rem) {
+  .capture-details-scroll:has(netlog-diagnostics) > label:first-child {
+    display:inline-grid; grid-template-columns:auto minmax(0,1fr); align-items:center;
+    width:min(55%,36rem); margin:0 .65rem 0 0; gap:.5rem;
+  }
+}
+.capture-heading { display:flex; align-items:center; justify-content:space-between; gap:.5rem; flex-wrap:wrap; }
 .capture-details-dialog h2 { margin:0; }
 .capture-details-scroll { min-height:0; overflow:auto; overflow-wrap:anywhere; padding:.15rem .2rem .25rem; }
 .capture-details-scroll h3 { margin:.25rem 0; }

@@ -1228,6 +1228,20 @@ async fn netlog_request_links_remain_scoped_after_native_save_and_reopen() {
         .collect();
     assert_eq!(links.len(), 2);
     assert!(links.is_disjoint(&ids));
+
+    let removed = links.into_iter().next().unwrap();
+    let affected = restored.affected_capture_ids(std::slice::from_ref(&removed));
+    restored
+        .remove_traffic_entries(&[removed], false)
+        .await
+        .unwrap();
+    assert_eq!(affected.len(), 1);
+    for trace in restored.trace_metadata_list() {
+        if trace.context["netlog"].is_object() {
+            let available = restored.available_netlog_requests(&trace.id, &["7:1".into()]);
+            assert_eq!(available.len(), usize::from(!affected.contains(&trace.id)));
+        }
+    }
 }
 
 #[tokio::test]
@@ -1248,6 +1262,13 @@ async fn netlog_request_links_follow_traffic_removal_and_undo() {
         .trace;
     let removed = workspace.netlog_request_link(&trace.id, "7:1").unwrap();
     let visible = workspace.netlog_request_link(&trace.id, "8:1").unwrap();
+    let available = || {
+        let ids = ["7:1", "8:1", "8:1", "unknown"].map(str::to_owned);
+        let mut links = workspace.available_netlog_requests(&trace.id, &ids);
+        links.sort();
+        links
+    };
+    assert_eq!(available(), ["7:1", "8:1"]);
     let search = |value: &str| {
         workspace
             .netlog_events(
@@ -1267,6 +1288,7 @@ async fn netlog_request_links_follow_traffic_removal_and_undo() {
         .unwrap();
     assert!(workspace.session_detail(&removed).is_err());
     assert_eq!(workspace.netlog_request_link(&trace.id, "7:1"), None);
+    assert_eq!(available(), ["8:1"]);
     assert_eq!(search(&removed).total, 0);
     let original = search("7:1");
     assert_eq!(original.total, 1);
@@ -1287,8 +1309,10 @@ async fn netlog_request_links_follow_traffic_removal_and_undo() {
         Some(&removed)
     );
     assert_eq!(search(&removed).events[0].requests[0].id, removed);
+    assert_eq!(available(), ["7:1", "8:1"]);
 
     let cleared = workspace.clear_traffic().await.unwrap();
+    assert_eq!(available(), Vec::<String>::new());
     assert!(cleared.undoable);
     assert!(
         workspace

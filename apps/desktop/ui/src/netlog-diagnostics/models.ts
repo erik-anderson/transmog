@@ -1,3 +1,6 @@
+import type { resolverCache, timeBins } from "./exploration.js";
+import type { activitySeries } from "./presentation.js";
+
 export interface NetlogField {
   label: string;
   value: string;
@@ -7,11 +10,14 @@ export type NetlogSourceId = number | string;
 
 export interface NetlogSummarySource {
   sourceId: NetlogSourceId;
+  displayId: NetlogSourceId;
   sourceType: string;
   eventIndex: number;
   supportingRecords?: number[];
   fields: NetlogField[];
   originalRequestIds: string[];
+  title: string;
+  result: string;
 }
 
 export interface NetlogRequestEvidence {
@@ -30,6 +36,15 @@ export interface NetlogSummary {
   dnsLookups: number;
   dnsFailures: number;
   socketCount: number;
+  socketFailures: number;
+  intervalMs: number;
+  clockOffset: number | null;
+  firstTick: number | null;
+  lastTick: number | null;
+  bins: ReturnType<typeof timeBins>;
+  cache: ReturnType<typeof resolverCache>;
+  activity: ReturnType<typeof activitySeries>;
+  snapshots: SnapshotSection[];
   tlsHandshakes: number;
   tlsFailures: number;
   browser: NetlogField[];
@@ -42,7 +57,39 @@ export interface NetlogSummary {
   originalEventsAvailable?: boolean;
 }
 
+export interface SnapshotSection {
+  tab: string;
+  title: string;
+  rows: Array<{ name: string; detail: string; sourceId?: NetlogSourceId }>;
+}
+
+export interface SourceInfo {
+  hops: Array<{ originalId: string; host?: string; status?: number; available: boolean }>;
+  hosts: string[];
+  via: NetlogSourceId | null;
+  viaDisplayId?: string;
+  address: string | null;
+  outcome: string | null;
+  failure: string | null;
+  count: number;
+  startMs: number | null;
+  endMs: number | null;
+  limited: boolean;
+  related: Array<{
+    sourceId: NetlogSourceId;
+    sourceDisplayId?: string;
+    sourceType: string;
+    host: string | null;
+    address: string | null;
+    outcome: string | null;
+    startMs: number | null;
+  }>;
+}
+
 export interface NetlogEvent {
+  sourceInfo?: SourceInfo | null;
+  offsetMs?: number | null;
+  durationMs?: number | null;
   index: number;
   eventType: string;
   sourceType: string;
@@ -55,13 +102,14 @@ export interface NetlogEvent {
   category: string;
   fields: NetlogField[];
   requests: Array<{ id: string; originalId: string }>;
-  dependencies: Array<{ sourceId: NetlogSourceId; sourceType: string }>;
+  dependencies: Array<{ sourceId: NetlogSourceId; sourceType: string; sourceDisplayId?: string }>;
   failed: boolean;
   requestsLimited: boolean;
   rawAvailable: boolean;
 }
 
 export interface NetlogEventPage {
+  matched?: number;
   nextCursor: number | null;
   previousCursor: number | null;
   events: NetlogEvent[];
@@ -77,6 +125,7 @@ export interface NetlogRequestLink {
   originalId: string;
   id: string | null;
   button: HTMLButtonElement;
+  reveal?: boolean;
 }
 
 export interface NetlogFinding {

@@ -5,9 +5,12 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_json::Value;
 #[path = "netlog_request_context.rs"]
 mod request_context;
+#[path = "netlog_sources.rs"]
+mod sources;
 use crate::traces::json::netlog_store::{Event, Lease, Reader, Request, Requests};
 pub(crate) use request_context::has_context_event;
 pub use request_context::{NetlogFinding, NetlogRequestContext};
+pub(crate) use sources::SourceIndex;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{
     Arc, Mutex, Weak,
@@ -74,10 +77,24 @@ fn deserialize_optional_source_id<'de, D: Deserializer<'de>>(
         .transpose()
 }
 
+fn deserialize_source_ids<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<u64>, D::Error> {
+    Vec::<WireSourceId>::deserialize(deserializer)?
+        .into_iter()
+        .map(WireSourceId::into_id)
+        .collect()
+}
+
 /// A capture-wide `NetLog` summary that can travel with native traces.
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetlogSummary {
+    // Timed request, resolver, transport starts, bytes in/out, failures and all timed events.
+    pub(crate) activity: BTreeMap<i64, [u64; 7]>,
+    pub(crate) interval_ms: i64,
+    pub(crate) capture_start_ms: Option<f64>,
+    pub(crate) capture_end_ms: Option<f64>,
     /// Original event count, including events that could not be indexed.
     pub event_count: usize,
     /// Original events with recorded failures across all categories.
@@ -94,6 +111,8 @@ pub struct NetlogSummary {
     pub socket_count: usize,
     /// Observed SSL handshake starts and QUIC TLS handshake completions.
     pub tls_handshakes: usize,
+    /// Socket and connection-job events with recorded failures.
+    pub socket_failures: usize,
     /// TLS events with recorded errors.
     pub tls_failures: usize,
     /// Recorded browser and platform fields.
@@ -126,12 +145,18 @@ pub struct NetlogSummarySource {
     /// Source ID scoped to the import.
     #[serde(serialize_with = "serialize_source_id")]
     pub source_id: u64,
+    /// Original ID and scope for a source normalized during trace import.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_display_id: Option<String>,
     /// Decoded source type.
     pub source_type: String,
     /// Zero-based event index in the original import.
     pub event_index: usize,
     /// Records backing the displayed observations.
     pub supporting_records: Vec<usize>,
+    /// Source result at the last recorded operation, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
     /// Selected details from the related events.
     pub fields: Vec<NetlogField>,
     /// Portable original IDs for linked request hops in this capture.
@@ -143,6 +168,9 @@ pub struct NetlogSummarySource {
 pub struct NetlogEventPage {
     /// Number of rows returned in this page.
     pub total: usize,
+    /// Matches across all pages when requested on the first page.
+    #[serde(rename = "matched", skip_serializing_if = "Option::is_none")]
+    pub matched: Option<usize>,
     /// Fetch the next page after this original record.
     #[serde(rename = "nextCursor")]
     pub next_cursor: Option<usize>,
@@ -156,12 +184,35 @@ pub struct NetlogEventPage {
 /// Filters for the local `NetLog` event index.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent filter, grouping and count options"
+)]
 pub struct NetlogEventQuery {
     /// Case-insensitive substring in projected event, source or request fields.
     pub search: Option<String>,
     /// Also search the original JSON bytes, including private parameters.
     #[serde(default)]
     pub include_original: bool,
+    /// Return the first matching event per source, in source order.
+    #[serde(default)]
+    pub group_sources: bool,
+    /// Source histories to merge on the capture clock. Independent of list filters.
+    #[serde(default, deserialize_with = "deserialize_source_ids")]
+    pub compare_sources: Vec<u64>,
+    /// Exact source types, matched without regard to ASCII case.
+    #[serde(default)]
+    pub source_types: Vec<String>,
+    /// Exact displayed source IDs, including scoped trace identifiers.
+    #[serde(default)]
+    pub source_ids: Vec<String>,
+    /// Inclusive start and exclusive end on the recorded monotonic clock.
+    pub start_ms: Option<f64>,
+    /// Exclusive interval end in milliseconds.
+    pub end_ms: Option<f64>,
+    /// Count matches beyond the first page for the Events status.
+    #[serde(default)]
+    pub count_matches: bool,
     /// Number of request links already displayed for each selected event.
     #[serde(default)]
     pub request_offset: usize,
@@ -215,6 +266,11 @@ pub struct NetlogEvent {
     pub original_record_index: Option<usize>,
     /// Monotonic capture clock in milliseconds, if available.
     pub timestamp_ms: Option<f64>,
+    /// Offset from the first timestamp in this log.
+    pub offset_ms: Option<f64>,
+    /// Elapsed time for a paired operation, on its end record.
+    pub duration_ms: Option<f64>,
+    pub(crate) source_info: Option<sources::SourceInfo>,
     /// Recorded event phase.
     pub phase: String,
     /// Event category used for filtering.
@@ -256,6 +312,9 @@ pub struct NetlogDependency {
         deserialize_with = "deserialize_source_id"
     )]
     pub source_id: u64,
+    /// Original ID and scope of the target, when normalized during trace import.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_display_id: Option<String>,
     /// Decoded source type, when recorded.
     pub source_type: String,
 }
@@ -476,6 +535,14 @@ impl std::fmt::Debug for NetlogRawEvent {
     }
 }
 
+fn dns_response_label(code: &str) -> String {
+    if code == "3" {
+        "NXDOMAIN".into()
+    } else {
+        format!("DNS response {code}")
+    }
+}
+
 impl NetlogEvent {
     pub(crate) fn searchable_text(&self, text: &mut String) {
         // The separator cannot appear in a projected field or a search term.
@@ -514,6 +581,10 @@ impl NetlogEvent {
         for field in &self.fields {
             append(&field.label);
             append(&field.value);
+            if field.label == "DNS response code" && field.value != "0" {
+                // Index the displayed reason as well as the raw numeric code.
+                append(&dns_response_label(&field.value));
+            }
         }
         for dependency in &self.dependencies {
             append(&dependency.source_type);
@@ -530,7 +601,9 @@ impl NetlogEvent {
 #[derive(Debug)]
 pub(crate) struct NetlogEvidence {
     lease: Lease,
+    sources: SourceIndex,
     body_memory_bytes: u64,
+    source_memory_bytes: u64,
     searches: Mutex<Searches>,
     read_cancellations: tokio::sync::Notify,
     revision: AtomicU64,
@@ -587,9 +660,11 @@ impl Searches {
 }
 
 impl NetlogEvidence {
-    pub(crate) fn new(lease: Lease, body_memory_bytes: u64) -> Self {
+    pub(crate) fn new(lease: Lease, sources: SourceIndex, body_memory_bytes: u64) -> Self {
         Self {
             lease,
+            source_memory_bytes: sources.bytes(),
+            sources,
             body_memory_bytes,
             searches: Mutex::default(),
             read_cancellations: tokio::sync::Notify::new(),
@@ -636,13 +711,16 @@ impl NetlogEvidence {
     }
 
     pub(crate) fn retained_bytes(&self) -> u64 {
-        self.lease.retained_bytes()
+        self.lease
+            .retained_bytes()
+            .saturating_add(self.source_memory_bytes)
     }
 
     pub(crate) fn retained_memory_bytes(&self) -> u64 {
         self.lease
             .retained_memory_bytes()
             .saturating_add(self.body_memory_bytes)
+            .saturating_add(self.source_memory_bytes)
     }
 
     pub(crate) fn active_revision(&self) -> Option<u64> {
@@ -706,7 +784,7 @@ impl NetlogEvidence {
         link_available: impl Fn(&str) -> bool,
     ) -> Result<NetlogEventPage, AppError> {
         self.lease.read(canceled, |reader, requests| {
-            search(reader, requests, query, link_available)
+            search(reader, requests, &self.sources, query, link_available)
         })
     }
 
@@ -742,52 +820,29 @@ fn netlog_cancellation_is_scoped_when_commands_arrive_out_of_order() {
     assert!(preview.load(Ordering::Acquire));
 }
 
-pub(crate) fn links_for(
-    requests: &Requests,
+// Recorded attribution is independent of which Traffic rows are still visible.
+pub(crate) fn requests_for<'a>(
+    requests: &'a Requests,
     event: &NetlogEvent,
     meta: Event,
-    link_available: &impl Fn(&str) -> bool,
-    mut skip: usize,
-    page_size: usize,
-) -> (Vec<NetlogRequestRef>, bool) {
-    let Some(source) = meta.source() else {
-        return (Vec::new(), false);
-    };
-    let exact = requests.exact(source, meta, event.index);
-    let endpoint = requests.endpoint_link(event.index);
-    if exact.is_some() || endpoint.is_some() {
-        let links = exact
+) -> impl Iterator<Item = &'a Request> + use<'a> {
+    let source = meta.source();
+    let index = event.index;
+    let exact = source.and_then(|id| requests.exact(id, meta, index));
+    let endpoint = source
+        .and_then(|_| requests.endpoint_link(index))
+        .filter(|owner| exact.is_none_or(|request| owner.original != request.original));
+    let shared = source.filter(|_| {
+        exact.is_none()
+            && endpoint.is_none()
+            && event.shared_attribution != SharedAttribution::Unattributed
+    });
+    exact.into_iter().chain(endpoint).chain(
+        shared
             .into_iter()
-            .chain(
-                endpoint
-                    .filter(|owner| exact.is_none_or(|request| owner.original != request.original)),
-            )
-            .filter(|request| link_available(&request.exchange))
-            .skip(skip)
-            .map(request_ref)
-            .collect();
-        return (links, false);
-    }
-    if event.shared_attribution == SharedAttribution::Unattributed {
-        return (Vec::new(), false);
-    }
-    let mut links = Vec::new();
-    for request in requests
-        .linked(source)
-        .filter(|request| request.shared(meta, event.index))
-    {
-        if link_available(&request.exchange) {
-            if skip != 0 {
-                skip -= 1;
-                continue;
-            }
-            if links.len() == page_size {
-                return (links, true);
-            }
-            links.push(request_ref(request));
-        }
-    }
-    (links, false)
+            .flat_map(move |id| requests.linked(id))
+            .filter(move |request| request.shared(meta, index)),
+    )
 }
 
 // A shared event matches if at least one linked request has a matching ID
@@ -849,6 +904,10 @@ impl<'a> RequestMatches<'a> {
         for request in requests.iter() {
             check()?;
             let matches = request.original.contains(text)
+                || request
+                    .host
+                    .as_ref()
+                    .is_some_and(|host| host.to_lowercase().contains(text))
                 || (request.exchange.contains(text) && link_available(&request.exchange));
             if !matches {
                 continue;
@@ -897,6 +956,7 @@ fn request_ref(request: &Request) -> NetlogRequestRef {
 fn search(
     reader: &mut Reader<'_>,
     requests: &Requests,
+    sources: &SourceIndex,
     query: &NetlogEventQuery,
     link_available: impl Fn(&str) -> bool,
 ) -> Result<NetlogEventPage, AppError> {
@@ -910,9 +970,19 @@ fn search(
         .original_request_id
         .as_deref()
         .and_then(|id| requests.get(id));
-    if text.contains('\0') || (query.original_request_id.is_some() && exact.is_none()) {
+    let comparing = !query.compare_sources.is_empty();
+    if text.contains('\0')
+        || (query.original_request_id.is_some() && exact.is_none())
+        || ((query.group_sources || comparing)
+            && query
+                .after
+                .into_iter()
+                .chain(query.before)
+                .any(|i| i >= reader.len()))
+    {
         return Ok(NetlogEventPage {
             total: 0,
+            matched: Some(0),
             next_cursor: None,
             previous_cursor: None,
             events: Vec::new(),
@@ -929,18 +999,46 @@ fn search(
         .unwrap_or(reader.len())
         .min(reader.len())
         .max(first);
-    let mut selected = query
-        .records
-        .iter()
-        .copied()
-        .filter(|record| (first..stop).contains(record))
-        .collect::<Vec<_>>();
-    selected.sort_unstable();
-    selected.dedup();
-    let count = if query.records.is_empty() {
-        stop - first
+    let has_interval = query.start_ms.is_some() || query.end_ms.is_some();
+    let structured = !query.source_ids.is_empty() || !query.source_types.is_empty();
+    let filtered = structured
+        || has_interval
+        || !text.is_empty()
+        || query.category.is_some()
+        || query.failures_only
+        || query.source_id.is_some()
+        || exact.is_some()
+        || !query.records.is_empty();
+    let explicit = comparing || !query.records.is_empty();
+    let selected = if comparing {
+        if query.compare_sources.len() > MAX_EVENT_PAGE
+            || query.group_sources
+            || filtered
+            || query.before.is_some() && query.after.is_some()
+        {
+            return Err(crate::traces::invalid(
+                "Choose up to 50 sources for an unfiltered history",
+            ));
+        }
+        let mut ids = query.compare_sources.clone();
+        ids.sort_unstable();
+        ids.dedup();
+        reader.comparison_records(&ids, query.after, query.before, limit + 1)?
     } else {
+        let mut records: Vec<_> = query
+            .records
+            .iter()
+            .copied()
+            .filter(|record| (first..stop).contains(record))
+            .collect();
+        records.sort_unstable();
+        records.dedup();
+        records
+    };
+    let count = if explicit {
         selected.len()
+    } else {
+        stop - first
     };
     let request_matches = RequestMatches::new(requests, &text, &link_available, || reader.check())?;
     let mut blocks = if query.include_original {
@@ -953,26 +1051,99 @@ fn search(
     // Reserve room for the cursor fields and surrounding object.
     let mut bytes = 128_usize;
     let mut more = false;
-    for ordinal in 0..count {
+    let grouped = query.group_sources && query.records.is_empty();
+    let mut order = grouped
+        .then(|| reader.grouped_records(query.after, query.before))
+        .transpose()?;
+    let count_matches = query.count_matches && query.after.is_none() && !reverse && !comparing;
+    let count_filtered = count_matches && filtered;
+    let mut matches = 0;
+    let ids: HashSet<_> = query
+        .source_ids
+        .iter()
+        .map(|id| id.to_ascii_lowercase())
+        .collect();
+    let types: HashSet<_> = query
+        .source_types
+        .iter()
+        .map(|kind| kind.to_ascii_uppercase())
+        .collect();
+    let matches_source = |id: Option<u64>, kind: &str, original: Option<&str>| {
+        (types.is_empty() || types.contains(&kind.to_ascii_uppercase()))
+            && (ids.is_empty()
+                || original.map_or_else(
+                    || id.is_some_and(|id| ids.contains(&id.to_string())),
+                    |value| ids.contains(&value.to_ascii_lowercase()),
+                ))
+    };
+    let mut previous = None;
+    let mut ordinal = 0;
+    loop {
         reader.check()?;
-        let ordinal = if reverse {
-            count - ordinal - 1
+        let record = if let Some(order) = &mut order {
+            let item = if reverse {
+                order.next_back()
+            } else {
+                order.next()
+            };
+            let Some(item) = item else { break };
+            let Some((id, index)) = item? else { continue };
+            if previous == Some(id) {
+                continue;
+            }
+            index
         } else {
-            ordinal
-        };
-        let record = if query.records.is_empty() {
-            first + ordinal
-        } else {
-            selected[ordinal]
+            if ordinal >= count {
+                break;
+            }
+            ordinal += 1;
+            let ordinal = ordinal - 1;
+            let ordinal = if reverse {
+                count - ordinal - 1
+            } else {
+                ordinal
+            };
+            if explicit {
+                selected[ordinal]
+            } else {
+                first + ordinal
+            }
         };
         let could_match = match &mut blocks {
             Some(blocks) => blocks.could_match(record)?,
             None => true,
         };
+        let meta = reader.meta(record)?;
+        if has_interval
+            && meta.time().is_none_or(|time| {
+                query.start_ms.is_some_and(|start| time < start)
+                    || query.end_ms.is_some_and(|end| time >= end)
+            })
+        {
+            continue;
+        }
+        // Count exact source matches without decoding every record (which can
+        // include multi-megabyte byte transfers) just to populate the status.
+        let identity = if structured {
+            meta.source().and_then(|id| sources.identity(id))
+        } else {
+            None
+        };
+        if identity.is_some_and(|(kind, original)| !matches_source(meta.source(), kind, original)) {
+            continue;
+        }
+        let hop_host = meta
+            .source()
+            .and_then(|id| requests.exact(id, meta, record))
+            .filter(|request| Some(request.source) == meta.source())
+            .and_then(|request| request.host.as_ref());
+        let context_match = !text.is_empty()
+            && (hop_host.is_some_and(|host| host.to_lowercase().contains(&text))
+                || sources.matches(meta.source(), record, &text));
+        let could_match = could_match || context_match;
         if !could_match && request_matches.direct.is_empty() {
             continue;
         }
-        let meta = reader.meta(record)?;
         if query.source_id.is_some_and(|id| meta.source() != Some(id))
             || query
                 .category
@@ -994,11 +1165,17 @@ fn search(
         {
             continue;
         }
+        // Count trailing metadata-only matches without rereading the event JSON.
+        if more && text.is_empty() && (!structured || identity.is_some()) && exact.is_none() {
+            previous = meta.source();
+            matches += 1;
+            continue;
+        }
         let projected = could_match
             .then(|| reader.projection(record, meta))
             .transpose()?;
         let match_event = projected.as_ref().is_some_and(|event| {
-            if text.is_empty() {
+            if text.is_empty() || context_match {
                 return true;
             }
             event.searchable_text(&mut projected_text);
@@ -1018,16 +1195,52 @@ fn search(
         {
             continue;
         }
-        let (links, links_limited) = links_for(
+        if structured
+            && identity.is_none()
+            && !matches_source(
+                event.source_id,
+                &event.source_type,
+                event.source_original_id.as_deref(),
+            )
+        {
+            continue;
+        }
+        matches += 1;
+        previous = event.source_id;
+        if more {
+            continue;
+        }
+        // Keep a stable, bounded sample for hostname labels, even when a
+        // related request is removed or the user pages through its links.
+        let mut recorded = Vec::new();
+        let mut visible = requests_for(requests, &event, meta)
+            .inspect(|request| {
+                if recorded.len() < LINKS_PER_PAGE {
+                    recorded.push(&request.original);
+                }
+            })
+            .filter(|request| link_available(&request.exchange))
+            .skip(query.request_offset);
+        event.requests = visible
+            .by_ref()
+            .take(LINKS_PER_PAGE)
+            .map(request_ref)
+            .collect();
+        event.requests_limited = visible.next().is_some();
+        sources.annotate(
+            &mut event,
+            grouped || events.is_empty() && query.source_id.is_some(),
             requests,
-            &event,
-            meta,
+            recorded,
+            hop_host,
             &link_available,
-            query.request_offset,
-            LINKS_PER_PAGE,
         );
-        event.requests = links;
-        event.requests_limited = links_limited;
+        if event.phase == "PHASE_COMPLETE" {
+            event.duration_ms = reader
+                .end_time(record)?
+                .zip(event.timestamp_ms)
+                .map(|(end, begin)| end - begin);
+        }
         let row_bytes = serde_json::to_vec(&event)
             .map_err(|_| crate::traces::invalid("The event page could not be encoded"))?
             .len()
@@ -1036,6 +1249,9 @@ fn search(
             || !events.is_empty() && bytes.saturating_add(row_bytes) > MAX_PAGE_BYTES
         {
             more = true;
+            if count_filtered {
+                continue;
+            }
             break;
         }
         bytes += row_bytes;
@@ -1056,6 +1272,15 @@ fn search(
         .flatten();
     Ok(NetlogEventPage {
         total: events.len(),
+        matched: count_matches.then(|| {
+            if filtered {
+                matches
+            } else if grouped {
+                sources.len()
+            } else {
+                reader.len()
+            }
+        }),
         next_cursor,
         previous_cursor,
         events,
@@ -1081,11 +1306,22 @@ pub(crate) fn redact_netlog_context(context: &mut Value) {
     for collection in ["dns", "connections"] {
         if let Some(rows) = summary.get_mut(collection).and_then(Value::as_array_mut) {
             for row in rows {
+                if let Some(row) = row.as_object_mut() {
+                    row.remove("sourceDisplayId");
+                }
                 if let Some(fields) = row.get_mut("fields").and_then(Value::as_array_mut) {
                     fields.retain(|field| {
                         !matches!(
                             field["label"].as_str(),
-                            Some("Host" | "Address" | "Local address" | "Remote address" | "Proxy")
+                            Some(
+                                "Host"
+                                    | "Related host"
+                                    | "Source host"
+                                    | "Address"
+                                    | "Local address"
+                                    | "Remote address"
+                                    | "Proxy"
+                            )
                         )
                     });
                 }

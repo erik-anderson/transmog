@@ -9,6 +9,7 @@ import "./certificate-inspector/certificate-inspector.js";
 import "./proxy-toggle/proxy-toggle.js";
 import "./pane-divider/pane-divider.js";
 import "./trace-drop-target/trace-drop-target.js";
+import "./capture-window/capture-window.js";
 import "./app-shell/app-shell.js";
 import "./traffic-workspace/traffic-workspace.js";
 import "./message-inspector/message-inspector.js";

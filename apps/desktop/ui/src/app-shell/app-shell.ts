@@ -1035,6 +1035,7 @@ export class AppShell extends WebUIElement {
   @observable debuggerDocked = false;
   @observable debuggerSplit = "40";
   @observable debuggerShare = "40%";
+  private captureRequestListener?: UnlistenFn;
   private debuggerListener?: UnlistenFn;
   private debuggerPauseListener?: UnlistenFn;
   @observable debuggerButtonLabel = "Debugger";
@@ -1670,6 +1671,20 @@ export class AppShell extends WebUIElement {
   connectedCallback(): void {
     super.connectedCallback();
     void this.watchDebuggerAccess();
+    void listenInWindow<[string, boolean]>("capture-request", (event) => {
+      const [id, reveal] = event.payload;
+      void this.followCaptureRequest(id, reveal);
+    })
+      .then((unlisten) => {
+        if (this.isConnected) {
+          this.captureRequestListener = unlisten;
+        } else {
+          unlisten();
+        }
+      })
+      .catch((error) => {
+        this.diagnosticText = describeError(error);
+      });
     document.addEventListener("keydown", this.debuggerShortcut, true);
     void listenInWindow<string>("debugger-placement", (event) => {
       this.debuggerPlacement = event.payload;
@@ -2350,6 +2365,22 @@ export class AppShell extends WebUIElement {
       await this.automation.openResponseSet(new CustomEvent("set-open", { detail: event.detail }));
     }
   }
+  private async followCaptureRequest(id: string, reveal: boolean): Promise<void> {
+    try {
+      const activation = this.activateView("traffic");
+      const navigation = this.navigationGeneration;
+      const current = () =>
+        this.isConnected &&
+        navigation === this.navigationGeneration &&
+        this.activeView === "traffic";
+      if ((await activation) && current()) {
+        await this.traffic.followCaptureRequest(id, reveal, current);
+      }
+    } catch (error: unknown) {
+      this.diagnosticText = describeError(error);
+    }
+  }
+
   async onSourceTraffic(event: CustomEvent<string>): Promise<void> {
     const focus = this.traffic.trackNavigationFocus();
     const activation = this.activateView("traffic");
@@ -2638,6 +2669,7 @@ export class AppShell extends WebUIElement {
     this.workspaceRoutingListener?.();
     this.workspaceRetentionListener?.();
     this.breakpointRestoreListener?.();
+    this.captureRequestListener?.();
     this.debuggerListener?.();
     this.debuggerPauseListener?.();
     this.debuggerAccessListener?.();

@@ -26,19 +26,127 @@ bodies in `_transmogBodyBase64`, an extension to the format.
 A NetLog records browser network activity. Even a log with no HTTP requests
 can explain a failed name lookup, connection or TLS handshake.
 
-1. Choose **View capture details** after importing, or open **Files → Capture
-   details** later.
-2. Use **Recorded events** to search event and source details or request IDs.
-   Select **Include original JSON** to also scan the original event text,
-   including private parameters. This can take longer. Use **Show more
-   requests** to see the next 32 links for a shared event. Choose **Show
-   original event** to see its JSON. For events longer than the 32 KiB preview,
-   choose **Show full event** and page through the JSON. In a lookup or connection summary,
-   **View source events** searches the full history recorded for that source.
-3. Open a related request to see its timings, connection and browser activity.
-   Cookie decisions, redirects and early response hints appear on the request
-   where they occurred. If you removed a request from Traffic, you can still
-   find its events by original request ID. Undo restores the link.
+Choose **View capture details** after importing, or open **Files → Capture
+details** later. Select the source capture when you have several logs open.
+
+Choose **Open in new window** to keep that capture alongside Traffic. The
+window preserves the selected capture, filters and source selection. It
+copies your search draft at the time of the click and keeps showing the
+results of the last submitted search. If you edit the search while the new
+window opens, the original dialog stays open with your later edits.
+
+**Show in Traffic** brings the originating Traffic window to the front
+and selects the request. **Request** also opens its
+details there. The separate window stays open while you inspect Traffic
+and closes with its originating window.
+
+- **Overview** shows lookup starts, sockets, TLS attempts and recorded errors.
+  Select a failure count to inspect its records. A failed attempt can precede a
+  successful retry. Multiple failure events can describe one failed lookup.
+  A DNS response such as NXDOMAIN or an OS error can explain a failure
+  even when the network result is zero.
+  Expand **Network activity** to compare starts, failures and socket bytes in
+  equal time intervals. The chart uses timed records and scales each row separately.
+- **Events** opens a searchable list of **Sources**. Search by hostname, event
+  name, source ID or original request ID and combine this with **Event type**.
+  In a wide window, compare hostnames, results, start times, observed spans
+  and record counts across sources. **Observed** measures the time between
+  the first and last timestamps for a source, including idle time. A complete
+  trace event supplies both timestamps in one record. If only one timestamp
+  is available, the duration stays blank.
+  Select a source to see what happened before and after a failure. Choose
+  **Back to sources** to restore the full list. The time beside each event
+  is measured from the start of that source. Select
+  an event to inspect its recorded fields or choose **Expand events** to
+  inspect the whole page. **Related activity** links to other sources.
+  After following a link, choose **Back to previous source** to return to
+  the page you were reading with the same events expanded. You can also
+  return after opening the capture in a separate window.
+  Choose **Chronological** to read events in capture order, with times
+  relative to the earliest timestamp in the capture. Durations appear
+  when a measured interval is available. If you follow a related source,
+  **Back to events** returns to your search, page and expanded records.
+  From a request, **Back to request events** restores that request's scope.
+- **Timeline** shows activity in equal intervals. Select a column or use the
+  arrow keys. Hold Shift to extend a selection. **Range** shows the subtotal
+  for each row, whose scale is independent of the other rows. **View events
+  in range** finds sources with a record in the interval, including the start
+  and excluding the end. A complete trace event counts once at its start.
+  Open a source for its full history, or choose
+  **Chronological** for just the events in the interval. Untimed events
+  are excluded from ranges.
+- **DNS** shows recorded lookups, names, addresses and errors. When the log
+  includes a host resolver cache, filter it by name, address, network key or
+  status. Select a hostname to find its recorded events. Cache errors can
+  still be active. Transmog checks expiry against the last recorded time and
+  compares network change counts. **Unknown** means the log lacks enough
+  evidence to establish freshness. The cache is a snapshot at export.
+- **Connections** shows connection jobs, endpoints, sockets and secure
+  handshakes. **Pending** means Chromium recorded an operation still in progress
+  (`ERR_IO_PENDING`). Check the source history for a later result or retry.
+  A connection can list several candidate addresses. Expand the start record
+  to see all of them when the compact row shows a count such as **+2**.
+  Check the individual TCP attempts to see which addresses Chromium tried.
+  Review the socket and stream pools, HTTP/2 or QUIC sessions when
+  Chromium included those snapshots. A session ID links to the recorded source
+  when available.
+- **Browser** shows the recorded browser, extensions and proxy settings.
+  Browser snapshots describe the state at export. They may differ from the
+  settings or cache entries present during an earlier request.
+
+A hostname can come from the start of an operation or from a related source
+such as a socket's connection job. If several names appear together, check the
+individual records before attributing a failure to one of them.
+Shared connections can serve several requests. An IP address alone does not
+identify a hostname. **View recorded events** in a summary opens the supporting
+records. **View source events** opens the full history of that source.
+
+### Compare sources and narrow the event list
+
+In **Events**, check two or more sources and choose **Compare**. If you
+already have a source open, checking another includes both. You can also
+Ctrl-click individual rows, Shift-click a range on the page or press Ctrl+A
+in the source list to select that page. Selections survive searches and
+paging. Compare up to 50 sources at once. **Clear** removes the selection.
+
+The comparison interleaves full source histories on one capture clock.
+Events with equal timestamps stay in record order and untimed events come
+last. In tracing exports, check the scope next to the ID to distinguish
+sources that share an ID. Select a source name above the comparison to
+follow that source alone, or open a related source from an expanded record.
+Choose **Back to comparison** to resume on the same page. Changing the
+checked sources starts a new selection and removes this return option.
+
+When the capture supplies a clock offset, **UTC times** lets you correlate
+events with other logs. Expand a record for the full date and time.
+
+Combine a plain text search with exact filters, for example
+`assets.example type:SOCKET is:error`. Use `id:28,31` to select specific
+source IDs or `type:URL_REQUEST,SOCKET` for either source type. The
+**Event type** menu also applies. In **Sources**, a matching event brings
+the entire source into view. In a tracing export, use the original ID
+as displayed, including any `0x` prefix. If processes reuse an ID, the
+filter finds all matching sources. Use the process or scope beside each
+ID to follow the right one.
+
+### Follow a request between Events and Traffic
+
+A single `URL_REQUEST` can contain several redirect hops. Each imported hop
+has its own Traffic entry. Choose the **Request** button for a hop to inspect its
+timings, connection, cookies, redirects and early response hints. **Show in
+Traffic** reveals and selects that request in the list or Timeline and clears
+Traffic filters. **Back to capture details** returns to the investigation.
+In Traffic, select an imported request and choose **View NetLog events** to see
+its events and associated network activity. You can also use **Details →
+Capture source → View request events**. An event can have no associated HTTP
+request, or several. Use **Show more requests** to see additional links.
+
+Removing a request from Traffic leaves its original events searchable by
+original request ID while the log remains loaded. Undo restores its link.
+Select **Include original JSON** to scan private parameters as well as the
+displayed fields. This can take longer. **Show original event** opens the JSON.
+For events longer than the 32 KiB preview choose **Show full event** to page
+through the remainder.
 
 In **Details → Certificates**, inspect the certificate chain the server sent
 and the verified path Chromium recorded. The log can also contain verification
@@ -51,8 +159,9 @@ The on-screen summary prioritizes cookie decisions, redirects, Early Hints and
 network failures. Saving includes retained observations for all selected requests
 and also works when a log has no requests. Desktop TMCap copies preserve the selected capture details even for
 large logs. Keep the original NetLog to search its events or inspect their JSON
-again. **Clear all** hides the original events
-immediately. Undo restores access when the request entries can be restored.
+again. **Clear all** hides the original events immediately, including in
+separate capture windows. If **Undo** restores the requests, those windows
+return to the previous search and source with the original JSON collapsed.
 Logs with no requests can be reopened from the original file.
 
 ### Accepted files and recovery

@@ -203,6 +203,8 @@ pub(super) fn viewer_command_allowed(command: &str) -> bool {
             | "buffer_status"
             | "import_trace"
             | "netlog_archive_members"
+            | "open_capture_window"
+            | "netlog_available_requests"
             | "netlog_events"
             | "netlog_raw_event"
             | "capture_text_page"
@@ -857,6 +859,7 @@ mod tests {
         for command in [
             "import_trace",
             "netlog_archive_members",
+            "netlog_available_requests",
             "netlog_events",
             "netlog_raw_event",
             "capture_text_page",

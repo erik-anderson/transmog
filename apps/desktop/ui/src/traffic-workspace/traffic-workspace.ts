@@ -16,9 +16,11 @@ import {
   captureDisplayName,
   captureIsPartial,
   captureSourceOptions,
+  hasOriginalNetlog,
   requestEvidence,
   withOriginalNetlogAvailability,
-  withoutNetlogDiagnostics,
+  reconcileClearedNetlog,
+  type ClearedNetlog,
 } from "./capture-details.js";
 import {
   activeElement,
@@ -186,7 +188,6 @@ type TrafficRemoval = {
   clearUndoSeconds?: number | null | undefined;
 };
 type PendingTraceMetadata = { generation: number; traceId: string | undefined };
-type ClearedNetlog = "removed" | "diagnostics-cleared" | "events-suspended" | "events-restored";
 type PickerDraft = {
   values: TrafficFilterValue[];
   savedValues: TrafficFilterValue[];
@@ -254,23 +255,6 @@ type PreviewPageChoices = {
   more: boolean;
 };
 type AuthReturn = { id: string; boundary: string; interpretation: string; scrollTop: number };
-
-function reconcileClearedNetlog(
-  trace: TraceMetadata,
-  change: ClearedNetlog | undefined,
-): TraceMetadata | undefined {
-  switch (change) {
-    case "removed":
-      return undefined;
-    case "diagnostics-cleared":
-      return withoutNetlogDiagnostics(trace);
-    case "events-suspended":
-    case "events-restored":
-      return withOriginalNetlogAvailability(trace, change === "events-restored");
-    default:
-      return trace;
-  }
-}
 
 function canSeedBreakpointApp(row: SessionSummary): boolean {
   return row.caller.kind === "local-process" && Boolean(row.caller.processName);
@@ -1983,6 +1967,9 @@ export class TrafficWorkspace extends WorkspaceElement {
   @observable metadataDetails = captureDetails();
   @observable metadataPath = "";
   @observable metadataOpen = false;
+  @observable captureReturnAvailable = false;
+  @observable selectedNetlogAvailable = false;
+  private captureBookmark: { button: HTMLButtonElement; top: number } | null = null;
   @observable sourceRequestIdentity = "";
   @observable metadataError = "";
   @observable metadataBusy = false;
@@ -4777,7 +4764,24 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.scheduleTrafficClock();
   }
 
+  private updateNetlogActions(): void {
+    const detail = this.selectedDetail;
+    this.selectedNetlogAvailable =
+      !!detail?.originalId &&
+      this.traceMetadataRows.some((row) => row.id === detail.traceId && hasOriginalNetlog(row));
+    if (
+      this.captureReturnAvailable &&
+      !this.traceMetadataRows.some(
+        (row) => row.id === this.metadataTraceId && hasOriginalNetlog(row),
+      )
+    ) {
+      this.captureReturnAvailable = false;
+      this.captureBookmark = null;
+      this.metadataOpen = false;
+    }
+  }
   traceMetadataRowsChanged(): void {
+    this.updateNetlogActions();
     if (this.isConnected) {
       this.renderSessionState();
       void this.refreshMarkers();
@@ -5566,6 +5570,108 @@ export class TrafficWorkspace extends WorkspaceElement {
       }
     }
   }
+  @observable openingCaptureWindow = false;
+
+  async popOutCapture(): Promise<void> {
+    if (this.openingCaptureWindow || !this.metadataTraceId) {
+      return;
+    }
+    const traceId = this.metadataTraceId;
+    const generation = this.metadataGeneration;
+    const navigation = this.metadataNavigation;
+    const intent = capturePresentationIntent(this);
+    // The child receives a snapshot. Keep any newer work in the original dialog.
+    const current = () =>
+      this.metadataDialog.open &&
+      generation === this.metadataGeneration &&
+      navigation === this.metadataNavigation &&
+      this.metadataTraceId === traceId &&
+      intent.current();
+    this.openingCaptureWindow = true;
+    this.metadataError = "";
+    try {
+      await invoke("open_capture_window", {
+        traceId,
+        view: this.metadataDetails.netlog ? this.metadataEventBrowser.bookmark() : null,
+      });
+      if (current()) {
+        this.metadataRequestOrigin = null;
+        this.closeMetadata();
+      }
+    } catch (error: unknown) {
+      if (current()) {
+        this.metadataError = describeError(error);
+      }
+    } finally {
+      intent.dispose();
+      this.openingCaptureWindow = false;
+    }
+  }
+
+  async followCaptureRequest(id: string, reveal: boolean, active: () => boolean): Promise<void> {
+    if (this.metadataDialog.open) {
+      this.metadataRequestOrigin = null;
+      this.closeMetadata();
+    }
+    if (this.timingDialog.open) {
+      this.detailsReturnFocus = null;
+      // This may be showing recorded events, where Escape only goes back one level.
+      this.dismissRequestDetails();
+    }
+    const metadata = this.metadataGeneration;
+    const timing = this.timingPresentation;
+    const current = () =>
+      active() && metadata === this.metadataGeneration && timing === this.timingPresentation;
+    const intent = capturePresentationIntent(this);
+    try {
+      // Leave focus in place for Request until its dialog can take it. A newer
+      // selection or workspace switch owns presentation after the await.
+      const found = await this.revealSession(id, () => reveal && current(), current);
+      if (found && !reveal && current() && intent.current() && this.selectedSessionId === id) {
+        await this.showRequestDetails(id, "Loading request…", this.trafficTable);
+      }
+    } finally {
+      intent.dispose();
+    }
+  }
+
+  async showSelectedNetlog(): Promise<void> {
+    const detail = this.selectedDetail;
+    if (!detail?.traceId || !detail.originalId || this.metadataDialog.open) {
+      return;
+    }
+    const opening = this.showTraceMetadata(detail.traceId);
+    const generation = this.metadataGeneration;
+    await opening;
+    await this.$whenRendered();
+    if (
+      this.metadataDialog.open &&
+      this.metadataTraceId === detail.traceId &&
+      generation === this.metadataGeneration &&
+      this.selectedDetail === detail &&
+      this.metadataDetails.netlog?.originalEventsAvailable
+    ) {
+      await this.metadataEventBrowser.viewRequest(detail.originalId);
+    }
+  }
+
+  restoreNetlog(): void {
+    const bookmark = this.captureBookmark;
+    if (!bookmark || !this.captureReturnAvailable || this.metadataDialog.open) {
+      return;
+    }
+    this.captureReturnAvailable = false;
+    this.captureBookmark = null;
+    this.metadataReturnFocus = this.detailsButton;
+    this.metadataDialog.showModal();
+    this.metadataScroller.scrollTop = bookmark.top;
+    if (bookmark.button.isConnected) {
+      bookmark.button.focus({ preventScroll: true });
+    } else {
+      this.metadataScroller.focus({ preventScroll: true });
+    }
+  }
+
   async showTraceMetadata(id?: string): Promise<void> {
     if (this.metadataDialog.open) {
       return;
@@ -5585,6 +5691,8 @@ export class TrafficWorkspace extends WorkspaceElement {
           returnFocus: this.detailsReturnFocus,
         }
       : null;
+    this.captureReturnAvailable = false;
+    this.captureBookmark = null;
     this.metadataDetails = captureDetails();
     this.metadataTraceId = "";
     this.metadataPath = "";
@@ -5803,6 +5911,23 @@ export class TrafficWorkspace extends WorkspaceElement {
         this.metadataError = "The related request is no longer retained in Traffic.";
         return;
       }
+      if (event.detail.reveal) {
+        this.metadataRequestOrigin = null;
+        if (this.timingDialog.open) {
+          this.detailsReturnFocus = null;
+          this.closeTimings();
+        }
+        this.captureBookmark = { button, top: this.metadataScroller.scrollTop };
+        this.captureReturnAvailable = true;
+        this.metadataRequestBusy = false;
+        this.metadataDialog.close();
+        const stillCurrent = () =>
+          this.captureReturnAvailable &&
+          this.metadataNavigation === generation &&
+          this.metadataTraceId === traceId;
+        await this.revealSession(id, stillCurrent, stillCurrent);
+        return;
+      }
       // Reuse Request details if Capture details was itself opened from a request.
       // Closing the underlying dialog can relocate focus, so renew the intent there.
       if (this.timingDialog.open) {
@@ -5845,7 +5970,7 @@ export class TrafficWorkspace extends WorkspaceElement {
     }
   }
   metadataClosed(): void {
-    if (this.metadataDialog.open || !this.metadataOpen) {
+    if (this.metadataDialog.open || !this.metadataOpen || this.captureReturnAvailable) {
       return;
     }
     this.metadataOpen = false;
@@ -8464,6 +8589,13 @@ export class TrafficWorkspace extends WorkspaceElement {
       );
     }
   }
+  // Show in Traffic keeps the dialog mounted for Back to capture details.
+  private refreshNetlogLinks(): void {
+    if (this.metadataOpen && this.metadataDetails.netlog) {
+      this.metadataEventBrowser?.requestLinksChanged();
+    }
+  }
+
   async removeUnselectedTraffic(): Promise<void> {
     if (this.removingTraffic) {
       return;
@@ -8480,6 +8612,7 @@ export class TrafficWorkspace extends WorkspaceElement {
         return;
       }
       const removedIds = new Set(removed);
+      this.refreshNetlogLinks();
       this.pushTrafficUndo({ ids: removed });
       this.trafficUndoText = `Removed ${removed.length} ${removed.length === 1 ? "entry" : "entries"} from Traffic.`;
       if (this.selectedSessionId && removedIds.has(this.selectedSessionId)) {
@@ -8581,6 +8714,8 @@ export class TrafficWorkspace extends WorkspaceElement {
         this.invalidateTraceMetadataReads();
         this.updateCaptureEventAvailability(suspendedNetlogs, false);
         await this.refreshTraceMetadataAfterRemoval(pendingMetadata);
+      } else {
+        this.refreshNetlogLinks();
       }
       this.queryRevision++;
       await this.refreshSessions(undefined, true);
@@ -8712,6 +8847,7 @@ export class TrafficWorkspace extends WorkspaceElement {
         await this.refreshTraceMetadataAfterRemoval(pendingMetadata);
       }
       if (restored.length) {
+        this.refreshNetlogLinks();
         this.trafficRedo = [
           ...this.trafficRedo.slice(-19),
           { ids: restored, clearUndoSeconds: action.clearUndoSeconds },
@@ -8879,6 +9015,7 @@ export class TrafficWorkspace extends WorkspaceElement {
       this.inspectorContextRow = row?.id === detail.id ? row : null;
     }
     this.selectedDetail = detail;
+    this.updateNetlogActions();
     this.prepareInspectorContext(false);
     this.scheduleTrafficClock();
     this.previewPageAvailable =

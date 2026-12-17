@@ -380,21 +380,75 @@ impl Application {
         Ok(result)
     }
 
+    /// Capture IDs affected by an individual Traffic removal or its undo.
+    /// The trace registry keeps the source association while a request is undoable.
+    #[must_use]
+    pub fn affected_capture_ids(&self, ids: &[String]) -> HashSet<String> {
+        let state = self.traces.lock();
+        let mut sources = HashSet::new();
+        for id in ids {
+            if let Some(entry) = state.entries.get(id)
+                && !sources.contains(&entry.trace_id)
+            {
+                sources.insert(entry.trace_id.clone());
+            }
+        }
+        sources
+    }
+
     /// Resolves a portable request link to a visible request within one original or saved source.
     #[must_use]
     pub fn netlog_request_link(&self, trace_id: &str, original_id: &str) -> Option<String> {
-        let id = {
+        self.netlog_request_links(trace_id, &HashSet::from([original_id]))
+            .remove(original_id)
+    }
+
+    /// Check the displayed summary links in one pass, without exposing Traffic exchange IDs.
+    #[must_use]
+    pub fn available_netlog_requests(
+        &self,
+        trace_id: &str,
+        original_ids: &[String],
+    ) -> Vec<String> {
+        let requested = original_ids.iter().map(String::as_str).collect();
+        self.netlog_request_links(trace_id, &requested)
+            .into_keys()
+            .collect()
+    }
+
+    fn netlog_request_links(
+        &self,
+        trace_id: &str,
+        requested: &HashSet<&str>,
+    ) -> HashMap<String, String> {
+        let mut links = HashMap::new();
+        if requested.is_empty() {
+            return links;
+        }
+        {
             let state = self.traces.lock();
-            let mut matches = state.entries.iter().filter(|(_, entry)| {
-                entry.trace_id == trace_id && entry.original_id == original_id
-            });
-            let (id, _) = matches.next()?;
-            if matches.next().is_some() {
-                return None;
+            let mut matches = HashMap::new();
+            for (id, entry) in &state.entries {
+                let original = entry.original_id.as_str();
+                if entry.trace_id == trace_id && requested.contains(original) {
+                    // An ambiguous portable ID cannot safely be followed, even if
+                    // one of the matching exchanges is currently hidden by Undo.
+                    matches
+                        .entry(original)
+                        .and_modify(|target| *target = None)
+                        .or_insert(Some(id));
+                }
             }
-            id.clone()
-        };
-        let exchange_id = parse_exchange_id(&id).ok()?;
-        self.service.catalog().with_heads(exchange_id, |_| id)
+            for (original, id) in matches {
+                if let Some(id) = id {
+                    links.insert(original.to_owned(), id.clone());
+                }
+            }
+        }
+        let catalog = self.service.catalog();
+        links.retain(|_, id| {
+            parse_exchange_id(id).is_ok_and(|id| catalog.with_heads(id, |_| ()).is_some())
+        });
+        links
     }
 }

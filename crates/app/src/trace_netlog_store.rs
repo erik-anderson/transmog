@@ -572,6 +572,8 @@ pub(super) const IS_JOB: u16 = 1 << 5;
 pub(super) const IS_TRANSPORT: u16 = 1 << 6;
 const FAILED: u16 = 1 << 7;
 pub(super) const IS_CONTEXT: u16 = 1 << 11;
+// Private to the on-disk source order. Every row of a source shares this bit.
+const ORDER_BY_RECORD: u16 = 1 << 12;
 const CATEGORIES: [&str; 5] = ["other", "request", "dns", "socket", "tls"];
 
 #[derive(Clone, Copy)]
@@ -657,6 +659,7 @@ pub(crate) struct Request {
     pub(crate) exchange: String,
     pub(crate) source: u64,
     pub(crate) hop: usize,
+    pub(crate) host: Option<String>,
     pub(crate) start: Position,
     pub(crate) evidence_start: Option<Position>,
     pub(crate) end: Option<Position>,
@@ -723,6 +726,7 @@ impl Requests {
         let payload = size_of::<Request>()
             + request.original.capacity()
             + request.original.len()
+            + request.host.as_ref().map_or(0, String::capacity)
             + request.exchange.capacity()
             + request.observations.capacity()
             + request.linked.capacity() * size_of::<u64>()
@@ -762,7 +766,7 @@ impl Requests {
             .map(|index| &self.ordered[*index])
     }
 
-    fn own(&self, source: u64) -> &[Request] {
+    pub(crate) fn own(&self, source: u64) -> &[Request] {
         let first = self
             .ordered
             .partition_point(|request| request.source < source);
@@ -815,6 +819,7 @@ impl Requests {
             .iter()
             .map(|request| {
                 request.original.capacity()
+                    + request.host.as_ref().map_or(0, String::capacity)
                     + request.exchange.capacity()
                     + request.observations.capacity()
                     + request.linked.capacity() * size_of::<u64>()
@@ -939,7 +944,11 @@ impl OrderRows<'_> {
     fn get(&mut self, index: usize) -> Result<OrderedEvent, AppError> {
         match self {
             Self::Memory(order, events, ends) => Ok(memory_order(order[index], events, ends)),
-            Self::Disk(rows) => rows.get(index).map(|row| OrderedEvent::decode(&row)),
+            Self::Disk(rows) => {
+                let mut event = OrderedEvent::decode(&rows.get(index)?);
+                event.flags &= !ORDER_BY_RECORD;
+                Ok(event)
+            }
         }
     }
 }
@@ -1246,12 +1255,11 @@ fn source_order(
             }
             let mut row = input.get(index)?;
             if !source.timed {
-                // Keep the missing-time marker. The comparator treats all
-                // other timestamps in an untimed group as zero.
-                let time = f64_at(&row, 8);
-                row[8..16].copy_from_slice(
-                    &if time.is_finite() { 0.0_f64 } else { f64::NAN }.to_le_bytes(),
-                );
+                // Reconstruct this source in record order. Comparisons across
+                // sources still need each real timestamp for sorting and paging.
+                let mut event = OrderedEvent::decode(&row);
+                event.flags |= ORDER_BY_RECORD;
+                row = event.encode();
             }
             ordered.push(row)?;
         }
@@ -1263,7 +1271,9 @@ fn source_order(
     let ordered = sort(ordered.finish()?, directory, canceled, |a, b| {
         let a = OrderedEvent::decode(a);
         let b = OrderedEvent::decode(b);
-        a.source.cmp(&b.source).then_with(|| a.compare(b, true))
+        a.source
+            .cmp(&b.source)
+            .then_with(|| a.compare(b, a.flags & ORDER_BY_RECORD == 0))
     })?;
     Ok(SourceOrder::Disk(ordered))
 }
@@ -1323,6 +1333,88 @@ impl<'a> Reader<'a> {
 
     pub(crate) fn meta(&mut self, record: usize) -> Result<Event, AppError> {
         self.events.get(record).map(Event)
+    }
+
+    // The event cursor identifies a source, not a position within its events.
+    // Use the same sorted disk/memory order as request reconstruction so that
+    // disjoint records of a source can't split across source pages.
+    pub(crate) fn grouped_records(
+        &mut self,
+        after: Option<usize>,
+        before: Option<usize>,
+    ) -> Result<
+        impl DoubleEndedIterator<Item = Result<Option<(u64, usize)>, AppError>> + use<'a>,
+        AppError,
+    > {
+        let mut rows = self.data.order.reader(&self.data.events, &self.data.ends)?;
+        let len = self.data.order.len();
+        let first = if let Some(record) = after {
+            let id = self.meta(record)?.raw_source();
+            lower_bound(0..len, |i| Ok(rows.get(i)?.source <= id))?
+        } else {
+            0
+        };
+        let stop = if let Some(record) = before {
+            let id = self.meta(record)?.raw_source();
+            lower_bound(first..len, |i| Ok(rows.get(i)?.source < id))?
+        } else {
+            len
+        };
+        Ok((first..stop).map(move |i| {
+            let event = rows.get(i)?;
+            Ok((!event.synthetic()).then(|| (event.source, event.record())))
+        }))
+    }
+
+    // Compare only the selected source ranges, retaining at most a page of
+    // record numbers even when a socket has millions of events. A source can
+    // be in record order if any of its timestamps were missing.
+    pub(crate) fn comparison_records(
+        &mut self,
+        sources: &[u64],
+        after: Option<usize>,
+        before: Option<usize>,
+        limit: usize,
+    ) -> Result<Vec<usize>, AppError> {
+        let reverse = before.is_some();
+        let cursor = before
+            .or(after)
+            .map(|i| {
+                self.meta(i)
+                    .map(|event| (event.time().unwrap_or(f64::INFINITY), i))
+            })
+            .transpose()?;
+        let mut page = Vec::with_capacity(limit);
+        for &id in sources {
+            self.check()?;
+            let mut rows = self.ordered(id, false, None, OrderFilter::All)?;
+            while let Some(row) = rows.next()? {
+                if row.synthetic() {
+                    continue;
+                }
+                let time = if row.time.is_finite() {
+                    row.time
+                } else {
+                    f64::INFINITY
+                };
+                let key = (time, row.record());
+                if cursor.is_some_and(|c| if reverse { key >= c } else { key <= c }) {
+                    continue;
+                }
+                let at =
+                    page.partition_point(|&other| if reverse { other > key } else { other < key });
+                if at < limit {
+                    if page.len() == limit {
+                        page.pop();
+                    }
+                    page.insert(at, key);
+                }
+            }
+        }
+        if reverse {
+            page.reverse();
+        }
+        Ok(page.into_iter().map(|(_, record)| record).collect())
     }
 
     pub(crate) fn search_blocks(&self, text: &str) -> Result<Option<SearchBlocks<'a>>, AppError> {

@@ -1,0 +1,16 @@
+<template shadowrootmode="open">
+  <main @keydown="{handleKey(e)}" class="capture-details-scroll" aria-label="Capture details" tabindex="0">
+    <h1 data-copy-surface data-copy-text>{{metadataDetails.name}}</h1>
+    <p class="field-help">{{metadataDetails.summary}}</p>
+    <if condition="metadataError"><p role="alert">{{metadataError}}</p></if>
+    <if condition="metadataDetails.netlog"><netlog-diagnostics w-ref="{browser}" :traceId="{{metadataTraceId}}" :summary="{{metadataDetails.netlog}}" @netlog-request-link="{followRequest(e)}"></netlog-diagnostics></if>
+    <if condition="metadataDetails.networkTitle"><h2>{{metadataDetails.networkTitle}}</h2><p class="field-help">{{metadataDetails.networkSummary}}</p><if condition="metadataDetails.networkContext"><pre tabindex="0" data-copy-surface>{{metadataDetails.networkContext}}</pre></if></if>
+    <if condition="metadataDetails.notes.length"><details><summary>Capture notes</summary><for each="note in metadataDetails.notes"><p class="field-help">{{note.text}}</p></for></details></if>
+    <if condition="metadataPath || metadataDetails.context || metadataDetails.expansion"><details><summary>Original capture information</summary>
+      <if condition="metadataPath"><p data-copy-text data-copy-surface tabindex="0">{{metadataPath}}</p></if>
+      <if condition="metadataDetails.expansion"><capture-text :source="{{metadataDetails.expansion}}" :preview="{{metadataDetails.context}}"></capture-text></if>
+      <if condition="metadataDetails.context && !metadataDetails.expansion"><pre tabindex="0" data-copy-surface>{{metadataDetails.context}}</pre></if>
+    </details></if>
+  </main>
+  <inspection-copy-menu></inspection-copy-menu>
+</template>

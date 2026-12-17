@@ -4680,8 +4680,19 @@ fn metadata_preview(context: &Value, notes: &mut Vec<String>) -> Option<Value> {
     };
     let mut remaining = TEXT_PAGE_BYTES;
     let mut omitted = false;
-    let fields = source
+    // Prefer browser state used by the DNS, Connections and Browser tabs to
+    // large numeric constant tables when both cannot fit in the preview.
+    let state = source
         .iter()
+        .find(|(key, _)| key.as_str() == "polledData")
+        .filter(|_| source.contains_key("netlog"));
+    let fields = state
+        .into_iter()
+        .chain(
+            source
+                .iter()
+                .filter(|(key, _)| state.is_none() || key.as_str() != "polledData"),
+        )
         .filter_map(|(key, value)| {
             // Saved traces can retain observations for every request. Fetch
             // those individually instead of putting the entire map in each IPC reply.
@@ -5237,6 +5248,18 @@ mod tests {
                 saved_source(payload.clone(), "trace", ImportLimits::Local.sessions()).unwrap();
             assert_eq!(local.notes, notes);
         }
+    }
+
+    #[test]
+    fn netlog_preview_keeps_browser_state_ahead_of_the_constant_table() {
+        let context = serde_json::json!({
+            "constants":{"table":"a".repeat(TEXT_PAGE_BYTES - 100)},
+            "netlog":{"eventCount":1},
+            "polledData":{"hostResolverInfo":{"cache":{"entries":[{"hostname":"missing.example"}]}}}
+        });
+        let preview = metadata_preview(&context, &mut Vec::new()).unwrap();
+        assert_eq!(preview["polledData"], context["polledData"]);
+        assert!(preview.get("constants").is_none());
     }
 
     #[test]

@@ -8,7 +8,7 @@ use crate::AppError;
 use crate::netlog_evidence::{
     NetlogCookieDecision, NetlogDependency, NetlogEarlyHint, NetlogEvent, NetlogEvidence,
     NetlogField, NetlogRedirect, NetlogRequestEvidence, NetlogSummary, NetlogSummarySource,
-    RequestEvidenceBudget, SharedAttribution, links_for,
+    RequestEvidenceBudget, SharedAttribution, requests_for,
 };
 use crate::traces::json::netlog_store::{self as disk, EventWriter, Index, Range, Requests};
 use serde_json::Value;
@@ -24,6 +24,8 @@ const MAX_RAW_EVENT_BYTES: usize = disk::MAX_PREVIEW_BYTES;
 pub(super) struct Builder {
     summary: NetlogSummary,
     scan: CaptureScan,
+    activity: Activity,
+    sources: crate::netlog_evidence::SourceIndex,
     dns_sources: SourceFields,
     connection_sources: SourceFields,
     request_evidence_budget: RequestEvidenceBudget,
@@ -90,9 +92,13 @@ impl Builder {
             }
         }
         writer.event(record, range, &row, synthetic, flags)?;
+        self.sources
+            .record(&row, synthetic, integer(&event["params"]["net_error"]));
         if synthetic {
             return Ok(());
         }
+        self.activity.record(&row, &event["params"]);
+        self.summary.socket_failures += usize::from(category == "socket" && failed);
         self.summary.event_count += 1;
         self.summary.failed_event_count += usize::from(failed);
         self.scan.count(kind, names.phase(event), category, failed);
@@ -110,13 +116,20 @@ impl Builder {
                 }
             }
             if category == "dns" {
-                summarize_source(&mut self.summary.dns, &mut self.dns_sources, id, &row);
+                summarize_source(
+                    &mut self.summary.dns,
+                    &mut self.dns_sources,
+                    id,
+                    &row,
+                    self.sources.outcome(id),
+                );
             } else if matches!(category, "socket" | "tls") {
                 summarize_source(
                     &mut self.summary.connections,
                     &mut self.connection_sources,
                     id,
                     &row,
+                    self.sources.outcome(id),
                 );
             }
         }
@@ -132,6 +145,14 @@ impl Builder {
         body_memory_bytes: u64,
         canceled: &AtomicBool,
     ) -> Result<(NetlogEvidence, NetlogSummary), AppError> {
+        self.sources.finish(&requests, canceled)?;
+        // Cover the full observed interval, even when its last timestamp
+        // belongs to a complete span. Only original records contribute counts.
+        self.activity.sample(self.sources.end, [0; 7]);
+        self.summary.activity = self.activity.bins;
+        self.summary.capture_start_ms = self.sources.start;
+        self.summary.capture_end_ms = self.sources.end;
+        self.summary.interval_ms = self.activity.width.max(1);
         self.summary.request_evidence_limited = self.request_evidence_budget.limited;
         self.summary.indexed_event_count = self.summary.event_count;
         self.summary.dns_lookups = if self.scan.resolver_requests > 0 {
@@ -158,17 +179,18 @@ impl Builder {
                     reader.check()?;
                     let meta = reader.meta(record)?;
                     let event = reader.projection(record, meta)?;
-                    let (links, _) = links_for(&requests, &event, meta, &|_| true, 0, usize::MAX);
-                    for link in links {
-                        ids.insert(link.original_id);
+                    for request in requests_for(&requests, &event, meta) {
+                        ids.insert(request.original.clone());
                     }
                 }
                 row.original_request_ids = ids.into_iter().collect();
+                self.sources.summarize(row, &requests);
             }
         }
         Ok((
             NetlogEvidence::new(
                 index.seal(&document["constants"], requests)?,
+                self.sources,
                 body_memory_bytes,
             ),
             self.summary,
@@ -247,6 +269,9 @@ fn category(event: &str, source: &str) -> &'static str {
         || event.starts_with("UDP_")
         || event.starts_with("QUIC_SESSION_")
         || event.starts_with("CONNECT_JOB")
+        || source.ends_with("_CONNECT_JOB")
+        || source.ends_with("_STREAM_ATTEMPT")
+        || event == "SOCKET_POOL_CONNECT_JOB_CREATED"
     {
         "socket"
     } else if request_source(source)
@@ -266,15 +291,83 @@ fn failed(kind: &str, params: &Value) -> bool {
             && integer(&params["os_error"]).is_some_and(|code| code != 0)
         || kind == "DNS_TRANSACTION_RESPONSE"
             && integer(&params["rcode"]).is_some_and(|code| code > 0)
-        || matches!(
-            kind,
-            "SSL_HANDSHAKE_ERROR"
-                | "SSL_READ_ERROR"
-                | "SSL_WRITE_ERROR"
-                | "QUIC_SESSION_CERTIFICATE_VERIFY_FAILED"
-                | "HOST_RESOLVER_DNS_TASK_EXTRACTION_FAILURE"
-                | "HOST_RESOLVER_DNS_TASK_TIMEOUT"
-        )
+        || failure_description(kind).is_some()
+}
+
+// These events establish failure even when net_error is absent or zero.
+fn failure_description(kind: &str) -> Option<&'static str> {
+    match kind {
+        "SSL_HANDSHAKE_ERROR" => Some("TLS handshake failed"),
+        "SSL_READ_ERROR" => Some("TLS read failed"),
+        "SSL_WRITE_ERROR" => Some("TLS write failed"),
+        "QUIC_SESSION_CERTIFICATE_VERIFY_FAILED" => Some("QUIC certificate verification failed"),
+        "HOST_RESOLVER_DNS_TASK_EXTRACTION_FAILURE" => Some("DNS answer extraction failed"),
+        "HOST_RESOLVER_DNS_TASK_TIMEOUT" => Some("DNS lookup timed out"),
+        _ => None,
+    }
+}
+
+// Fixed-memory timeline. Coarsen the clock when a capture spans more than
+// 48 equal intervals. Arrival order does not change which bin receives a sample.
+#[derive(Default)]
+struct Activity {
+    width: i64,
+    bins: std::collections::BTreeMap<i64, [u64; 7]>,
+}
+
+impl Activity {
+    fn record(&mut self, event: &NetlogEvent, params: &Value) {
+        let mut sample = [0; 7];
+        if event.phase != "PHASE_END" {
+            match event.event_type.as_str() {
+                "URL_REQUEST_START_JOB" => sample[0] = 1,
+                "HOST_RESOLVER_MANAGER_REQUEST"
+                | "HOST_RESOLVER_IMPL_REQUEST"
+                | "HOST_RESOLVER_SERVICE_ENDPOINT_REQUEST"
+                | "DNS_TRANSACTION" => sample[1] = 1,
+                "TCP_CONNECT_ATTEMPT" | "SSL_CONNECT" | "QUIC_SESSION" => sample[2] = 1,
+                "SOCKET_BYTES_RECEIVED" | "UDP_BYTES_RECEIVED" => {
+                    sample[3] = params["byte_count"].as_u64().unwrap_or_default();
+                }
+                "SOCKET_BYTES_SENT" | "UDP_BYTES_SENT" => {
+                    sample[4] = params["byte_count"].as_u64().unwrap_or_default();
+                }
+                _ => {}
+            }
+        }
+        sample[5] = u64::from(event.failed);
+        sample[6] = 1;
+        self.sample(event.timestamp_ms, sample);
+    }
+
+    #[allow(clippy::cast_possible_truncation)] // A bucket begins on a whole millisecond.
+    fn sample(&mut self, time: Option<f64>, sample: [u64; 7]) {
+        let Some(time) = time.filter(|t| t.abs() < 9_007_199_254_740_992.0) else {
+            return;
+        };
+        self.width = self.width.max(1);
+        self.include(time.floor() as i64, sample);
+        while let (Some(first), Some(last)) =
+            (self.bins.keys().next(), self.bins.keys().next_back())
+        {
+            if (last - first) / self.width < 48 {
+                break;
+            }
+            self.width *= 2;
+            for (stamp, values) in std::mem::take(&mut self.bins) {
+                self.include(stamp, values);
+            }
+        }
+    }
+    fn include(&mut self, time: i64, values: [u64; 7]) {
+        let slot = self
+            .bins
+            .entry(time.div_euclid(self.width) * self.width)
+            .or_default();
+        for (v, extra) in slot.iter_mut().zip(values) {
+            *v = v.saturating_add(extra);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -387,6 +480,7 @@ fn event_projection(
     let dependencies = source_id(dependency)
         .map(|source_id| NetlogDependency {
             source_id,
+            source_display_id: None,
             source_type: decoded_name(names.source(dependency), &dependency["type"]),
         })
         .into_iter()
@@ -400,6 +494,9 @@ fn event_projection(
         source_scope: None,
         original_record_index: None,
         timestamp_ms: number(&event["time"]),
+        duration_ms: None,
+        offset_ms: None,
+        source_info: None,
         phase: decoded_name(names.phase(event), &event["phase"]),
         category: category.into(),
         failed,
@@ -426,7 +523,7 @@ fn push_field(fields: &mut Vec<NetlogField>, label: &'static str, value: Option<
     }
 }
 
-fn host(value: &Value) -> Option<String> {
+pub(super) fn host(value: &Value) -> Option<String> {
     let text = value.as_str()?;
     if text.chars().any(char::is_control) {
         return None;
@@ -492,16 +589,81 @@ fn proxy_choice(value: &Value) -> Option<String> {
     display_text(text)
 }
 
-fn event_fields(names: &Names<'_>, kind: &str, category: &str, params: &Value) -> Vec<NetlogField> {
-    let mut fields = Vec::new();
+fn connection_hosts(fields: &mut Vec<NetlogField>, params: &Value) {
+    for key in [
+        "host",
+        "hostname",
+        "host_and_port",
+        "host_port_pair",
+        "destination",
+        "server_name",
+        "group_id",
+        "group_name",
+        "origin",
+        "url",
+    ] {
+        let raw = &params[key];
+        let Some(text) = raw.as_str() else { continue };
+        // Pool keys can prefix a scheme with privacy flags. Never expose a
+        // path, user information or isolation key as part of a source label.
+        let name = if matches!(key, "group_id" | "group_name") {
+            let origin = text.split_once("://").map_or(text, |(_, address)| address);
+            if origin.contains(['@', '?', '#']) {
+                continue;
+            }
+            host(&Value::String(origin.into()))
+        } else {
+            host(raw)
+        };
+        push_field(fields, "Host", name);
+    }
+}
+
+fn proxy_fields(fields: &mut Vec<NetlogField>, params: &Value) {
+    for key in [
+        "proxy_chain",
+        "proxy_server",
+        "proxy_info",
+        "pac_string",
+        "proxy_list",
+        "bad_proxy",
+    ] {
+        let value = &params[key];
+        push_field(fields, "Proxy", proxy_choice(value));
+        for proxy in value.as_array().into_iter().flatten() {
+            push_field(fields, "Proxy", proxy_choice(proxy));
+        }
+    }
+}
+
+fn network_result_fields(
+    fields: &mut Vec<NetlogField>,
+    names: &Names<'_>,
+    kind: &str,
+    params: &Value,
+) {
     if let Some(code) = integer(&params["net_error"]) {
         let value = names
             .errors
             .get(&code)
             .and_then(|name| symbol(name))
             .map_or_else(|| code.to_string(), |name| format!("{name} ({code})"));
-        push_field(&mut fields, "Network error", Some(value));
+        if code < -1 {
+            push_field(fields, "Network error", Some(value));
+            return;
+        }
+        push_field(fields, "Network result", Some(value));
     }
+    push_field(
+        fields,
+        "Failure",
+        failure_description(kind).map(str::to_owned),
+    );
+}
+
+fn event_fields(names: &Names<'_>, kind: &str, category: &str, params: &Value) -> Vec<NetlogField> {
+    let mut fields = Vec::new();
+    network_result_fields(&mut fields, names, kind, params);
     match category {
         "dns" => {
             for key in ["host", "hostname", "qname"] {
@@ -557,21 +719,11 @@ fn event_fields(names: &Names<'_>, kind: &str, category: &str, params: &Value) -
         "request" => request_fields(&mut fields, kind, params),
         _ => {}
     }
+    if matches!(category, "socket" | "tls") || kind.starts_with("HTTP_STREAM_") {
+        connection_hosts(&mut fields, params);
+    }
     if kind.contains("PROXY") {
-        for key in [
-            "proxy_chain",
-            "proxy_server",
-            "proxy_info",
-            "pac_string",
-            "proxy_list",
-            "bad_proxy",
-        ] {
-            let value = &params[key];
-            push_field(&mut fields, "Proxy", proxy_choice(value));
-            for proxy in value.as_array().into_iter().flatten() {
-                push_field(&mut fields, "Proxy", proxy_choice(proxy));
-            }
-        }
+        proxy_fields(&mut fields, params);
     }
     if kind == "QUIC_SESSION_VERSION_NEGOTIATED" {
         push_field(&mut fields, "QUIC version", scalar(&params["version"]));
@@ -655,30 +807,40 @@ fn summarize_source(
     lookup: &mut SourceFields,
     id: u64,
     event: &NetlogEvent,
+    outcome: Option<&str>,
 ) {
-    if event.fields.is_empty() && !socket_source(&event.source_type) {
+    if event.fields.is_empty() && outcome.is_none() && !socket_source(&event.source_type) {
         return;
     }
     let (index, seen) = lookup.entry(id).or_insert_with(|| {
         let index = rows.len();
         rows.push(NetlogSummarySource {
             source_id: id,
+            source_display_id: None,
             source_type: event.source_type.clone(),
             event_index: event.index,
             supporting_records: vec![event.index],
+            outcome: None,
             fields: Vec::new(),
             original_request_ids: Vec::new(),
         });
         (index, HashSet::new())
     });
     let row = &mut rows[*index];
+    // A successful retry may have no fields of its own. Keep the record
+    // that changed the result alongside any earlier pending observation.
+    let mut changed = row.outcome.as_deref() != outcome;
+    if changed {
+        row.outcome = outcome.map(str::to_owned);
+    }
     for field in &event.fields {
         if field.label != "Bytes" && seen.insert(field.clone()) {
             row.fields.push(field.clone());
-            if row.supporting_records.last() != Some(&event.index) {
-                row.supporting_records.push(event.index);
-            }
+            changed = true;
         }
+    }
+    if changed && row.supporting_records.last() != Some(&event.index) {
+        row.supporting_records.push(event.index);
     }
 }
 
@@ -1061,6 +1223,405 @@ mod tests {
         event
     }
 
+    fn split_failure_events() -> Vec<Value> {
+        let mut events = vec![
+            event(
+                12,
+                "DNS_TRANSACTION",
+                "DNS_TRANSACTION",
+                "PHASE_BEGIN",
+                1,
+                json!({"hostname":"missing.example"}),
+            ),
+            event(
+                20,
+                "TCP_CONNECT_JOB",
+                "SOCKET_POOL_CONNECT_JOB_CREATED",
+                "PHASE_NONE",
+                2,
+                json!({"group_id":"https://api.example:443"}),
+            ),
+            event(
+                21,
+                "SOCKET",
+                "SOCKET_ALIVE",
+                "PHASE_BEGIN",
+                3,
+                json!({"source_dependency":{"id":20,"type":"TCP_CONNECT_JOB"}}),
+            ),
+            event(
+                21,
+                "SOCKET",
+                "TCP_CONNECT_ATTEMPT",
+                "PHASE_BEGIN",
+                4,
+                json!({"address":"192.0.2.21:443"}),
+            ),
+        ];
+        for n in 5..1050 {
+            events.push(event(
+                30,
+                "SOCKET",
+                "SOCKET_BYTES_RECEIVED",
+                "PHASE_NONE",
+                n,
+                json!({"byte_count":1}),
+            ));
+        }
+        events.extend([
+            event(
+                12,
+                "DNS_TRANSACTION",
+                "DNS_TRANSACTION_RESPONSE",
+                "PHASE_NONE",
+                1050,
+                json!({"rcode":3}),
+            ),
+            event(
+                12,
+                "DNS_TRANSACTION",
+                "DNS_TRANSACTION",
+                "PHASE_END",
+                1051,
+                json!({"net_error":-105}),
+            ),
+            event(
+                21,
+                "SOCKET",
+                "TCP_CONNECT_ATTEMPT",
+                "PHASE_END",
+                1052,
+                json!({"net_error":-118}),
+            ),
+            event(
+                20,
+                "TCP_CONNECT_JOB",
+                "CONNECT_JOB",
+                "PHASE_END",
+                1053,
+                json!({"net_error":-118}),
+            ),
+        ]);
+        events
+    }
+
+    #[test]
+    fn netlog_source_search_keeps_split_failures_and_cross_page_dependencies() {
+        let events = split_failure_events();
+        let mut imported = super::super::import_fixture(
+            &json!({"constants":{},"events":events}),
+            1,
+            "sources",
+            &AtomicBool::default(),
+            &|_, _| {},
+            false,
+        )
+        .unwrap();
+        let summary = &imported.context["netlog"];
+        assert_eq!(summary["socketFailures"], 2);
+        assert!(summary["connections"].to_string().contains("api.example"));
+        let evidence = imported.netlog_evidence.take().unwrap();
+        let search = |query: &NetlogEventQuery| evidence.events(query, |_| true);
+        let dns = search(&NetlogEventQuery {
+            search: Some("MISSING.EXAMPLE".into()),
+            category: Some("dns".into()),
+            failures_only: true,
+            ..Default::default()
+        });
+        assert_eq!(dns.total, 2);
+        assert!(
+            dns.events
+                .iter()
+                .all(|e| e.fields.iter().any(|f| f.value == "missing.example"))
+        );
+        assert_eq!(dns.events[1].duration_ms, Some(1050.0));
+        let socket = search(&NetlogEventQuery {
+            search: Some("api.example".into()),
+            source_id: Some(21),
+            failures_only: true,
+            ..Default::default()
+        });
+        assert_eq!(socket.total, 1);
+        let attempt = &socket.events[0];
+        assert!(attempt.fields.iter().any(|f| f.value == "192.0.2.21:443"));
+        assert_eq!(attempt.duration_ms, Some(1048.0));
+        let info = serde_json::to_value(attempt).unwrap();
+        assert_eq!(
+            info["sourceInfo"]["failure"],
+            "Attempt to 192.0.2.21:443 failed (-118)"
+        );
+        assert_eq!(info["sourceInfo"]["via"], 20);
+        assert_eq!(info["sourceInfo"]["related"][0]["sourceId"], 20);
+        let mut q = NetlogEventQuery {
+            group_sources: true,
+            failures_only: true,
+            limit: Some(1),
+            ..Default::default()
+        };
+        for id in [12, 20, 21] {
+            let page = search(&q);
+            assert_eq!(page.total, 1);
+            assert_eq!(page.events[0].source_id, Some(id));
+            q.after = page.next_cursor;
+            if id == 21 {
+                q.before = page.previous_cursor;
+            }
+        }
+        assert_eq!(q.after, None);
+        assert_eq!(search(&q).events[0].source_id, Some(20));
+        redact_netlog_context(&mut imported.context);
+        assert!(!imported.context.to_string().contains("api.example"));
+        assert!(!imported.context.to_string().contains("missing.example"));
+    }
+
+    #[test]
+    fn netlog_failure_search_matches_the_address_of_the_paired_attempt_and_dns_reason() {
+        let mut events = split_failure_events();
+        events.extend([
+            event(
+                21,
+                "SOCKET",
+                "TCP_CONNECT_ATTEMPT",
+                "PHASE_BEGIN",
+                1054,
+                json!({"address":"192.0.2.22:443"}),
+            ),
+            event(
+                21,
+                "SOCKET",
+                "TCP_CONNECT_ATTEMPT",
+                "PHASE_END",
+                1055,
+                json!({}),
+            ),
+        ]);
+        let evidence = super::super::import_fixture(
+            &json!({"constants":{},"events":events}),
+            1,
+            "failure-search",
+            &AtomicBool::default(),
+            &|_, _| {},
+            false,
+        )
+        .unwrap()
+        .netlog_evidence
+        .unwrap();
+        for group_sources in [false, true] {
+            let search = |term: &str| {
+                evidence.events(
+                    &NetlogEventQuery {
+                        search: Some(term.into()),
+                        failures_only: true,
+                        count_matches: true,
+                        group_sources,
+                        ..Default::default()
+                    },
+                    |_| true,
+                )
+            };
+            let timeout = search("192.0.2.21:443");
+            assert_eq!(timeout.matched, Some(1));
+            assert_eq!(timeout.events[0].phase, "PHASE_END");
+            assert!(
+                timeout.events[0]
+                    .fields
+                    .iter()
+                    .any(|field| field.label == "Attempt address")
+            );
+            assert_eq!(search("192.0.2.22").matched, Some(0));
+            let dns = search("NxDomain");
+            assert_eq!(dns.matched, Some(1));
+            assert_eq!(dns.events[0].event_type, "DNS_TRANSACTION_RESPONSE");
+        }
+    }
+
+    #[test]
+    fn netlog_endpoint_search_distinguishes_candidates_from_attempts() {
+        let first = "192.0.2.1:443";
+        let second = "192.0.2.2:443";
+        let socket = |id, kind, phase, time, params| event(id, "SOCKET", kind, phase, time, params);
+        let candidates = json!({"address_list":[first, second]});
+        let timeout = json!({"net_error":-118});
+        let initial = json!({"host":"initial.example", "address":first});
+        let result = json!({"host":"final.example", "remote_address":second, "net_error":-118});
+        let events = json!([
+            socket(31, "TCP_CONNECT", "PHASE_BEGIN", 1, candidates.clone()),
+            socket(
+                31,
+                "TCP_CONNECT_ATTEMPT",
+                "PHASE_BEGIN",
+                2,
+                json!({"address":second})
+            ),
+            socket(31, "TCP_CONNECT_ATTEMPT", "PHASE_END", 3, timeout.clone()),
+            socket(31, "TCP_CONNECT", "PHASE_END", 4, timeout),
+            socket(32, "TCP_CONNECT", "PHASE_BEGIN", 5, candidates),
+            socket(
+                32,
+                "TCP_CONNECT",
+                "PHASE_END",
+                6,
+                json!({"remote_address":second})
+            ),
+            socket(33, "TCP_CONNECT_ATTEMPT", "PHASE_BEGIN", 7, initial),
+            socket(33, "TCP_CONNECT_ATTEMPT", "PHASE_END", 8, result),
+        ]);
+        let evidence = super::super::import_fixture(
+            &json!({"constants":{}, "events":events}),
+            1,
+            "endpoints",
+            &AtomicBool::default(),
+            &|_, _| {},
+            false,
+        )
+        .unwrap()
+        .netlog_evidence
+        .unwrap();
+        let search = |term: &str, failures_only| {
+            evidence
+                .events(
+                    &NetlogEventQuery {
+                        search: Some(term.into()),
+                        failures_only,
+                        ..Default::default()
+                    },
+                    |_| true,
+                )
+                .events
+                .into_iter()
+                .map(|row| row.index)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(search(first, false), [0, 4, 6]);
+        assert_eq!(search(first, true), [] as [usize; 0]);
+        assert_eq!(search(second, true), [2, 7]);
+        assert_eq!(search(second, false), [0, 1, 2, 4, 5, 7]);
+        assert_eq!(search("initial.example", true), [] as [usize; 0]);
+        assert_eq!(search("final.example", true), [7]);
+    }
+
+    #[test]
+    fn netlog_endpoint_keeps_distinct_names_without_guessing_the_failed_host() {
+        let events = json!([
+            event(
+                31,
+                "SOCKET",
+                "SSL_CONNECT",
+                "PHASE_BEGIN",
+                1,
+                json!({"host":"proxy.example:443", "server_name":"origin.example"})
+            ),
+            event(
+                31,
+                "SOCKET",
+                "SSL_CONNECT",
+                "PHASE_END",
+                2,
+                json!({"net_error":-107})
+            ),
+        ]);
+        let evidence = super::super::import_fixture(
+            &json!({"constants":{}, "events":events}),
+            1,
+            "endpoint-hosts",
+            &AtomicBool::default(),
+            &|_, _| {},
+            false,
+        )
+        .unwrap()
+        .netlog_evidence
+        .unwrap();
+        let page = evidence.events(
+            &NetlogEventQuery {
+                source_id: Some(31),
+                ..Default::default()
+            },
+            |_| true,
+        );
+        let info = serde_json::to_value(&page.events[0].source_info).unwrap();
+        assert_eq!(info["hosts"], json!(["proxy.example", "origin.example"]));
+        assert!(
+            !page.events[1]
+                .fields
+                .iter()
+                .any(|f| f.label == "Source host")
+        );
+    }
+
+    #[test]
+    fn netlog_source_result_uses_the_destination_response_after_a_redirect() {
+        for status in [None, Some(200)] {
+            let request =
+                |kind, phase, time, params| event(28, "URL_REQUEST", kind, phase, time, params);
+            let mut events = vec![
+                request(
+                    "URL_REQUEST_START_JOB",
+                    "PHASE_BEGIN",
+                    1,
+                    json!({"url":"https://first.example/"}),
+                ),
+                request(
+                    "HTTP_TRANSACTION_READ_RESPONSE_HEADERS",
+                    "PHASE_NONE",
+                    2,
+                    json!({"headers":["HTTP/1.1 302 Found", "Location: https://second.example/"]}),
+                ),
+                request(
+                    "URL_REQUEST_REDIRECTED",
+                    "PHASE_NONE",
+                    3,
+                    json!({"location":"https://second.example/"}),
+                ),
+                request(
+                    "URL_REQUEST_START_JOB",
+                    "PHASE_BEGIN",
+                    4,
+                    json!({"url":"https://second.example/"}),
+                ),
+            ];
+            if let Some(code) = status {
+                events.push(request(
+                    "HTTP_TRANSACTION_READ_RESPONSE_HEADERS",
+                    "PHASE_NONE",
+                    5,
+                    json!({"headers":[format!("HTTP/1.1 {code} OK")]}),
+                ));
+            } else {
+                events.push(request(
+                    "REQUEST_ALIVE",
+                    "PHASE_END",
+                    5,
+                    json!({"net_error":-105}),
+                ));
+            }
+            let evidence = super::super::import_fixture(
+                &json!({"constants":{},"events":events}),
+                1,
+                "redirect-result",
+                &AtomicBool::default(),
+                &|_, _| {},
+                false,
+            )
+            .unwrap()
+            .netlog_evidence
+            .unwrap();
+            let page = evidence.events(
+                &NetlogEventQuery {
+                    group_sources: true,
+                    ..Default::default()
+                },
+                |_| true,
+            );
+            let info = serde_json::to_value(&page.events[0]).unwrap()["sourceInfo"].clone();
+            assert_eq!(info["hops"][0]["status"], 302);
+            assert_eq!(info["hops"][1]["status"], json!(status));
+            assert_eq!(info["outcome"], json!(status.map(|n| format!("HTTP {n}"))));
+            if status.is_none() {
+                assert_eq!(info["failure"], "-105");
+            }
+        }
+    }
+
     #[test]
     fn netlog_bodyless_responses_ignore_unexpected_filtered_chunks() {
         for (method, status) in [("HEAD", 200), ("GET", 204), ("GET", 304)] {
@@ -1371,6 +1932,321 @@ mod tests {
                 .iter()
                 .any(|field| field.label == "HTTP status" && field.value == "200")
         );
+    }
+
+    #[test]
+    fn netlog_pending_connections_need_a_terminal_result() {
+        let connect =
+            |id, time, params| event(id, "SOCKET", "TCP_CONNECT", "PHASE_END", time, params);
+        let pending = |id| {
+            connect(
+                id,
+                1,
+                json!({"net_error":-1,"remote_address":"192.0.2.1:443"}),
+            )
+        };
+        let imported = super::super::import_fixture(
+            &json!({"constants":{},"events":[
+                pending(1), pending(2), pending(3),
+                connect(2, 2, json!({})), connect(3, 3, json!({"net_error":-118}))
+            ]}),
+            3,
+            "pending-connection",
+            &AtomicBool::default(),
+            &|_, _| {},
+            false,
+        )
+        .unwrap();
+        let summary = &imported.context["netlog"]["connections"];
+        let page = imported.netlog_evidence.unwrap().events(
+            &NetlogEventQuery {
+                group_sources: true,
+                ..Default::default()
+            },
+            |_| true,
+        );
+        let rows = serde_json::to_value(page.events).unwrap();
+        for (index, expected) in [json!("Pending"), json!("Connected"), Value::Null]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(rows[index]["sourceInfo"]["outcome"], expected);
+            assert_eq!(summary[index]["outcome"], expected);
+        }
+        assert_eq!(rows[2]["sourceInfo"]["failure"], "-118");
+        assert_eq!(summary[1]["supportingRecords"], json!([1, 3]));
+        assert_eq!(summary[2]["supportingRecords"], json!([2, 4]));
+    }
+
+    #[test]
+    fn netlog_failure_reasons_survive_success_and_pending_network_results() {
+        let events = [
+            event(
+                1,
+                "DNS_TRANSACTION",
+                "DNS_TRANSACTION_RESPONSE",
+                "PHASE_NONE",
+                1,
+                json!({"hostname":"missing.example","net_error":0,"rcode":3}),
+            ),
+            event(
+                2,
+                "SOCKET",
+                "TCP_CONNECT_ATTEMPT",
+                "PHASE_END",
+                2,
+                json!({"net_error":-1,"os_error":10060}),
+            ),
+            event(
+                3,
+                "SOCKET",
+                "SSL_HANDSHAKE_ERROR",
+                "PHASE_NONE",
+                3,
+                json!({"remote_address":"192.0.2.1:443"}),
+            ),
+            event(
+                4,
+                "HOST_RESOLVER_MANAGER_JOB",
+                "HOST_RESOLVER_DNS_TASK_TIMEOUT",
+                "PHASE_NONE",
+                4,
+                json!({}),
+            ),
+        ];
+        let capture = super::super::import_fixture(
+            &json!({"constants":{},"events":events}),
+            1,
+            "failure-reasons",
+            &AtomicBool::default(),
+            &|_, _| {},
+            false,
+        )
+        .unwrap();
+        let evidence = capture.netlog_evidence.unwrap();
+        let page = evidence.events(
+            &NetlogEventQuery {
+                failures_only: true,
+                group_sources: true,
+                ..Default::default()
+            },
+            |_| true,
+        );
+        assert_eq!(page.total, 4);
+        let rows = serde_json::to_value(&page.events).unwrap();
+        assert_eq!(rows[0]["sourceInfo"]["failure"], "NXDOMAIN");
+        assert_eq!(
+            rows[1]["sourceInfo"]["failure"],
+            "Attempt failed (OS error 10060)"
+        );
+        assert_eq!(rows[2]["sourceInfo"]["failure"], "TLS handshake failed");
+        assert_eq!(rows[3]["sourceInfo"]["failure"], "DNS lookup timed out");
+        assert_eq!(rows[0]["fields"][0]["label"], "Network result");
+        assert_eq!(rows[0]["fields"][0]["value"], "0");
+    }
+
+    #[test]
+    fn source_counts_exclude_unrecorded_dependencies_and_preserve_mixed_ids() {
+        let events = [
+            event(
+                11,
+                "SOCKET",
+                "SOCKET_ALIVE",
+                "PHASE_BEGIN",
+                1,
+                json!({"source_dependency":{"id":99,"type":"TCP_CONNECT_JOB"}}),
+            ),
+            event(12, "SOCKET", "SOCKET_ALIVE", "PHASE_BEGIN", 2, json!({})),
+            event(13, "SOCKET", "SOCKET_ALIVE", "PHASE_BEGIN", 3, json!({})),
+            event(
+                13,
+                "DNS_TRANSACTION",
+                "DNS_TRANSACTION",
+                "PHASE_BEGIN",
+                4,
+                json!({}),
+            ),
+        ];
+        let capture = super::super::import_fixture(
+            &json!({"constants":{},"events":events}),
+            3,
+            "counts",
+            &AtomicBool::default(),
+            &|_, _| {},
+            false,
+        )
+        .unwrap();
+        let evidence = capture.netlog_evidence.unwrap();
+        let mut query = NetlogEventQuery {
+            limit: Some(1),
+            group_sources: true,
+            count_matches: true,
+            ..Default::default()
+        };
+        assert_eq!(evidence.events(&query, |_| true).matched, Some(3));
+        query.source_types = vec!["SOCKET".into()];
+        assert_eq!(evidence.events(&query, |_| true).matched, Some(3));
+        query.source_types = vec!["dns_transaction".into()];
+        let page = evidence.events(&query, |_| true);
+        assert_eq!(page.matched, Some(1));
+        assert_eq!(page.events[0].index, 3);
+        query.source_ids = vec!["99".into()];
+        assert_eq!(evidence.events(&query, |_| true).matched, Some(0));
+    }
+
+    #[test]
+    fn netlog_comparison_keeps_mixed_source_timestamps_across_storage_modes() {
+        let socket = |id, time| event(id, "SOCKET", "SOCKET_ALIVE", "PHASE_NONE", time, json!({}));
+        let mut untimed = socket(31, 0);
+        untimed.as_object_mut().unwrap().remove("time");
+        let document = json!({"constants": {}, "events": [
+            socket(31, 8), socket(32, 10), untimed, socket(31, 3), socket(32, 3), socket(32, 1)
+        ]});
+        let input = serde_json::to_vec(&document).unwrap();
+        let canceled = AtomicBool::default();
+        for records in [disk::Records::memory(), disk::Records::disk().unwrap()] {
+            let decoded =
+                crate::traces::json::decode_netlog(input.as_slice(), &canceled, Some(records))
+                    .unwrap();
+            let imported = super::super::import(
+                decoded.records.unwrap(),
+                &decoded.document,
+                1,
+                "mixed-comparison",
+                &canceled,
+                &|_, _| {},
+            )
+            .unwrap();
+            let evidence = imported.netlog_evidence.unwrap();
+            // Source order still uses the first record of the mixed source
+            // and the earliest timestamp of the fully timed source.
+            let grouped = evidence.events(
+                &NetlogEventQuery {
+                    group_sources: true,
+                    ..Default::default()
+                },
+                |_| true,
+            );
+            assert!(grouped.events.iter().map(|row| row.index).eq([0, 5]));
+            let page = |after, before| {
+                let result = evidence.events(
+                    &NetlogEventQuery {
+                        compare_sources: vec![31, 32],
+                        limit: Some(2),
+                        after,
+                        before,
+                        ..Default::default()
+                    },
+                    |_| true,
+                );
+                let indices = result
+                    .events
+                    .iter()
+                    .map(|row| row.index)
+                    .collect::<Vec<_>>();
+                (indices, result.previous_cursor, result.next_cursor)
+            };
+            let first = page(None, None);
+            assert_eq!(first, (vec![5, 3], None, Some(3)));
+            let middle = page(first.2, None);
+            assert_eq!(middle, (vec![4, 0], Some(4), Some(0)));
+            let last = page(middle.2, None);
+            assert_eq!(last, (vec![1, 2], Some(1), None));
+            assert_eq!(page(None, last.1), middle);
+            assert_eq!(page(None, middle.1), first);
+            assert_eq!(page(Some(6), None), (vec![], None, None));
+            assert_eq!(page(None, Some(usize::MAX)), (vec![], None, None));
+        }
+    }
+
+    #[test]
+    fn netlog_comparison_pages_share_one_clock_and_keep_untimed_rows() {
+        let large = 9_007_199_254_740_993_u64;
+        let mut blank = event(31, "SOCKET", "SOCKET_ALIVE", "PHASE_END", 9, json!({}));
+        blank.as_object_mut().unwrap().remove("time");
+        let events = vec![
+            event(
+                large,
+                "SOCKET",
+                "TCP_CONNECT",
+                "PHASE_END",
+                7,
+                json!({"net_error":-118}),
+            ),
+            event(31, "SOCKET", "SOCKET_ALIVE", "PHASE_BEGIN", 2, json!({})),
+            blank,
+            event(
+                large,
+                "SOCKET",
+                "TCP_CONNECT",
+                "PHASE_BEGIN",
+                2,
+                json!({"address":"192.0.2.5:443"}),
+            ),
+            event(3, "SOCKET", "SOCKET_ALIVE", "PHASE_BEGIN", 1, json!({})),
+        ];
+        let imported = super::super::import_fixture(
+            &json!({"constants":{},"events":events}),
+            2,
+            "compare",
+            &AtomicBool::default(),
+            &|_, _| {},
+            false,
+        )
+        .unwrap();
+        assert_eq!(imported.context["netlog"]["captureStartMs"], 1.0);
+        assert_eq!(imported.context["netlog"]["captureEndMs"], 7.0);
+        let evidence = imported.netlog_evidence.unwrap();
+        let mut q: NetlogEventQuery = serde_json::from_value(json!({
+            "compareSources":[31,large.to_string(),31],"limit":2
+        }))
+        .unwrap();
+        let indices = |q: &NetlogEventQuery| {
+            evidence
+                .events(q, |_| true)
+                .events
+                .into_iter()
+                .map(|e| e.index)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(indices(&q), [1, 3]);
+        q.after = Some(3);
+        assert_eq!(indices(&q), [0, 2]);
+        q.after = None;
+        q.before = Some(0);
+        assert_eq!(indices(&q), [1, 3]);
+
+        let mut filter = NetlogEventQuery {
+            group_sources: true,
+            source_types: vec!["socket".into()],
+            start_ms: Some(2.0),
+            end_ms: Some(7.0),
+            count_matches: true,
+            limit: Some(1),
+            ..Default::default()
+        };
+        let first = evidence.events(&filter, |_| true);
+        assert_eq!(first.matched, Some(2));
+        assert_eq!(first.total, 1);
+        assert_eq!(first.events[0].source_id, Some(31));
+        // Two records with only one timestamp cannot establish a zero duration.
+        let info = serde_json::to_value(&first.events[0].source_info).unwrap();
+        assert_eq!(info["startMs"], 2.0);
+        assert_eq!(info["endMs"], Value::Null);
+        filter.after = first.next_cursor;
+        let second = evidence.events(&filter, |_| true);
+        assert_eq!(second.events[0].index, 3);
+        let info = serde_json::to_value(&second.events[0].source_info).unwrap();
+        assert_eq!(info["startMs"], 2.0);
+        assert_eq!(info["endMs"], 7.0);
+        filter.after = None;
+        filter.source_ids = vec![large.to_string()];
+        filter.failures_only = true;
+        assert_eq!(indices(&filter), [] as [usize; 0]);
+        filter.end_ms = Some(8.0);
+        assert_eq!(indices(&filter), [0]);
+        filter.source_types = vec!["SOCK".into()];
+        assert_eq!(indices(&filter), [] as [usize; 0]);
     }
 
     #[test]
@@ -2386,8 +3262,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn netlog_summary_links_match_their_supporting_records() {
+    fn shared_connection_capture() -> (Value, NetlogEvidence) {
         let at =
             |id, source, kind, time, params| event(id, source, kind, "PHASE_NONE", time, params);
         let dependency = |id, kind| json!({"source_dependency": {"id": id, "type": kind}});
@@ -2426,7 +3301,7 @@ mod tests {
             response(1, 5),
             at(100, "QUIC_SESSION", "QUIC_CONNECTION_MIGRATION_SUCCESS", 6,
                 json!({"peer_address": "192.0.2.2:443"})),
-            start(2, 7, "https://example.invalid/second"),
+            start(2, 7, "https://second.invalid/path?private=hidden"),
             bind(2, 8),
             response(2, 9),
         ]});
@@ -2439,15 +3314,22 @@ mod tests {
             false,
         )
         .unwrap();
-        let rows = imported.context["netlog"]["connections"]
-            .as_array()
-            .unwrap();
-        let evidence = imported.netlog_evidence.unwrap();
+        (imported.context, imported.netlog_evidence.unwrap())
+    }
+
+    #[test]
+    fn netlog_summary_links_match_their_supporting_records() {
+        let (context, evidence) = shared_connection_capture();
+        let rows = context["netlog"]["connections"].as_array().unwrap();
         for (row, (record, expected)) in
             rows.iter().zip([(1, vec!["1:1", "2:1"]), (5, vec!["2:1"])])
         {
             assert_eq!(row["supportingRecords"], json!([record]));
             assert_eq!(row["originalRequestIds"], json!(expected));
+            let labels = row["fields"].to_string();
+            assert!(labels.contains("second.invalid"));
+            assert!(!labels.contains("private"));
+            assert_eq!(labels.contains("example.invalid"), record == 1);
             let page = evidence.events(
                 &NetlogEventQuery {
                     records: vec![record],
@@ -2464,6 +3346,45 @@ mod tests {
             );
         }
         assert_eq!(rows.len(), 2);
+        // A lookup by the first origin must not include the later migration.
+        let find = |name: &str| {
+            evidence.events(
+                &NetlogEventQuery {
+                    search: Some(name.into()),
+                    records: vec![1, 5],
+                    ..Default::default()
+                },
+                |_| true,
+            )
+        };
+        let first = find("example.invalid");
+        assert_eq!(first.total, 1);
+        assert_eq!(first.events[0].index, 1);
+        assert!(
+            first.events[0]
+                .fields
+                .iter()
+                .any(|f| { f.label == "Related host" && f.value == "example.invalid" })
+        );
+        assert_eq!(find("second.invalid").total, 2);
+    }
+
+    #[test]
+    fn removing_traffic_keeps_related_hostnames_on_recorded_events() {
+        let (_, evidence) = shared_connection_capture();
+        let query = NetlogEventQuery {
+            search: Some("second.invalid".into()),
+            records: vec![1, 5],
+            ..Default::default()
+        };
+        let both = evidence.events(&query, |_| true);
+        assert_eq!(both.events.len(), 2);
+        let removed = evidence.events(&query, |_| false);
+        assert_eq!(removed.events.len(), 2);
+        for (event, original) in removed.events.iter().zip(&both.events) {
+            assert_eq!(event.requests.len(), 0);
+            assert_eq!(event.fields, original.fields);
+        }
     }
 
     #[test]
@@ -2942,6 +3863,124 @@ mod tests {
     }
 
     #[test]
+    fn netlog_trace_links_keep_scoped_display_ids_and_distinct_targets() {
+        let events: Vec<_> = [5,7].into_iter().flat_map(|pid| [
+            json!({"cat":"netlog","pid":pid,"id":"0x10","name":"SOCKET_ALIVE","ph":"I","ts":10,
+                "args":{"source_type":"SOCKET","params":{"host":"asset.example"}}}),
+            json!({"cat":"netlog","pid":pid,"id":"0x20","name":"URL_REQUEST_START_JOB","ph":"I","ts":20,
+                "args":{"source_type":"URL_REQUEST","params":{"url":"https://asset.example/",
+                    "source_dependency":{"id":"0x10","type":"SOCKET"}}}}),
+            json!({"cat":"netlog","pid":pid,"id":"0x20","name":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS","ph":"I","ts":30,
+                "args":{"source_type":"URL_REQUEST","params":{"headers":["HTTP/1.1 200 OK"]}}}),
+        ]).collect();
+        let mut capture = super::super::import_fixture(
+            &json!({"traceEvents":events}),
+            2,
+            "scoped-links",
+            &AtomicBool::default(),
+            &|_, _| {},
+            true,
+        )
+        .unwrap();
+        let evidence = capture.netlog_evidence.unwrap();
+        let page = evidence.events(
+            &NetlogEventQuery {
+                group_sources: true,
+                source_ids: vec!["0x20".into()],
+                ..Default::default()
+            },
+            |_| true,
+        );
+        assert_eq!(page.total, 2);
+        let mut targets = HashSet::new();
+        for event in &page.events {
+            let scope = event.source_scope.as_deref().unwrap();
+            let expected = format!("0x10 ({scope})");
+            let link = &event.dependencies[0];
+            assert!(targets.insert(link.source_id));
+            assert_eq!(link.source_display_id.as_deref(), Some(expected.as_str()));
+            let row = serde_json::to_value(event).unwrap();
+            assert_eq!(row["sourceInfo"]["related"][0]["sourceDisplayId"], expected);
+            let target = evidence.events(
+                &NetlogEventQuery {
+                    source_id: Some(link.source_id),
+                    ..Default::default()
+                },
+                |_| true,
+            );
+            assert_eq!(target.events[0].source_scope, event.source_scope);
+            assert!(
+                capture.context["netlog"]["connections"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|source| source["sourceId"] == link.source_id
+                        && source["sourceDisplayId"] == expected)
+            );
+        }
+        redact_netlog_context(&mut capture.context);
+        assert!(!capture.context.to_string().contains("sourceDisplayId"));
+    }
+
+    #[test]
+    fn netlog_complete_span_extends_observed_time_without_counting_a_second_record() {
+        let imported = super::super::import_fixture(
+            &json!({"traceEvents": [
+                {"cat":"netlog","pid":5,"id":"0x10","name":"SSL_CONNECT","ph":"X",
+                 "ts":12_500,"dur":250_000,"args":{"source_type":"SOCKET","params":{"net_error":0}}},
+                {"cat":"netlog","pid":5,"id":"0x20","name":"DNS_TRANSACTION","ph":"X",
+                 "ts":14_000,"dur":0,"args":{"source_type":"DNS_TRANSACTION","params":{"net_error":-105}}}
+            ]}),
+            2,
+            "complete-timing",
+            &AtomicBool::default(),
+            &|_, _| {},
+            true,
+        ).unwrap();
+        let summary = &imported.context["netlog"];
+        assert_eq!(summary["captureStartMs"], 12.5);
+        assert_eq!(summary["captureEndMs"], 262.5);
+        assert_eq!(summary["eventCount"], 2);
+        assert_eq!(summary["failedEventCount"], 1);
+        let bins = summary["activity"].as_object().unwrap();
+        assert_eq!(
+            bins.values()
+                .map(|bin| bin[6].as_u64().unwrap())
+                .sum::<u64>(),
+            2
+        );
+        let width = summary["intervalMs"].as_i64().unwrap();
+        assert!(bins.contains_key(&(262 / width * width).to_string()));
+        assert!(bins.len() <= 48);
+
+        let page = imported.netlog_evidence.unwrap().events(
+            &NetlogEventQuery {
+                group_sources: true,
+                ..Default::default()
+            },
+            |_| true,
+        );
+        assert_eq!(page.total, 2);
+        let socket = page
+            .events
+            .iter()
+            .find(|event| event.source_type == "SOCKET")
+            .unwrap();
+        assert_eq!(socket.duration_ms, Some(250.0));
+        let info = serde_json::to_value(&socket.source_info).unwrap();
+        assert_eq!(info["count"], 1);
+        assert_eq!(info["startMs"], 12.5);
+        assert_eq!(info["endMs"], 262.5);
+        assert_eq!(info["outcome"], "Connected");
+        let lookup = page.events.iter().find(|event| event.failed).unwrap();
+        assert_eq!(lookup.duration_ms, Some(0.0));
+        let info = serde_json::to_value(&lookup.source_info).unwrap();
+        assert_eq!(info["startMs"], 14.0);
+        assert_eq!(info["endMs"], 14.0);
+        assert_eq!(info["outcome"], Value::Null);
+    }
+
+    #[test]
     fn netlog_diagnostics_index_one_original_record_for_a_complete_span() {
         let begin = json!({
             "cat": "netlog", "pid": 5, "id": "0x1", "name": "SSL_CONNECT",
@@ -2983,6 +4022,7 @@ mod tests {
         };
         let imported = import(&document);
         assert_eq!(imported.context["netlog"]["eventCount"], 5);
+        assert_eq!(imported.context["netlog"]["captureEndMs"], 34.0);
         let transport = &imported.sessions[0].performance.transports[0];
         assert_eq!(transport.tls_version.as_deref(), Some("TLS 1.3"));
         assert_eq!(transport.cipher.as_deref(), Some("4865"));

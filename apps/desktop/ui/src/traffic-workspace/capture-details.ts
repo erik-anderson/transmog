@@ -1,3 +1,10 @@
+import { clockOffset, resolverCache, timeBins } from "../netlog-diagnostics/exploration.js";
+import {
+  activitySeries,
+  snapshots,
+  sourceLabel,
+  sourceResult,
+} from "../netlog-diagnostics/presentation.js";
 import type { CaptureTextSource } from "../capture-text/capture-text.js";
 import type { TraceMetadata } from "../models.js";
 import type { NetlogRequestEvidence, NetlogSummary } from "../netlog-diagnostics/models.js";
@@ -18,7 +25,10 @@ export function captureDetails(trace?: TraceMetadata): CaptureDetails {
   const context = record(trace?.context);
   const network = record(context?.networkContext);
   const rawNetlog = record(context?.netlog);
-  const netlog = normalizeNetlog(rawNetlog);
+  const netlog = normalizeNetlog(rawNetlog, context);
+  if (netlog) {
+    netlog.snapshots = snapshots(context?.polledData, trace?.contextTruncated === true);
+  }
   const networkContext =
     typeof context?.networkContext === "string"
       ? context.networkContext
@@ -76,6 +86,30 @@ export function captureDetails(trace?: TraceMetadata): CaptureDetails {
   };
 }
 
+export type ClearedNetlog =
+  "removed" | "diagnostics-cleared" | "events-suspended" | "events-restored";
+
+export function reconcileClearedNetlog(
+  trace: TraceMetadata,
+  change: ClearedNetlog | undefined,
+): TraceMetadata | undefined {
+  switch (change) {
+    case "removed":
+      return undefined;
+    case "diagnostics-cleared":
+      return withoutNetlogDiagnostics(trace);
+    case "events-suspended":
+    case "events-restored":
+      return withOriginalNetlogAvailability(trace, change === "events-restored");
+    default:
+      return trace;
+  }
+}
+
+export function hasOriginalNetlog(trace: TraceMetadata): boolean {
+  return record(record(trace.context)?.netlog)?.originalEventsAvailable === true;
+}
+
 export function withOriginalNetlogAvailability(
   trace: TraceMetadata,
   available: boolean,
@@ -128,29 +162,64 @@ const fields = (value: unknown) =>
     typeof label === "string" && typeof value === "string" ? [{ label, value }] : [],
   );
 const sources = (value: unknown) =>
-  records(value).flatMap((row) =>
-    (typeof row.sourceId === "number" ||
-      (typeof row.sourceId === "string" && /^[0-9]+$/u.test(row.sourceId))) &&
-    typeof row.sourceType === "string" &&
-    typeof row.eventIndex === "number"
-      ? [
-          {
-            sourceId: row.sourceId,
-            sourceType: row.sourceType,
-            eventIndex: row.eventIndex,
-            supportingRecords: eventIndices(row.supportingRecords, row.eventIndex),
-            fields: fields(row.fields),
-            originalRequestIds: strings(row.originalRequestIds),
-          },
-        ]
-      : [],
-  );
+  records(value).flatMap((row) => {
+    if (
+      !(
+        typeof row.sourceId === "number" ||
+        (typeof row.sourceId === "string" && /^[0-9]+$/u.test(row.sourceId))
+      ) ||
+      typeof row.sourceType !== "string" ||
+      typeof row.eventIndex !== "number"
+    ) {
+      return [];
+    }
+    const evidence = fields(row.fields);
+    const title = sourceLabel(evidence);
+    const result = sourceResult(
+      evidence,
+      false,
+      typeof row.outcome === "string" ? row.outcome : undefined,
+    );
+    return [
+      {
+        sourceId: row.sourceId,
+        displayId: typeof row.sourceDisplayId === "string" ? row.sourceDisplayId : row.sourceId,
+        sourceType: row.sourceType,
+        eventIndex: row.eventIndex,
+        supportingRecords: eventIndices(row.supportingRecords, row.eventIndex),
+        // Keep provenance, addresses and distinct codes in the supporting fields.
+        fields: evidence.filter(
+          (field) =>
+            !(field.label === "Host" && field.value === title) &&
+            !(
+              (field.label === "Network error" || field.label === "Failure") &&
+              field.value === result
+            ),
+        ),
+        title,
+        result,
+        originalRequestIds: strings(row.originalRequestIds),
+      },
+    ];
+  });
 
-function normalizeNetlog(raw: Record<string, unknown> | null): NetlogSummary | null {
+function normalizeNetlog(
+  raw: Record<string, unknown> | null,
+  context: Record<string, unknown> | null,
+): NetlogSummary | null {
   if (!raw || typeof raw.eventCount !== "number") {
     return null;
   }
+  const offset = clockOffset(context?.constants);
+  const firstTick = typeof raw.captureStartMs === "number" ? raw.captureStartMs : null;
+  const lastTick = typeof raw.captureEndMs === "number" ? raw.captureEndMs : null;
+  const activity = activitySeries(raw.activity, count(raw.intervalMs));
   return {
+    firstTick,
+    lastTick,
+    clockOffset: offset,
+    bins: timeBins(activity, firstTick, offset),
+    cache: resolverCache(context?.polledData, context?.constants, lastTick),
     eventCount: count(raw.eventCount),
     failedEventCount:
       raw.failedEventCount == null
@@ -161,6 +230,10 @@ function normalizeNetlog(raw: Record<string, unknown> | null): NetlogSummary | n
     dnsLookups: count(raw.dnsLookups),
     dnsFailures: count(raw.dnsFailures),
     socketCount: count(raw.socketCount),
+    socketFailures: count(raw.socketFailures),
+    intervalMs: count(raw.intervalMs),
+    activity,
+    snapshots: [],
     tlsHandshakes: count(raw.tlsHandshakes),
     tlsFailures: count(raw.tlsFailures),
     browser: fields(raw.browser),

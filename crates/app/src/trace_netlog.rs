@@ -1566,6 +1566,7 @@ pub(super) fn import(
                 );
                 let recorded_request = disk::Request {
                     original: original_id.clone(),
+                    host: evidence::host(&first["params"]["url"]),
                     exchange: exchange_id.clone(),
                     source,
                     hop,

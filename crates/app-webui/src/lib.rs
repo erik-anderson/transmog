@@ -27,6 +27,8 @@ pub struct ShellView {
     pub debugger_mode: bool,
     /// Independent scratch converter without traffic or proxy capabilities.
     pub converter_mode: bool,
+    /// Detached read-only capture, scoped to its Traffic window.
+    pub capture_mode: bool,
     /// Saved-capture window without live proxy controls.
     pub viewer_mode: bool,
     /// HTML document language.
@@ -69,6 +71,7 @@ impl From<&AppStatus> for ShellView {
         Self {
             debugger_mode: false,
             converter_mode: false,
+            capture_mode: false,
             viewer_mode: false,
             language: "en",
             page_title: "Transmog",

@@ -2603,6 +2603,10 @@ await page.addInitScript(
               );
             }
             return state.netlogRequestContext ?? null;
+          case "open_capture_window":
+            state.detachedView = structuredClone(args.view);
+            await new Promise((resolve) => (state.finishCaptureWindow = resolve));
+            return;
           case "netlog_events": {
             state.lastNetlogQuery = structuredClone(args);
             if (state.failNetlogSearch === args.query.search) {
@@ -2615,6 +2619,7 @@ await page.addInitScript(
                 (!query.category || event.category === query.category) &&
                 (!query.failuresOnly || event.failed) &&
                 (!query.records?.length || query.records.includes(event.index)) &&
+                (!query.compareSources?.length || query.compareSources.includes(event.sourceId)) &&
                 (query.sourceId == null || query.sourceId === event.sourceId) &&
                 (!query.originalRequestId ||
                   event.requests.some(
@@ -2625,6 +2630,7 @@ await page.addInitScript(
             );
             if (
               state.deferNetlogSearch === query.search ||
+              (query.sourceId != null && state.deferNetlogSource === query.sourceId) ||
               (query.failuresOnly && state.deferNetlogFailures === query.category)
             ) {
               await new Promise((resolve) => (state.releaseNetlogSearch = resolve));
@@ -2653,6 +2659,7 @@ await page.addInitScript(
               };
             });
             return {
+              matched: query.countMatches ? events.length : undefined,
               nextCursor: start + page.length < events.length ? page.at(-1).index : null,
               previousCursor: start > 0 ? page[0].index : null,
               events: page,
@@ -2716,6 +2723,16 @@ await page.addInitScript(
               json: JSON.stringify({ params: { original: "<literal event>" } }, null, 2),
               truncated: !!state.shortEvent,
             };
+          case "netlog_available_requests": {
+            const available = args.originalIds.filter((id) =>
+              (state.availableSummaryRequests ?? args.originalIds).includes(id),
+            );
+            if (state.deferSummaryLinks) {
+              state.deferSummaryLinks = false;
+              await new Promise((resolve) => (state.finishSummaryLinks = resolve));
+            }
+            return available;
+          }
           case "netlog_request_link":
             return (
               state.sessions.find(
