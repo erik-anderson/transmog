@@ -44,7 +44,7 @@ auth-inspector { container-type:inline-size; }
 .body-scroll:has(body-source-viewer) { display:flex; flex-direction:column; container:body-space / size; }
 /* Keep the source visible under a compact toolbar or expanded draft review. */
 @container body-space (height < 12rem) {
-  .body-expansion:has(.full-json) { order:1; }
+  .body-expansion { order:1; }
 }
 .body-scroll > body-source-viewer { flex:1; }
 .body-expansion { display:flex; flex:none; flex-wrap:wrap; gap:0 .5rem; align-items:center; padding-inline:.5rem; }

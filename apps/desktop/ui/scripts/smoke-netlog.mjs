@@ -48,12 +48,15 @@ try {
   page.on("pageerror", (error) => errors.push(error.message));
   const details = page.getByRole("dialog", { name: "Capture details", exact: true });
   await details.waitFor();
-  await details.getByText("0 HTTP requests · 1 recorded event", { exact: true }).waitFor();
+  await details.getByText(/0 HTTP requests · 1 recorded event/u).waitFor();
   await details.getByText("No HTTP requests could be reconstructed.", { exact: true }).waitFor();
-  await details.getByText("No lookup starts recorded", { exact: false }).waitFor();
+  await details
+    .locator(".overview")
+    .getByText("No lookup starts recorded", { exact: false })
+    .waitFor();
   const search = details.getByRole("searchbox", { name: "Search events" });
   const failureOutcome = details.getByRole("button", {
-    name: "View 1 failure event",
+    name: "View all failure events",
     exact: true,
   });
   for (const [width, height] of [
@@ -62,7 +65,7 @@ try {
   ]) {
     await page.setViewportSize({ width, height });
     await failureOutcome.press("Enter");
-    await details.getByRole("button", { name: "Back to capture summary", exact: true }).waitFor();
+    await details.getByRole("button", { name: "Back to Overview", exact: true }).waitFor();
     await details
       .getByRole("combobox", { name: "Event type" })
       .locator("option:checked")
@@ -73,33 +76,39 @@ try {
       await failureOutcome.evaluate((element) => element.getRootNode().activeElement === element),
       true,
     );
+    await failureOutcome.press("Enter");
     await search.fill("HOST_RESOLVER_MANAGER_REQUEST");
     await search.press("Enter");
-    const original = details.getByRole("button", { name: "Show original event" });
+    const original = details.getByRole("button", { name: "Original JSON" });
+    await details.locator(".record-toggle").first().click();
     await original.click();
     await details.getByText(/"rawExample".*"fixture-only"/).waitFor();
     assert.ok(await details.evaluate((dialog) => dialog.scrollWidth <= dialog.clientWidth + 1));
     await page.screenshot({ path: join(values.output, "netlog-" + width + ".png") });
-    await details.getByRole("button", { name: "Hide original event" }).click();
+    await details.getByRole("button", { name: "Original JSON" }).click();
+    await search.press("Escape");
   }
   // Transfer a summary drill-down, including its return search, into a real
   // second WebView. The owner can then remove this requestless capture.
-  await search.fill("lookup draft");
   await failureOutcome.press("Enter");
+  await search.fill("lookup draft");
   const openingLog = page.context().waitForEvent("page");
   await details.getByRole("button", { name: "Open in new window" }).click();
   const logWindow = await openingLog;
   logWindow.on("pageerror", (error) => errors.push(error.message));
   await details.waitFor({ state: "hidden" });
   const log = logWindow.locator("capture-window");
-  const back = log.getByRole("button", { name: "Back to capture summary" });
+  const back = log.getByRole("button", { name: "Back to Overview" });
   await back.waitFor();
   const detachedSearch = log.getByRole("searchbox", { name: "Search events" });
+  assert.equal(await detachedSearch.inputValue(), "lookup draft");
   await detachedSearch.press("Escape");
   await back.waitFor({ state: "hidden" });
-  assert.equal(await detachedSearch.inputValue(), "lookup draft");
+  await detachedSearch.waitFor({ state: "hidden" });
   await log.getByRole("tab", { name: "Overview", selected: true }).waitFor();
-  await log.getByRole("button", { name: "Show original event" }).click();
+  await log.getByRole("button", { name: "View all failure events" }).click();
+  await log.locator(".record-toggle").first().click();
+  await log.getByRole("button", { name: "Original JSON" }).click();
   await log.getByText(/"rawExample".*"fixture-only"/).waitFor();
   const workspace = page.locator("traffic-workspace");
   const zip = join(values.output, "two-logs.zip");
@@ -169,7 +178,7 @@ try {
       true,
     );
     const timedOut = request.locator(".evidence-list li").filter({ hasText: "192.0.2.193:443" });
-    await timedOut.getByRole("button", { name: "Show original event" }).press("Enter");
+    await timedOut.getByRole("button", { name: "Original JSON" }).press("Enter");
     await timedOut
       .locator("pre")
       .getByText(/"net_error":-118/)
@@ -294,11 +303,14 @@ try {
   );
   await workspace.evaluate((traffic, path) => traffic.importTrace(path), capture);
   await receipt.getByRole("button", { name: "View capture details", exact: true }).click();
-  await details.getByText("Network activity", { exact: true }).click();
+  await details.getByRole("button", { name: "View timeline" }).click();
   await details.getByText("Resolver starts", { exact: true }).waitFor();
+  await details.getByRole("tab", { name: "Overview" }).click();
+  await details.locator(".diagnostics summary").click();
   await details.getByRole("button", { name: "1 DNS failure event", exact: true }).click();
   await search.fill("missing.example");
   await search.press("Enter");
+  await details.locator(".record-toggle").first().click();
   await details.getByText("Name lookup failed", { exact: true }).waitFor();
   await details
     .locator(".event-heading")
@@ -351,11 +363,9 @@ try {
   assert.doesNotMatch(pendingEnd, /192\.0\.2\.99:443/u);
   await button("Back to sources").click();
   await goToTab("Connections");
-  const pendingSummary = details
-    .locator(".finding .source-title")
-    .filter({ hasText: "192.0.2.34:443" });
+  const pendingSummary = details.locator(".finding").filter({ hasText: "192.0.2.34:443" });
   assert.deepEqual(
-    [pendingResult, await pendingSummary.locator("span").textContent()],
+    [pendingResult, await pendingSummary.locator("strong + span").textContent()],
     ["Pending", "Pending"],
   );
   await goToTab("Events");
@@ -364,6 +374,14 @@ try {
   await handshake.waitFor();
   assert.match(await handshake.innerText(), /TLS handshake failed/u);
   assert.doesNotMatch(await handshake.innerText(), /Connected/u);
+  await button("Back to sources").click();
+  await search.fill("type:URL_REQUEST 28:2");
+  await search.press("Enter");
+  const redirectedStep = sources.getByRole("button", { name: /Step 28:2/u });
+  await redirectedStep.click();
+  const highlighted = details.locator(".traffic-hops [data-matched]");
+  await highlighted.filter({ hasText: "Request 28:2" }).waitFor();
+  assert.equal(await highlighted.count(), 1);
   await button("Back to sources").click();
   await search.fill("type:socket id:31 is:error");
   await search.press("Enter");
@@ -404,7 +422,13 @@ try {
   assert.equal(await resolver.locator("tbody tr").count(), 1);
   await cacheFilter.selectOption("stale");
   await resolver.getByText("Network changed", { exact: true }).waitFor();
+  await resolver
+    .getByText(/ UTC[+−]\d\d:\d\d$/u)
+    .first()
+    .waitFor();
+  await button("UTC times").click();
   await resolver.getByText("2026-01-01 00:00:00.003 UTC", { exact: true }).waitFor();
+  await button("UTC times").click();
   await cacheFilter.selectOption("");
   const cacheInput = resolver.getByRole("searchbox", { name: "Filter DNS cache" });
   await cacheInput.fill("2001:db8");
@@ -435,7 +459,7 @@ try {
     await details.getByText("Attempt address", { exact: true }).waitFor();
     const raw = details
       .locator(".source-history")
-      .getByRole("button", { name: "Show original event", exact: true });
+      .getByRole("button", { name: "Original JSON", exact: true });
     await raw.click();
     await details.locator(".source-history pre").filter({ hasText: "-118" }).waitFor();
     await details.getByRole("button", { name: "Expand events", exact: true }).click();
@@ -489,6 +513,7 @@ try {
   await socketLink.and(details.locator("button:focus")).waitFor();
   await button("Request 28:2").first().waitFor();
   assert.equal(await button("Request 28:1").count(), 0, "Back lost the redirect hop filter");
+  await button("Search all events").click();
   await details.getByRole("button", { name: "Sources", exact: true }).click();
   await details
     .getByRole("group", { name: "Recorded sources" })
@@ -567,14 +592,18 @@ try {
   await workspace.locator('tr[aria-selected="true"]').filter({ hasText: "/logo" }).waitFor();
   await page.waitForFunction(() => document.hasFocus());
   assert.equal(detached.isClosed(), false);
+  await button("UTC times", host).click();
   await host.getByRole("button", { name: "Request 28:2", exact: true }).click();
   await request.waitFor();
+  await request
+    .getByText("Request started · 2026-01-01 00:00:00.006 UTC", { exact: true })
+    .waitFor();
   await workspace.locator('tr[aria-selected="true"]').filter({ hasText: "/image.png" }).waitFor();
   await page.waitForFunction(() => document.hasFocus());
   await page.keyboard.press("Escape");
   await request.waitFor({ state: "hidden" });
   await host.locator(".record-toggle").first().press("Enter");
-  await host.getByRole("button", { name: "Show original event", exact: true }).first().click();
+  await host.getByRole("button", { name: "Original JSON", exact: true }).first().click();
   const rawEvent = host.locator(".source-history pre").first();
   await rawEvent.waitFor();
   await workspace.locator('tr[aria-selected="true"]').filter({ hasText: "/image.png" }).click();
@@ -607,6 +636,8 @@ try {
   await undoClear.press("Enter");
   await button("Request 28:1", host).waitFor();
   await host.getByRole("tab", { name: "Connections", exact: true }).click();
+  for (const summary of await host.locator(".finding-row:visible > summary").all())
+    await summary.click();
   const connectionLink = button("Request 28:2", host.locator(".network-overview")).first();
   await connectionLink.waitFor();
   const image = workspace.locator("tr[data-session-id]").filter({ hasText: "/image.png" });
@@ -619,6 +650,55 @@ try {
   await logo.waitFor();
   await undoClear.click();
   await connectionLink.waitFor();
+  // The same inspector must distinguish cache revalidation, a bodyless
+  // response and a payload omitted by the capture.
+  events.length = 0;
+  for (const status of [304, 205, 200]) {
+    add(status, "URL_REQUEST", "URL_REQUEST_START_JOB", "BEGIN", {
+      method: "GET",
+      url: "https://body.example/status-" + status,
+    });
+    add(status, "URL_REQUEST", "HTTP_TRANSACTION_READ_RESPONSE_HEADERS", "NONE", {
+      headers: ["HTTP/1.1 " + status + " Test"],
+    });
+    if (status === 304) {
+      add(status, "URL_REQUEST", "HTTP_CACHE_READ_DATA", "BEGIN");
+      add(status, "URL_REQUEST", "HTTP_CACHE_READ_DATA", "END");
+      add(status, "URL_REQUEST", "URL_REQUEST_JOB_FILTERED_BYTES_READ", "NONE", { byte_count: 8 });
+    }
+    add(status, "URL_REQUEST", "REQUEST_ALIVE", "END");
+  }
+  const bodies = join(values.output, "body-states.netlog");
+  await writeFile(bodies, JSON.stringify({ constants: {}, events }));
+  await workspace.evaluate((traffic, path) => traffic.importTrace(path), bodies);
+  const bodyInspector = workspace.locator('message-inspector[side="response"]').first();
+  const notice = bodyInspector.locator(".body-notice");
+  const viewer = bodyInspector.getByRole("combobox", { name: "Body viewer" });
+  const metadata = bodyInspector.locator('.body-preview[data-copy-label="Body metadata"]');
+  for (const [status, explanation] of [
+    [304, /304 Not Modified.*cached representation/u],
+    [205, /No response body expected/u],
+    [200, /doesn’t include the response body/u],
+  ]) {
+    await workspace
+      .locator("tr[data-session-id]")
+      .filter({ hasText: "/status-" + status })
+      .click();
+    await bodyInspector.getByRole("button", { name: "Body", exact: true }).click();
+    await notice.filter({ hasText: explanation }).waitFor();
+    if (status === 304) {
+      await viewer.selectOption("metadata");
+      await metadata.waitFor();
+      const data = JSON.parse(await metadata.innerText());
+      assert.equal(data.filteredBytes, "8");
+      assert.equal(data.observedBytes, 0);
+      assert.equal(data.retainedBytes, 0);
+      await viewer.selectOption("auto");
+    }
+  }
+  await viewer.selectOption("metadata");
+  await metadata.waitFor();
+  assert.equal(JSON.parse(await metadata.innerText()).availability, "Not recorded");
   async function filterSelect(value) {
     await details.getByRole("combobox", { name: "Event type" }).selectOption(value);
   }

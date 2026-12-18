@@ -1,5 +1,12 @@
-import { clockOffset, resolverCache, timeBins } from "../netlog-diagnostics/exploration.js";
 import {
+  wallClock,
+  clockOffset,
+  resolverCache,
+  timeBins,
+} from "../netlog-diagnostics/exploration.js";
+import {
+  ms,
+  sourceIcon,
   activitySeries,
   snapshots,
   sourceLabel,
@@ -50,7 +57,9 @@ export function captureDetails(trace?: TraceMetadata): CaptureDetails {
     typeof network?.platform === "string" ? network.platform : "",
     typeof network?.collector === "string" ? network.collector : "",
     typeof network?.computerName === "string" ? network.computerName : "",
-    collected && Number.isFinite(collected.getTime()) ? `Collected ${collected.toISOString()}` : "",
+    collected && Number.isFinite(collected.getTime())
+      ? `Collected ${wallClock(0, collected.getTime())}`
+      : "",
     ...(Array.isArray(network?.notes)
       ? network.notes.filter((note) => typeof note === "string")
       : []),
@@ -70,7 +79,7 @@ export function captureDetails(trace?: TraceMetadata): CaptureDetails {
     expansion: trace?.contextTruncated ? { kind: "metadata", id: trace.id } : null,
     name: trace ? captureDisplayName(trace) : "No imported captures",
     summary: netlog
-      ? `${netlog.requestCount.toLocaleString()} HTTP ${netlog.requestCount === 1 ? "request" : "requests"} · ${netlog.eventCount.toLocaleString()} recorded ${netlog.eventCount === 1 ? "event" : "events"}${netlog.originalEventsAvailable ? "" : " in the original log"}`
+      ? `${netlog.requestCount.toLocaleString()} HTTP ${netlog.requestCount === 1 ? "request" : "requests"} · ${netlog.eventCount.toLocaleString()} recorded ${netlog.eventCount === 1 ? "event" : "events"}${netlog.originalEventsAvailable ? "" : " in the original log"}${netlog.firstTick != null && netlog.lastTick != null ? " · " + ms(netlog.lastTick - netlog.firstTick) : ""}`
       : trace
         ? `${trace.sessions} ${trace.sessions === 1 ? "entry" : "entries"} · ${trace.format.toUpperCase()}`
         : "Import a saved capture to review its details here.",
@@ -185,6 +194,7 @@ const sources = (value: unknown) =>
         sourceId: row.sourceId,
         displayId: typeof row.sourceDisplayId === "string" ? row.sourceDisplayId : row.sourceId,
         sourceType: row.sourceType,
+        icon: sourceIcon(row.sourceType),
         eventIndex: row.eventIndex,
         supportingRecords: eventIndices(row.supportingRecords, row.eventIndex),
         // Keep provenance, addresses and distinct codes in the supporting fields.
@@ -210,21 +220,58 @@ function normalizeNetlog(
   if (!raw || typeof raw.eventCount !== "number") {
     return null;
   }
-  const offset = clockOffset(context?.constants);
+  const offset = clockOffset(raw) ?? clockOffset(context?.constants);
   const firstTick = typeof raw.captureStartMs === "number" ? raw.captureStartMs : null;
   const lastTick = typeof raw.captureEndMs === "number" ? raw.captureEndMs : null;
-  const activity = activitySeries(raw.activity, count(raw.intervalMs));
+  const activity = activitySeries(raw.activity, count(raw.intervalMs), firstTick);
+  const outcomes = record(raw.outcomes);
+  const names = [
+    ["failed", "network failure", "network failures"],
+    ["httpError", "HTTP error response", "HTTP error responses"],
+    ["cancelled", "cancellation", "cancellations"],
+    ["incomplete", "incomplete step", "incomplete steps"],
+    ["unknown", "unrecorded response", "unrecorded responses"],
+    ["redirect", "redirect", "redirects"],
+    ["cached", "cache hit", "cache hits"],
+    ["completed", "completed response", "completed responses"],
+  ] as const;
   return {
+    partial: context?.partial === true,
     firstTick,
     lastTick,
     clockOffset: offset,
     bins: timeBins(activity, firstTick, offset),
     cache: resolverCache(context?.polledData, context?.constants, lastTick),
     eventCount: count(raw.eventCount),
-    failedEventCount:
-      raw.failedEventCount == null
-        ? count(raw.dnsFailures) + count(raw.tlsFailures)
-        : count(raw.failedEventCount),
+    requestSourceCount: count(raw.requestSourceCount),
+    outcomes: names.flatMap(([kind, singular, plural]) => {
+      const total = count(outcomes?.[kind]);
+      return total
+        ? [
+            {
+              kind,
+              label: total.toLocaleString() + " " + (total === 1 ? singular : plural),
+              failed: kind === "failed" || kind === "httpError",
+            },
+          ]
+        : [];
+    }),
+    diagnosticGroups: Object.entries(record(raw.diagnosticGroups) ?? {})
+      .map(([operation, value]) => ({ operation, count: count(value) }))
+      .filter((row) => row.count)
+      .sort((a, b) => b.count - a.count),
+    examples: Object.fromEntries(
+      Object.entries(record(raw.failureExamples) ?? {}).flatMap(([key, value]) =>
+        sources([value])
+          .filter((item) => item.title && item.result)
+          .map((item) => [key, item]),
+      ),
+    ),
+    requestFailures: count(raw.requestFailures),
+    otherFailures: count(raw.otherFailures),
+    failureTotalKnown: typeof raw.failedEventCount === "number",
+    earlierEventCount: count(raw.earlierEventCount),
+    failedEventCount: count(raw.failedEventCount),
     indexedEventCount: count(raw.indexedEventCount),
     requestCount: count(raw.requestCount),
     dnsLookups: count(raw.dnsLookups),
@@ -269,6 +316,7 @@ export function requestEvidence(
             ...(typeof outcome.networkError === "number"
               ? { networkError: outcome.networkError }
               : {}),
+            ...(outcome.cached === true ? { cached: true } : {}),
             ...(outcome.cancelled === true ? { cancelled: true } : {}),
           },
         }

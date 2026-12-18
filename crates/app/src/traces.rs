@@ -4407,11 +4407,34 @@ fn append_native(
         // The browser completed a local redirect without recording a network response.
         snapshot.terminal = Some(SessionTerminal::BrowserLocalRedirect);
     }
+    let completion = row
+        .provenance
+        .as_ref()
+        .and_then(|saved| saved.source.timings.get("NetLog completion"))
+        .map(String::as_str);
+    if row.completed
+        && !row.failed
+        && response.is_none()
+        && matches!(
+            completion,
+            Some(
+                crate::netlog_evidence::CACHED_RESPONSE
+                    | crate::netlog_evidence::ENDED_WITHOUT_HEAD
+            )
+        )
+    {
+        snapshot.terminal = Some(SessionTerminal::BrowserResponse {
+            cached: completion == Some(crate::netlog_evidence::CACHED_RESPONSE),
+        });
+    }
     let incomplete_stream = !row.completed && !row.failed
         || row
             .failure
             .as_ref()
             .is_some_and(|(category, _)| category == "incomplete");
+    if incomplete_stream && completion == Some(crate::netlog_evidence::END_MISSING) {
+        snapshot.terminal = None;
+    }
     if incomplete_stream
         && snapshot
             .stream

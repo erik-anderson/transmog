@@ -106,6 +106,11 @@ pub enum SessionTerminal {
     Completed(CompletedExchange),
     /// The browser followed a local redirect without a network response.
     BrowserLocalRedirect,
+    /// The browser finished the request without a recorded response head.
+    BrowserResponse {
+        /// A successful cache read supplied the response.
+        cached: bool,
+    },
     /// The exchange failed with a redaction-safe error.
     Failed(ExchangeFailure),
 }
@@ -386,6 +391,14 @@ impl SessionSnapshot {
         !self.imported || self.local_evidence
     }
 
+    /// Whether the browser delivered this response from cache without a recorded status.
+    pub fn browser_cached(&self) -> bool {
+        matches!(
+            self.terminal,
+            Some(SessionTerminal::BrowserResponse { cached: true })
+        )
+    }
+
     /// Effective category used consistently by traffic queries and inspectors.
     pub fn state(&self) -> &'static str {
         if matches!(
@@ -412,9 +425,11 @@ impl SessionSnapshot {
             };
         }
         match self.terminal {
-            Some(SessionTerminal::Completed(_) | SessionTerminal::BrowserLocalRedirect) => {
-                "completed"
-            }
+            Some(
+                SessionTerminal::Completed(_)
+                | SessionTerminal::BrowserLocalRedirect
+                | SessionTerminal::BrowserResponse { .. },
+            ) => "completed",
             Some(SessionTerminal::Failed(_)) => "failed",
             None => {
                 if self.imported {

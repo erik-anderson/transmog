@@ -1128,9 +1128,11 @@ pub(crate) fn write_session<W: Write>(
         })?;
     }
     emit(match &session.terminal {
-        Some(SessionTerminal::Completed(_) | SessionTerminal::BrowserLocalRedirect) => {
-            CaptureRecordKind::Completed
-        }
+        Some(
+            SessionTerminal::Completed(_)
+            | SessionTerminal::BrowserLocalRedirect
+            | SessionTerminal::BrowserResponse { .. },
+        ) => CaptureRecordKind::Completed,
         Some(SessionTerminal::Failed(failure)) => CaptureRecordKind::Failed {
             category: failure.kind.category().into(),
             message: failure.message.clone(),

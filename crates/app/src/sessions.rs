@@ -202,6 +202,8 @@ pub struct SessionSummary {
     pub stream_protocol: Option<transmog_core::stream::StreamProtocol>,
     /// Last response status, if observed.
     pub status: Option<u16>,
+    /// Browser cache supplied a response with no recorded status.
+    pub browser_cached: bool,
     /// Display duration: stream lifetime for WS/SSE; HTTP duration otherwise.
     pub duration_ms: Option<u64>,
     /// Original HTTP exchange duration, independent of stream lifetime.
@@ -679,6 +681,7 @@ fn summarize(snapshot: &SessionSnapshot, now: SystemTime, capturing: bool) -> Se
             |query| format!("{}?{query}", target.path),
         ),
         protocol: traffic_protocol(snapshot),
+        browser_cached: snapshot.browser_cached(),
         status: snapshot.response_heads.last().map(|head| head.head.status),
         duration_ms,
         http_duration_ms,

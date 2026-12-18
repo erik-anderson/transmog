@@ -25,7 +25,7 @@ function addressLabel(fields: NetlogField[]): string {
 }
 
 export function sourceLabel(fields: NetlogField[]): string {
-  return hostLabel(fields) || addressLabel(fields) || "Hostname unavailable";
+  return hostLabel(fields) || addressLabel(fields);
 }
 
 export function sourceResult(fields: NetlogField[], failed = false, outcome?: string): string {
@@ -70,12 +70,47 @@ export function sourceResult(fields: NetlogField[], failed = false, outcome?: st
   return "";
 }
 
-export const ms = (value?: number | null): string =>
-  value == null ? "" : Number(value.toFixed(3)) + " ms";
+export function ms(value?: number | null): string {
+  if (value == null) {
+    return "";
+  }
+  const magnitude = Math.abs(value);
+  const unit =
+    magnitude >= 86400000
+      ? 86400000
+      : magnitude >= 3600000
+        ? 3600000
+        : magnitude >= 60000
+          ? 60000
+          : magnitude >= 1000
+            ? 1000
+            : 1;
+  return (
+    Number((value / unit).toFixed(3)) +
+    { 1: " ms", 1000: " s", 60000: " min", 3600000: " h", 86400000: " d" }[unit]
+  );
+}
+const signed = (v: number) => (v < 0 ? "" : "+") + ms(v);
+
+export function sourceIcon(type: string) {
+  if (/DNS|RESOLVER/u.test(type)) {
+    return "dns";
+  }
+  if (/TLS|SSL|CERT/u.test(type)) {
+    return "tls";
+  }
+  if (/SOCKET|CONNECT|QUIC|SESSION/u.test(type)) {
+    return "socket";
+  }
+  if (/REQUEST|TRANSACTION/u.test(type)) {
+    return "request";
+  }
+  return "other";
+}
 
 export function eventTiming(event: NetlogEvent): string {
   return [
-    event.offsetMs == null ? "" : "+" + ms(event.offsetMs),
+    event.offsetMs == null ? "" : signed(event.offsetMs),
     event.durationMs == null ? "" : "Duration " + ms(event.durationMs),
   ]
     .filter(Boolean)
@@ -117,7 +152,7 @@ export function recordLine(event: NetlogEvent, source?: SourceInfo | null) {
   const time = !source
     ? event.offsetMs == null
       ? "—"
-      : "+" + ms(event.offsetMs)
+      : signed(event.offsetMs)
     : source.startMs != null && event.timestampMs != null
       ? ms(event.timestampMs - source.startMs)
       : "—";
@@ -129,6 +164,7 @@ export function recordLine(event: NetlogEvent, source?: SourceInfo | null) {
     name,
     facts,
     duration,
+    icon: sourceIcon(event.sourceType),
     source: source ? "" : sourceIdentity(event),
   };
 }
@@ -148,8 +184,52 @@ const recordNames = new Map([
   ["SOCKET_POOL_BOUND_TO_SOCKET", "Bound to socket"],
 ]);
 
-export function sourceView(event: NetlogEvent, captureStartMs: number | null) {
+function hopResult(hop: SourceInfo["hops"][number], failure?: string | null) {
+  switch (hop.resultKind) {
+    case "cached":
+      return "Cached";
+    case "cancelled":
+      return "Cancelled";
+    case "incomplete":
+      return "Incomplete";
+    case "failed":
+      return failure || "Network failure";
+    case "unknown":
+      return "Response unavailable";
+    default:
+      return hop.status ? "HTTP " + hop.status : hop.resultKind === "redirect" ? "Redirect" : "";
+  }
+}
+
+export function sourceView(
+  event: NetlogEvent,
+  captureStartMs: number | null,
+  matchingRequestIds = event.sourceInfo?.matchingRequestIds ?? [],
+  outcome?: string,
+) {
   const info = event.sourceInfo;
+  const steps = info?.hops ?? [];
+  const eligible = outcome ? steps.filter((hop) => hop.resultKind === outcome) : steps;
+  const matchedSteps = eligible.filter((hop) => matchingRequestIds.includes(hop.originalId));
+  // An event name or an original field can match without matching a request.
+  const highlighted = matchedSteps.length ? matchedSteps : outcome ? eligible : [];
+  const hops = steps.map((hop) => ({
+    ...hop,
+    matched: highlighted.includes(hop),
+    result: hopResult(hop, info?.failure),
+  }));
+  const matches = hops.filter((hop) => hop.matched);
+  const visible = matches.length ? matches : hops;
+  const display = visible.length > 2 ? [visible[0]!, visible[visible.length - 1]!] : visible;
+  const separator = visible.length > 2 ? " → … → " : " → ";
+  const destination = display
+    .map((hop) => hop.destination)
+    .filter(Boolean)
+    .join(separator);
+  const response = display
+    .map((hop) => hop.result)
+    .filter(Boolean)
+    .join(separator);
   const name =
     info?.hosts.join(", ") ||
     (event.fields.some((f) => f.label === "Related host")
@@ -169,23 +249,31 @@ export function sourceView(event: NetlogEvent, captureStartMs: number | null) {
     id: event.sourceId,
     key: event.index,
     checked: false,
+    icon: sourceIcon(event.sourceType),
     label: sourceIdentity(event),
     name,
-    result,
+    destination,
+    matchingRequestIds,
+    matchedStep: matches.length === 1 && hops.length > 1 ? matches[0]!.originalId : "",
+    hops,
+    result: response || result,
     elapsed: info?.startMs != null && info.endMs != null ? ms(info.endMs - info.startMs) : "",
     recordCount: info
       ? info.count.toLocaleString() + (info.count === 1 ? " record" : " records")
       : "",
-    start: info?.startMs != null && origin != null ? ms(info.startMs - origin) : "",
+    start: info?.startMs != null && origin != null ? signed(info.startMs - origin) : "",
     info,
-    failed: !!info?.failure || event.failed,
+    failed: display.some((hop) => hop.resultKind)
+      ? display.some((hop) => hop.resultKind === "failed" || hop.resultKind === "httpError")
+      : !!info?.failure || event.failed,
     viaLabel: info?.viaDisplayId ?? info?.via,
     related:
       info?.related.map((peer) => ({
         ...peer,
+        icon: sourceIcon(peer.sourceType),
         displayId: peer.sourceDisplayId ?? peer.sourceId,
         description: [peer.host, peer.address, peer.outcome].filter(Boolean).join(" · "),
-        time: peer.startMs == null ? "" : " +" + ms(peer.startMs),
+        time: peer.startMs == null ? "" : " " + signed(peer.startMs),
       })) ?? [],
   };
 }
@@ -386,7 +474,12 @@ export function snapshots(input: unknown, truncated: boolean): SnapshotSection[]
   return sections;
 }
 
-export function activitySeries(raw: unknown, interval: number) {
+export function activitySeries(
+  raw: unknown,
+  interval: number,
+  origin?: number | null,
+  retain: { label: string }[] = [],
+) {
   const bins = record(raw);
   const times = Object.keys(bins)
     .map(Number)
@@ -424,7 +517,12 @@ export function activitySeries(raw: unknown, interval: number) {
           " by recorded time. " +
           points
             .filter((point) => point.n)
-            .map((point) => point.tick + " ms, " + point.n.toLocaleString())
+            .map(
+              (point) =>
+                signed(Math.max(0, point.tick - (origin ?? first))) +
+                ", " +
+                point.n.toLocaleString(),
+            )
             .join(". "),
         bars: points.map((point, i) => ({
           tick: point.tick,
@@ -433,9 +531,10 @@ export function activitySeries(raw: unknown, interval: number) {
           y: 22 - (22 * point.n) / largest,
           height: (22 * point.n) / largest,
           count: point.n,
-          description: point.tick + " ms · " + point.n.toLocaleString(),
+          description:
+            signed(Math.max(0, point.tick - (origin ?? first))) + " · " + point.n.toLocaleString(),
         })),
       };
     })
-    .filter((row) => row.total !== "0");
+    .filter((row) => row.total !== "0" || retain.some((series) => series.label === row.label));
 }

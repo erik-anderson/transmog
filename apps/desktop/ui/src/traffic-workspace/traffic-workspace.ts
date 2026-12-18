@@ -1,5 +1,6 @@
 import "../portable-case/portable-case.js";
 import "../netlog-diagnostics/netlog-diagnostics.js";
+import { wallClock } from "../netlog-diagnostics/exploration.js";
 import { requestTextSources } from "../capture-text/capture-text.js";
 import type { CaptureTextSource } from "../capture-text/capture-text.js";
 import "../netlog-archive-picker/netlog-archive-picker.js";
@@ -1666,6 +1667,7 @@ export class TrafficWorkspace extends WorkspaceElement {
   }> = [];
   timingDialog!: HTMLDialogElement;
   private timingId = "";
+  private requestClockUtc = false;
   private timingGeneration = 0;
   @observable previewDocumentChoices: Array<{ id: string; url: string; label: string }> = [];
   @observable previewDocumentNote = "";
@@ -1966,6 +1968,10 @@ export class TrafficWorkspace extends WorkspaceElement {
   @observable metadataTraceId = "";
   @observable metadataDetails = captureDetails();
   @observable metadataPath = "";
+  @observable originalInfoOpen = false;
+  toggleOriginalInfo(event: Event): void {
+    this.originalInfoOpen = (event.currentTarget as HTMLDetailsElement).open;
+  }
   @observable metadataOpen = false;
   @observable captureReturnAvailable = false;
   @observable selectedNetlogAvailable = false;
@@ -1987,6 +1993,7 @@ export class TrafficWorkspace extends WorkspaceElement {
   private metadataNavigation = 0;
   private metadataReturnFocus: HTMLElement | null = null;
   private metadataRequestOrigin: {
+    utc: boolean;
     id: string;
     url: string;
     returnFocus: HTMLElement | null;
@@ -5176,10 +5183,12 @@ export class TrafficWorkspace extends WorkspaceElement {
     returnFocus: HTMLElement | null,
     fromCapture = false,
     tab = "timings",
+    utc = false,
   ): Promise<void> {
     this.cancelDetailsContextRead();
     this.detailsReturnFocus = returnFocus;
     this.detailsFromCapture = fromCapture;
+    this.requestClockUtc = utc;
     this.showDetailsTab("timings");
     this.detailsUrl = url;
     this.detailsRequestFields = [];
@@ -5491,15 +5500,17 @@ export class TrafficWorkspace extends WorkspaceElement {
       this.requestBrowserHop = evidence?.hop ?? 0;
       this.requestBrowserActivity = browserActivity(evidence);
       const outcome = evidence?.outcome;
-      this.savedNetlogOutcome = outcome?.cancelled
-        ? outcome.networkError === undefined
-          ? "The browser canceled the request."
-          : `The browser canceled the request. Chromium network error ${outcome.networkError}.`
-        : outcome?.networkError
-          ? `The browser recorded network error ${outcome.networkError}.`
-          : outcome?.status
-            ? `The browser received HTTP ${outcome.status}.`
-            : "";
+      this.savedNetlogOutcome = outcome?.cached
+        ? "Served from browser cache. HTTP status wasn’t recorded."
+        : outcome?.cancelled
+          ? outcome.networkError === undefined
+            ? "The browser canceled the request."
+            : `The browser canceled the request. Chromium network error ${outcome.networkError}.`
+          : outcome?.networkError
+            ? `The browser recorded network error ${outcome.networkError}.`
+            : outcome?.status
+              ? `The browser received HTTP ${outcome.status}.`
+              : "";
       this.detailsOriginalRequestId = originalId ?? "";
       if (originalId && this.requestCaptureDetails.netlog?.originalEventsAvailable) {
         const read = { traceId: id, searchId: crypto.randomUUID() };
@@ -5511,7 +5522,10 @@ export class TrafficWorkspace extends WorkspaceElement {
             id: this.timingId,
           });
           if (current() && context) {
-            this.requestNetlogContext = context;
+            this.requestNetlogContext = {
+              ...context,
+              startClock: wallClock(summary?.clockOffset, context.startMs, this.requestClockUtc),
+            };
             this.requestBrowserHop = context.hop;
             if (context.observations) {
               this.requestBrowserActivity = browserActivity(context.observations);
@@ -5608,7 +5622,12 @@ export class TrafficWorkspace extends WorkspaceElement {
     }
   }
 
-  async followCaptureRequest(id: string, reveal: boolean, active: () => boolean): Promise<void> {
+  async followCaptureRequest(
+    id: string,
+    reveal: boolean,
+    active: () => boolean,
+    utc = false,
+  ): Promise<void> {
     if (this.metadataDialog.open) {
       this.metadataRequestOrigin = null;
       this.closeMetadata();
@@ -5628,7 +5647,14 @@ export class TrafficWorkspace extends WorkspaceElement {
       // selection or workspace switch owns presentation after the await.
       const found = await this.revealSession(id, () => reveal && current(), current);
       if (found && !reveal && current() && intent.current() && this.selectedSessionId === id) {
-        await this.showRequestDetails(id, "Loading request…", this.trafficTable);
+        await this.showRequestDetails(
+          id,
+          "Loading request…",
+          this.trafficTable,
+          false,
+          "timings",
+          utc,
+        );
       }
     } finally {
       intent.dispose();
@@ -5687,6 +5713,7 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.metadataRequestOrigin = this.timingDialog.open
       ? {
           id: this.timingId,
+          utc: this.requestClockUtc,
           url: this.detailsUrl,
           returnFocus: this.detailsReturnFocus,
         }
@@ -5937,7 +5964,14 @@ export class TrafficWorkspace extends WorkspaceElement {
         button.focus({ preventScroll: true });
         intent = capturePresentationIntent(this);
       }
-      await this.showRequestDetails(id, "Loading request…", button, true);
+      await this.showRequestDetails(
+        id,
+        "Loading request…",
+        button,
+        true,
+        "timings",
+        event.detail.utc,
+      );
     } catch (error: unknown) {
       if (current()) {
         this.metadataError = "Related request unavailable. " + describeError(error);
@@ -5952,7 +5986,7 @@ export class TrafficWorkspace extends WorkspaceElement {
   closeMetadata(event?: Event): void {
     event?.preventDefault();
     if (event && this.metadataEventBrowser?.summaryDrillDown) {
-      void this.metadataEventBrowser.backToSummary();
+      void this.metadataEventBrowser.escapeDrillDown();
       return;
     }
     this.metadataDialog.close();
@@ -5983,7 +6017,14 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.metadataRequestOrigin = null;
     if (origin && !this.timingDialog.open) {
       this.metadataReturnFocus = null;
-      void this.showRequestDetails(origin.id, origin.url, origin.returnFocus, false, "source");
+      void this.showRequestDetails(
+        origin.id,
+        origin.url,
+        origin.returnFocus,
+        false,
+        "source",
+        origin.utc,
+      );
       return;
     }
     const focus =
@@ -9031,7 +9072,11 @@ export class TrafficWorkspace extends WorkspaceElement {
     const reusable = clientResponseSource(detail) !== null;
     const status =
       detail.responses.find((head) => head.boundary === "client-response")?.status ?? null;
-    const responseStatus = { status, terminal: detail.terminalState };
+    const responseStatus = {
+      status,
+      terminal: detail.terminalState,
+      browserCached: detail.browserCached === true,
+    };
     this.selectedStatusText = statusText(responseStatus);
     this.selectedTone = statusTone(responseStatus);
     this.reuseDisabled = !reusable;
@@ -9459,7 +9504,7 @@ export class TrafficWorkspace extends WorkspaceElement {
           ? statusText({ status: response?.status ?? null, terminal: detail.terminalState })
           : response?.status != null
             ? "HTTP " + response.status
-            : stateText(detail.terminalState);
+            : (detail.savedEvidence?.["NetLog completion"] ?? stateText(detail.terminalState));
       const duration = row?.durationMs == null ? "" : ` · ${row.durationMs} ms`;
       const target =
         head?.requestTarget === "*" ? `* · ${head.target ?? ""}` : (head?.target ?? "");

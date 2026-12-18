@@ -254,6 +254,13 @@ pub(super) async fn acquire(
             }
             evidence.outcome = snapshot.terminal.as_ref().map(|t| match t {
                 SessionTerminal::Completed(_) => "Completed (local observation)".into(),
+                SessionTerminal::BrowserResponse { cached } => {
+                    if *cached {
+                        "Served from browser cache. HTTP status wasn’t recorded.".to_owned()
+                    } else {
+                        "Request ended. Response details unavailable.".to_owned()
+                    }
+                }
                 SessionTerminal::BrowserLocalRedirect => {
                     "The browser followed a local redirect.".into()
                 }

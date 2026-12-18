@@ -1,3 +1,4 @@
+import { ms } from "./presentation.js";
 type Data = Record<string, unknown>;
 const object = (v: unknown): Data =>
   v && typeof v === "object" && !Array.isArray(v) ? (v as Data) : {};
@@ -17,7 +18,21 @@ export function parseSearch(input: string) {
   const sourceTypes: string[] = [],
     sourceIds: string[] = [];
   let failuresOnly = false;
+  let sourceSort = "";
+  let sortError = "";
   const search = input
+    .replace(
+      /(^|\s)(-?)sort:(\S+)/giu,
+      (_original: string, _prefix: string, inverse: string, value: string) => {
+        const key = value.toLowerCase();
+        if (!["duration", "start", "records"].includes(key)) {
+          sortError = "Sort sources by duration, start or records.";
+        } else {
+          sourceSort = (inverse ? "" : "-") + key;
+        }
+        return "";
+      },
+    )
     .replace(
       /(^|\s)(type|id|is):(\S+)/giu,
       (original: string, _prefix: string, key: string, value: string) => {
@@ -38,7 +53,7 @@ export function parseSearch(input: string) {
       },
     )
     .trim();
-  return { sourceTypes, sourceIds, failuresOnly, search };
+  return { sourceTypes, sourceIds, failuresOnly, search, sourceSort, sortError };
 }
 
 export function clockOffset(constants: unknown) {
@@ -46,7 +61,12 @@ export function clockOffset(constants: unknown) {
   return offset && offset > 0 && offset < 8.64e15 ? offset : null;
 }
 
-export function wallClock(offset?: number | null, tick?: number | null) {
+export function wallClock(
+  offset?: number | null,
+  tick?: number | null,
+  utc = false,
+  timeOnly = false,
+) {
   if (
     offset == null ||
     tick == null ||
@@ -55,7 +75,38 @@ export function wallClock(offset?: number | null, tick?: number | null) {
   ) {
     return "";
   }
-  return new Date(offset + tick).toISOString().replace("T", " ").replace("Z", " UTC");
+  const instant = new Date(offset + tick);
+  const zone = utc ? 0 : -instant.getTimezoneOffset();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const local = new Date(instant.getTime() + zone * 60000);
+  const time =
+    pad(local.getUTCHours()) +
+    ":" +
+    pad(local.getUTCMinutes()) +
+    ":" +
+    pad(local.getUTCSeconds()) +
+    "." +
+    String(local.getUTCMilliseconds()).padStart(3, "0");
+  if (timeOnly) {
+    return time;
+  }
+  const suffix = utc
+    ? " UTC"
+    : " UTC" +
+      (zone < 0 ? "−" : "+") +
+      pad(Math.floor(Math.abs(zone) / 60)) +
+      ":" +
+      pad(Math.abs(zone) % 60);
+  return (
+    local.getUTCFullYear() +
+    "-" +
+    pad(local.getUTCMonth() + 1) +
+    "-" +
+    pad(local.getUTCDate()) +
+    " " +
+    time +
+    suffix
+  );
 }
 
 function endpoint(item: unknown): string {
@@ -138,7 +189,7 @@ export function resolverCache(input: unknown, constants: unknown, last: number |
     return {
       index,
       searchable: !!text(entry.hostname),
-      host: text(entry.hostname) || "Hostname unavailable",
+      host: text(entry.hostname),
       query:
         [type, addressFamilies.get(family) ?? family, entry.secure === true ? "Secure" : ""]
           .filter(Boolean)
@@ -146,6 +197,7 @@ export function resolverCache(input: unknown, constants: unknown, last: number |
       result: error ? error + " (" + code + ")" : [...new Set(answers)].join(", ") || "—",
       failed: !!error,
       ttl: (numeric(entry.ttl) ?? -1) < 0 ? "—" : text(entry.ttl),
+      expiryTick: expires,
       expires: wallClock(offset, expires) || (expires == null ? "—" : expires + " ms (ticks)"),
       changes: generation ?? "—",
       key: text(entry.network_anonymization_key ?? entry.network_isolation_key) || "—",
@@ -172,21 +224,24 @@ export function resolverCache(input: unknown, constants: unknown, last: number |
 }
 
 export interface Interval {
-  startMs: number;
-  endMs: number;
+  requestOutcome?: string;
+  startMs?: number;
+  endMs?: number;
+  earlierOnly?: boolean;
   label: string;
 }
 export function timeBins(
   activity: Array<{ label: string; bars: Array<{ tick: number; count: number }> }>,
   first: number | null,
   offset: number | null,
+  utc = false,
 ) {
   const ticks = activity[0]?.bars ?? [];
   const base = first ?? ticks[0]?.tick ?? 0;
   return ticks.map(({ tick }, index) => {
     const from = Math.max(tick, base);
-    const label = "+" + Number((from - base).toFixed(3)) + " ms";
-    const clock = wallClock(offset, from);
+    const label = "+" + ms(from - base);
+    const clock = wallClock(offset, from, utc);
     const counts = activity.map(
       (row) => row.label + " " + (row.bars[index]?.count ?? 0).toLocaleString(),
     );

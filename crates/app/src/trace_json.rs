@@ -1904,6 +1904,11 @@ mod tests {
         std::fs::write(&path, document.to_string()).unwrap();
         let trace = import_trace(&app, path, "active-requests").await.trace;
         assert_eq!(trace.sessions, 2);
+        assert_eq!(
+            trace.context["netlog"]["captureStartMs"].as_f64(),
+            Some(102.0)
+        );
+        assert_eq!(trace.context["netlog"]["earlierEventCount"], 2);
         let sessions = app
             .session_service()
             .catalog()
@@ -2002,6 +2007,205 @@ mod tests {
                     .open_complete(second.exchange_id, ExchangeBoundary::ClientResponse)
                     .is_err()
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn netlog_retried_request_keeps_only_the_delivered_body() {
+        let root = tempfile::tempdir().unwrap();
+        let app = application(root.path());
+        let path = root.path().join("retry.netlog");
+        let mut events = vec![];
+        let mut push = |kind: &str, phase: &str, params: Value| {
+            events.push(json!({
+                "source":{"id":1,"type":"URL_REQUEST"}, "type":kind,
+                "phase":phase, "time":events.len(), "params":params
+            }));
+        };
+        push(
+            "URL_REQUEST_START_JOB",
+            "PHASE_BEGIN",
+            json!({"url":"https://example.invalid/retry","method":"GET"}),
+        );
+        push("HTTP_CACHE_READ_DATA", "PHASE_END", json!({}));
+        push(
+            "URL_REQUEST_JOB_BYTES_READ",
+            "PHASE_NONE",
+            json!({"byte_count":6}),
+        );
+        push(
+            "URL_REQUEST_JOB_FILTERED_BYTES_READ",
+            "PHASE_NONE",
+            json!({"byte_count":6,"bytes":"c3RhbGUh"}),
+        );
+        push(
+            "HTTP_TRANSACTION_RESTART_AFTER_ERROR",
+            "PHASE_NONE",
+            json!({}),
+        );
+        push(
+            "HTTP_TRANSACTION_READ_RESPONSE_HEADERS",
+            "PHASE_NONE",
+            json!({"headers":["HTTP/1.1 200 OK"]}),
+        );
+        push(
+            "URL_REQUEST_JOB_FILTERED_BYTES_READ",
+            "PHASE_NONE",
+            json!({"byte_count":3,"bytes":"YWJj"}),
+        );
+        push("REQUEST_ALIVE", "PHASE_END", json!({}));
+        std::fs::write(&path, json!({"constants":{},"events":events}).to_string()).unwrap();
+        let id = load(&app, path, "retry-body").await;
+        let row = app
+            .query_sessions(crate::SessionQueryInput::default())
+            .unwrap()
+            .sessions
+            .remove(0);
+        assert!(!row.browser_cached);
+        assert_eq!(row.response_bytes, 3);
+        assert_eq!(
+            app.session_detail(&id).unwrap().saved_evidence["NetLog filtered bytes"],
+            "3"
+        );
+        assert_eq!(read(&app, &id), b"abc");
+    }
+
+    fn netlog_cache_fixture() -> Value {
+        let mut events = vec![];
+        for (id, name) in [
+            (1, "network"),
+            (2, "cache"),
+            (3, "cancelled"),
+            (4, "lookup"),
+            (5, "unfinished"),
+            (6, "revalidated"),
+            (7, "multiplexed"),
+        ] {
+            let mut push = |kind: &str, phase: &str, params: Value| {
+                events.push(json!({"source":{"id":id,"type":"URL_REQUEST"},"type":kind,"phase":phase,"time":72_000_000+events.len(),"params":params}));
+            };
+            push(
+                "URL_REQUEST_START_JOB",
+                "PHASE_BEGIN",
+                json!({"url":format!("https://example.invalid/{name}"),"method":"GET"}),
+            );
+            push("HTTP_CACHE_READ_INFO", "PHASE_END", json!({}));
+            if id == 1 || id == 6 {
+                let head = if id == 1 {
+                    "HTTP/1.1 200 OK"
+                } else {
+                    "HTTP/1.1 304 Not Modified"
+                };
+                push(
+                    "HTTP_TRANSACTION_READ_RESPONSE_HEADERS",
+                    "PHASE_NONE",
+                    json!({"headers":[head]}),
+                );
+            }
+            if id == 7 {
+                push(
+                    "HTTP_TRANSACTION_HTTP2_SEND_REQUEST_HEADERS",
+                    "PHASE_NONE",
+                    json!({"headers":[":method: GET"]}),
+                );
+            }
+            if id != 4 {
+                push(
+                    "URL_REQUEST_DELEGATE_RESPONSE_STARTED",
+                    "PHASE_END",
+                    json!({}),
+                );
+                if id != 1 {
+                    push("HTTP_CACHE_READ_DATA", "PHASE_END", json!({}));
+                }
+                push(
+                    "URL_REQUEST_JOB_FILTERED_BYTES_READ",
+                    "PHASE_NONE",
+                    json!({"byte_count":11}),
+                );
+            }
+            if id == 3 {
+                push("CANCELLED", "PHASE_NONE", json!({}));
+            }
+            if id != 5 {
+                push("REQUEST_ALIVE", "PHASE_END", json!({}));
+            }
+        }
+        json!({"constants":{"logCaptureMode":"Default","timeTickOffset":"1767225600000"},"events":events})
+    }
+
+    #[tokio::test]
+    async fn netlog_cache_delivery_without_headers_survives_a_saved_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let app = application(root.path());
+        let path = root.path().join("cache.netlog");
+        std::fs::write(&path, netlog_cache_fixture().to_string()).unwrap();
+        let trace = import_trace(&app, path, "cache").await.trace;
+        let cache = app
+            .query_sessions(crate::SessionQueryInput::default())
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|row| row.path == "/cache")
+            .unwrap();
+        let outcome = app
+            .load_netlog_request_context(trace.id, "2:1".into(), cache.id, None)
+            .await
+            .unwrap()
+            .outcome
+            .unwrap();
+        assert!(outcome.title.contains("Served from browser cache"));
+        let copy = root.path().join("cache.tmcap");
+        app.save_traffic_trace(copy.clone(), TraceSaveOptions::default())
+            .await
+            .unwrap();
+        let restored = application(root.path());
+        import_trace(&restored, copy, "cache-copy").await;
+        // The per-request outcome and byte counts must survive independently
+        // of the optional browser summary, including on a second save.
+        let stripped = root.path().join("without-context.tmcap");
+        restored
+            .save_traffic_trace(
+                stripped.clone(),
+                TraceSaveOptions {
+                    include_original_context: false,
+                    ..TraceSaveOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        let reopened = application(root.path());
+        import_trace(&reopened, stripped, "without-context").await;
+        for app in [&app, &restored, &reopened] {
+            let rows = app
+                .query_sessions(crate::SessionQueryInput::default())
+                .unwrap()
+                .sessions;
+            let row = |name: &str| rows.iter().find(|row| row.path == name).unwrap();
+            assert_eq!(row("/network").status, Some(200));
+            assert_eq!(row("/cache").status, None);
+            assert_eq!(row("/cache").response_bytes, 11);
+            assert_eq!(row("/cache").terminal, "completed");
+            assert_eq!(row("/lookup").terminal, "completed");
+            assert_eq!(row("/cancelled").terminal, "cancelled");
+            assert_eq!(row("/unfinished").terminal, "incomplete");
+            assert_eq!(row("/revalidated").status, Some(304));
+            assert_eq!(row("/revalidated").response_bytes, 0);
+            let revalidated = app.session_detail(&row("/revalidated").id).unwrap();
+            assert_eq!(revalidated.saved_evidence["NetLog filtered bytes"], "11");
+            assert_eq!(
+                revalidated.saved_evidence["NetLog response body"],
+                "No body expected"
+            );
+            assert!(row("/cache").browser_cached);
+            let detail = app.session_detail(&row("/cache").id).unwrap();
+            assert!(detail.browser_cached);
+            assert_eq!(
+                detail.saved_evidence["NetLog response body"],
+                "Byte counts only"
+            );
+            assert_eq!(detail.saved_evidence["NetLog filtered bytes"], "11");
+            assert_eq!(rows.iter().filter(|row| row.browser_cached).count(), 1);
         }
     }
 

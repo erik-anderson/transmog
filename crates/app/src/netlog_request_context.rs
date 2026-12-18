@@ -100,6 +100,8 @@ pub struct NetlogFinding {
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetlogRequestContext {
+    /// Request step start on the original clock, when recorded.
+    pub start_ms: Option<f64>,
     /// Final response, recorded request failure or cancellation.
     pub outcome: Option<NetlogFinding>,
     /// Lookup, setup and response milestones.
@@ -173,22 +175,27 @@ fn detail(event: &NetlogEvent, request_start: Option<f64>, shared: bool) -> Stri
     } else if shared {
         "Shared network source"
     } else {
-        "This request step"
+        ""
     };
-    let mut parts = vec![format!(
-        "{scope} · {} {}",
-        event.source_type,
-        event
-            .source_original_id
-            .clone()
-            .or_else(|| event.source_id.map(|id| id.to_string()))
-            .unwrap_or_default()
-    )];
+    let mut parts = Vec::new();
+    if !scope.is_empty() {
+        parts.push(format!(
+            "{scope} · {} {}",
+            event.source_type,
+            event
+                .source_original_id
+                .clone()
+                .or_else(|| event.source_id.map(|id| id.to_string()))
+                .unwrap_or_default()
+        ));
+    }
     match (request_start, event.timestamp_ms) {
         (Some(start), Some(time)) if shared && time < start => {
             parts.push(format!("{:.1} ms before request start", start - time));
         }
-        (_, Some(time)) => parts.push(format!("Recorded at {time:.1} ms")),
+        (Some(start), Some(time)) => {
+            parts.push(format!("{:+.1} ms from request start", time - start));
+        }
         _ => parts.push("Time unavailable".to_owned()),
     }
     parts.extend(
@@ -275,7 +282,7 @@ fn annotate_duration(
     let length = end - begin;
     let timing = if event.event_type == "URL_REQUEST_START_JOB" && event.phase == "PHASE_END" {
         "Request startup".clone_into(&mut finding.title);
-        format!("Started at {begin:.1} ms · {length:.1} ms")
+        format!("Duration {length:.1} ms")
     } else if shared {
         let wait = start.filter(|start| begin < *start && end >= *start);
         if let Some(start) = wait {
@@ -287,7 +294,7 @@ fn annotate_duration(
             format!("Shared setup {length:.1} ms")
         }
     } else {
-        format!("{length:.1} ms")
+        format!("Duration {length:.1} ms")
     };
     finding.detail = format!("{timing} · {}", finding.detail);
 }
@@ -525,11 +532,12 @@ pub(super) fn read(
                     "The browser recorded a request failure.".to_owned()
                 } else if local_redirect {
                     "The browser followed a local redirect.".to_owned()
+                } else if request.cached {
+                    "Served from browser cache. HTTP status wasn’t recorded.".into()
+                } else if let Some(status) = request.status {
+                    format!("The browser received HTTP {status}.")
                 } else {
-                    format!(
-                        "The browser received HTTP {}.",
-                        request.status.unwrap_or_default()
-                    )
+                    super::ENDED_WITHOUT_HEAD.into()
                 },
                 detail: detail(&terminal, start, false),
                 records: vec![record],
@@ -565,6 +573,7 @@ pub(super) fn read(
         })
         .transpose()?;
     Ok(NetlogRequestContext {
+        start_ms: start,
         outcome,
         observations,
         timings: findings(reader, request, Section::Timing)?,

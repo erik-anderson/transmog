@@ -40,15 +40,27 @@ and selects the request. **Request** also opens its
 details there. The separate window stays open while you inspect Traffic
 and closes with its originating window.
 
-- **Overview** shows lookup starts, sockets, TLS attempts and recorded errors.
-  Select a failure count to inspect its records. A failed attempt can precede a
+- **Overview** counts each reconstructed request step once, including each
+  step in a redirect chain. Select an outcome to find its sources. HTTP error
+  responses, network failures, cancellations and incomplete steps have separate
+  counts. Expand **Diagnostic events** to see lower-level errors grouped by
+  operation and code. These events appear first when no request outcomes are
+  available. Select a failure count to inspect its records. A failed attempt can precede a
   successful retry. Multiple failure events can describe one failed lookup.
   A DNS response such as NXDOMAIN or an OS error can explain a failure
   even when the network result is zero.
-  Expand **Network activity** to compare starts, failures and socket bytes in
-  equal time intervals. The chart uses timed records and scales each row separately.
+  The activity strip counts timed events. **View timeline** compares starts,
+  failures and socket bytes. A failure count opens matching records in
+  **Events**. Choose **Back to Overview** or press Escape to return.
+  Your previous Events search, draft and selection remain available when
+  you next open that tab.
 - **Events** opens a searchable list of **Sources**. Search by hostname, event
-  name, source ID or original request ID and combine this with **Event type**.
+  name, source ID, request method or path, or original request ID and combine
+  this with **Event type**. A matching redirect step appears with its step ID.
+  **Sort sources** orders all matching sources by observed duration, start
+  time or record count before paging. Try `type:URL_REQUEST sort:duration` to
+  find the longest requests first, or `-sort:duration` for shortest first.
+  Missing times appear last in either direction.
   In a wide window, compare hostnames, results, start times, observed spans
   and record counts across sources. **Observed** measures the time between
   the first and last timestamps for a source, including idle time. A complete
@@ -58,16 +70,27 @@ and closes with its originating window.
   **Back to sources** to restore the full list. The time beside each event
   is measured from the start of that source. Select
   an event to inspect its recorded fields or choose **Expand events** to
-  inspect the whole page. **Related activity** links to other sources.
+  inspect the whole page. **Final error** opens the record that established
+  a network failure. **Back to source history** resumes your previous page.
+  **Related activity** links to other sources.
   After following a link, choose **Back to previous source** to return to
   the page you were reading with the same events expanded. You can also
   return after opening the capture in a separate window.
   Choose **Chronological** to read events in capture order, with times
-  relative to the earliest timestamp in the capture. Durations appear
+  relative to the first observed timed event. Out-of-order events can have
+  negative offsets. Durations appear
   when a measured interval is available. If you follow a related source,
   **Back to events** returns to your search, page and expanded records.
   From a request, **Back to request events** restores that request's scope.
-- **Timeline** shows activity in equal intervals. Select a column or use the
+- **Timeline** starts at the first observed timed event and ends at the last
+  observation, including measured span ends. **View earlier events** shows
+  earlier timestamps and requests already active at the start of recording.
+  When a gap spans several intervals, **Select busiest period** selects the
+  contiguous activity around the busiest column. **Zoom to selection** uses
+  the event index to show the same activity series at finer resolution,
+  including starts, bytes and failures.
+  Saved summaries retain the original intervals. **Full capture** restores
+  the original range. Select a column or use the
   arrow keys. Hold Shift to extend a selection. **Range** shows the subtotal
   for each row, whose scale is independent of the other rows. **View events
   in range** finds sources with a record in the interval, including the start
@@ -98,8 +121,8 @@ A hostname can come from the start of an operation or from a related source
 such as a socket's connection job. If several names appear together, check the
 individual records before attributing a failure to one of them.
 Shared connections can serve several requests. An IP address alone does not
-identify a hostname. **View recorded events** in a summary opens the supporting
-records. **View source events** opens the full history of that source.
+identify a hostname. Expand a lookup or connection and choose **Supporting events** for
+the records behind the finding or **Full source history** for the whole source.
 
 ### Compare sources and narrow the event list
 
@@ -117,8 +140,9 @@ follow that source alone, or open a related source from an expanded record.
 Choose **Back to comparison** to resume on the same page. Changing the
 checked sources starts a new selection and removes this return option.
 
-When the capture supplies a clock offset, **UTC times** lets you correlate
-events with other logs. Expand a record for the full date and time.
+When a clock offset is available, dates use your local time zone and show
+the offset from UTC. Choose **UTC times** to correlate events with other logs.
+Expand a record for the full date, time and original tick value.
 
 Combine a plain text search with exact filters, for example
 `assets.example type:SOCKET is:error`. Use `id:28,31` to select specific
@@ -133,7 +157,10 @@ ID to follow the right one.
 
 A single `URL_REQUEST` can contain several redirect hops. Each imported hop
 has its own Traffic entry. Choose the **Request** button for a hop to inspect its
-timings, connection, cookies, redirects and early response hints. **Show in
+timings, connection, cookies, redirects and early response hints. Recorded
+milestones use elapsed time from that step's start. Shared setup may predate
+the step. When a clock offset is available, the start appears in local time
+with the UTC offset, or in UTC if you selected **UTC times**. **Show in
 Traffic** reveals and selects that request in the list or Timeline and clears
 Traffic filters. **Back to capture details** returns to the investigation.
 In Traffic, select an imported request and choose **View NetLog events** to see
@@ -144,7 +171,7 @@ request, or several. Use **Show more requests** to see additional links.
 Removing a request from Traffic leaves its original events searchable by
 original request ID while the log remains loaded. Undo restores its link.
 Select **Include original JSON** to scan private parameters as well as the
-displayed fields. This can take longer. **Show original event** opens the JSON.
+displayed fields. This can take longer. **Original JSON** opens the JSON.
 For events longer than the 32 KiB preview choose **Show full event** to page
 through the remainder.
 
@@ -176,8 +203,9 @@ choose one by its full path in the archive.
 
 Browser log imports have no fixed cap on file size, record size, decoded archive
 size, or request count. Large imports can use substantial memory. Capture details
-previews the original constants, polled data and comments. Choose **Show full
-metadata** to read the remaining information. For long addresses, open the URL
+shows the constants, polled data and comments under **Original capture
+information**. **Load more metadata** appears only when more text remains.
+Very large values use pages to keep the reader responsive. For long addresses, open the URL
 in Traffic and choose **Show full URL**. **Copy URL** copies the complete
 address. For plain files, original events are read from their positions in the open source file.
 Keep that file unchanged while inspecting it. Reopen it after an edit to
@@ -201,6 +229,18 @@ the recorded redirect time. A followed browser-local redirect also completes
 its request step. Its details identify the browser action and leave the
 network response unavailable. If records lack timestamps, file order preserves
 the request and response sequence, and the missing times appear as unavailable.
+
+Traffic labels a completed cache delivery **Cached** when Chromium recorded
+successful cache reads and delivery without network headers. The HTTP status
+can be unknown. A lookup by itself does not establish a hit. A recorded 304,
+failure or cancellation keeps its own outcome. If the log ends mid-request,
+the outcome can be unknown.
+
+**Body not recorded** means the log omitted the payload. Filtered byte counts
+can still be available. HEAD responses and HTTP 204, 205 and 304 responses
+expect no body. After a 304, Chromium can log filtered bytes from the cached
+copy. Those counts stay in the evidence and do not increase the network
+response size.
 
 A response body is available when Chromium logged the start of the request or
 its response headers before the filtered response bytes and logged a successful

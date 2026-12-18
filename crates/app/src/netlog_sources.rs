@@ -107,16 +107,48 @@ pub(crate) struct SourceInfo {
     end_ms: Option<f64>,
     related: Vec<Related>,
     hops: Vec<Hop>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    matching_request_ids: Vec<String>,
     limited: bool,
+}
+
+impl SourceInfo {
+    // Use the full request matches even when a path is shortened for display.
+    pub(super) fn mark_matching_steps(&mut self, matches: &super::RequestMatches<'_>) {
+        self.matching_request_ids = self
+            .hops
+            .iter()
+            .map(|hop| &hop.original_id)
+            .filter(|id| {
+                matches.context.contains(id.as_str()) || matches.direct.contains(id.as_str())
+            })
+            .cloned()
+            .collect();
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Hop {
+    destination: String,
+    result_kind: &'static str,
+    final_error: Option<usize>,
     original_id: String,
     host: Option<String>,
     status: Option<u16>,
     available: bool,
+}
+
+// Keep the method and resource name visible, and signal omitted text.
+fn destination_label(value: &str) -> String {
+    let mut chars = value.char_indices();
+    if let Some((prefix, _)) = chars.nth(128)
+        && let Some((tail, _)) = chars.nth_back(126)
+        && chars.next().is_some()
+    {
+        return format!("{}…{}", &value[..prefix], &value[tail..]);
+    }
+    value.to_owned()
 }
 
 fn field(event: &NetlogEvent, label: &str) -> Option<String> {
@@ -244,15 +276,79 @@ impl SourceIndex {
         self.rows.len()
     }
 
+    // Sort source metadata once per search, never a page of representative
+    // records. The record cursor identifies a whole source, even for ties.
+    pub(super) fn sorted(
+        &self,
+        sort: &str,
+        cursor: Option<u64>,
+        reverse: bool,
+    ) -> Result<std::vec::IntoIter<u64>, AppError> {
+        let key = sort.strip_prefix('-').unwrap_or(sort);
+        if !matches!(key, "duration" | "start" | "records") {
+            return Err(crate::traces::invalid(
+                "Sort sources by duration, start or records",
+            ));
+        }
+        let desc = sort.starts_with('-');
+        let mut rows: Vec<_> = self.rows.iter().collect();
+        let time = |row: &Source| {
+            if key == "start" {
+                row.first_time
+            } else {
+                row.last_time
+                    .zip(row.first_time)
+                    .map(|(last, first)| last - first)
+            }
+        };
+        rows.sort_unstable_by(|(a, left), (b, right)| {
+            let (left, right) = if desc { (right, left) } else { (left, right) };
+            let cmp = if key == "records" {
+                left.count.cmp(&right.count)
+            } else {
+                let missing = if desc {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                };
+                time(left)
+                    .unwrap_or(missing)
+                    .total_cmp(&time(right).unwrap_or(missing))
+            };
+            cmp.then_with(|| a.cmp(b))
+        });
+        let mut ids: Vec<_> = rows.into_iter().map(|(&id, _)| id).collect();
+        if reverse {
+            ids.reverse();
+        }
+        let skip = cursor.map_or(0, |id| {
+            ids.iter()
+                .position(|&v| v == id)
+                .map_or(ids.len(), |index| index + 1)
+        });
+        ids.drain(..skip);
+        Ok(ids.into_iter())
+    }
+
     pub(crate) fn outcome(&self, id: u64) -> Option<&str> {
         self.rows.get(&id)?.outcome.as_deref()
     }
 
-    pub(crate) fn record(&mut self, event: &NetlogEvent, synthetic: bool, net_error: Option<i64>) {
-        if let Some(t) = event.timestamp_ms {
-            self.start = Some(self.start.map_or(t, |v| v.min(t)));
+    fn record_time(&mut self, event: &NetlogEvent, synthetic: bool) {
+        // Chromium snapshots pre-existing requests using their creation ticks.
+        // A synthesized span end can extend the chart but cannot anchor it.
+        if let Some(t) = event.timestamp_ms
+            && !event.already_active
+        {
+            if !synthetic {
+                self.start.get_or_insert(t);
+            }
             self.end = Some(self.end.map_or(t, |v| v.max(t)));
         }
+    }
+
+    pub(crate) fn record(&mut self, event: &NetlogEvent, synthetic: bool, net_error: Option<i64>) {
+        self.record_time(event, synthetic);
         let Some(id) = event.source_id else { return };
         let kind = event.event_type.as_str();
         let row = self.rows.entry(id).or_default();
@@ -400,7 +496,11 @@ impl SourceIndex {
             // Requests are in hop order. A failed destination or discarded
             // provisional response must not inherit an earlier HTTP status.
             if let Some(row) = self.rows.get_mut(&request.source) {
-                row.outcome = request.status.map(|status| format!("HTTP {status}"));
+                row.outcome = if request.cached {
+                    Some(crate::netlog_evidence::CACHED_RESPONSE.into())
+                } else {
+                    request.status.map(|status| format!("HTTP {status}"))
+                };
             }
             for &peer in &request.linked {
                 if peer != request.source {
@@ -420,6 +520,10 @@ impl SourceIndex {
     pub(super) fn identity(&self, id: u64) -> Option<(&str, Option<&str>)> {
         let row = self.rows.get(&id)?;
         (!row.mixed_identity).then_some((&row.kind, row.original_id()))
+    }
+
+    pub(crate) fn display_id(&self, id: u64) -> Option<String> {
+        self.rows.get(&id).and_then(Source::display_id)
     }
 
     pub(crate) fn summarize(&self, summary: &mut NetlogSummarySource, requests: &Requests) {
@@ -549,10 +653,14 @@ impl SourceIndex {
         });
         let hops = requests.own(id);
         event.source_info = Some(SourceInfo {
+            matching_request_ids: Vec::new(),
             hops: hops
                 .iter()
                 .take(MAX_RELATED)
                 .map(|request| Hop {
+                    destination: destination_label(&request.destination),
+                    result_kind: request.result_kind,
+                    final_error: request.outcome.filter(|_| request.result_kind == "failed"),
                     original_id: request.original.clone(),
                     host: request.host.clone(),
                     status: request.status,
@@ -605,4 +713,15 @@ impl SourceIndex {
                 .map(|s| strings(&s.host) + strings(&s.address))
                 .sum::<usize>()) as u64
     }
+}
+
+#[test]
+fn netlog_long_destinations_keep_both_ends_on_character_boundaries() {
+    let path = format!("GET /{}/資料", "é".repeat(248));
+    assert_eq!(destination_label(&path), path);
+    let clipped = destination_label(&format!("{path}1"));
+    assert_eq!(clipped.chars().count(), 256);
+    assert!(clipped.starts_with("GET /"));
+    assert!(clipped.contains('…'));
+    assert!(clipped.ends_with("/資料1"));
 }

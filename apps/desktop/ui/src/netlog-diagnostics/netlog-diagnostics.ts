@@ -1,6 +1,7 @@
 import { WebUIElement, attr, observable } from "@microsoft/webui-framework";
-import { parseSearch, wallClock, type Interval } from "./exploration.js";
+import { parseSearch, timeBins, wallClock, type Interval } from "./exploration.js";
 import {
+  activitySeries,
   eventTiming,
   hostLabel,
   recordLine,
@@ -28,6 +29,7 @@ type EventPosition = { openRecords: number[]; rawIndex: number | null };
 type EventSearch = EventPosition & {
   search: string;
   searchText: string;
+  sourceSort: string;
   includeOriginal: boolean;
   originalChecked: boolean;
   category: string;
@@ -98,8 +100,47 @@ export class NetlogDiagnostics extends WebUIElement {
   @observable tab = "Overview";
   @observable tabs = viewTabs(this.tab);
 
+  @observable activeTab = "Overview";
+  @observable captureClock = "";
+  @observable findings: Array<{
+    label: string;
+    category: string;
+    icon: string;
+    example: NetlogSummary["dns"][number] | undefined;
+  }> = [];
+  @observable browserLine = "";
+  @observable overviewActivity: NetlogSummary["activity"] = [];
+  @observable activityGap = "";
+  @observable outsideRange = "";
+  @observable intervalLabel = "";
+  @observable timelineStart = "+0 ms";
+  @observable axisEnd = "";
+  @observable focused = false;
+  @observable canZoom = false;
+  @observable zoomStatus = "";
+  private zoomRead: { traceId: string; searchId: string } | null = null;
+  private zoom: Pick<NetlogSummary, "activity" | "bins" | "intervalMs" | "lastTick"> | null = null;
+  private resumeEvents: ReturnType<NetlogDiagnostics["position"]> | undefined;
   tabChanged(): void {
-    this.tabs = viewTabs(this.tab);
+    this.activeTab = this.summaryDrillDown ? "Events" : this.tab;
+    this.tabs = viewTabs(this.activeTab);
+  }
+  summaryDrillDownChanged(): void {
+    this.tabChanged();
+  }
+  example(value: string): void {
+    this.searchInput.value = value;
+    this.focusSearch();
+  }
+  showOutcome(kind: string, label: string, event: MouseEvent): void {
+    this.openFilteredEvents(event, { requestOutcome: kind, label }, true);
+  }
+  showEarlier(event: MouseEvent): void {
+    this.openFilteredEvents(
+      event,
+      { earlierOnly: true, label: "Earlier or already active" },
+      false,
+    );
   }
   @observable bins: NetlogSummary["bins"] = [];
   @observable timelineRows: Array<NetlogSummary["activity"][number] & { subtotal: string }> = [];
@@ -118,6 +159,10 @@ export class NetlogDiagnostics extends WebUIElement {
   private matchCount: number | undefined;
   binControls!: HTMLElement;
 
+  @observable sourceSort = "";
+  @observable sortError = "";
+  @observable requestSteps = "";
+  @observable diagnosticCount = "";
   @observable grouped = false;
   @observable chronological = true;
   groupedChanged(): void {
@@ -157,8 +202,11 @@ export class NetlogDiagnostics extends WebUIElement {
         ? "Back to request events"
         : "Back to events";
     } else {
-      this.backLabel =
-        "comparing" in last && last.comparing ? "Back to comparison" : "Back to previous source";
+      this.backLabel = last.link?.startsWith("error-")
+        ? "Back to source history"
+        : "comparing" in last && last.comparing
+          ? "Back to comparison"
+          : "Back to previous source";
     }
   }
   private historyRevision = 0;
@@ -249,6 +297,7 @@ export class NetlogDiagnostics extends WebUIElement {
   }
 
   disconnectedCallback(): void {
+    this.cancelZoom();
     this.summaryLinksRevision++;
     this.cancelHistory();
     this.eventsGeneration++;
@@ -294,6 +343,7 @@ export class NetlogDiagnostics extends WebUIElement {
 
   private navigate(navigation: NetlogNavigation | null, origin?: EventSearch): Promise<void> {
     this.navigation = navigation;
+    this.sourceSort = origin?.sourceSort ?? "";
     this.search = origin?.search ?? "";
     this.includeOriginal = origin?.includeOriginal ?? false;
     if (this.originalInput) {
@@ -303,8 +353,10 @@ export class NetlogDiagnostics extends WebUIElement {
     if (this.searchInput) {
       this.searchInput.value = origin?.searchText ?? "";
     }
+    // Related sources have independent histories. Restore the original
+    // outcome or time selection only when returning to the previous view.
+    this.activeRange = origin?.range ?? null;
     if (origin) {
-      this.activeRange = origin.range;
       this.previousPages = origin.previousPages;
       this.matchCount = origin.matchCount;
     }
@@ -316,7 +368,10 @@ export class NetlogDiagnostics extends WebUIElement {
   }
 
   showSourceEvents(sourceId: NetlogSourceId, event: MouseEvent): void {
-    this.openSummaryEvents({ sourceId }, event);
+    this.startSummaryDrillDown(event);
+    this.grouped = true;
+    void this.loadEvents();
+    void this.selectSource(sourceId);
   }
 
   private openSummaryEvents(navigation: NetlogNavigation, event: MouseEvent): void {
@@ -332,6 +387,7 @@ export class NetlogDiagnostics extends WebUIElement {
   private currentSearch(): EventSearch {
     return {
       search: this.search,
+      sourceSort: this.sourceSort,
       searchText: this.searchInput.value,
       includeOriginal: this.includeOriginal,
       originalChecked: this.originalInput.checked,
@@ -357,10 +413,21 @@ export class NetlogDiagnostics extends WebUIElement {
         eventHeight: this.summaryEventHeight ?? `${this.eventBrowser.offsetHeight}px`,
       },
     };
+    this.cancelZoom();
     this.summaryReturn = origin;
     this.summaryEventHeight = null;
     this.summaryDrillDown = true;
+    this.grouped = false;
+    this.activeRange = null;
+    this.sourceSort = "";
+    this.comparison = [];
     return () => this.summaryReturn === origin && focus();
+  }
+
+  // Escape goes up one level. The named return button always goes
+  // straight to the tab it names, even deep in a dependency trail.
+  escapeDrillDown(): Promise<void> {
+    return this.sourceTrail.length ? this.backToSources() : this.backToSummary();
   }
 
   async backToSummary(): Promise<void> {
@@ -372,6 +439,7 @@ export class NetlogDiagnostics extends WebUIElement {
     // Keep the scroller from clamping the old position while the event page reloads.
     this.summaryEventHeight = origin?.local?.eventHeight ?? null;
     this.summaryDrillDown = false;
+    this.grouped = false;
     this.sourceTrail = [];
     void this.navigate(null, origin?.search);
     await this.$whenRendered();
@@ -415,30 +483,68 @@ export class NetlogDiagnostics extends WebUIElement {
     this.refreshSnapshots();
   }
 
-  selectInterval(index: number, extend = false): void {
+  async viewTimeline(): Promise<void> {
+    const focus = captureFocus(this);
     const summary = this.summary;
-    if (!summary?.bins[index]) {
+    this.changeTab("Timeline");
+    await this.$whenRendered();
+    if (this.isConnected && summary === this.summary && this.activeTab === "Timeline" && focus()) {
+      this.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus();
+    }
+  }
+
+  selectInterval(index: number, extend = false): void {
+    if (!(this.zoom ?? this.summary)?.bins[index]) {
       return;
     }
+    this.cancelZoom();
     if (!extend) {
       this.rangeAnchor = index;
     }
     this.rangeEnd = index;
+    this.refreshInterval();
+  }
+
+  private refreshInterval(): void {
+    const summary = this.summary;
+    const plot = this.zoom ?? summary;
+    const index = this.rangeEnd;
+    if (!summary || !plot?.bins[index]) {
+      return;
+    }
+    this.focused = !!this.zoom;
+    this.canZoom = plot.intervalMs > 1 && !!summary.originalEventsAvailable;
+    this.intervalLabel = ms(plot.intervalMs);
+    this.timelineStart = plot.bins[0]!.label;
+    const origin = summary.firstTick ?? summary.bins[0]!.tick;
+    this.axisEnd = "+" + ms((plot.lastTick ?? plot.bins.at(-1)!.tick + plot.intervalMs) - origin);
     const low = Math.min(this.rangeAnchor, index);
     const high = Math.max(this.rangeAnchor, index);
-    const start = summary.bins[low]!;
-    const stop = summary.bins[high]!.tick + summary.intervalMs;
-    this.bins = summary.bins.map((bin) => ({
+    const start = plot.bins[low]!;
+    const stop = plot.bins[high]!.tick + plot.intervalMs;
+    const bins = this.utc ? timeBins(plot.activity, origin, summary.clockOffset, true) : plot.bins;
+    this.bins = bins.map((bin) => ({
       ...bin,
       selected: bin.index >= low && bin.index <= high,
       tabIndex: bin.index === index ? 0 : -1,
     }));
-    const last = ms(stop - (summary.firstTick ?? summary.bins[0]!.tick));
+    const observedEnd = Math.min(stop, plot.lastTick ?? stop);
+    const last = ms(observedEnd - (summary.firstTick ?? plot.bins[0]!.tick));
     this.range = { startMs: start.from, endMs: stop, label: start.label + " to +" + last };
-    this.rangeClock = start.clock
-      ? start.clock + " to " + wallClock(summary.clockOffset, stop)
+    this.rangeClock = summary.clockOffset
+      ? wallClock(summary.clockOffset, start.from, this.utc) +
+        " to " +
+        wallClock(summary.clockOffset, observedEnd, this.utc)
       : "";
-    this.timelineRows = summary.activity.map((row) => ({
+    const total = this.overviewActivity[0]?.bars.reduce((sum, b) => sum + b.count, 0) ?? 0;
+    const selected =
+      plot.activity
+        .find((row) => row.label === "Timed events")
+        ?.bars.slice(low, high + 1)
+        .reduce((sum, b) => sum + b.count, 0) ?? 0;
+    this.outsideRange =
+      total > selected ? quantity(total - selected, "timed event") + " outside selection" : "";
+    this.timelineRows = plot.activity.map((row) => ({
       ...row,
       subtotal: row.bars
         .slice(low, high + 1)
@@ -473,14 +579,123 @@ export class NetlogDiagnostics extends WebUIElement {
 
   toggleClock(): void {
     this.utc = !this.utc;
+    this.refreshClock();
+    this.refreshCache();
+    this.refreshInterval();
+    this.events = this.events.map((event) => ({ ...event, ...this.eventClock(event) }));
+  }
+  private refreshClock(): void {
+    const summary = this.summary;
+    this.captureClock = wallClock(summary?.clockOffset, summary?.firstTick, this.utc);
+  }
+  private eventClock(event: NetlogEvent) {
+    return {
+      clock: wallClock(this.summary?.clockOffset, event.timestampMs, this.utc),
+      clockTime: wallClock(this.summary?.clockOffset, event.timestampMs, this.utc, true),
+    };
+  }
+  focusActivity(): void {
+    const bars = this.overviewActivity[0]?.bars;
+    if (!bars?.length) {
+      return;
+    }
+    const busiest = bars.reduce((best, b, i) => (b.count > bars[best]!.count ? i : best), 0);
+    let low = busiest,
+      high = busiest;
+    while (low > 0 && bars[low - 1]?.count) {
+      low--;
+    }
+    while (bars[high + 1]?.count) {
+      high++;
+    }
+    this.rangeAnchor = low;
+    this.selectInterval(high, true);
   }
 
+  private cancelZoom(): void {
+    if (this.zoomRead) {
+      void invoke("netlog_cancel_search", this.zoomRead).catch(() => undefined);
+    }
+    this.zoomRead = null;
+    this.zoomStatus = "";
+  }
+  async zoomInterval(): Promise<void> {
+    const range = this.range,
+      summary = this.summary;
+    if (!range || !summary || !this.canZoom) {
+      return;
+    }
+    this.cancelZoom();
+    const read = { traceId: this.traceId, searchId: crypto.randomUUID() };
+    const focus = captureFocus(this);
+    this.zoomRead = read;
+    this.zoomStatus = "Reading timed records…";
+    try {
+      const { activity } = await invoke<NetlogEventPage>("netlog_events", {
+        traceId: read.traceId,
+        query: {
+          timelineOnly: true,
+          searchId: read.searchId,
+          startMs: range.startMs,
+          endMs: range.endMs,
+        },
+      });
+      if (this.zoomRead !== read) {
+        return;
+      }
+      this.zoomRead = null;
+      if (!activity?.width) {
+        this.zoomStatus = "No timed records in this selection.";
+        return;
+      }
+      const series = activitySeries(
+        activity.bins,
+        activity.width,
+        summary.firstTick,
+        summary.activity,
+      );
+      const bins = timeBins(series, summary.firstTick, summary.clockOffset);
+      if (!bins.length || activity.width >= (this.zoom ?? summary).intervalMs) {
+        this.zoomStatus = "Select fewer columns for a closer view.";
+        return;
+      }
+      const zoom = {
+        activity: series,
+        bins,
+        intervalMs: activity.width,
+        lastTick: activity.lastTick,
+      };
+      this.zoom = zoom;
+      this.rangeAnchor = 0;
+      this.selectInterval(bins.length - 1, true);
+      if (!this.canZoom && focus()) {
+        await this.$whenRendered();
+        if (this.isConnected && this.zoom === zoom && this.activeTab === "Timeline" && focus()) {
+          this.binControls.querySelector<HTMLButtonElement>('button[tabindex="0"]')?.focus();
+        }
+      }
+    } catch (error: unknown) {
+      if (this.zoomRead === read) {
+        this.zoomRead = null;
+        this.zoomStatus = describeError(error);
+      }
+    }
+  }
   resetTimeline(): void {
+    this.cancelZoom();
+    this.zoom = null;
+    this.focused = false;
+    this.outsideRange = "";
     if (this.summary?.bins.length) {
       this.rangeAnchor = 0;
       this.selectInterval(this.summary.bins.length - 1, true);
       const start = this.summary.firstTick ?? this.summary.bins[0]!.tick;
-      this.timelineEnd = "+" + ms(this.summary.bins.at(-1)!.tick + this.summary.intervalMs - start);
+      this.timelineEnd =
+        "+" +
+        ms(
+          (this.summary.lastTick ?? this.summary.bins.at(-1)!.tick + this.summary.intervalMs) -
+            start,
+        );
     } else {
       this.bins = [];
       this.range = null;
@@ -489,12 +704,11 @@ export class NetlogDiagnostics extends WebUIElement {
     }
   }
 
-  showInterval(): void {
+  showInterval(event: MouseEvent): void {
     if (!this.range) {
       return;
     }
-    this.changeTab("Events", this.range);
-    this.focusSearch();
+    this.openFilteredEvents(event, this.range, true);
   }
   clearIntervalFilter(): void {
     this.activeRange = null;
@@ -529,11 +743,32 @@ export class NetlogDiagnostics extends WebUIElement {
             this.cacheState === row.state),
       ) ?? [];
     this.cacheMatches = rows.length;
-    this.cacheRows = rows.slice(0, this.cacheLimit);
+    this.cacheRows = rows.slice(0, this.cacheLimit).map((row) => ({
+      ...row,
+      expires: wallClock(this.summary?.clockOffset, row.expiryTick, this.utc) || row.expires,
+    }));
   }
-  findHost(host: string): void {
-    this.changeTab("Events", null, host);
-    this.focusSearch();
+  findHost(host: string, event: MouseEvent): void {
+    this.openFilteredEvents(event, null, true, host);
+  }
+
+  private openFilteredEvents(
+    event: MouseEvent,
+    range: Interval | null,
+    grouped: boolean,
+    search = "",
+  ): void {
+    const focus = this.startSummaryDrillDown(event);
+    this.activeRange = range;
+    this.grouped = grouped;
+    this.searchInput.value = search;
+    this.search = search;
+    void this.loadEvents();
+    void this.$whenRendered().then(() => {
+      if (this.isConnected && this.summaryDrillDown && focus()) {
+        this.focusSearch();
+      }
+    });
   }
 
   private expandedRecords(): number[] {
@@ -541,10 +776,15 @@ export class NetlogDiagnostics extends WebUIElement {
   }
 
   bookmark() {
+    return { ...this.position(), prior: this.tab === "Events" ? undefined : this.resumeEvents };
+  }
+  private position() {
     return {
       tab: this.tab,
+      zoom: this.zoom,
       rangeAnchor: this.rangeAnchor,
       rangeEnd: this.rangeEnd,
+      sourceSort: this.sourceSort,
       activeRange: this.activeRange,
       utc: this.utc,
       cacheSearch: this.cacheSearch,
@@ -575,11 +815,39 @@ export class NetlogDiagnostics extends WebUIElement {
     };
   }
 
-  async restoreBookmark(view: ReturnType<NetlogDiagnostics["bookmark"]>): Promise<void> {
-    this.changeTab(view.tab);
+  async restoreBookmark(
+    view: ReturnType<NetlogDiagnostics["bookmark"]>,
+    suspended = false,
+  ): Promise<void> {
+    if (suspended) {
+      // Keep filters and positions through Undo, including nested visits,
+      // without implicitly opening any previously disclosed original JSON.
+      for (const saved of [view, view.prior]) {
+        if (!saved) {
+          continue;
+        }
+        saved.raw = null;
+        if (saved.summarySearch) {
+          saved.summarySearch.rawIndex = null;
+        }
+        for (const visit of saved.trail) {
+          if ("list" in visit) {
+            visit.list.rawIndex = null;
+          } else {
+            visit.rawIndex = null;
+          }
+        }
+      }
+    }
+    this.resumeEvents = view.prior;
+    this.zoom = view.zoom;
+    this.tab = view.tab;
+    this.refreshSnapshots();
     this.utc = view.utc;
+    this.refreshClock();
     this.rangeAnchor = view.rangeAnchor;
     this.selectInterval(view.rangeEnd, true);
+    this.sourceSort = view.sourceSort ?? "";
     this.activeRange = view.activeRange;
     this.cacheSearch = view.cacheSearch;
     this.cacheState = view.cacheState;
@@ -595,7 +863,6 @@ export class NetlogDiagnostics extends WebUIElement {
     this.includeOriginal = view.includeOriginal;
     this.category = view.category;
     this.previousPages = view.previous;
-    this.sourceTrail = view.trail;
     if (!this.summary?.originalEventsAvailable) {
       return;
     }
@@ -605,6 +872,7 @@ export class NetlogDiagnostics extends WebUIElement {
     // newer click can replace the history without changing the list query.
     const position = { openRecords: view.openRecords, rawIndex: view.raw };
     const pending = this.loadEvents(view.page, true, view.grouped ? undefined : position);
+    this.sourceTrail = view.trail;
     let history = this.historyRevision;
     const selection = this.comparison;
     const current = () =>
@@ -637,12 +905,31 @@ export class NetlogDiagnostics extends WebUIElement {
     }
   }
 
-  changeTab(tab: string, interval: Interval | null = null, search = ""): void {
-    if (this.tab === tab && !this.summaryDrillDown) {
+  changeTab(tab: string): void {
+    if (this.activeTab === tab) {
+      return;
+    }
+    if (this.tab === "Events" && !this.summaryDrillDown) {
+      this.resumeEvents = this.position();
+    }
+    if (tab === "Events" && this.resumeEvents) {
+      void this.restoreBookmark({
+        ...this.resumeEvents,
+        prior: this.resumeEvents,
+        zoom: this.zoom,
+        utc: this.utc,
+        rangeAnchor: this.rangeAnchor,
+        rangeEnd: this.rangeEnd,
+        cacheSearch: this.cacheSearch,
+        cacheState: this.cacheState,
+        cacheLimit: this.cacheLimit,
+      });
       return;
     }
     this.tab = tab;
-    this.activeRange = interval;
+    this.cancelZoom();
+    this.sourceSort = "";
+    this.activeRange = null;
     this.snapshotLimit = pageSize;
     this.refreshSnapshots();
     this.summaryReturn = null;
@@ -650,10 +937,10 @@ export class NetlogDiagnostics extends WebUIElement {
     this.grouped = tab === "Events";
     this.sourceTrail = [];
     this.category = "";
-    this.search = search;
+    this.search = "";
     this.includeOriginal = false;
     if (this.searchInput) {
-      this.searchInput.value = search;
+      this.searchInput.value = "";
     }
     if (this.originalInput) {
       this.originalInput.checked = false;
@@ -686,7 +973,12 @@ export class NetlogDiagnostics extends WebUIElement {
   }
 
   changeMode(grouped: boolean): void {
-    if (this.grouped === grouped) {
+    if (
+      this.grouped === grouped ||
+      this.navigation?.records?.length ||
+      this.navigation?.originalRequestId ||
+      this.navigation?.sourceId != null
+    ) {
       return;
     }
     this.grouped = grouped;
@@ -696,7 +988,10 @@ export class NetlogDiagnostics extends WebUIElement {
   }
 
   async viewRequest(originalRequestId: string): Promise<void> {
-    this.changeTab("Events");
+    this.cancelZoom();
+    this.tab = "Events";
+    this.summaryDrillDown = false;
+    this.refreshSnapshots();
     this.activeRange = null;
     this.grouped = false;
     this.sourceTrail = [];
@@ -737,14 +1032,15 @@ export class NetlogDiagnostics extends WebUIElement {
     openRecords: number[] = [],
   ) {
     const compact =
-      !!source || this.comparing || (this.tab === "Events" && !this.grouped && !this.navigation);
+      !!source ||
+      this.comparing ||
+      (this.activeTab === "Events" && !this.grouped && !this.navigation?.originalRequestId);
     return events.map((event) => ({
       ...event,
       heading: eventHeading(event),
       line: compact ? recordLine(event, source) : null,
       open: !compact || openRecords.includes(event.index),
-      clock: wallClock(this.summary?.clockOffset, event.timestampMs),
-      clockTime: wallClock(this.summary?.clockOffset, event.timestampMs).split(" ")[1] ?? "",
+      ...this.eventClock(event),
       expanded: "false",
       timing: eventTiming(event),
       host: hostLabel(event.fields),
@@ -849,7 +1145,12 @@ export class NetlogDiagnostics extends WebUIElement {
     await pending;
   }
 
-  async selectSource(id: NetlogSourceId, event?: MouseEvent, related = false): Promise<void> {
+  async selectSource(
+    id: NetlogSourceId,
+    event?: MouseEvent,
+    related = false,
+    target?: number,
+  ): Promise<void> {
     if (this.grouped && !related && event && (event.ctrlKey || event.metaKey || event.shiftKey)) {
       this.markSource(id, event);
       return;
@@ -867,6 +1168,14 @@ export class NetlogDiagnostics extends WebUIElement {
       const pending = this.navigate({ sourceId: id });
       this.focusSearch();
       return pending;
+    }
+    if (target != null && this.activeSource === id && this.events[0]?.index === target) {
+      if (!this.events[0].open) {
+        this.toggleRecord(target);
+      }
+      this.historyPane.scrollTo(0, 0);
+      this.historyPane.focus({ preventScroll: true });
+      return;
     }
     if (!related) {
       this.anchor = id;
@@ -891,7 +1200,13 @@ export class NetlogDiagnostics extends WebUIElement {
     this.selectedRecords = true;
     this.historyPages = [];
     const focus = captureFocus(this);
-    const pending = this.loadHistory(id, {});
+    const pending =
+      target == null
+        ? this.loadHistory(id, {})
+        : this.loadHistory(id, target > 0 ? { after: target - 1 } : {}, {
+            openRecords: [target],
+            rawIndex: null,
+          });
     await this.$whenRendered();
     if (this.isConnected && this.selectedRecords && this.activeSource === id && focus()) {
       // In a narrow window the source list gives way to the history. Bring the
@@ -941,6 +1256,10 @@ export class NetlogDiagnostics extends WebUIElement {
         const target = this.historyPane.querySelector<HTMLButtonElement>(
           `[data-source-link="${CSS.escape(last.link)}"]`,
         );
+        const disclosure = target?.closest("details");
+        if (disclosure) {
+          disclosure.open = true;
+        }
         target?.focus({ preventScroll: true });
         target?.scrollIntoView({ block: "nearest" });
       }
@@ -975,6 +1294,20 @@ export class NetlogDiagnostics extends WebUIElement {
         this.focusSearch();
       }
     }
+  }
+
+  private describeSource(row: NetlogEvent) {
+    // Opening a source fetches its unfiltered history. Retain the step
+    // matches from the source list when paging or refreshing Traffic links.
+    const matches =
+      row.sourceInfo?.matchingRequestIds ??
+      (this.selected?.id === row.sourceId ? this.selected?.matchingRequestIds : undefined);
+    return sourceView(
+      row,
+      this.summary?.firstTick ?? null,
+      matches,
+      this.activeRange?.requestOutcome,
+    );
   }
 
   async loadHistory(
@@ -1020,7 +1353,7 @@ export class NetlogDiagnostics extends WebUIElement {
         return;
       }
       if (!this.comparing && page.events[0]) {
-        this.selected = sourceView(page.events[0], this.summary?.firstTick ?? null);
+        this.selected = this.describeSource(page.events[0]);
       } else {
         this.selected = null;
       }
@@ -1063,9 +1396,30 @@ export class NetlogDiagnostics extends WebUIElement {
   }
 
   summaryChanged(): void {
+    this.resumeEvents = undefined;
+    this.sourceSort = "";
+    this.browserLine =
+      this.summary?.browser
+        .filter((f) => ["Browser", "Version", "Platform"].includes(f.label))
+        .map((f) => f.value)
+        .join(" · ") ?? "";
+    this.overviewActivity =
+      this.summary?.activity.filter((row) => row.label === "Timed events") ?? [];
+    this.intervalLabel = ms(this.summary?.intervalMs);
+    let gap = 0,
+      longest = 0;
+    for (const bar of this.overviewActivity[0]?.bars ?? []) {
+      gap = bar.count ? 0 : gap + 1;
+      longest = Math.max(longest, gap);
+    }
+    this.activityGap =
+      longest >= 3
+        ? ms(longest * (this.summary?.intervalMs ?? 0)) + " without recorded activity"
+        : "";
     this.comparison = [];
     this.activeRange = null;
     this.utc = false;
+    this.refreshClock();
     this.cacheSearch = "";
     this.cacheState = "";
     this.cacheLimit = pageSize;
@@ -1088,7 +1442,12 @@ export class NetlogDiagnostics extends WebUIElement {
     this.connections = this.summaryRows("connections", pageSize);
     void this.refreshSummaryLinks();
     if (summary) {
+      this.requestSteps =
+        quantity(summary.requestCount, "request step") +
+        " · " +
+        quantity(summary.requestSourceCount, "request source");
       this.failureCount = quantity(summary.failedEventCount, "failure event");
+      this.diagnosticCount = quantity(summary.failedEventCount, "diagnostic event");
       this.lookupCount = summary.dnsLookups
         ? `${quantity(summary.dnsLookups, "lookup start")} recorded`
         : "No lookup starts recorded";
@@ -1097,6 +1456,27 @@ export class NetlogDiagnostics extends WebUIElement {
       this.socketFailureCount = quantity(summary.socketFailures, "connection failure event");
       this.secureConnectionCount = quantity(summary.tlsHandshakes, "secure connection attempt");
       this.tlsFailureCount = quantity(summary.tlsFailures, "TLS failure event");
+      this.findings = [
+        { icon: "dns", count: summary.dnsFailures, label: this.dnsFailureCount },
+        { icon: "socket", count: summary.socketFailures, label: this.socketFailureCount },
+        { icon: "tls", count: summary.tlsFailures, label: this.tlsFailureCount },
+        {
+          icon: "request",
+          count: summary.requestFailures,
+          label: quantity(summary.requestFailures, "request failure event"),
+        },
+        {
+          icon: "other",
+          count: summary.otherFailures,
+          label: quantity(summary.otherFailures, "other failure event"),
+        },
+      ]
+        .filter((row) => row.count)
+        .map((row) => ({
+          ...row,
+          category: row.icon + ":failures",
+          example: summary.examples[row.icon],
+        }));
     }
     this.sourceTrail = [];
     this.category = "";
@@ -1235,9 +1615,12 @@ export class NetlogDiagnostics extends WebUIElement {
           }
         }
       }
-      const info = [...updates.values()].find((row) => row.sourceInfo)?.sourceInfo;
-      if (info && this.selected) {
-        this.selected = { ...this.selected, info };
+      const refreshed = [...updates.values()].find(
+        (row) => row.sourceInfo && row.sourceId === sourceId,
+      );
+      if (refreshed && this.selected) {
+        // Rebuild the displayed steps too, including their current Traffic links.
+        this.selected = this.describeSource(refreshed);
       }
       this.events = this.events.map((row) => {
         const update = updates.get(row.index);
@@ -1305,6 +1688,16 @@ export class NetlogDiagnostics extends WebUIElement {
         void this.refreshLinks();
       }
     }
+  }
+
+  sortSources(event: Event): void {
+    this.sourceSort = (event.currentTarget as HTMLSelectElement).value;
+    const applied = this.search;
+    this.search = applied.replace(/(^|\s)-?sort:\S+/giu, "").trim();
+    if (this.searchInput.value.trim() === applied) {
+      this.searchInput.value = this.search;
+    }
+    void this.loadEvents();
   }
 
   submitSearch(event: SubmitEvent): void {
@@ -1384,6 +1777,11 @@ export class NetlogDiagnostics extends WebUIElement {
     }
     this.cancelHistory();
     this.cancelSearch();
+    // A new source list replaces the split-pane history. Chronological
+    // navigation keeps its own trail while it loads linked event lists.
+    if (this.grouped) {
+      this.sourceTrail = [];
+    }
     this.selected = null;
     this.comparing = false;
     this.selectedRecords = false;
@@ -1402,11 +1800,9 @@ export class NetlogDiagnostics extends WebUIElement {
     if (
       !this.summary?.originalEventsAvailable ||
       !this.traceId ||
-      (!this.eventsOnly &&
-        !this.summaryDrillDown &&
-        this.tab !== "Overview" &&
-        this.tab !== "Events")
+      (!this.eventsOnly && !this.summaryDrillDown && this.tab !== "Events")
     ) {
+      this.events = [];
       this.pendingRestore = undefined;
       this.summaryEventHeight = null;
       this.eventBusy = false;
@@ -1422,7 +1818,14 @@ export class NetlogDiagnostics extends WebUIElement {
     this.eventStatus = "Loading recorded events…";
     const [category, failure] = this.category.split(":");
     const filters = parseSearch(this.search);
-    const countMatches = this.tab === "Events" && cursors.before == null && cursors.after == null;
+    this.sortError =
+      filters.sortError ||
+      (filters.sourceSort && !this.grouped ? "Sorting applies in the Sources view." : "");
+    if (filters.sourceSort && this.grouped) {
+      this.sourceSort = filters.sourceSort;
+    }
+    const countMatches =
+      this.activeTab === "Events" && cursors.before == null && cursors.after == null;
     if (!keepPageHistory) {
       this.matchCount = undefined;
     }
@@ -1437,10 +1840,13 @@ export class NetlogDiagnostics extends WebUIElement {
           sourceIds: filters.sourceIds,
           sourceTypes: filters.sourceTypes,
           countMatches,
+          earlierOnly: this.activeRange?.earlierOnly,
           startMs: this.activeRange?.startMs,
           endMs: this.activeRange?.endMs,
           includeOriginal: this.includeOriginal,
           groupSources: this.grouped,
+          sourceSort: (this.grouped && this.sourceSort) || undefined,
+          requestOutcome: this.activeRange?.requestOutcome,
           category: category || null,
           failuresOnly: !!failure || filters.failuresOnly,
           limit: pageSize,
@@ -1454,7 +1860,7 @@ export class NetlogDiagnostics extends WebUIElement {
       }
       if (this.grouped) {
         this.sources = page.events.map((row) => ({
-          ...sourceView(row, this.summary?.firstTick ?? null),
+          ...this.describeSource(row),
           checked: this.isChecked(row.sourceId),
           active: row.sourceId === this.selected?.id,
         }));
@@ -1462,7 +1868,7 @@ export class NetlogDiagnostics extends WebUIElement {
       } else {
         this.events = this.present(page.events, undefined, restore?.openRecords);
         if (this.navigation?.sourceId != null && page.events[0]) {
-          this.selected = sourceView(page.events[0], this.summary?.firstTick ?? null);
+          this.selected = this.describeSource(page.events[0]);
           this.navigationLabel = "Source " + sourceDisplayId(page.events[0]);
         }
       }
@@ -1486,7 +1892,11 @@ export class NetlogDiagnostics extends WebUIElement {
           : "No matching events.";
     } catch (error: unknown) {
       if (current()) {
-        this.events = [];
+        // A summary link may start a source history independently of the
+        // source list. A failed list read must not erase a successful history.
+        if (!this.grouped) {
+          this.events = [];
+        }
         this.nextCursor = this.previousCursor = null;
         this.hasPrevious = this.hasNext = false;
         this.eventStatus = "";
@@ -1578,6 +1988,7 @@ export class NetlogDiagnostics extends WebUIElement {
       id,
       button: event.currentTarget as HTMLButtonElement,
       reveal,
+      utc: this.utc,
     } satisfies NetlogRequestLink);
   }
 }

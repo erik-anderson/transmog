@@ -1,0 +1,159 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+
+const output = await build({
+  stdin: {
+    contents: [
+      'export * from "./netlog-diagnostics/exploration.ts"',
+      'export * from "./netlog-diagnostics/presentation.ts"',
+      'export * from "./traffic-workspace/capture-details.ts"',
+    ].join("\n"),
+    resolveDir: fileURLToPath(new URL("../src/", import.meta.url)),
+  },
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  write: false,
+});
+const {
+  wallClock,
+  eventTiming,
+  captureDetails,
+  sourceLabel,
+  sourceView,
+  activitySeries,
+  parseSearch,
+} = await import(
+  "data:text/javascript;base64," + Buffer.from(output.outputFiles[0].text).toString("base64")
+);
+
+test("NetLog clock uses the offset once and follows local DST and date boundaries", () => {
+  const previous = process.env.TZ;
+  try {
+    process.env.TZ = "America/Los_Angeles";
+    const before = Date.parse("2026-03-08T09:59:59.999Z");
+    assert.equal(wallClock(before, 0), "2026-03-08 01:59:59.999 UTC−08:00");
+    assert.equal(wallClock(before, 1), "2026-03-08 03:00:00.000 UTC−07:00");
+    assert.equal(wallClock(before, 1, true), "2026-03-08 10:00:00.000 UTC");
+    process.env.TZ = "Asia/Kathmandu";
+    assert.equal(
+      wallClock(Date.parse("2026-12-31T18:15:00Z"), 0),
+      "2027-01-01 00:00:00.000 UTC+05:45",
+    );
+    assert.equal(wallClock(null, 72000000), "");
+  } finally {
+    if (previous == null) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
+});
+
+test("Capture duration is independent of browser uptime, bin rounding and omitted constants", () => {
+  for (const tick of [0, 72000000]) {
+    const details = captureDetails({
+      id: "real",
+      name: "capture",
+      notes: [],
+      contextTruncated: true,
+      context: {
+        netlog: {
+          timeTickOffset: 1767225600000,
+          captureStartMs: tick,
+          captureEndMs: tick + 3176,
+          intervalMs: 128,
+          activity: { [tick]: [0, 0, 0, 0, 0, 0, 1], [tick + 3072]: [0, 0, 0, 0, 0, 0, 1] },
+          eventCount: 2,
+        },
+      },
+    });
+    assert.match(details.summary, /3\.176 s$/u);
+    assert.equal(details.netlog.bins[0].label, "+0 ms");
+    assert.equal(details.netlog.clockOffset, 1767225600000);
+    assert.equal(details.netlog.failureTotalKnown, false);
+  }
+  assert.equal(eventTiming({ offsetMs: -12.125 }), "-12.125 ms");
+  assert.equal(sourceLabel([]), "");
+  assert.equal(sourceLabel([{ label: "Remote address", value: "127.0.0.1:443" }]), "127.0.0.1:443");
+});
+
+test("source search identifies redirect steps and accepts Viewer duration order", () => {
+  const filters = parseSearch("type:URL_REQUEST sort:duration /api/checkout");
+  assert.equal(filters.sourceSort, "-duration");
+  assert.deepEqual(filters.sourceTypes, ["URL_REQUEST"]);
+  assert.equal(filters.search, "/api/checkout");
+  assert.equal(parseSearch("-sort:duration").sourceSort, "duration");
+  assert.match(parseSearch("sort:mystery").sortError, /Sort sources/);
+  const info = {
+    hosts: ["example.test"],
+    count: 4,
+    related: [],
+    hops: [
+      { originalId: "262:1", destination: "GET /redirect", status: 302, resultKind: "redirect" },
+      {
+        originalId: "262:2",
+        destination: "GET /api/checkout",
+        status: 200,
+        resultKind: "completed",
+      },
+    ],
+  };
+  const event = { fields: [], sourceId: "262", sourceType: "URL_REQUEST", sourceInfo: info };
+  assert.equal(sourceView(event, 0).destination, "GET /redirect → GET /api/checkout");
+  const row = sourceView(event, 0, ["262:2"]);
+  assert.equal(row.destination, "GET /api/checkout");
+  assert.equal(row.matchedStep, "262:2");
+  assert.equal(row.result, "HTTP 200");
+  assert.equal(row.hops[1].matched, true);
+  assert.equal(
+    sourceView(event, 0, ["262:1", "262:2"]).destination,
+    "GET /redirect → GET /api/checkout",
+  );
+  const completed = sourceView(event, 0, ["262:1", "262:2"], "completed");
+  assert.equal(completed.matchedStep, "262:2");
+  assert.equal(completed.result, "HTTP 200");
+  info.hops.unshift({
+    originalId: "262:0",
+    destination: "GET /landing",
+    status: 301,
+    resultKind: "redirect",
+  });
+  const redirect = sourceView(event, 0, ["262:1"], "redirect");
+  assert.equal(redirect.matchedStep, "262:1");
+  assert.equal(redirect.result, "HTTP 302");
+  assert.equal(sourceView(event, 0, [], "redirect").result, "HTTP 301 → HTTP 302");
+  info.hops = [{ originalId: "262:1", destination: "GET /api/checkout", resultKind: "cached" }];
+  info.failure = "Failed attempt";
+  assert.equal(sourceView(event, 0).result, "Cached");
+  assert.equal(sourceView(event, 0).failed, false);
+});
+
+test("request counts stay separate from diagnostic events and zoom retains empty series", () => {
+  const details = captureDetails({
+    id: "sample",
+    name: "test",
+    notes: [],
+    context: {
+      netlog: {
+        eventCount: 9,
+        requestCount: 3,
+        requestSourceCount: 3,
+        outcomes: { cached: 1, completed: 1, httpError: 1 },
+        failedEventCount: 6,
+        diagnosticGroups: { "ERROR (-3)": 2, "DNS (-1)": 4 },
+      },
+    },
+  });
+  assert.deepEqual(
+    details.netlog.outcomes.map((row) => row.label),
+    ["1 HTTP error response", "1 cache hit", "1 completed response"],
+  );
+  assert.equal(details.netlog.diagnosticGroups[0].count, 4);
+  const original = activitySeries({ 0: [1, 1, 1, 1, 1, 1, 1] }, 1, 0);
+  const zoom = activitySeries({ 0: [0, 0, 0, 0, 0, 0, 1] }, 1, 0, original);
+  assert.deepEqual(
+    zoom.map((row) => row.label),
+    original.map((row) => row.label),
+  );
+  assert.equal(zoom[0].total, "0");
+});

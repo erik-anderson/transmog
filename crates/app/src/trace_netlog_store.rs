@@ -571,6 +571,8 @@ pub(super) const HAS_URL: u16 = 1 << 4;
 pub(super) const IS_JOB: u16 = 1 << 5;
 pub(super) const IS_TRANSPORT: u16 = 1 << 6;
 const FAILED: u16 = 1 << 7;
+pub(super) const HAS_ACTIVITY: u16 = 1 << 14;
+pub(super) const EARLIER: u16 = 1 << 13;
 pub(super) const IS_CONTEXT: u16 = 1 << 11;
 // Private to the on-disk source order. Every row of a source shares this bit.
 const ORDER_BY_RECORD: u16 = 1 << 12;
@@ -606,6 +608,10 @@ impl Event {
 
     pub(crate) fn category(self) -> &'static str {
         CATEGORIES[usize::from((self.flags() >> 8) & 7)]
+    }
+
+    pub(crate) fn earlier(self) -> bool {
+        self.flags() & EARLIER != 0
     }
 
     pub(crate) fn failed(self) -> bool {
@@ -655,6 +661,8 @@ fn past_setup(time: Option<f64>, record: usize, setup: Option<Setup>) -> bool {
 
 #[derive(Debug)]
 pub(crate) struct Request {
+    pub(crate) result_kind: &'static str,
+    pub(crate) destination: String,
     pub(crate) original: String,
     pub(crate) exchange: String,
     pub(crate) source: u64,
@@ -667,6 +675,7 @@ pub(crate) struct Request {
     pub(crate) start_time: Option<f64>,
     pub(crate) setup: Option<Setup>,
     pub(crate) status: Option<u16>,
+    pub(crate) cached: bool,
     pub(crate) outcome: Option<usize>,
     pub(crate) response_read_error: Option<usize>,
     pub(crate) observations: String,
@@ -726,6 +735,7 @@ impl Requests {
         let payload = size_of::<Request>()
             + request.original.capacity()
             + request.original.len()
+            + request.destination.capacity()
             + request.host.as_ref().map_or(0, String::capacity)
             + request.exchange.capacity()
             + request.observations.capacity()
@@ -819,6 +829,7 @@ impl Requests {
             .iter()
             .map(|request| {
                 request.original.capacity()
+                    + request.destination.capacity()
                     + request.host.as_ref().map_or(0, String::capacity)
                     + request.exchange.capacity()
                     + request.observations.capacity()
@@ -1366,6 +1377,43 @@ impl<'a> Reader<'a> {
         }))
     }
 
+    // Reuse one disk reader across a custom sort. Once a source matches,
+    // skip its remaining events, including any synthetic span ends.
+    pub(crate) fn ranked_records(
+        &self,
+        mut ids: std::vec::IntoIter<u64>,
+    ) -> Result<impl FnMut(Option<u64>) -> Result<Option<usize>, AppError> + use<'a>, AppError>
+    {
+        let mut rows = self.data.order.reader(&self.data.events, &self.data.ends)?;
+        let len = self.data.order.len();
+        let mut current = None;
+        let mut next = 0;
+        let canceled = self.canceled;
+        Ok(move |matched| {
+            loop {
+                check(canceled)?;
+                if current.is_none() || current == matched {
+                    let Some(id) = ids.next() else {
+                        return Ok(None);
+                    };
+                    current = Some(id);
+                    next = lower_bound(0..len, |i| Ok(rows.get(i)?.source < id))?;
+                }
+                if next == len {
+                    current = None;
+                    continue;
+                }
+                let event = rows.get(next)?;
+                next += 1;
+                if Some(event.source) != current {
+                    current = None;
+                } else if !event.synthetic() {
+                    return Ok(Some(event.record()));
+                }
+            }
+        })
+    }
+
     // Compare only the selected source ranges, retaining at most a page of
     // record numbers even when a socket has millions of events. A source can
     // be in record order if any of its timestamps were missing.
@@ -1434,6 +1482,24 @@ impl<'a> Reader<'a> {
     /// local, without including private JSON in the results.
     pub(crate) fn original_contains(&self, lower: &str) -> bool {
         std::str::from_utf8(&self.buffer).is_ok_and(|record| record.to_lowercase().contains(lower))
+    }
+
+    // Most events only contribute to record and failure totals. Decode
+    // just the starts and transfers that contributed to the other series.
+    pub(crate) fn activity_sample(
+        &mut self,
+        record: usize,
+        meta: Event,
+    ) -> Result<[u64; 7], AppError> {
+        if meta.flags() & HAS_ACTIVITY == 0 {
+            return Ok([0, 0, 0, 0, 0, u64::from(meta.failed()), 1]);
+        }
+        let (value, original) = self.value(record, meta.range(), false)?;
+        let event = super::netlog::project_record(&self.names, record, original, &value);
+        Ok(crate::netlog_evidence::Activity::counts(
+            &event,
+            &value["params"],
+        ))
     }
 
     pub(crate) fn projection(

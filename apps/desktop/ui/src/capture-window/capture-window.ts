@@ -19,6 +19,10 @@ export class CaptureWindow extends WebUIElement {
   @observable metadataDetails = captureDetails();
   @observable metadataError = "";
   @observable metadataPath = "";
+  @observable originalInfoOpen = false;
+  toggleOriginalInfo(event: Event): void {
+    this.originalInfoOpen = (event.currentTarget as HTMLDetailsElement).open;
+  }
   browser?: NetlogDiagnostics;
   private trace: TraceMetadata | undefined;
   private resume: CaptureView | null = null;
@@ -111,7 +115,7 @@ export class CaptureWindow extends WebUIElement {
     ) {
       const view = this.resume;
       this.resume = null;
-      restoration = this.browser.restoreBookmark(change ? { ...view, raw: null } : view);
+      restoration = this.browser.restoreBookmark(view, !!change);
     }
     try {
       await Promise.all([restoration, opening ? invoke("capture_window_ready") : undefined]);
@@ -125,16 +129,16 @@ export class CaptureWindow extends WebUIElement {
   handleKey(event: KeyboardEvent): void {
     if (!event.defaultPrevented && event.key === "Escape" && this.browser?.summaryDrillDown) {
       event.preventDefault();
-      void this.browser.backToSummary();
+      void this.browser.escapeDrillDown();
     }
   }
 
   async followRequest(event: CustomEvent<NetlogRequestLink>): Promise<void> {
-    const { originalId, reveal } = event.detail;
+    const { originalId, reveal, utc } = event.detail;
     const trace = this.trace;
     this.metadataError = "";
     try {
-      await invoke("capture_window_request", { originalId, reveal: !!reveal });
+      await invoke("capture_window_request", { originalId, reveal: !!reveal, utc });
     } catch (error: unknown) {
       if (this.isConnected && trace === this.trace) {
         this.metadataError = describeError(error);

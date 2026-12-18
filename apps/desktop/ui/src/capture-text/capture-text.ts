@@ -1,5 +1,6 @@
 import { WebUIElement, observable } from "@microsoft/webui-framework";
 import { invoke } from "@tauri-apps/api/core";
+import { captureFocus } from "../rendering.js";
 import { describeError } from "../utilities.js";
 import type { HeadView } from "../models.js";
 import type { NetlogRawEvent } from "../netlog-diagnostics/models.js";
@@ -61,6 +62,9 @@ export async function readFullBodyText(
 export class CaptureText extends WebUIElement {
   @observable source: CaptureTextSource | null = null;
   @observable preview = "";
+  @observable metadata = false;
+  @observable loaded = "";
+  @observable windowed = false;
   @observable fullLabel = "";
   @observable pageText = "";
   @observable pageNumber = 0;
@@ -83,6 +87,10 @@ export class CaptureText extends WebUIElement {
     }
     this.sourceKey = key;
     this.collapse();
+    this.metadata = this.source?.kind === "metadata";
+    if (this.metadata) {
+      void this.load(1);
+    }
     this.fullLabel = this.source
       ? {
           comparison: "Show full value",
@@ -92,7 +100,7 @@ export class CaptureText extends WebUIElement {
           header: "Show full header",
           body: "Show full text",
           event: "Show full event",
-          metadata: "Show full metadata",
+          metadata: "Load more metadata",
           inspection: "Show full metadata",
         }[this.source.kind]
       : "";
@@ -110,6 +118,8 @@ export class CaptureText extends WebUIElement {
       this.read = null;
     }
     this.loading = false;
+    this.loaded = "";
+    this.windowed = false;
     this.pageNumber = 0;
     this.removeAttribute("data-expanded");
     this.hasNext = false;
@@ -131,8 +141,8 @@ export class CaptureText extends WebUIElement {
   }
 
   async next(): Promise<void> {
-    if (this.hasNext) {
-      await this.load(this.pageNumber + 1);
+    if (this.hasNext || (this.metadata && !this.pageNumber)) {
+      await this.load(this.pageNumber + 1, this.metadata && !this.windowed);
     }
   }
 
@@ -142,7 +152,7 @@ export class CaptureText extends WebUIElement {
     }
   }
 
-  private async load(number: number): Promise<void> {
+  private async load(number: number, fromDisclosure = false): Promise<void> {
     const source = this.source,
       offset = this.offsets[number - 1];
     if (!source || this.loading || offset == null) {
@@ -150,9 +160,12 @@ export class CaptureText extends WebUIElement {
     }
     this.$emit("text-navigation", source);
     const generation = ++this.generation;
+    const focus = fromDisclosure ? captureFocus(this) : null;
     const current = () => this.isConnected && generation === this.generation;
     this.loading = true;
-    this.pageError = "";
+    if (!fromDisclosure) {
+      this.pageError = "";
+    }
     try {
       let page: Page;
       if (source.kind === "event") {
@@ -176,17 +189,34 @@ export class CaptureText extends WebUIElement {
       if (!current()) {
         return;
       }
+      this.pageError = "";
       this.offsets.length = number;
       if (page.truncated) {
         this.offsets.push(page.nextOffset ?? offset + new TextEncoder().encode(page.text).length);
       }
-      this.pageText = page.text;
+      // Append up to four chunks, then bound rendering with individual pages.
+      const append = this.metadata && number > 1 && number <= 4 && !this.windowed;
+      if (number > 4) {
+        this.windowed = true;
+      }
+      this.pageText = append ? this.pageText + page.text : page.text;
+      if (this.metadata) {
+        this.loaded =
+          (offset + new TextEncoder().encode(page.text).length).toLocaleString() + " bytes loaded";
+      }
+
       this.pageNumber = number;
       this.setAttribute("data-expanded", "");
       this.hasNext = page.truncated;
       await this.$whenRendered();
-      if (current()) {
+      if (!current()) {
+        return;
+      }
+      if (!append) {
         this.content.scrollTop = 0;
+      }
+      if ((this.windowed || !this.hasNext) && focus?.()) {
+        this.content.focus({ preventScroll: true });
       }
     } catch (error: unknown) {
       if (current()) {

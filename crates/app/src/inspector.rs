@@ -588,6 +588,9 @@ pub struct SessionDetail {
     pub terminal: String,
     /// Stable exchange state, independent of the terminal explanation.
     pub terminal_state: &'static str,
+    /// The browser delivered a cached response without a recorded HTTP status.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub browser_cached: bool,
     /// Bounded WebSocket terminal evidence.
     pub websocket: Option<String>,
     /// Missing observer sequence count for this exchange.
@@ -959,6 +962,7 @@ pub(crate) fn detail_from_snapshot(
         raw_data_truncated: raw.truncated,
         terminal: raw.terminal,
         terminal_state: snapshot.state(),
+        browser_cached: snapshot.browser_cached(),
         stream: crate::StreamSummary::from_snapshot(snapshot),
         websocket: snapshot.websocket.as_ref().map(bounded_debug),
         sequence_loss: snapshot.sequence_loss,
@@ -1038,6 +1042,13 @@ pub(crate) fn raw_data(snapshot: &SessionSnapshot, preview: bool) -> RawData {
         .collect();
     let terminal = text(match &snapshot.terminal {
         Some(SessionTerminal::Completed(_)) => "completed".to_owned(),
+        Some(SessionTerminal::BrowserResponse { cached }) => {
+            if *cached {
+                "Served from browser cache. HTTP status wasn’t recorded.".to_owned()
+            } else {
+                "Request ended. Response details unavailable.".to_owned()
+            }
+        }
         Some(SessionTerminal::BrowserLocalRedirect) => {
             "The browser followed a local redirect.".to_owned()
         }

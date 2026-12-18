@@ -10,7 +10,7 @@ use super::{
     netlog_lines::{Document, Stream},
     netlog_store::{self as disk, Index, Records, Requests},
 };
-use crate::traces::{RequestHeadGaps, import_failure, saved_failure};
+use crate::traces::{RequestHeadGaps, saved_failure};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io::Read;
@@ -689,6 +689,7 @@ pub(super) fn import(
                 let mut request_bytes = 0_u64;
                 let mut response_bytes = 0_u64;
                 let mut decoded_bytes = 0;
+                let mut body_start = extraction_start;
                 let mut redirected = None;
                 let mut redirect_record = None;
                 let mut outcome_record = None;
@@ -698,6 +699,11 @@ pub(super) fn import(
                 let mut request_sent = None;
                 let mut body_recorded = true;
                 let mut filtered_seen = false;
+                let mut encoded_chunk_seen = false;
+                let mut filtered_count: Option<u64> = None;
+                let mut cache_read = None;
+                let mut delivery_started = false;
+                let mut sent = false;
                 let mut request_finished = false;
                 let mut finished_ticks = None;
                 let mut finished_record = None;
@@ -770,6 +776,17 @@ pub(super) fn import(
                             | "HTTP_TRANSACTION_RESTART_MISDIRECTED_REQUEST"
                     );
                     if transaction_restart && !request_cancelled {
+                        // The discarded transaction cannot supply bytes or cache
+                        // evidence for its replacement, including during spool replay.
+                        body_start = stored.position;
+                        decoded_bytes = 0;
+                        response_bytes = 0;
+                        filtered_count = None;
+                        filtered_seen = false;
+                        encoded_chunk_seen = false;
+                        cache_read = None;
+                        delivery_started = false;
+                        sent = false;
                         // Chromium can log a provisional 421 or 425 before it
                         // discards that response and starts a new transaction.
                         response = None;
@@ -798,6 +815,20 @@ pub(super) fn import(
                     {
                         multiplexed_request_protocol = None;
                     }
+                    if sending || event_name.contains("SEND_REQUEST_HEADERS") {
+                        sent = true;
+                    }
+                    if phase == "PHASE_END"
+                        && integer(&params["net_error"]).is_none_or(|code| code == 0)
+                    {
+                        match event_name {
+                            "URL_REQUEST_DELEGATE_RESPONSE_STARTED" => delivery_started = true,
+                            "HTTP_CACHE_READ_DATA" => cache_read = event.index,
+                            _ => {}
+                        }
+                    } else if event_name == "HTTP_CACHE_READ_DATA" && phase == "PHASE_END" {
+                        cache_read = None;
+                    }
                     if sending {
                         request_sent = None;
                     }
@@ -812,6 +843,17 @@ pub(super) fn import(
                             body_recorded = has_jobs || response.is_some();
                         }
                         filtered_seen = true;
+                        encoded_chunk_seen |= params.get("bytes").is_some();
+                        if let Some(bytes) = params["byte_count"].as_u64() {
+                            filtered_count = Some(
+                                filtered_count
+                                    .unwrap_or_default()
+                                    .checked_add(bytes)
+                                    .ok_or_else(|| {
+                                        invalid("NetLog filtered byte count exceeds its limit")
+                                    })?,
+                            );
+                        }
                         if let Some(bytes) = decode_chunk(params, canceled, |_| Ok(()))? {
                             decoded_bytes += bytes;
                         } else {
@@ -936,6 +978,15 @@ pub(super) fn import(
                         matches!(row.kind, "browser-https-upgrade" | "browser-redirect")
                     });
                 let interrupted = request_cancelled || failed.is_some();
+                let ended_without_head =
+                    request_finished && !interrupted && response.is_none() && !local_redirect;
+                let cached = ended_without_head
+                    && !sent
+                    && cache_read.is_some()
+                    && (delivery_started || filtered_seen);
+                if ended_without_head {
+                    outcome_record = if cached { cache_read } else { finished_record };
+                }
                 observations.outcome = outcome_record.map(|event_index| {
                     crate::netlog_evidence::NetlogRequestOutcome {
                         event_index,
@@ -944,6 +995,7 @@ pub(super) fn import(
                         network_error_event_index: network_error_record
                             .filter(|record| *record != event_index),
                         cancelled: request_cancelled,
+                        cached,
                     }
                 });
                 let saved_observations = serde_json::to_string(&observations).map_err(|_| {
@@ -1044,11 +1096,22 @@ pub(super) fn import(
                         "NetLog completion".into(),
                         crate::netlog_evidence::FOLLOWED_BROWSER_REDIRECT.into(),
                     );
-                } else if !hop_finished && !interrupted {
-                    snapshot.terminal = Some(import_failure(snapshot.metadata.clone()));
+                } else if ended_without_head {
+                    snapshot.terminal = Some(SessionTerminal::BrowserResponse { cached });
                     timings.insert(
                         "NetLog completion".into(),
-                        "Request end was not recorded".into(),
+                        if cached {
+                            crate::netlog_evidence::CACHED_RESPONSE
+                        } else {
+                            crate::netlog_evidence::ENDED_WITHOUT_HEAD
+                        }
+                        .into(),
+                    );
+                } else if !hop_finished && !interrupted {
+                    snapshot.terminal = None;
+                    timings.insert(
+                        "NetLog completion".into(),
+                        crate::netlog_evidence::END_MISSING.into(),
                     );
                 }
                 protocol(
@@ -1482,10 +1545,31 @@ pub(super) fn import(
                 let bodyless = request.method == "HEAD"
                     || response
                         .as_ref()
-                        .is_some_and(|head| matches!(head.status, 204 | 304));
+                        .is_some_and(|head| matches!(head.status, 204 | 205 | 304));
                 let complete = (bodyless || filtered_seen && body_recorded)
                     && request_finished
                     && !interrupted;
+                if bodyless {
+                    // A 304 can be followed by delivery of the cached representation.
+                    // Retain filtered counts separately from network response bytes.
+                    response_bytes = 0;
+                }
+                if let Some(bytes) = filtered_count {
+                    timings.insert("NetLog filtered bytes".into(), bytes.to_string());
+                }
+                timings.insert("NetLog request body".into(), "Not recorded".into());
+                let availability = if bodyless {
+                    "No body expected"
+                } else if complete {
+                    "Recorded"
+                } else if encoded_chunk_seen {
+                    "Incomplete"
+                } else if filtered_count.is_some() {
+                    "Byte counts only"
+                } else {
+                    "Not recorded"
+                };
+                timings.insert("NetLog response body".into(), availability.into());
                 let recovered_bytes = if complete && !bodyless {
                     decoded_bytes
                 } else {
@@ -1508,7 +1592,7 @@ pub(super) fn import(
                     spool.reserve_recovered_body(recovered_bytes)?;
                     // Replay only a body whose completion was established during the first pass.
                     let mut remaining = recovered_bytes;
-                    let request_span = disk::VisitScope::Request(Some(extraction_start)..next_hop);
+                    let request_span = disk::VisitScope::Request(Some(body_start)..next_hop);
                     index.visit(&mut reader, source_info, &request_span, |stored| {
                         if !stored.synthetic
                             && names.event(&stored.value) == "URL_REQUEST_JOB_FILTERED_BYTES_READ"
@@ -1551,7 +1635,9 @@ pub(super) fn import(
                     }
                 }
                 if response_bytes == 0 && !bodyless {
-                    response_bytes = decoded_bytes;
+                    // Default-mode captures may expose only filtered counts.
+                    // This is an observation, never evidence of retained bytes.
+                    response_bytes = filtered_count.unwrap_or(decoded_bytes);
                 }
                 spool.publish(
                     &mut result,
@@ -1564,7 +1650,41 @@ pub(super) fn import(
                     response_bytes,
                     complete,
                 );
+                // Use the same completion evidence as Traffic. Lower-level failures
+                // can belong to retries and do not decide the step outcome.
+                let result_kind = if request_cancelled {
+                    "cancelled"
+                } else if failed.is_some() {
+                    "failed"
+                } else if !hop_finished {
+                    "incomplete"
+                } else if cached {
+                    "cached"
+                } else if redirect.is_some() {
+                    "redirect"
+                } else if let Some(head) = &response {
+                    if head.status >= 400 {
+                        "httpError"
+                    } else {
+                        "completed"
+                    }
+                } else {
+                    "unknown"
+                };
+                let path = request
+                    .target
+                    .path
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or_default();
+                let destination = if request_head_gaps.method {
+                    path.to_owned()
+                } else {
+                    format!("{} {path}", request.method)
+                };
                 let recorded_request = disk::Request {
+                    result_kind,
+                    destination,
                     original: original_id.clone(),
                     host: evidence::host(&first["params"]["url"]),
                     exchange: exchange_id.clone(),
@@ -1577,6 +1697,7 @@ pub(super) fn import(
                     start_time: start_ticks,
                     setup,
                     status: response.as_ref().map(|head| head.status),
+                    cached,
                     outcome: outcome_record.or_else(|| {
                         (local_redirect && redirect.is_some())
                             .then_some(redirect_record)
@@ -1601,7 +1722,36 @@ pub(super) fn import(
                     }
                 }
                 requests.push(recorded_request, endpoint_links);
-                result.entries.insert(exchange_id, TraceEntry { started_authority: None, marker_anchor: None, trace_id: trace_id.into(), original_id, original_number: None, saz_source: None, raw_headers: None, timings, protocol_known: !request_protocol.is_empty(), target_known: true, request_head_gaps, request_body_utf8: false, response_body_utf8: false, saz_response_flattened: false, request_ended_before_breakpoints: false, breakpoint_effects: transmog_capture::BreakpointPreviewEffects::default(), client_ip: None, diagnostics: vec![if complete { "Response body recovered from Chromium's complete filtered-byte events. Request body bytes are unavailable." } else { "Complete HTTP body bytes are unavailable; socket bytes are not reconstructed as HTTP bodies." }.into()] });
+                let body_note = if bodyless {
+                    "No response body was expected. Request body bytes are unavailable."
+                } else if complete {
+                    "Response body recovered from Chromium's complete filtered-byte events. Request body bytes are unavailable."
+                } else {
+                    "Complete HTTP body bytes are unavailable. Socket bytes are not reconstructed as HTTP bodies."
+                };
+                result.entries.insert(
+                    exchange_id,
+                    TraceEntry {
+                        started_authority: None,
+                        marker_anchor: None,
+                        trace_id: trace_id.into(),
+                        original_id,
+                        original_number: None,
+                        saz_source: None,
+                        raw_headers: None,
+                        timings,
+                        protocol_known: !request_protocol.is_empty(),
+                        target_known: true,
+                        request_head_gaps,
+                        request_body_utf8: false,
+                        response_body_utf8: false,
+                        saz_response_flattened: false,
+                        request_ended_before_breakpoints: false,
+                        breakpoint_effects: transmog_capture::BreakpointPreviewEffects::default(),
+                        client_ip: None,
+                        diagnostics: vec![body_note.into()],
+                    },
+                );
                 result.sessions.push(snapshot);
             }
             completed_sources += 1;

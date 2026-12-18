@@ -219,8 +219,7 @@ impl Application {
         id: &str,
         offset: usize,
     ) -> Result<CaptureTextPage, AppError> {
-        let context = self.trace_metadata(id)?.context;
-        metadata_page(&context, offset)
+        original_metadata_page(self.trace_metadata(id)?.context, offset)
     }
 
     /// Reads a page of the original address for one retained request boundary.
@@ -423,6 +422,36 @@ impl Write for PageWriter {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+fn original_metadata_page(
+    mut context: serde_json::Value,
+    offset: usize,
+) -> Result<CaptureTextPage, AppError> {
+    // Only omit the generated summary. Original fields such as
+    // networkContext may have been too large for the desktop preview.
+    if let Some(fields) = context.as_object_mut()
+        && fields
+            .get("netlog")
+            .is_some_and(|value| value["eventCount"].is_number())
+    {
+        fields.remove("netlog");
+    }
+    metadata_page(&context, offset)
+}
+
+#[test]
+fn metadata_pages_keep_original_network_context() {
+    let context = serde_json::json!({
+        "networkContext":"original network",
+        "netlog":{"eventCount":1, "originalEventsAvailable":true}
+    });
+    let page = original_metadata_page(context, 0).unwrap();
+    let original: serde_json::Value = serde_json::from_str(&page.text).unwrap();
+    assert_eq!(
+        original,
+        serde_json::json!({"networkContext":"original network"})
+    );
 }
 
 fn metadata_page(

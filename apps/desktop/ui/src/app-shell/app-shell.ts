@@ -1671,9 +1671,9 @@ export class AppShell extends WebUIElement {
   connectedCallback(): void {
     super.connectedCallback();
     void this.watchDebuggerAccess();
-    void listenInWindow<[string, boolean]>("capture-request", (event) => {
-      const [id, reveal] = event.payload;
-      void this.followCaptureRequest(id, reveal);
+    void listenInWindow<[string, boolean, boolean]>("capture-request", (event) => {
+      const [id, reveal, utc] = event.payload;
+      void this.followCaptureRequest(id, reveal, utc);
     })
       .then((unlisten) => {
         if (this.isConnected) {
@@ -2365,7 +2365,7 @@ export class AppShell extends WebUIElement {
       await this.automation.openResponseSet(new CustomEvent("set-open", { detail: event.detail }));
     }
   }
-  private async followCaptureRequest(id: string, reveal: boolean): Promise<void> {
+  private async followCaptureRequest(id: string, reveal: boolean, utc: boolean): Promise<void> {
     try {
       const activation = this.activateView("traffic");
       const navigation = this.navigationGeneration;
@@ -2374,7 +2374,7 @@ export class AppShell extends WebUIElement {
         navigation === this.navigationGeneration &&
         this.activeView === "traffic";
       if ((await activation) && current()) {
-        await this.traffic.followCaptureRequest(id, reveal, current);
+        await this.traffic.followCaptureRequest(id, reveal, current, utc);
       }
     } catch (error: unknown) {
       this.diagnosticText = describeError(error);

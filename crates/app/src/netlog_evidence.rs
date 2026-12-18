@@ -22,6 +22,9 @@ const MAX_PAGE_BYTES: usize = 256 * 1024;
 const LINKS_PER_PAGE: usize = 32;
 const MAX_RECENT_CANCELLATIONS: usize = 128;
 pub(crate) const MAX_REQUEST_EVIDENCE_BYTES: usize = 512 * 1024;
+pub(crate) const CACHED_RESPONSE: &str = "Served from browser cache";
+pub(crate) const ENDED_WITHOUT_HEAD: &str = "Request ended. Response details unavailable.";
+pub(crate) const END_MISSING: &str = "Request end was not recorded";
 pub(crate) const FOLLOWED_BROWSER_REDIRECT: &str = "Browser followed the redirect";
 
 #[derive(Deserialize, Serialize)]
@@ -93,6 +96,14 @@ pub struct NetlogSummary {
     // Timed request, resolver, transport starts, bytes in/out, failures and all timed events.
     pub(crate) activity: BTreeMap<i64, [u64; 7]>,
     pub(crate) interval_ms: i64,
+    pub(crate) time_tick_offset: Option<f64>,
+    pub(crate) earlier_event_count: usize,
+    pub(crate) request_failures: usize,
+    pub(crate) other_failures: usize,
+    pub(crate) outcomes: BTreeMap<String, usize>,
+    pub(crate) request_source_count: usize,
+    pub(crate) diagnostic_groups: BTreeMap<String, usize>,
+    pub(crate) failure_examples: BTreeMap<String, NetlogSummarySource>,
     pub(crate) capture_start_ms: Option<f64>,
     pub(crate) capture_end_ms: Option<f64>,
     /// Original event count, including events that could not be indexed.
@@ -163,9 +174,88 @@ pub struct NetlogSummarySource {
     pub original_request_ids: Vec<String>,
 }
 
+/// Coarsen the time axis to at most 48 equal intervals.
+#[derive(Default, Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Activity {
+    last_tick: Option<f64>,
+    #[serde(skip)]
+    origin: Option<i64>,
+    pub(crate) width: i64,
+    pub(crate) bins: BTreeMap<i64, [u64; 7]>,
+}
+
+impl Activity {
+    #[allow(clippy::cast_possible_truncation)] // A bucket begins on a whole millisecond.
+    fn set_origin(&mut self, time: f64) {
+        if time.abs() < 9_007_199_254_740_992.0 {
+            self.origin = Some(time.floor() as i64);
+        }
+    }
+
+    pub(crate) fn counts(event: &NetlogEvent, params: &Value) -> [u64; 7] {
+        let mut sample = [0; 7];
+        if event.phase != "PHASE_END" {
+            match event.event_type.as_str() {
+                "URL_REQUEST_START_JOB" => sample[0] = 1,
+                "HOST_RESOLVER_MANAGER_REQUEST"
+                | "HOST_RESOLVER_IMPL_REQUEST"
+                | "HOST_RESOLVER_SERVICE_ENDPOINT_REQUEST"
+                | "DNS_TRANSACTION" => sample[1] = 1,
+                "TCP_CONNECT_ATTEMPT" | "SSL_CONNECT" | "QUIC_SESSION" => sample[2] = 1,
+                "SOCKET_BYTES_RECEIVED" | "UDP_BYTES_RECEIVED" => {
+                    sample[3] = params["byte_count"].as_u64().unwrap_or_default();
+                }
+                "SOCKET_BYTES_SENT" | "UDP_BYTES_SENT" => {
+                    sample[4] = params["byte_count"].as_u64().unwrap_or_default();
+                }
+                _ => {}
+            }
+        }
+        sample[5] = u64::from(event.failed);
+        sample[6] = 1;
+        sample
+    }
+
+    #[allow(clippy::cast_possible_truncation)] // A bucket begins on a whole millisecond.
+    pub(crate) fn sample(&mut self, time: Option<f64>, sample: [u64; 7]) {
+        let Some(time) = time.filter(|t| t.abs() < 9_007_199_254_740_992.0) else {
+            return;
+        };
+        self.last_tick = Some(self.last_tick.map_or(time, |last| last.max(time)));
+        self.width = self.width.max(1);
+        self.include(time.floor() as i64, sample);
+        while let (Some(first), Some(last)) =
+            (self.bins.keys().next(), self.bins.keys().next_back())
+        {
+            if (last - first) / self.width < 48 {
+                break;
+            }
+            self.width *= 2;
+            for (stamp, values) in std::mem::take(&mut self.bins) {
+                self.include(stamp, values);
+            }
+        }
+    }
+    fn include(&mut self, time: i64, values: [u64; 7]) {
+        let slot = self
+            .bins
+            .entry({
+                let origin = *self.origin.get_or_insert(time);
+                origin + (time - origin).div_euclid(self.width) * self.width
+            })
+            .or_default();
+        for (v, extra) in slot.iter_mut().zip(values) {
+            *v = v.saturating_add(extra);
+        }
+    }
+}
+
 /// A page of Chromium events from one loaded `NetLog`.
 #[derive(Clone, Debug, Serialize)]
 pub struct NetlogEventPage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) activity: Option<Activity>,
     /// Number of rows returned in this page.
     pub total: usize,
     /// Matches across all pages when requested on the first page.
@@ -197,6 +287,10 @@ pub struct NetlogEventQuery {
     /// Return the first matching event per source, in source order.
     #[serde(default)]
     pub group_sources: bool,
+    /// Source order, optionally prefixed with - for descending.
+    pub source_sort: Option<String>,
+    /// Match only records owned by request steps with this outcome.
+    pub request_outcome: Option<String>,
     /// Source histories to merge on the capture clock. Independent of list filters.
     #[serde(default, deserialize_with = "deserialize_source_ids")]
     pub compare_sources: Vec<u64>,
@@ -221,6 +315,12 @@ pub struct NetlogEventQuery {
     /// Include only events with a recorded failure.
     #[serde(default)]
     pub failures_only: bool,
+    /// Match snapshots of existing requests and records before the timeline origin.
+    #[serde(default)]
+    pub earlier_only: bool,
+    /// Re-bin the selected interval using indexed timestamps and failure flags only.
+    #[serde(default)]
+    pub timeline_only: bool,
     /// Continue after this record (exclusive).
     pub after: Option<usize>,
     /// Continue before this record (exclusive) in reverse.
@@ -248,6 +348,10 @@ pub(crate) enum SharedAttribution {
 /// An original event's bounded display projection.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent facts about the event and its display projection"
+)]
 pub struct NetlogEvent {
     /// Zero-based index in the original event sequence.
     pub index: usize,
@@ -268,6 +372,8 @@ pub struct NetlogEvent {
     pub timestamp_ms: Option<f64>,
     /// Offset from the first timestamp in this log.
     pub offset_ms: Option<f64>,
+    /// Snapshot of a request already alive when recording began.
+    pub already_active: bool,
     /// Elapsed time for a paired operation, on its end record.
     pub duration_ms: Option<f64>,
     pub(crate) source_info: Option<sources::SourceInfo>,
@@ -471,6 +577,9 @@ pub struct NetlogRequestOutcome {
     /// The browser explicitly canceled the request.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cancelled: bool,
+    /// Delivery from cache without recorded network headers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cached: bool,
 }
 
 pub(crate) const BROWSER_CANCELLED_REQUEST: &str = "The browser canceled the request.";
@@ -886,6 +995,7 @@ impl SetupWindows {
 
 #[derive(Default)]
 struct RequestMatches<'a> {
+    context: HashSet<&'a str>,
     direct: HashSet<&'a str>,
     shared: HashMap<u64, SetupWindows>,
 }
@@ -903,11 +1013,17 @@ impl<'a> RequestMatches<'a> {
         }
         for request in requests.iter() {
             check()?;
+            // A path can be long and shared by thousands of transfer events.
+            // Match it once per step, without extending it to shared sockets.
+            let host_match = request
+                .host
+                .as_ref()
+                .is_some_and(|host| host.to_lowercase().contains(text));
+            if host_match || request.destination.to_lowercase().contains(text) {
+                result.context.insert(&request.original);
+            }
             let matches = request.original.contains(text)
-                || request
-                    .host
-                    .as_ref()
-                    .is_some_and(|host| host.to_lowercase().contains(text))
+                || host_match
                 || (request.exchange.contains(text) && link_available(&request.exchange));
             if !matches {
                 continue;
@@ -960,6 +1076,34 @@ fn search(
     query: &NetlogEventQuery,
     link_available: impl Fn(&str) -> bool,
 ) -> Result<NetlogEventPage, AppError> {
+    if query.timeline_only {
+        let (Some(start), Some(end)) = (query.start_ms, query.end_ms) else {
+            return Err(crate::traces::invalid("Select a time interval first"));
+        };
+        // Align finer bins to the selected boundary. Otherwise the first
+        // matching tick can shift the last bin past the selected end and
+        // "View events in range" can pick up records outside this zoom.
+        let mut activity = Activity::default();
+        activity.set_origin(start);
+        for index in 0..reader.len() {
+            reader.check()?;
+            let meta = reader.meta(index)?;
+            if !meta.earlier()
+                && let Some(tick) = meta.time()
+                && (start..end).contains(&tick)
+            {
+                activity.sample(Some(tick), reader.activity_sample(index, meta)?);
+            }
+        }
+        return Ok(NetlogEventPage {
+            activity: Some(activity),
+            total: 0,
+            matched: None,
+            next_cursor: None,
+            previous_cursor: None,
+            events: Vec::new(),
+        });
+    }
     let text = query
         .search
         .as_deref()
@@ -981,6 +1125,7 @@ fn search(
                 .any(|i| i >= reader.len()))
     {
         return Ok(NetlogEventPage {
+            activity: None,
             total: 0,
             matched: Some(0),
             next_cursor: None,
@@ -1002,6 +1147,8 @@ fn search(
     let has_interval = query.start_ms.is_some() || query.end_ms.is_some();
     let structured = !query.source_ids.is_empty() || !query.source_types.is_empty();
     let filtered = structured
+        || query.request_outcome.is_some()
+        || query.earlier_only
         || has_interval
         || !text.is_empty()
         || query.category.is_some()
@@ -1052,7 +1199,18 @@ fn search(
     let mut bytes = 128_usize;
     let mut more = false;
     let grouped = query.group_sources && query.records.is_empty();
-    let mut order = grouped
+    let mut sorted = if let Some(sort) = query.source_sort.as_deref().filter(|_| grouped) {
+        let cursor = query
+            .after
+            .or(query.before)
+            .map(|index| reader.meta(index))
+            .transpose()?
+            .and_then(Event::source);
+        Some(reader.ranked_records(sources.sorted(sort, cursor, reverse)?)?)
+    } else {
+        None
+    };
+    let mut order = (grouped && sorted.is_none())
         .then(|| reader.grouped_records(query.after, query.before))
         .transpose()?;
     let count_matches = query.count_matches && query.after.is_none() && !reverse && !comparing;
@@ -1080,7 +1238,12 @@ fn search(
     let mut ordinal = 0;
     loop {
         reader.check()?;
-        let record = if let Some(order) = &mut order {
+        let record = if let Some(next_record) = &mut sorted {
+            let Some(record) = next_record(previous)? else {
+                break;
+            };
+            record
+        } else if let Some(order) = &mut order {
             let item = if reverse {
                 order.next_back()
             } else {
@@ -1114,6 +1277,20 @@ fn search(
             None => true,
         };
         let meta = reader.meta(record)?;
+        if query.earlier_only && !meta.earlier() {
+            continue;
+        }
+        // Explicit tick queries can still address out-of-order events before
+        // the origin. Exclude pre-existing snapshots that overlap the plot.
+        if has_interval
+            && meta.earlier()
+            && meta
+                .time()
+                .zip(sources.start)
+                .is_some_and(|(tick, origin)| tick >= origin)
+        {
+            continue;
+        }
         if has_interval
             && meta.time().is_none_or(|time| {
                 query.start_ms.is_some_and(|start| time < start)
@@ -1132,14 +1309,20 @@ fn search(
         if identity.is_some_and(|(kind, original)| !matches_source(meta.source(), kind, original)) {
             continue;
         }
-        let hop_host = meta
+        let hop = meta
             .source()
             .and_then(|id| requests.exact(id, meta, record))
-            .filter(|request| Some(request.source) == meta.source())
-            .and_then(|request| request.host.as_ref());
+            .filter(|request| Some(request.source) == meta.source());
+        if let Some(outcome) = &query.request_outcome
+            && hop.is_none_or(|request| request.result_kind != outcome)
+        {
+            continue;
+        }
+        let hop_host = hop.and_then(|request| request.host.as_ref());
         let context_match = !text.is_empty()
-            && (hop_host.is_some_and(|host| host.to_lowercase().contains(&text))
-                || sources.matches(meta.source(), record, &text));
+            && (hop.is_some_and(|request| {
+                request_matches.context.contains(request.original.as_str())
+            }) || sources.matches(meta.source(), record, &text));
         let could_match = could_match || context_match;
         if !could_match && request_matches.direct.is_empty() {
             continue;
@@ -1235,6 +1418,11 @@ fn search(
             hop_host,
             &link_available,
         );
+        if !text.is_empty()
+            && let Some(info) = &mut event.source_info
+        {
+            info.mark_matching_steps(&request_matches);
+        }
         if event.phase == "PHASE_COMPLETE" {
             event.duration_ms = reader
                 .end_time(record)?
@@ -1271,6 +1459,7 @@ fn search(
         .then(|| events.first().map(|event| event.index))
         .flatten();
     Ok(NetlogEventPage {
+        activity: None,
         total: events.len(),
         matched: count_matches.then(|| {
             if filtered {
@@ -1302,6 +1491,8 @@ pub(crate) fn redact_netlog_context(context: &mut Value) {
     let Some(summary) = context.get_mut("netlog").and_then(Value::as_object_mut) else {
         return;
     };
+    summary.remove("failureExamples");
+    summary.remove("diagnosticGroups");
     summary.insert("extensions".into(), Value::Array(Vec::new()));
     for collection in ["dns", "connections"] {
         if let Some(rows) = summary.get_mut(collection).and_then(Value::as_array_mut) {

@@ -177,9 +177,15 @@ export function formatBytes(value: number): string {
   return (value / (1024 * 1024)).toFixed(1) + " MB";
 }
 
-type ResponseStatus = Pick<SessionSummary, "status" | "terminal">;
+type ResponseStatus = Pick<SessionSummary, "status" | "terminal" | "browserCached">;
 
 export function statusText(row: ResponseStatus): string {
+  if (row.browserCached) {
+    return "Cached";
+  }
+  if (row.terminal === "incomplete" && row.status === null) {
+    return "Outcome unknown";
+  }
   if (row.terminal === "cancelled") {
     return (row.status === null ? "" : row.status + " · ") + "Cancelled";
   }
@@ -194,6 +200,9 @@ export function statusText(row: ResponseStatus): string {
 }
 
 export function statusTone(row: ResponseStatus): string {
+  if (row.browserCached) {
+    return "success";
+  }
   if (row.terminal === "cancelled") {
     return "cancelled";
   }

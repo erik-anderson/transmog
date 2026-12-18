@@ -308,6 +308,7 @@ pub(super) fn capture_window_request(
     window: WebviewWindow,
     original_id: String,
     reveal: bool,
+    utc: bool,
 ) -> Result<(), String> {
     let binding = window
         .state::<CaptureWindows>()
@@ -326,7 +327,7 @@ pub(super) fn capture_window_request(
         .unminimize()
         .and_then(|()| owner.show())
         .and_then(|()| owner.set_focus())
-        .and_then(|()| owner.emit_to(owner.label(), "capture-request", (id, reveal)))
+        .and_then(|()| owner.emit_to(owner.label(), "capture-request", (id, reveal, utc)))
         .map_err(|_| "The Traffic window could not be focused.".into())
 }
 

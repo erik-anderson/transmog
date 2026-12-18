@@ -1755,6 +1755,78 @@ export class MessageInspector extends WebUIElement {
         : "";
       this.viewerLabel = this.viewer === "auto" ? "Auto" : this.viewer;
     }
+    const notModified = this.side === "response" && head?.status === 304 && !body?.retainedBytes;
+    const revalidated =
+      "304 Not Modified — no response body is expected. The client uses its cached representation.";
+    const evidence = detail.savedEvidence;
+    const availability = evidence?.["NetLog " + this.side + " body"];
+    if (
+      availability &&
+      !body?.retainedBytes &&
+      (!body || ["lost", "unavailable", "complete"].includes(body.availability)) &&
+      (availability !== "Recorded" || body?.availability === "complete")
+    ) {
+      const count = this.side === "response" ? evidence?.["NetLog filtered bytes"] : undefined;
+      const completion = this.side === "response" ? evidence?.["NetLog completion"] : undefined;
+      const outcome =
+        this.side === "response" && detail.browserCached
+          ? "Served from browser cache. HTTP status wasn’t recorded. "
+          : completion === "Request end was not recorded"
+            ? "Outcome unknown. The request end wasn’t recorded. "
+            : completion === "Request ended. Response details unavailable."
+              ? completion + " "
+              : "";
+      this.bodySummary =
+        availability === "No body expected"
+          ? "0 B"
+          : availability === "Recorded"
+            ? "Empty body"
+            : availability === "Incomplete"
+              ? "Incomplete body"
+              : "Body not recorded";
+      this.bodyFacts =
+        count != null
+          ? count + " filtered bytes"
+          : body?.observedBytes
+            ? formatBytes(body.observedBytes) + " observed"
+            : availability === "No body expected"
+              ? "No payload is expected for this response."
+              : "No body bytes were retained.";
+      this.hexPreview = null;
+      let explanation: string;
+      if (notModified) {
+        explanation = revalidated;
+      } else if (availability === "Byte counts only") {
+        explanation =
+          "This NetLog recorded byte counts only" +
+          (count ? " (" + count + " filtered bytes)." : ".");
+      } else if (availability === "Incomplete") {
+        explanation = "Only part of the response body was recorded.";
+      } else if (availability === "No body expected") {
+        explanation = "No response body expected.";
+      } else if (availability === "Recorded") {
+        explanation = "Chromium recorded an empty body.";
+      } else {
+        explanation = "This NetLog doesn’t include the " + this.side + " body.";
+      }
+      this.bodyNotice = outcome + explanation;
+      if (this.viewer === "metadata") {
+        this.bodyText = JSON.stringify(
+          {
+            boundary: this.boundary,
+            availability,
+            observedBytes: body?.observedBytes,
+            retainedBytes: body?.retainedBytes,
+            filteredBytes: count,
+          },
+          null,
+          2,
+        );
+        this.bodyCopyLabel = "Body metadata";
+        this.viewerLabel = "Metadata";
+      }
+      return;
+    }
     const tunnel = !live && opaqueConnectTransport(detail);
     if (tunnel) {
       this.hexPreview = null;
@@ -1781,9 +1853,8 @@ export class MessageInspector extends WebUIElement {
       this.viewerLabel = "Metadata";
       return;
     }
-    if (this.side === "response" && head?.status === 304 && !body?.retainedBytes) {
-      this.bodyNotice =
-        "304 Not Modified — no response body is expected. The client uses its cached representation.";
+    if (notModified) {
+      this.bodyNotice = revalidated;
       this.viewerLabel = "Auto · no body";
       return;
     }

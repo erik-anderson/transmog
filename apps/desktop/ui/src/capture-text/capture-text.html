@@ -1,6 +1,6 @@
 <template>
-  <div class="inline-actions">
-    <button type="button" class="secondary compact-button" aria-expanded="{{pageNumber > 0}}" @click="{toggle()}"><if condition="loading">Cancel</if><if condition="!loading && pageNumber">Show preview</if><if condition="!loading && !pageNumber">{{fullLabel}}</if></button>
+  <div class="inline-actions" ?hidden="{{metadata && !windowed}}">
+    <button type="button" ?hidden="{{metadata}}" class="secondary compact-button" aria-expanded="{{pageNumber > 0}}" @click="{toggle()}"><if condition="loading">Cancel</if><if condition="!loading && pageNumber">Show preview</if><if condition="!loading && !pageNumber">{{fullLabel}}</if></button>
     <if condition="pageNumber > 1 || hasNext">
       <button type="button" class="secondary compact-button" aria-disabled="{{loading || pageNumber == 1}}" @click="{previous()}">Previous page</button>
       <button type="button" class="secondary compact-button" aria-disabled="{{loading || !hasNext}}" @click="{next()}">Next page</button>
@@ -8,5 +8,9 @@
     </if>
   </div>
   <if condition="pageError"><p role="alert">{{pageError}}</p></if>
-  <pre w-ref="{content}" tabindex="0" data-copy-surface ?hidden="{{!pageNumber && !preview}}"><if condition="!pageNumber">{{preview}}</if><if condition="pageNumber">{{pageText}}</if></pre>
+  <pre w-ref="{content}" tabindex="0" data-copy-surface ?hidden="{{!pageNumber && (metadata || !preview)}}"><if condition="!pageNumber && !metadata">{{preview}}</if><if condition="pageNumber">{{pageText}}</if></pre>
+  <if condition="metadata && !windowed"><div class="inline-actions">
+    <if condition="loading"><span role="status">Loading metadata…</span></if>
+    <if condition="hasNext || pageError"><button type="button" class="secondary compact-button" @click="{next()}" aria-disabled="{{loading}}"><if condition="pageError">Retry metadata</if><if condition="!pageError">Load more metadata</if></button><span role="status">{{loaded}}</span></if>
+  </div></if>
 </template>

@@ -44,6 +44,7 @@ export interface ClientIdentity {
 }
 
 export interface SessionSummary {
+  browserCached?: boolean;
   headerCells?: TrafficHeaderCell[];
   requestNumber: string;
   sequence: string;
@@ -197,6 +198,7 @@ export interface SessionDetail {
   originalRequestNumber?: string | null;
   originalRequestNumberProvenance?: string | null;
   savedEvidence?: Record<string, string>;
+  browserCached?: boolean;
   sazPipeReuse?: Record<string, boolean>;
   sazBlindConnect?: boolean;
   sourceIp?: string;
