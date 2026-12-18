@@ -1752,6 +1752,7 @@ fn worker_loop(inner: &std::sync::Weak<BodyStoreInner>, receiver: &mpsc::Receive
         let Some(inner) = inner.upgrade() else {
             break;
         };
+        let mut flush_done = None;
         match result {
             Ok(WorkerCommand::Event(event)) => process_event(&inner, *event),
             Ok(WorkerCommand::Track(watch)) => history = Some(watch),
@@ -1759,7 +1760,7 @@ fn worker_loop(inner: &std::sync::Weak<BodyStoreInner>, receiver: &mpsc::Receive
                 if let Some(history) = &mut history {
                     history.release_evicted(&inner);
                 }
-                let _ = done.send(());
+                flush_done = Some(done);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Ok(WorkerCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
@@ -1768,6 +1769,11 @@ fn worker_loop(inner: &std::sync::Weak<BodyStoreInner>, receiver: &mpsc::Receive
             && history.until_sample().is_zero()
         {
             history.sample(&inner);
+        }
+        if let Some(done) = flush_done {
+            // The caller can drop its last cache handle as soon as flush returns.
+            drop(inner);
+            let _ = done.send(());
         }
     }
 }
@@ -3038,6 +3044,16 @@ mod tests {
         assert!(response.reason.as_ref().unwrap().contains("ResponseBody"));
         drop(store);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn flush_releases_the_worker_reference_before_returning() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BodyStore::new(config(root.path().to_path_buf(), 1024)).unwrap();
+        for _ in 0..128 {
+            store.flush().unwrap();
+            assert_eq!(Arc::strong_count(&store.inner), 1);
+        }
     }
 
     #[test]
