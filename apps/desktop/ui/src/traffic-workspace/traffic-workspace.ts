@@ -2049,6 +2049,7 @@ export class TrafficWorkspace extends WorkspaceElement {
     checked: boolean;
     disabled: boolean;
   }> = [];
+  @observable extensionColumnSelectionBlocked = false;
   @observable extensionColumnError = "";
   @observable trafficColumnCount = 0;
   @observable extensionColumnSettingsVisible = false;
@@ -2059,6 +2060,13 @@ export class TrafficWorkspace extends WorkspaceElement {
     async () => await this.extensionCatalogChanged(),
     () => this.refreshClassificationCells(),
   );
+  viewMenuKey(event: KeyboardEvent): void {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      this.closePopover(this.viewMenu, this.viewMenuButton);
+    }
+  }
   extensionSettingsToggled(event: Event): void {
     if (event.target instanceof HTMLDetailsElement) {
       this.columnSettingsOpen = event.target.open;
@@ -2073,6 +2081,7 @@ export class TrafficWorkspace extends WorkspaceElement {
   private rebuildExtensionOptions(): void {
     if (!this.extensionColumnSettingsVisible) {
       this.extensionSettingsColumns = [];
+      this.extensionColumnSelectionBlocked = false;
       return;
     }
     const chosen = this.preferences.extensionColumns ?? NO_EXTENSION_KEYS,
@@ -2091,6 +2100,9 @@ export class TrafficWorkspace extends WorkspaceElement {
       checked: chosen.includes(column.key),
       disabled: !chosen.includes(column.key) && chosen.length >= 8,
     }));
+    this.extensionColumnSelectionBlocked = this.extensionSettingsColumns.some(
+      (column) => column.disabled,
+    );
   }
   private refreshClassificationCells(): void {
     this.extensionColumnError = this.classifications.error;

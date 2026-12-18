@@ -5,10 +5,13 @@ export async function checkTrafficClassifications(page, root) {
   const traffic = page.locator("traffic-workspace"),
     view = traffic.getByRole("button", { name: "View", exact: true });
   const saved = await page.evaluate(() => {
-    const t = document.querySelector("app-shell").traffic,
-      s = globalThis.__workspaceFixture;
+    const shell = document.querySelector("app-shell");
+    const s = globalThis.__workspaceFixture;
     return {
-      preferences: t.preferences,
+      preferences: shell.traffic.preferences,
+      shellWorkspace: shell.workspace,
+      workspace: s.workspace,
+      stored: localStorage.getItem("workspace"),
       choices: s.extensionColumnChoices,
       values: s.classificationValues,
       starts: s.calls.activate_visualizer ?? 0,
@@ -44,6 +47,11 @@ export async function checkTrafficClassifications(page, root) {
     const check = traffic.getByRole("checkbox", { name: "Protocol · Office tools", exact: true });
     await check.waitFor();
     assert.equal(await check.isChecked(), false);
+    const extensions = traffic.getByRole("group", { name: "Extension columns" });
+    const limitHint = extensions
+      .getByRole("status")
+      .getByText(/Uncheck one to make room for another/);
+    assert.equal(await extensions.locator(".column-hint").count(), 0);
     assert.equal(
       await traffic.locator(".extension-column-options legend svg.extension-column-icon").count(),
       1,
@@ -348,14 +356,78 @@ export async function checkTrafficClassifications(page, root) {
       (count) => globalThis.__workspaceFixture.extensionListenerCount() === count,
       listeners,
     );
+
+    await page.evaluate(() => {
+      const t = document.querySelector("app-shell").traffic;
+      const s = globalThis.__workspaceFixture;
+      s.extensionColumnChoices = Array.from({ length: 8 }, (_, index) => ({
+        key: "office:label-" + (index + 1),
+        name: "Label " + (index + 1),
+        extensionName: "Office tools",
+        values: ["Office"],
+      }));
+      t.preferences = {
+        ...t.preferences,
+        extensionColumns: [
+          ...s.extensionColumnChoices.slice(0, 6).map(({ key }) => key),
+          "office:old-label",
+        ],
+      };
+      s.emitNative("extensions-changed");
+    });
+    await page.setViewportSize({ width: 800, height: 600 });
+    await view.click();
+    const collapsed = traffic.locator(".list-column-settings:not([open]) summary");
+    if (await collapsed.count()) await collapsed.click();
+    const seventh = extensions.getByRole("checkbox", {
+      name: "Label 7 · Office tools",
+      exact: true,
+    });
+    const eighth = extensions.getByRole("checkbox", {
+      name: "Label 8 · Office tools",
+      exact: true,
+    });
+    const unavailable = extensions.getByRole("checkbox", {
+      name: "Unavailable: office:old-label",
+      exact: true,
+    });
+    const addHeader = traffic.getByRole("button", { name: "Add header column…" });
+    await seventh.waitFor();
+    assert.equal(await unavailable.isChecked(), true);
+    assert.equal(await limitHint.count(), 0);
+    await seventh.press("Space");
+    await limitHint.waitFor();
+    assert.equal(await eighth.isDisabled(), true);
+    assert.equal(await addHeader.isEnabled(), true);
+    assert.equal(await seventh.evaluate((input) => input.matches(":focus")), true);
+    await addHeader.scrollIntoViewIfNeeded();
+    await page.screenshot({
+      path: resolve(root, "../../../target/ui-check/classification-chooser-limit.png"),
+    });
+    await unavailable.click();
+    await unavailable.waitFor({ state: "detached" });
+    await limitHint.waitFor({ state: "hidden" });
+    await eighth.check();
+    await page.evaluate(() => document.querySelector("app-shell").traffic.$whenRendered());
+    assert.equal(await limitHint.count(), 0);
+    await page.keyboard.press("Escape");
+    await traffic.locator("#table-settings").waitFor({ state: "hidden" });
+    assert.equal(await view.evaluate((button) => button.matches(":focus")), true);
+
     await page.locator('a[data-view="settings"]').click();
     await page.waitForFunction(() => globalThis.__workspaceFixture.extensionListenerCount() === 0);
   } finally {
     await page.emulateMedia({ forcedColors: "none" });
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.evaluate((saved) => {
-      const s = globalThis.__workspaceFixture,
-        t = document.querySelector("app-shell").traffic;
+      const s = globalThis.__workspaceFixture;
+      const shell = document.querySelector("app-shell");
+      const t = shell.traffic;
+      window.clearTimeout(shell.saveTimer);
+      s.workspace = saved.workspace;
+      shell.workspace = saved.shellWorkspace;
+      if (saved.stored === null) localStorage.removeItem("workspace");
+      else localStorage.setItem("workspace", saved.stored);
       s.extensionColumnChoices = saved.choices;
       s.classificationValues = saved.values;
       s.deferClassifications = false;

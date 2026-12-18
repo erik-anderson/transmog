@@ -142,6 +142,7 @@
   "visualizerHex": null,
   "extensionTableColumns": [],
   "extensionSettingsColumns": [],
+  "extensionColumnSelectionBlocked": false,
   "extensionColumnError": "",
   "extensionColumnSettingsVisible": false,
   "trafficColumnCount": 0,
