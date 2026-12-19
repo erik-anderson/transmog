@@ -460,12 +460,8 @@ impl TlsCapture {
         collect_verification(&mut data, &result.security);
         insert_detail(
             &mut data,
-            "Public trust program",
-            if result.known_public_root {
-                "Selected path ends at a known public root"
-            } else {
-                "Selected path does not end at a known public root"
-            },
+            TlsEvidence::PUBLIC_TRUST,
+            TlsEvidence::public_trust_label(result.known_public_root),
         );
         insert_detail(
             &mut data,

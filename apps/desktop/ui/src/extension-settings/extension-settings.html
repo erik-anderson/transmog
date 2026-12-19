@@ -2,7 +2,7 @@
 <section aria-labelledby="extensions-heading" class="extension-panel">
  <header class="extension-panel-heading"><h2 id="extensions-heading">Extensions</h2>
  <div class="actions extension-actions"><button type="button" @click="{install()}" ?disabled="{{extensionsBusy || extensionsBlocked}}">Install extension…</button><button type="button" class="secondary" @click="{unpacked()}" ?disabled="{{extensionsBusy || extensionsBlocked}}">Load unpacked…</button><button type="button" class="secondary" @click="{refresh()}" ?disabled="{{extensionsBusy}}">Refresh</button><button type="button" class="secondary" title="Open debugger (F12)" aria-keyshortcuts="F12" @click="{openDebugger()}">Open debugger</button></div></header>
- <p class="field-help">Read-only visualizers and header classification columns. Scripts run for the visible message when chosen explicitly or matched by Auto, with no network access.</p>
+ <p class="field-help">Traffic columns use recorded data. Visualizer scripts run only for the visible message, with no network access.</p>
  <div class="extension-feedback"><output role="status" aria-live="polite">{{extensionsText}}</output><button type="button" class="secondary compact-button" ?hidden="{{!extensionsText && !extensionsError}}" @click="{dismiss()}" ?disabled="{{extensionsBusy}}">Dismiss</button></div>
  <p role="status" class="field-error" ?hidden="{{!extensionsError}}">{{extensionsError}}</p>
  <p role="status" class="field-error" ?hidden="{{!extensionsWarning}}">{{extensionsWarning}}</p>
@@ -10,11 +10,11 @@
  <div class="extension-list" aria-busy="{{extensionsBusy}}">
   <for each="extension in extensionsEntries"><article key="{{extension.id}}" class="extension-entry" aria-label="{{extension.name}}">
    <div class="extension-heading"><div><h3>{{extension.name}}</h3><p class="extension-origin">{{extension.version}} · {{extension.origin}}</p></div><label class="extension-enable"><input type="checkbox" :checked="{{extension.enabled}}" aria-label="Enable {{extension.name}}" @change="{enabled(extension.id,e)}" ?disabled="{{extensionsBusy || extensionsBlocked}}"> Enabled</label><button type="button" class="secondary" aria-label="Uninstall {{extension.name}}" ?hidden="{{extension.bundled}}" @click="{uninstall(extension.id)}" ?disabled="{{extensionsBusy || extensionsBlocked}}">Uninstall</button></div>
-   <if condition="extension.development"><div class="extension-development"><label class="extension-reload"><input type="checkbox" :checked="{{extension.hotReload}}" aria-label="Hot reload {{extension.name}}" @change="{hotReload(extension.id,e)}" ?disabled="{{extensionsBusy || extensionsBlocked}}"> Hot reload active visualizers</label><button type="button" class="secondary compact-button" aria-label="Reload active visualizers for {{extension.name}}" @click="{reload(extension.id)}" ?disabled="{{extensionsBusy || extensionsBlocked || !extension.enabled}}">Reload active visualizers</button><button type="button" class="secondary compact-button" aria-label="Package {{extension.name}}" @click="{package(extension.id)}" ?disabled="{{extensionsBusy || extensionsBlocked}}">Package extension…</button></div></if>
-   <details class="extension-declarations"><summary>Visualizers and declared inputs</summary>
+   <if condition="extension.development"><div class="extension-development"><if condition="extension.visualizers.length"><label class="extension-reload"><input type="checkbox" :checked="{{extension.hotReload}}" aria-label="Hot reload {{extension.name}}" @change="{hotReload(extension.id,e)}" ?disabled="{{extensionsBusy || extensionsBlocked}}"> Hot reload active visualizers</label><button type="button" class="secondary compact-button" aria-label="Reload active visualizers for {{extension.name}}" @click="{reload(extension.id)}" ?disabled="{{extensionsBusy || extensionsBlocked || !extension.enabled}}">Reload active visualizers</button></if><button type="button" class="secondary compact-button" aria-label="Package {{extension.name}}" @click="{package(extension.id)}" ?disabled="{{extensionsBusy || extensionsBlocked}}">Package extension…</button></div></if>
+   <details class="extension-declarations"><summary><if condition="extension.visualizers.length">Visualizers and declared inputs</if><if condition="!extension.visualizers.length">Extension details</if></summary>
     <button type="button" class="secondary compact-button" aria-label="Save {{extension.name}} to folder" @click="{exportFolder(extension.id)}" ?disabled="{{extensionsBusy || extensionsBlocked}}">Save to folder…</button>
-    <if condition="extension.development"><p class="field-help">Source changes reload all active instances in every window when hot reload is on. Hidden visualizers stay unloaded.</p><p class="extension-folder"><code data-copy-surface>{{extension.directory}}</code></p></if>
-    <p class="extension-id"><code data-copy-surface>{{extension.id}}</code> · {{extension.runtime}}</p>
+    <if condition="extension.development"><if condition="extension.visualizers.length"><p class="field-help">Source changes reload all active instances in every window when hot reload is on. Hidden visualizers stay unloaded.</p></if><p class="extension-folder"><code data-copy-surface>{{extension.directory}}</code></p></if>
+    <p class="extension-id"><code data-copy-surface>{{extension.id}}</code><if condition="extension.visualizers.length"> · {{extension.runtime}}</if></p>
     <for each="visualizer in extension.visualizers"><section key="{{visualizer.id}}" class="extension-contribution">
      <h4>{{visualizer.name}} <span>{{visualizer.surfaces}}</span></h4>
      <dl data-copy-surface><dt>Matching messages</dt><dd tabindex="0"><if condition="visualizer.matches.length > 2"><details class="extension-matches"><summary>{{visualizer.matchingSummary}}</summary><for each="match in visualizer.matches"><p>{{match}}</p></for></details></if><if condition="visualizer.matches.length <= 2"><for each="match in visualizer.matches"><p>{{match}}</p></for></if></dd><dt>Access</dt><dd tabindex="0">{{visualizer.access}}</dd></dl>
@@ -28,7 +28,19 @@
     </section></for>
     <p class="extension-id">Revision <code data-copy-surface>{{extension.revision}}</code></p>
    </details>
-   <if condition="extension.columns.length"><details class="extension-declarations"><summary>Traffic columns and header rules</summary><p class="field-help">Fixed labels from retained headers. No body access or extension scripts.</p><for each="column in extension.columns"><section key="{{column.id}}" class="extension-contribution"><h4>{{column.name}}</h4><dl data-copy-surface><dt>Request headers</dt><dd tabindex="0"><code data-copy-surface>{{column.requestHeaders}}</code></dd><dt>Response headers</dt><dd tabindex="0"><code data-copy-surface>{{column.responseHeaders}}</code></dd><for each="value in column.values"><dt>{{value.value}}</dt><dd tabindex="0"><for each="match in value.matches"><p>{{match}}</p></for></dd></for></dl></section></for></details></if>
+   <if condition="extension.columns.length"><details class="extension-declarations"><summary>Traffic columns</summary>
+    <p class="field-help">Uses recorded data without running scripts or reading message bodies.</p>
+    <for each="column in extension.columns"><section key="{{column.id}}" class="extension-contribution extension-column">
+     <h4>{{column.name}}</h4>
+     <dl data-copy-surface>
+      <if condition="column.caCurve"><dt>Verified server path</dt><dd tabindex="0">{{column.caCurve}}, excluding the leaf</dd></if>
+      <if condition="column.algorithms"><dt>Upstream handshake</dt><dd tabindex="0">PQC marks a post-quantum key exchange or signature. See Details → Connection for recorded handshake fields.</dd></if>
+      <if condition="!column.caCurve && !column.algorithms"><dt>Request headers</dt><dd tabindex="0"><code data-copy-surface>{{column.requestHeaders}}</code></dd><dt>Response headers</dt><dd tabindex="0"><code data-copy-surface>{{column.responseHeaders}}</code></dd></if>
+      <for each="value in column.values"><dt>{{value.value}}</dt><dd tabindex="0"><for each="match in value.matches"><p>{{match}}</p></for></dd></for>
+      <if condition="!column.algorithms"><dt>No match</dt><dd tabindex="0"><if condition="column.caCurve">No issuer or root uses this curve</if><if condition="!column.caCurve">No header rule matched</if></dd></if>
+     </dl>
+    </section></for>
+   </details></if>
   </article></for>
  </div>
  <p class="field-help extension-help">Disabling stops active visualizers in every window. Uninstalling an unpacked extension leaves its source files in place.</p>

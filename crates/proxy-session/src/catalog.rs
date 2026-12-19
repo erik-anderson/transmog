@@ -174,6 +174,8 @@ pub struct SessionHeads<'a> {
     pub request_heads: &'a [ObservedRequestHead],
     /// Response heads at their exact observation boundaries.
     pub response_heads: &'a [ObservedResponseHead],
+    /// Shared connection evidence for bounded projections. Parse certificate bytes after unlocking.
+    pub transports: &'a [transmog_core::performance::TransportObservation],
     /// Last selected route policy and reason, if available.
     pub route_selection: Option<&'a (Arc<str>, Arc<str>)>,
 }
@@ -185,6 +187,7 @@ impl<'a> From<&'a SessionSnapshot> for SessionHeads<'a> {
             imported: snapshot.imported,
             request_heads: &snapshot.request_heads,
             response_heads: &snapshot.response_heads,
+            transports: &snapshot.performance.transports,
             route_selection: snapshot.route_selection.as_ref(),
         }
     }
@@ -893,6 +896,7 @@ impl SessionCatalog {
                 imported: entry.is_imported(),
                 request_heads: &entry.request_heads,
                 response_heads: &entry.response_heads,
+                transports: &entry.performance.transports,
                 route_selection: entry.route_selection.as_ref(),
             })
         })

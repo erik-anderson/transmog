@@ -431,6 +431,26 @@ internal struct NativeColumnPreference
     internal uint Visible;
     internal uint Pinned;
 }
+// Host-owned theme pairs for optional Traffic row highlights.
+public enum HighlightColor : uint
+{
+    Amber = 0,
+    Blue = 1,
+    Violet = 2,
+    Rose = 3,
+}
+// One fixed extension label and its user-selected row color.
+public sealed record ExtensionHighlight(
+    string Column,
+    string Value,
+    HighlightColor Color);
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeExtensionHighlight
+{
+    internal NativeText Column;
+    internal NativeText Value;
+    internal HighlightColor Color;
+}
 // Direction of a header displayed in Traffic.
 public enum HeaderColumnSide : uint
 {
@@ -461,6 +481,7 @@ public sealed record WorkspacePreferences(
     bool CompactRows,
     ColumnPreference[] Columns,
     string[] ExtensionColumns,
+    ExtensionHighlight[] ExtensionHighlights,
     HeaderColumn[] HeaderColumns);
 [StructLayout(LayoutKind.Sequential)]
 internal struct NativeWorkspacePreferences
@@ -477,6 +498,7 @@ internal struct NativeWorkspacePreferences
     internal uint CompactRows;
     internal NativeSlice Columns;
     internal NativeSlice ExtensionColumns;
+    internal NativeSlice ExtensionHighlights;
     internal NativeSlice HeaderColumns;
 }
 // Complete versioned product state. Live sessions and control envelopes are
@@ -889,6 +911,7 @@ public sealed record SessionSummary(
     string Protocol,
     StreamProtocol? StreamProtocol,
     ushort? Status,
+    bool BrowserCached,
     ulong? DurationMs,
     ulong? HttpDurationMs,
     ulong? ResponseHeadersMs,
@@ -925,6 +948,7 @@ internal struct NativeSessionSummary
     internal NativeText Protocol;
     internal NativeOptionalStreamProtocol StreamProtocol;
     internal NativeOptionalU16 Status;
+    internal uint BrowserCached;
     internal NativeOptionalU64 DurationMs;
     internal NativeOptionalU64 HttpDurationMs;
     internal NativeOptionalU64 ResponseHeadersMs;
@@ -1867,6 +1891,7 @@ public sealed record SessionDetail(
     bool RawDataTruncated,
     string Terminal,
     string TerminalState,
+    bool BrowserCached,
     string? Websocket,
     ulong SequenceLoss);
 [StructLayout(LayoutKind.Sequential)]
@@ -1904,6 +1929,7 @@ internal struct NativeSessionDetail
     internal uint RawDataTruncated;
     internal NativeText Terminal;
     internal NativeText TerminalState;
+    internal uint BrowserCached;
     internal NativeOptionalText Websocket;
     internal ulong SequenceLoss;
 }
@@ -2208,6 +2234,17 @@ internal static unsafe class ModelMarshal
             Visible = (value.Visible ? 1u : 0u),
             Pinned = (value.Pinned ? 1u : 0u),
         };
+    internal static ExtensionHighlight ReadExtensionHighlight(NativeExtensionHighlight value) =>
+        new(ModelMemory.Text(value.Column),
+            ModelMemory.Text(value.Value),
+            value.Color);
+    internal static NativeExtensionHighlight WriteExtensionHighlight(ExtensionHighlight value, InputArena arena) =>
+        new()
+        {
+            Column = arena.Text(value.Column),
+            Value = arena.Text(value.Value),
+            Color = value.Color,
+        };
     internal static HeaderColumn ReadHeaderColumn(NativeHeaderColumn value) =>
         new(value.Side,
             ModelMemory.Text(value.Name));
@@ -2230,6 +2267,7 @@ internal static unsafe class ModelMarshal
             value.CompactRows != 0,
             ModelMemory.Array<NativeColumnPreference, ColumnPreference>(value.Columns, static item => ReadColumnPreference(item)),
             ModelMemory.Array<NativeText, string>(value.ExtensionColumns, static item => ModelMemory.Text(item)),
+            ModelMemory.Array<NativeExtensionHighlight, ExtensionHighlight>(value.ExtensionHighlights, static item => ReadExtensionHighlight(item)),
             ModelMemory.Array<NativeHeaderColumn, HeaderColumn>(value.HeaderColumns, static item => ReadHeaderColumn(item)));
     internal static NativeWorkspacePreferences WriteWorkspacePreferences(WorkspacePreferences value, InputArena arena) =>
         new()
@@ -2246,6 +2284,7 @@ internal static unsafe class ModelMarshal
             CompactRows = (value.CompactRows ? 1u : 0u),
             Columns = arena.Array<ColumnPreference, NativeColumnPreference>(value.Columns, item => WriteColumnPreference(item, arena)),
             ExtensionColumns = arena.Array<string, NativeText>(value.ExtensionColumns, item => arena.Text(item)),
+            ExtensionHighlights = arena.Array<ExtensionHighlight, NativeExtensionHighlight>(value.ExtensionHighlights, item => WriteExtensionHighlight(item, arena)),
             HeaderColumns = arena.Array<HeaderColumn, NativeHeaderColumn>(value.HeaderColumns, item => WriteHeaderColumn(item, arena)),
         };
     internal static ProductState ReadProductState(NativeProductState value) =>
@@ -2476,6 +2515,7 @@ internal static unsafe class ModelMarshal
             ModelMemory.Text(value.Protocol),
             (value.StreamProtocol.HasValue != 0 ? value.StreamProtocol.Value : null),
             (value.Status.HasValue != 0 ? value.Status.Value : null),
+            value.BrowserCached != 0,
             (value.DurationMs.HasValue != 0 ? value.DurationMs.Value : null),
             (value.HttpDurationMs.HasValue != 0 ? value.HttpDurationMs.Value : null),
             (value.ResponseHeadersMs.HasValue != 0 ? value.ResponseHeadersMs.Value : null),
@@ -2806,6 +2846,7 @@ internal static unsafe class ModelMarshal
             value.RawDataTruncated != 0,
             ModelMemory.Text(value.Terminal),
             ModelMemory.Text(value.TerminalState),
+            value.BrowserCached != 0,
             (value.Websocket.HasValue != 0 ? ModelMemory.Text(value.Websocket.Value) : null),
             value.SequenceLoss);
     internal static SessionHint ReadSessionHint(NativeSessionHint value) =>

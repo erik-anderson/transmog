@@ -578,3 +578,92 @@ fn viewer_rules_can_require_both_request_and_response_headers() {
         Direction::Request
     ));
 }
+
+#[test]
+fn ca_key_columns_require_complete_disjoint_static_rules() {
+    let bytes = include_bytes!("../../../extensions/tls/manifest.json");
+    let manifest = Manifest::parse(bytes, false).unwrap();
+    let original = serde_json::to_value(&manifest.traffic_columns[0]).unwrap();
+    for (pointer, value) in [
+        (
+            "/inputs/upstreamServerCaKey",
+            serde_json::json!("ecdsa-sha256"),
+        ),
+        (
+            "/inputs",
+            serde_json::json!({"upstreamServerCaKey":"secp256r1","request":{"body":"required","headers":[]}}),
+        ),
+        ("/values/0/outcome", serde_json::json!("other")),
+        (
+            "/values/0",
+            serde_json::json!({"value":"yes","outcome":"public","matches":[{"direction":"request"}]}),
+        ),
+        (
+            "/values/0",
+            serde_json::json!({"value":"yes","outcome":"public","style":"color:red"}),
+        ),
+    ] {
+        let mut invalid = original.clone();
+        *invalid.pointer_mut(pointer).unwrap() = value;
+        assert!(
+            !serde_json::from_value::<ClassificationColumn>(invalid)
+                .is_ok_and(|column| column.validate().is_ok()),
+            "{pointer}"
+        );
+    }
+}
+
+#[test]
+fn tls_columns_reject_labels_that_share_a_filter_key() {
+    let manifest = Manifest::parse(
+        include_bytes!("../../../extensions/tls/manifest.json"),
+        false,
+    )
+    .unwrap();
+    for mut column in manifest.traffic_columns {
+        column.values[1].value = column.values[0].value.to_lowercase();
+        assert_ne!(column.values[1].value, column.values[0].value);
+        assert!(column.validate().is_err(), "{}", column.id);
+    }
+}
+
+#[test]
+fn tls_negotiation_column_requires_disjoint_complete_algorithm_labels() {
+    let manifest = Manifest::parse(
+        include_bytes!("../../../extensions/tls/manifest.json"),
+        false,
+    )
+    .unwrap();
+    let column = serde_json::to_value(&manifest.traffic_columns[1]).unwrap();
+    for (pointer, value) in [
+        ("/inputs/upstreamTls", serde_json::json!("credentials")),
+        (
+            "/inputs",
+            serde_json::json!({"upstreamTls":"algorithms","upstreamServerCaKey":"secp256r1"}),
+        ),
+        ("/values/0/algorithm", serde_json::json!("mldsa44")),
+        ("/values/0/algorithm", serde_json::json!("notAnAlgorithm")),
+        (
+            "/values/0",
+            serde_json::json!({"algorithm":"x25519Mlkem768","outcome":"other","value":"test"}),
+        ),
+        (
+            "/values/0",
+            serde_json::json!({"algorithm":"x25519Mlkem768","matches":[{"direction":"request"}],"value":"test"}),
+        ),
+    ] {
+        let mut invalid = column.clone();
+        *invalid.pointer_mut(pointer).unwrap() = value;
+        assert!(
+            !serde_json::from_value::<ClassificationColumn>(invalid)
+                .is_ok_and(|column| column.validate().is_ok()),
+            "{pointer}"
+        );
+    }
+    let mut incomplete = manifest.traffic_columns[1].clone();
+    incomplete.values.pop();
+    assert!(incomplete.validate().is_err());
+    let mut ca = manifest.traffic_columns[0].clone();
+    ca.values[0].algorithm = incomplete.values[0].algorithm;
+    assert!(ca.validate().is_err());
+}

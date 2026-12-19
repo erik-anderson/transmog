@@ -357,6 +357,340 @@ fn certificate_connections(
     owners
 }
 
+// The socket, verifier job and nested verification procedure are visited by
+// source, not in event order. A later rejection can omit the certificate path.
+#[derive(Default)]
+struct VerificationOrder {
+    path: Option<disk::Position>,
+    verdict: Option<disk::Position>,
+    peer: Option<(disk::Position, Vec<PublicCertificate>)>,
+    pending_start: Option<disk::Position>,
+    current_start: Option<disk::Position>,
+    current_end: Option<disk::Position>,
+}
+
+impl VerificationOrder {
+    const ROOT: &str = "Chromium is_issued_by_known_root";
+
+    // A socket may negotiate again. Advance the boundary only on a completed
+    // attempt, using the preceding end when the new begin was not logged.
+    fn handshake(&mut self, position: disk::Position, phase: &str, completed: bool) {
+        if completed {
+            self.current_start = self.pending_start.take().or(self.current_end);
+            self.current_end = Some(position);
+        } else if phase == "PHASE_BEGIN" {
+            self.pending_start = Some(position);
+        }
+    }
+
+    fn current(&self, position: disk::Position) -> bool {
+        self.current_start.is_none_or(|start| position > start)
+            && (self.current_end.is_none() || self.pending_start.is_none_or(|next| position < next))
+    }
+
+    // Verifier jobs can be visited after all the socket events. Resolve their
+    // evidence against the selected negotiation once every source is known.
+    fn finish(mut self, tls: &mut TlsEvidence) {
+        if self.verdict.is_some_and(|position| !self.current(position)) {
+            tls.verification = None;
+            tls.details.remove("Chromium cert_status");
+        }
+        if self.path.is_some_and(|position| self.current(position)) {
+            return;
+        }
+        tls.details.remove(Self::ROOT);
+        tls.server_chain.clear();
+        tls.chain_source = None;
+        if let Some((position, chain)) = self.peer.take()
+            && self.current(position)
+        {
+            tls.server_chain = chain;
+            tls.chain_source = Some("peer-presented".into());
+        }
+    }
+
+    fn record(
+        &mut self,
+        tls: &mut TlsEvidence,
+        position: disk::Position,
+        params: &Value,
+        chain: Vec<PublicCertificate>,
+        verdict: Option<VerificationResult>,
+    ) {
+        if !chain.is_empty() {
+            if self.path.is_some_and(|previous| previous >= position) {
+                return;
+            }
+            self.path = Some(position);
+            tls.server_chain = chain;
+            tls.chain_source = Some("verified-path".into());
+            tls.details.remove(Self::ROOT);
+            if let Some(value) = params["is_issued_by_known_root"].as_bool() {
+                tls.details.insert(Self::ROOT.into(), value.to_string());
+            }
+        } else if verdict == Some(VerificationResult::Verified) {
+            // A status-only success (including a QUIC exception) cannot
+            // establish trust in any independently reported path.
+            if self.verdict.is_none() {
+                tls.verification = verdict;
+            }
+            return;
+        }
+        if self.verdict.is_none_or(|previous| position > previous) {
+            self.verdict = Some(position);
+            tls.verification = verdict;
+            tls.details.remove("Chromium cert_status");
+            if let Some(status) = params.get("cert_status") {
+                tls.details
+                    .insert("Chromium cert_status".into(), status.to_string());
+            }
+        }
+    }
+
+    fn verifier_result(
+        &mut self,
+        tls: &mut TlsEvidence,
+        position: disk::Position,
+        params: &Value,
+        phase: &str,
+        chain: Vec<PublicCertificate>,
+    ) {
+        let error = match params.get("net_error") {
+            Some(value) => integer(value),
+            None if !chain.is_empty() && phase == "PHASE_END" => Some(0),
+            None if chain.is_empty() && params.get("verified_cert").is_none() => return,
+            None => None,
+        };
+        let verdict = error.map(|error| match error {
+            0 => VerificationResult::Verified,
+            error => VerificationResult::Rejected {
+                error_code: i32::try_from(error).unwrap_or(i32::MIN),
+                depth: None,
+            },
+        });
+        self.record(tls, position, params, chain, verdict);
+    }
+}
+
+fn ssl_connect_outcome(phase: &str, params: &Value) -> Option<TransportOutcome> {
+    if phase != "PHASE_END" {
+        return None;
+    }
+    match integer(&params["net_error"]) {
+        Some(0) => Some(TransportOutcome::Connected),
+        Some(_) => Some(TransportOutcome::TlsFailed),
+        // Chromium can omit the network error on success.
+        None if params.get("net_error").is_none()
+            && params["version"].is_string()
+            && integer(&params["cipher_suite"]).is_some() =>
+        {
+            Some(TransportOutcome::Connected)
+        }
+        None => None,
+    }
+}
+
+fn clear_netlog_algorithms(tls: &mut TlsEvidence) {
+    // One socket can carry more than one SSL_CONNECT. Do not combine a group
+    // or signature from an earlier negotiation with a later successful one.
+    for key in [
+        "Negotiated group",
+        "Negotiated group ID",
+        "Key exchange",
+        "Original session group",
+        "Original session group ID",
+        "Peer handshake signature",
+        "Original peer handshake signature",
+    ] {
+        tls.details.remove(key);
+    }
+}
+
+// NetLog's SSL_CONNECT stores TLS registry numbers. Only a completed connection
+// supplies current handshake facts. Resumption can report session history.
+fn record_netlog_algorithms(tls: &mut TlsEvidence, params: &Value) {
+    clear_netlog_algorithms(tls);
+    let code = |key: &str| {
+        let value = &params[key];
+        value
+            .as_u64()
+            .and_then(|id| u16::try_from(id).ok())
+            .or_else(|| crate::tls_negotiation::code(value.as_str()?))
+            .filter(|&id| id != 0)
+    };
+    let resumed = match params.get("is_resumed") {
+        Some(Value::Bool(value)) => *value,
+        None => false,
+        Some(_) => return,
+    };
+    let version = params["version"]
+        .as_str()
+        .and_then(crate::tls_negotiation::protocol);
+    let abbreviated = resumed && version != Some(crate::tls_negotiation::Protocol::Tls13);
+    if let Some(group) = code("key_exchange_group") {
+        let label = if abbreviated {
+            "Original session group"
+        } else {
+            "Negotiated group"
+        };
+        tls.details
+            .insert(format!("{label} ID"), format!("0x{group:04x}"));
+        if let Some((name, kind)) = crate::tls_negotiation::describe_group(group, version) {
+            tls.details.insert(label.into(), name.into());
+            if !abbreviated {
+                tls.details.insert("Key exchange".into(), kind.into());
+            }
+        }
+    }
+    if resumed && matches!(params["version"].as_str(), Some("TLS 1.2" | "TLSv1.2")) {
+        tls.details.insert(
+            "Key exchange".into(),
+            "Not performed (TLS 1.2 session resumed)".into(),
+        );
+    }
+    if let Some(scheme) = code("peer_signature_algorithm") {
+        let label = if resumed {
+            "Original peer handshake signature"
+        } else {
+            "Peer handshake signature"
+        };
+        tls.details.insert(label.into(), format!("0x{scheme:04x}"));
+    }
+}
+
+#[test]
+fn verifier_results_do_not_share_success_or_root_membership() {
+    use serde_json::json;
+    let mut tls = TlsEvidence::default();
+    let mut order = VerificationOrder::default();
+    let chain = || vec![PublicCertificate::default()];
+    order.verifier_result(
+        &mut tls,
+        (1.0, 0),
+        &json!({"is_issued_by_known_root": true}),
+        "PHASE_END",
+        chain(),
+    );
+    assert_eq!(tls.known_public_root(), Some(true));
+    assert_eq!(tls.verification, Some(VerificationResult::Verified));
+    order.verifier_result(
+        &mut tls,
+        (2.0, 1),
+        &json!({"net_error": "invalid"}),
+        "PHASE_END",
+        chain(),
+    );
+    assert_eq!(tls.known_public_root(), None);
+    assert_eq!(tls.verification, None);
+    order.verifier_result(
+        &mut tls,
+        (3.0, 2),
+        &json!({"net_error": -202}),
+        "PHASE_END",
+        chain(),
+    );
+    order.verifier_result(
+        &mut tls,
+        (4.0, 3),
+        &json!({"net_error": 0}),
+        "PHASE_END",
+        vec![],
+    );
+    assert!(matches!(
+        tls.verification,
+        Some(VerificationResult::Rejected { .. })
+    ));
+    order.verifier_result(
+        &mut tls,
+        (5.0, 4),
+        &json!({"verified_cert": {}}),
+        "PHASE_END",
+        vec![],
+    );
+    assert_ne!(tls.verification, Some(VerificationResult::Verified));
+}
+
+#[test]
+fn verifier_status_and_path_follow_event_order_across_sources() {
+    use serde_json::json;
+    for reversed in [false, true] {
+        let mut tls = TlsEvidence::default();
+        let mut order = VerificationOrder::default();
+        let mut events = [
+            (
+                (1.0, 0),
+                json!({"is_issued_by_known_root": true, "cert_status": 0}),
+                vec![PublicCertificate::default()],
+            ),
+            (
+                (1.0, 1),
+                json!({"net_error": -202, "cert_status": 4}),
+                vec![],
+            ),
+        ];
+        if reversed {
+            events.reverse();
+        }
+        for (position, params, chain) in events {
+            order.verifier_result(&mut tls, position, &params, "PHASE_END", chain);
+        }
+        assert_eq!(tls.server_chain.len(), 1);
+        assert_eq!(tls.details["Chromium cert_status"], "4");
+        assert!(matches!(
+            tls.verification,
+            Some(VerificationResult::Rejected {
+                error_code: -202,
+                ..
+            })
+        ));
+        order.verifier_result(
+            &mut tls,
+            (2.0, 2),
+            &json!({}),
+            "PHASE_END",
+            vec![PublicCertificate::default()],
+        );
+        assert_eq!(tls.verification, Some(VerificationResult::Verified));
+        assert_eq!(tls.known_public_root(), None);
+        assert!(!tls.details.contains_key("Chromium cert_status"));
+    }
+}
+
+#[test]
+fn netlog_only_carries_current_groups_across_resumption() {
+    use serde_json::json;
+    let mut tls = TlsEvidence::default();
+    for version in ["TLS 1.3", "TLS 1.2"] {
+        record_netlog_algorithms(
+            &mut tls,
+            &json!({
+                "version": version, "is_resumed": true,
+                "key_exchange_group": 4588, "peer_signature_algorithm": 2309
+            }),
+        );
+        assert_eq!(tls.details["Original peer handshake signature"], "0x0905");
+        assert!(!tls.details.contains_key("Peer handshake signature"));
+        assert_eq!(
+            tls.details.contains_key("Negotiated group ID"),
+            version == "TLS 1.3"
+        );
+        assert_eq!(
+            tls.details.contains_key("Original session group ID"),
+            version == "TLS 1.2"
+        );
+    }
+    record_netlog_algorithms(
+        &mut tls,
+        &json!({"version": "TLS 1.2", "is_resumed": "true", "key_exchange_group": 29}),
+    );
+    assert!(tls.details.is_empty());
+    record_netlog_algorithms(
+        &mut tls,
+        &json!({"version": "TLS 1.3", "key_exchange_group": 0}),
+    );
+    assert!(tls.details.is_empty());
+}
+
 fn new_transport(id: u64) -> (TransportObservation, TlsEvidence) {
     (
         TransportObservation {
@@ -390,7 +724,11 @@ fn record_tls_failure(
     if !tls.errors.contains(&message) {
         tls.errors.push(message);
     }
-    transport.outcome = TransportOutcome::TlsFailed;
+    // A read can fail after the handshake succeeded. Retain that connection's
+    // negotiated facts alongside the request failure and the TLS diagnostic.
+    if event_name != "SSL_READ_ERROR" || transport.outcome != TransportOutcome::Connected {
+        transport.outcome = TransportOutcome::TlsFailed;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1175,11 +1513,34 @@ pub(super) fn import(
                     related_sources.insert(dependency, (related_source, related));
                 }
                 let certificate_connections = certificate_connections(&related_sources);
+                // Use one time base for all the verifier sources of a connection.
+                // A partially timed capture falls back to file order.
+                let untimed = related_sources
+                    .iter()
+                    .filter_map(|(&id, (source, _))| {
+                        (!source.timed).then_some(
+                            certificate_connections
+                                .get(&id)
+                                .copied()
+                                .flatten()
+                                .unwrap_or(id),
+                        )
+                    })
+                    .collect::<HashSet<_>>();
+                let mut verifications = HashMap::<u64, VerificationOrder>::new();
                 let mut transports = HashMap::new();
                 let mut direct_outcomes = HashMap::new();
                 let mut leased_socket = None;
                 let mut ambiguous_lease = false;
-                for &dependency in &linked {
+                // Read each socket before its separate verifier jobs. This
+                // bounds their results to the selected SSL_CONNECT without
+                // changing the order in which transports are presented.
+                let socket = |id: &&u64| related_sources[*id].0.flags & CONNECTION_FLAGS != 0;
+                for &dependency in linked
+                    .iter()
+                    .filter(socket)
+                    .chain(linked.iter().filter(|id| !socket(id)))
+                {
                     let related_source = related_sources[&dependency].0;
                     let controlling_job = controlling_job.filter(|_| {
                         source_info.timed
@@ -1270,6 +1631,49 @@ pub(super) fn import(
                             let (transport, tls) = transports
                                 .entry(owner)
                                 .or_insert_with(|| new_transport(owner));
+                            let position = if untimed.contains(&owner) {
+                                (0.0, stored.record)
+                            } else {
+                                stored.position
+                            };
+                            if owner != dependency
+                                && verifications
+                                    .get(&owner)
+                                    .is_some_and(|order| !order.current(position))
+                            {
+                                return Ok(ControlFlow::Continue(()));
+                            }
+                            let ssl_connect = event_name == "SSL_CONNECT";
+                            let outcome = ssl_connect
+                                .then(|| ssl_connect_outcome(names.phase(event), params))
+                                .flatten();
+                            if ssl_connect {
+                                verifications.entry(owner).or_default().handshake(
+                                    position,
+                                    names.phase(event),
+                                    outcome.is_some(),
+                                );
+                            }
+                            // Preserve partial evidence for diagnostics, but never merge
+                            // it into a completed negotiation on the same socket.
+                            if ssl_connect
+                                && outcome.is_none()
+                                && direct_outcomes.contains_key(&owner)
+                            {
+                                return Ok(ControlFlow::Continue(()));
+                            }
+                            if let Some(outcome) = outcome {
+                                direct_outcomes.insert(owner, outcome);
+                                transport.tls_version = None;
+                                transport.tls_resumed = None;
+                                transport.cipher = None;
+                                transport.alpn = None;
+                                if outcome == TransportOutcome::Connected {
+                                    record_netlog_algorithms(tls, params);
+                                } else {
+                                    clear_netlog_algorithms(tls);
+                                }
+                            }
                             for (key, target) in [
                                 ("remote_address", &mut transport.peer),
                                 ("local_address", &mut transport.local),
@@ -1284,21 +1688,28 @@ pub(super) fn import(
                                     );
                                 }
                             }
-                            if matches!(event_name, "SSL_CONNECT" | "SSL_SERVER_HANDSHAKE")
+                            if ssl_connect {
+                                if let Some(alpn) = params["next_proto"].as_str() {
+                                    transport.alpn = Some(alpn.into());
+                                }
+                                if let Some(resumed) = params["is_resumed"].as_bool() {
+                                    transport.tls_resumed = Some(resumed);
+                                }
+                            }
+                            if (ssl_connect || event_name == "SSL_SERVER_HANDSHAKE")
                                 && let Some(version) = params["version"].as_str()
                             {
                                 transport.tls_version = Some(version.into());
                             }
-                            if event_name == "SSL_CERTIFICATES_RECEIVED"
-                                && tls.chain_source.as_deref() != Some("verified-path")
-                            {
-                                tls.server_chain = certificate_chain(
+                            if event_name == "SSL_CERTIFICATES_RECEIVED" {
+                                let chain = certificate_chain(
                                     &params["certificates"],
                                     &mut certificates,
                                     &mut result,
                                     canceled,
                                 )?;
-                                tls.chain_source = Some("peer-presented".into());
+                                verifications.entry(owner).or_default().peer =
+                                    Some((position, chain));
                             }
                             if matches!(event_name, "CERT_VERIFY_PROC" | "CERT_VERIFIER_JOB") {
                                 let chain = certificate_chain(
@@ -1307,49 +1718,13 @@ pub(super) fn import(
                                     &mut result,
                                     canceled,
                                 )?;
-                                if !chain.is_empty() {
-                                    tls.server_chain = chain;
-                                    tls.chain_source = Some("verified-path".into());
-                                }
-                                let phase = names.phase(event);
-                                if let Some(error) = params["net_error"].as_i64().or_else(|| {
-                                    (phase == "PHASE_END" && params.get("verified_cert").is_some())
-                                        .then_some(0)
-                                }) {
-                                    tls.verification = Some(if error == 0 {
-                                        VerificationResult::Verified
-                                    } else {
-                                        VerificationResult::Rejected {
-                                            error_code: i32::try_from(error).unwrap_or(i32::MIN),
-                                            depth: None,
-                                        }
-                                    });
-                                }
-                            }
-                            if event_name == "SSL_CONNECT" {
-                                if let Some(alpn) = params["next_proto"].as_str() {
-                                    transport.alpn = Some(alpn.into());
-                                }
-                                if let Some(resumed) = params["is_resumed"].as_bool() {
-                                    transport.tls_resumed = Some(resumed);
-                                }
-                                if names.phase(event) == "PHASE_END" {
-                                    let outcome = match integer(&params["net_error"]) {
-                                        Some(0) => Some(TransportOutcome::Connected),
-                                        Some(_) => Some(TransportOutcome::TlsFailed),
-                                        // Chromium emits the negotiated TLS fields on success
-                                        // and supplies a network error only on failure.
-                                        None if params["version"].is_string()
-                                            && integer(&params["cipher_suite"]).is_some() =>
-                                        {
-                                            Some(TransportOutcome::Connected)
-                                        }
-                                        None => None,
-                                    };
-                                    if let Some(outcome) = outcome {
-                                        direct_outcomes.insert(owner, outcome);
-                                    }
-                                }
+                                verifications.entry(owner).or_default().verifier_result(
+                                    tls,
+                                    position,
+                                    params,
+                                    names.phase(event),
+                                    chain,
+                                );
                             }
                             if matches!(
                                 event_name,
@@ -1357,7 +1732,13 @@ pub(super) fn import(
                                     | "QUIC_SESSION_CERTIFICATE_VERIFY_FAILED"
                             ) {
                                 let verified = event_name == "QUIC_SESSION_CERTIFICATE_VERIFIED";
-                                tls.verification = verified.then_some(VerificationResult::Verified);
+                                verifications.entry(owner).or_default().record(
+                                    tls,
+                                    position,
+                                    params,
+                                    Vec::new(),
+                                    verified.then_some(VerificationResult::Verified),
+                                );
                                 tls.details.insert(
                                     "Chromium QUIC certificate verification".into(),
                                     if verified { "Verified" } else { "Failed" }.into(),
@@ -1381,22 +1762,24 @@ pub(super) fn import(
                                 || event_name.starts_with("CERT_")
                                 || event_name.starts_with("QUIC_SESSION_CERTIFICATE")
                             {
-                                for key in
-                                    ["cert_status", "is_issued_by_known_root", "ssl_lib_error"]
+                                if let Some(value) = params.get("cert_status")
+                                    && verifications
+                                        .get(&owner)
+                                        .is_none_or(|result| result.verdict.is_none())
                                 {
-                                    if let Some(value) = params.get(key) {
-                                        tls.details
-                                            .insert(format!("Chromium {key}"), value.to_string());
-                                    }
+                                    tls.details
+                                        .insert("Chromium cert_status".into(), value.to_string());
+                                }
+                                if let Some(value) = params.get("ssl_lib_error") {
+                                    tls.details
+                                        .insert("Chromium ssl_lib_error".into(), value.to_string());
                                 }
                                 let error =
                                     integer(&params["net_error"]).filter(|error| *error != 0);
                                 if error.is_some() || event_name == "SSL_HANDSHAKE_ERROR" {
                                     record_tls_failure(tls, transport, event_name, error);
-                                    if matches!(
-                                        event_name,
-                                        "SSL_READ_ERROR" | "SSL_HANDSHAKE_ERROR"
-                                    ) {
+                                    // Only a handshake failure supersedes a completed SSL_CONNECT.
+                                    if event_name == "SSL_HANDSHAKE_ERROR" {
                                         direct_outcomes.insert(owner, TransportOutcome::TlsFailed);
                                     }
                                 }
@@ -1474,9 +1857,10 @@ pub(super) fn import(
                         );
                     }
                 }
-                if transports
-                    .values()
-                    .any(|(transport, _)| transport.outcome == TransportOutcome::TlsFailed)
+                if response_read_error.is_some()
+                    || transports
+                        .values()
+                        .any(|(transport, _)| transport.outcome == TransportOutcome::TlsFailed)
                 {
                     // A recorded network response preserves the HTTP evidence when
                     // a related setup attempt or a post-header TLS read failed.
@@ -1497,9 +1881,12 @@ pub(super) fn import(
                     .filter(|id| Some(*id) != leased_id)
                     .chain(leased_id)
                 {
-                    let Some((mut transport, tls)) = transports.remove(&id) else {
+                    let Some((mut transport, mut tls)) = transports.remove(&id) else {
                         continue;
                     };
+                    if let Some(order) = verifications.remove(&id) {
+                        order.finish(&mut tls);
+                    }
                     if !tls.server_chain.is_empty()
                         || !tls.errors.is_empty()
                         || tls.verification.is_some()

@@ -84,13 +84,15 @@ satisfy not-equal. Declare every matching name on its exact input side.
 
 ## Static traffic columns
 
-Optional `trafficColumns` declarations classify retained requests using literal
-labels selected by the same native header matcher. Each has a package-local
-`id`, heading `name`, exact `inputs` and `values` with alternative `matches`.
-Request and response conditions may be combined. Both body declarations must
-be `none`; HTTP decoding, method/path/status predicates, executable callbacks
-and interpolation of captured header values are rejected. A package may contain
-only column metadata, with empty `visualizers` and `files` inventories.
+A package can declare fixed labels for retained requests in `trafficColumns`.
+Each column has a package-local `id`, heading `name`, one input type and literal
+`values`. Native code evaluates the rules. A package can consist solely of a
+manifest with empty `visualizers` and `files`. Columns cannot read bodies, run
+callbacks, return captured text or supply styles.
+
+**Header rules** use request and response header declarations with both bodies
+set to `none`. Each label has alternative `matches` rules. A rule can combine
+request and response conditions.
 
 For example, this abbreviated column requires a specific request SOAPAction
 and a SOAP response before adding its fixed label. Authors should use the
@@ -116,28 +118,71 @@ exact protocol action values applicable to their classifier:
 }
 ```
 
+**Server CA key rules** use a single input such as
+`"inputs": { "upstreamServerCaKey": "secp256r1" }`. Supported named curves are
+`secp256r1`, `secp384r1` and `secp521r1`. Map each of `public`, `other`,
+`trustUnknown`, `unknown` and `notApplicable` to exactly one fixed label using
+`outcome` and `value`. Header conditions and CA inputs cannot be mixed in a
+column. See the [bundled manifest](../extensions/tls/manifest.json) and
+[recorded path semantics](certificate-model.md#p-256-ca-in-traffic).
+Certificate bytes stay in the host. It parses non-leaf public keys outside the
+catalog lock and caches up to 4,096 key types by certificate digest. The host
+limits new parses to 512 per viewport call and 8,192 per filter or facet scan.
+
+**TLS negotiation rules** use `"inputs": { "upstreamTls": "algorithms" }`.
+Map each `algorithm` in the [TLS algorithms declaration](../extensions/tls/manifest.json)
+to exactly one fixed `value`. Put post-quantum matches first to keep them
+visible on connections with multiple results. The host checks only the
+[current upstream handshake](certificate-model.md#tls-algorithms-in-traffic).
+Selecting this column alone requires no certificate parsing. Each completed
+evaluation includes at least one label, so this column has no **No match** choice.
+
+TLS labels within a column must be unique regardless of case because Traffic
+counts and filters them case-insensitively.
+
+Traffic uses the declared algorithm identifiers to decide which filter and
+highlight choices to show by default. It also offers other algorithms found in
+[matching traffic](traffic-inspection.md#read-the-traffic-list), including those
+that appear as additional labels on a row.
+
+### Choosing columns and colors
+
 **Traffic → View → List columns → Extension columns** offers enabled declarations.
-All start hidden; choose up to eight. Labels appear after ordinary columns in
-declaration order, once per matching literal. A small extension icon distinguishes
+All start hidden. Choose up to eight. Each new column appears after ordinary
+columns and scrolls into view when enabled. A small extension icon distinguishes
 these headings from built-in columns.
 Click a heading or choose its field in Filters to select fixed labels or **No
-match**. Alternatives combine with OR within a column and AND with other filters.
-Counts exclude the edited column's own filter. Limited header evidence is reported
+match** where available. Alternatives combine with OR within a column and AND with other filters.
+Counts exclude the edited column's own filter. Limited evidence is reported
 separately and never treated as No match. Filtering runs only when requested,
-with bounded native header work; narrow Traffic first if that limit is reached.
+with bounded native work. Narrow Traffic first if that limit is reached.
 Column choices and labels update automatically after extension changes. Their
 package-qualified identities persist as layout preferences, independently of traffic values.
 Disabled or removed entries disappear from the table; unavailable selected
 identities can still be unchecked in View. Extensions settings shows their
-header names, literal values and rules. An active filter on a disabled or removed
+inputs, literal values and rules. An active filter on a disabled or removed
 column remains removable and reports its unavailable declaration rather than
 silently broadening Traffic.
 
+Open **Highlight rows** under a selected column to assign a theme color to
+each available label. Each starts **Off**. If several labels match, the
+first configured label in displayed column order, then declaration order, wins.
+The cell shows the first matching label and a count of additional labels.
+The tooltip and accessible row description list all matches in declaration
+order. Each label remains filterable. Collapse **Highlight rows** to see
+the active colors. Hiding a column or disabling its extension suspends its
+highlights. Layout preferences store up to 256 choices by qualified column
+ID and literal label. Resetting the table clears them.
+
+### Classification budgets
+
 Viewport classification receives at most 512 existing retained identities per native
 call; the desktop requests at most 100 rows near the viewport and caches at
-most 1,024 results. Only selected declarations and matching header names are
-projected, with borrowed values and finite metadata, comparison and output
-budgets. Exhaustion shows **Limited**, discarding partial labels. Missing or
+most 1,024 results. Only selected inputs are projected, with borrowed headers,
+shared certificate bytes and finite metadata, comparison and output
+budgets. Exhaustion shows **Limited**, discarding partial labels. A failed
+refresh marks the last result **Previous** and preserves its color. A failed
+first load shows **Unavailable**. Use **Retry** in the column heading. Missing or
 redacted values cannot produce a value match. Changed row evidence, declarations,
 selection or visibility invalidate pending results; hidden workspaces release
 the cache and metadata listener.
@@ -147,11 +192,11 @@ Only one bounded label request may be in flight per workspace; scrolling coalesc
 to its newest viewport. Installed headings are indexed once, and optional column
 controls are created only while their settings are open. With no columns selected,
 row refresh and rendering skip classifier calls and use no per-row classifier
-allocations. Label replies update only extension cells, retaining ordinary cells,
+allocations. Label replies update extension cells and row colors, retaining ordinary cells,
 focus and scroll. Unchanged labels keep their prior cells through idle refreshes;
 changing declarations or selection and hiding the workspace clear those caches.
 
-This path uses the already available retained header index for live or imported
+This path uses the retained header and connection indexes for live or imported
 traffic. It does not import another capture, walk all TMCap entries, acquire a
 body capability, open a body blob, read extension modules or start a worker.
 There is no per-installed-extension capture callback or full-capture label cache.
@@ -164,6 +209,19 @@ label caches, no classification calls when off, no full query while scrolling,
 and continued row loading while label replies are delayed. Native Viewer checks
 also record viewport rendering and 20,000-entry refresh/query IPC timings. Compare
 warm samples on the same machine; absolute timings vary with system load.
+
+### Traffic list extension precedents
+
+Transmog follows the tag-to-color model in ZAP. Authors describe the evidence
+and users choose what deserves emphasis.
+
+| Tool | How it changes the traffic list |
+| --- | --- |
+| Fiddler Classic | [BindUIColumn and AddBoundColumn](https://www.telerik.com/fiddler/fiddler-classic/documentation/knowledge-base/fiddlerscript/addcolumns) bind session values or callbacks. Scripts and extensions set [ui-backcolor and ui-color](https://www.telerik.com/fiddler/fiddler-classic/documentation/knowledge-base/sessionflags) independently. |
+| Fiddler Everywhere | Rules apply [Mark Session](https://www.telerik.com/fiddler/fiddler-everywhere/documentation/modify-and-filter-traffic/conditions-and-actions) with a background, foreground and preview. |
+| Burp Suite | [Java scripts supply history columns](https://portswigger.net/burp/documentation/desktop/tools/proxy/http-history/custom-columns). Extensions can separately [annotate a request with a highlight](https://portswigger.github.io/burp-extensions-montoya-api/javadoc/burp/api/montoya/core/Annotations.html) from a [palette](https://portswigger.github.io/burp-extensions-montoya-api/javadoc/burp/api/montoya/core/HighlightColor.html). |
+| ZAP | [Neonmarker](https://www.zaproxy.org/docs/desktop/addons/neonmarker/) maps History tags to colors, including mappings supplied by scripts. |
+| mitmproxy | Addons can set a [flow marker](https://docs.mitmproxy.org/stable/api/mitmproxy/flow.html). Users can [filter marked flows](https://docs.mitmproxy.org/stable/concepts/filters/) independently of rendering. |
 
 ## Documents and packages
 

@@ -349,8 +349,39 @@ traffic-workspace .trace-export-facts{display:grid;gap:.4rem;overflow-wrap:anywh
   .auto-response-notice { flex-basis:100%; }
 }
 
-.extension-column-trigger { cursor:pointer; touch-action:auto; }
+.extension-heading, .extension-result { display:flex; align-items:center; }
+.extension-column-trigger { flex:1; cursor:pointer; touch-action:auto; }
+.extension-heading .compact-button { flex:none; margin-right:.4rem; }
+.extension-result .cell-value { overflow:hidden; text-overflow:ellipsis; }
+.extension-extra { flex:none; margin-left:.35rem; font-weight:600; }
 .extension-column-icon { flex:none; color:currentColor; }
+.highlight-options { margin:.1rem 0 .35rem 1.8rem; min-width:0; }
+.highlight-options summary { color:var(--accent-strong); padding:.2rem 0; }
+.highlight-options[open] .highlight-color { display:none; }
+.highlight-color { display:inline-block; margin-left:.3rem; border-radius:.25rem; padding:.05rem .3rem; font-size:.75rem; text-transform:capitalize; }
+.highlight-options label { display:grid; grid-template-columns:minmax(0,1fr) 6.2rem; align-items:center; gap:.4rem; border-radius:.25rem; margin-block:.15rem; }
+.highlight-options label span { overflow-wrap:anywhere; }
+.highlight-options select { font:inherit; min-width:0; min-height:1.75rem; padding:.15rem .3rem; }
+@media (forced-colors:none) {
+  [data-highlight="amber"] { --mark-fill:var(--warning-soft); }
+  [data-highlight="blue"] { --mark-fill:var(--info-soft); }
+  [data-highlight="violet"] { --mark-fill:light-dark(#f0eaff,#392f50); }
+  [data-highlight="rose"] { --mark-fill:light-dark(#ffe7ef,#492c39); }
+  /* Keep the theme's ink and soften it toward the fill, including on sticky cells. */
+  .highlight-color,
+  .highlight-options label[data-highlight]:not([data-highlight=""]),
+  .traffic-table tr[data-highlight]:not([data-highlight=""],[data-selected],:hover) td {
+    background:var(--mark-fill);
+    color:var(--text);
+    color:color-mix(in srgb,var(--text) 85%,var(--mark-fill));
+  }
+  .traffic-table tr[data-highlight]:not([data-highlight=""]) {
+    --muted:color-mix(in srgb,var(--text) 74%,var(--panel));
+  }
+  .traffic-table tr[data-highlight]:not([data-highlight=""])[data-tone="not-modified"]:not([data-selected],:hover) td {
+    color:var(--muted);
+  }
+}
 .extension-column-options legend { display:flex; align-items:center; gap:.3rem; }
 .extension-column-options {border:0;border-top:1px solid var(--line);padding:.4rem 0;margin:.4rem 0;}
 

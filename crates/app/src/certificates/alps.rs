@@ -526,6 +526,7 @@ mod tests {
                 diagnostic_fields: vec![],
                 alps: None,
                 server_chain: vec![],
+                p256_ca_fingerprints: vec![],
                 client_chain: vec![],
                 errors: vec![],
             };

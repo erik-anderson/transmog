@@ -27,6 +27,11 @@ fn generated_inputs_preserve_nested_models_and_exact_values() {
         ("server".to_owned(), false),
     ]));
     let mut product = ProductState::default();
+    product.workspace.extension_highlights = vec![transmog_app::ExtensionHighlight {
+        column: "net.transmog.tls:algorithms".into(),
+        value: "PQC · X25519MLKEM768".into(),
+        color: transmog_app::HighlightColor::Violet,
+    }];
     product.preferences.proxy_port = Some(65535);
     product.privacy.buffer_limit = transmog_app::BufferLimit::Custom { bytes: u64::MAX };
     product.preferences.client_certificate_policy.rules = vec![ClientCertificateRule {

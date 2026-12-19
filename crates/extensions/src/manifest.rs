@@ -401,7 +401,7 @@ pub struct Manifest {
     pub name: String,
     /// Concurrent independent visualizer contributions.
     pub visualizers: Vec<Visualizer>,
-    /// Optional header-only traffic columns, with no executable callbacks.
+    /// Optional static traffic columns, with no executable callbacks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub traffic_columns: Vec<crate::ClassificationColumn>,
     /// Complete payload inventory, excluding manifest.json itself.

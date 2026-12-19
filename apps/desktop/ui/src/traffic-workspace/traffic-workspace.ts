@@ -80,6 +80,7 @@ import type {
   SessionDetail,
   TrafficFilter,
   TrafficSort,
+  ExtensionHighlight,
   WorkspacePreferences,
   RequestCommand,
   RequestCommandFormat,
@@ -137,7 +138,14 @@ import {
 } from "../table-model.js";
 import { ListSelection, isTextEditing } from "../list-selection.js";
 import { VirtualList } from "../virtual-list.js";
-import { TrafficClassifications } from "../traffic-classifications.js";
+import {
+  TrafficClassifications,
+  availableLabels,
+  extensionFacets,
+  rowHighlight,
+  type ClassificationCell,
+} from "../traffic-classifications.js";
+import { caCurveNames } from "../models.js";
 import initialState from "../initial-state.json";
 import type { ComparisonOpen, ComparisonSubject, ScopeChoice } from "../comparison-models.js";
 import type { CertificateInspector } from "../certificate-inspector/certificate-inspector.js";
@@ -220,7 +228,9 @@ type Column = ReturnType<typeof displayColumns>[number] & {
   sortArrow: string;
 };
 type Row = SessionSummary & {
-  extensionCells: Array<{ key: string; text: string; title: string }>;
+  extensionCells: ClassificationCell[];
+  highlight: string;
+  extensionDescription: string;
   headerDisplayCells: Array<
     Omit<TrafficHeaderCell, "column"> & { key: string; title: string; empty: string }
   >;
@@ -250,7 +260,7 @@ type Row = SessionSummary & {
 };
 const NO_EXTENSION_KEYS: string[] = [];
 const ROW_OVERSCAN = 10;
-const NO_EXTENSION_CELLS: Array<{ key: string; text: string; title: string }> = [];
+const NO_EXTENSION_CELLS: ClassificationCell[] = [];
 type PreviewPageChoices = {
   pages: Array<{ id: string; url: string; startedAt: number; recordedReferrer: boolean }>;
   more: boolean;
@@ -2037,13 +2047,21 @@ export class TrafficWorkspace extends WorkspaceElement {
       this.headerMenuY = y;
     },
   );
+  private extensionReveal = 0;
+  @observable extensionRetryVisible = false;
+  @observable extensionHighlightLimit = false;
   @observable extensionTableColumns: Array<{
+    width: number;
+    hint: string;
     key: string;
     name: string;
     title: string;
     dimension: TrafficDimension;
   }> = [];
   @observable extensionSettingsColumns: Array<{
+    highlightNotice: string;
+    highlights: Array<{ value: string; color: string }>;
+    colors: string[];
     key: string;
     label: string;
     checked: boolean;
@@ -2055,6 +2073,17 @@ export class TrafficWorkspace extends WorkspaceElement {
   @observable extensionColumnSettingsVisible = false;
   private columnSettingsOpen = false;
   private extensionSelection: string[] | undefined;
+  private readonly highlightFacets = new Map<
+    string,
+    {
+      counts?: Map<string, number>;
+      retained: Set<string>;
+      focused?: string;
+      notice: string;
+      loading: boolean;
+      again: boolean;
+    }
+  >();
   private classifications = new TrafficClassifications(
     () => this.preferences.extensionColumns ?? NO_EXTENSION_KEYS,
     async () => await this.extensionCatalogChanged(),
@@ -2078,8 +2107,96 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.extensionColumnSettingsVisible = visible;
     this.rebuildExtensionOptions();
   }
+  highlightOptionsToggled(key: string, event: Event): void {
+    const details = event.currentTarget as HTMLDetailsElement;
+    if (!details.open || !this.extensionColumnSettingsVisible || !details.isConnected) {
+      this.highlightFacets.delete(key);
+      return;
+    }
+    const column = this.classifications.columns.find((item) => item.key === key);
+    if (!column?.observedOnly?.length) {
+      return;
+    }
+    this.highlightFacets.set(key, {
+      retained: new Set(),
+      notice: "Checking traffic for other algorithms…",
+      loading: false,
+      again: false,
+    });
+    this.rebuildExtensionOptions();
+    void this.loadHighlightFacets(key);
+  }
+  highlightFocused(key: string, value: string): void {
+    const state = this.highlightFacets.get(key);
+    if (state) {
+      state.focused = value;
+    }
+  }
+  highlightBlurred(key: string, event: FocusEvent): void {
+    const state = this.highlightFacets.get(key);
+    if (!state?.focused) {
+      return;
+    }
+    const value = state.focused;
+    delete state.focused;
+    // Keep the click target still while pointer focus is changing.
+    if (
+      state.retained.has(value) ||
+      !this.classifications.columns
+        .find((column) => column.key === key)
+        ?.observedOnly?.includes(value) ||
+      state.counts?.get("text:" + value.toLowerCase()) ||
+      (event.relatedTarget as HTMLElement | null)?.matches(":active")
+    ) {
+      return;
+    }
+    queueMicrotask(() => {
+      if (this.highlightFacets.get(key) === state) {
+        this.rebuildExtensionOptions();
+      }
+    });
+  }
+  private async loadHighlightFacets(key: string): Promise<void> {
+    const state = this.highlightFacets.get(key);
+    if (!state) {
+      return;
+    }
+    if (state.loading) {
+      state.again = true;
+      return;
+    }
+    state.loading = true;
+    do {
+      state.again = false;
+      const current = captureRenderScope(this, () => [
+        this.highlightFacets.get(key),
+        this.classifications.choices,
+        this.queryRevision,
+        this.facetRevision,
+      ]);
+      try {
+        const page = await extensionFacets(this.trafficQuery(), key);
+        if (!current()) {
+          continue;
+        }
+        state.counts = new Map(page.options.map((option) => [option.key, option.count]));
+        state.notice = page.omittedEntries
+          ? "Some requests could not be checked. Narrow Traffic and try again."
+          : "";
+      } catch {
+        if (!current()) {
+          continue;
+        }
+        state.counts?.clear();
+        state.notice = "Couldn’t check other algorithms. Reopen Highlight rows to retry.";
+      }
+      this.rebuildExtensionOptions();
+    } while (state.again && this.highlightFacets.get(key) === state);
+    state.loading = false;
+  }
   private rebuildExtensionOptions(): void {
     if (!this.extensionColumnSettingsVisible) {
+      this.highlightFacets.clear();
       this.extensionSettingsColumns = [];
       this.extensionColumnSelectionBlocked = false;
       return;
@@ -2087,22 +2204,57 @@ export class TrafficWorkspace extends WorkspaceElement {
     const chosen = this.preferences.extensionColumns ?? NO_EXTENSION_KEYS,
       choices = this.classifications.choices,
       known = new Set(choices.map((column) => column.key));
+    this.extensionHighlightLimit = (this.preferences.extensionHighlights?.length ?? 0) >= 8 * 32;
     this.extensionSettingsColumns = [
-      ...choices.map((column) => ({
-        key: column.key,
-        label: column.name + " · " + column.extensionName,
-      })),
+      ...choices.map((column) => {
+        const state = this.highlightFacets.get(column.key);
+        const colors = new Map(
+          this.preferences.extensionHighlights
+            ?.filter((rule) => rule.column === column.key)
+            .map((rule) => [rule.value, rule.color]),
+        );
+        // Keep a configured entry in place if the user turns it off while editing.
+        for (const value of colors.keys()) {
+          state?.retained.add(value);
+        }
+        const labels = chosen.includes(column.key)
+          ? availableLabels(
+              column,
+              state?.counts,
+              (value) =>
+                colors.has(value) || state?.focused === value || !!state?.retained.has(value),
+            )
+          : [];
+        return {
+          key: column.key,
+          label: column.name + " · " + column.extensionName,
+          highlightNotice: state?.notice ?? "",
+          highlights: labels.map((value) => ({ value, color: colors.get(value) ?? "" })),
+        };
+      }),
       ...chosen
         .filter((key) => !known.has(key))
-        .map((key) => ({ key, label: "Unavailable: " + key })),
+        .map((key) => ({ key, label: "Unavailable: " + key, highlights: [], highlightNotice: "" })),
     ].map((column) => ({
       ...column,
+      colors: [...new Set(column.highlights.map((rule) => rule.color).filter(Boolean))],
       checked: chosen.includes(column.key),
       disabled: !chosen.includes(column.key) && chosen.length >= 8,
     }));
     this.extensionColumnSelectionBlocked = this.extensionSettingsColumns.some(
       (column) => column.disabled,
     );
+  }
+  private updateExtensionRetry(): void {
+    this.extensionRetryVisible =
+      !!this.extensionTableColumns.length &&
+      this.sessions.some((row) => !row.loading && row.extensionCells[0]?.failed);
+  }
+  retryExtensionLabels(key: string, event: Event): void {
+    // The retry button can disappear before this click reaches the list background.
+    event.stopPropagation();
+    this.extensionHeading(key)?.focus({ preventScroll: true });
+    this.classifications.retry();
   }
   private refreshClassificationCells(): void {
     this.extensionColumnError = this.classifications.error;
@@ -2117,11 +2269,17 @@ export class TrafficWorkspace extends WorkspaceElement {
         return row;
       }
       changed = true;
-      return { ...row, extensionCells: cells };
+      return {
+        ...row,
+        extensionCells: cells,
+        highlight: row.loading ? "" : rowHighlight(cells, this.preferences.extensionHighlights),
+        extensionDescription: row.loading ? "" : cells.map((cell) => cell.title).join(", "),
+      };
     });
     if (changed) {
       this.sessions = rows;
     }
+    this.updateExtensionRetry();
   }
   private async extensionCatalogChanged(): Promise<void> {
     this.rebuildExtensionColumns();
@@ -2136,6 +2294,9 @@ export class TrafficWorkspace extends WorkspaceElement {
     if (hasExtensionFilters) {
       this.queryRevision++;
       void this.refreshSessions(undefined, true);
+    }
+    for (const key of this.highlightFacets.keys()) {
+      void this.loadHighlightFacets(key);
     }
     // Counts for ordinary fields also depend on active extension filters. Do
     // not rely on a successful Traffic query to replace an invalidated reply.
@@ -2152,10 +2313,28 @@ export class TrafficWorkspace extends WorkspaceElement {
   }
   private rebuildExtensionColumns(): void {
     this.extensionSelection = this.preferences.extensionColumns ?? NO_EXTENSION_KEYS;
+    for (const key of this.highlightFacets.keys()) {
+      if (
+        !this.classifications.columns.some(
+          (column) => column.key === key && column.observedOnly?.length,
+        )
+      ) {
+        this.highlightFacets.delete(key);
+      }
+    }
     this.extensionTableColumns = this.classifications.columns.map((column) => ({
       ...column,
       dimension: `extension:${column.key}` as const,
       title: column.name + " · Extension: " + column.extensionName,
+      width: column.upstreamTls === "algorithms" ? 232 : 180,
+      hint:
+        column.upstreamTls === "algorithms"
+          ? "PQC marks a post-quantum key exchange or signature in the upstream handshake. Click to filter."
+          : column.upstreamServerCaKey
+            ? "Checks issuers and roots in verified server paths for " +
+              caCurveNames[column.upstreamServerCaKey] +
+              " keys. Excludes the leaf certificate. Click to filter."
+            : column.name + " · Extension: " + column.extensionName + " · Click to filter",
     }));
     this.refreshPickerFields();
     this.extensionColumnError = this.classifications.error;
@@ -2192,37 +2371,94 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.pickerFields = [...filterDimensions, ...fields].map((field) => pickerFieldChoice(field));
     this.refreshChips();
   }
+  private isTlsAlgorithmPicker(): boolean {
+    const key = extensionColumnKey(this.pickerDimension);
+    return (
+      !!key &&
+      this.classifications.choices.some(
+        (column) => column.key === key && column.upstreamTls === "algorithms",
+      )
+    );
+  }
   private pickerChoices(dimension = this.pickerDimension): FilterChoice[] {
     const key = extensionColumnKey(dimension);
     if (!key) {
       return fixedFilterChoices(dimension);
     }
     const column = this.classifications.choices.find((choice) => choice.key === key);
-    const labels = new Map((column?.values ?? []).map((label) => [label.toLowerCase(), label]));
+    const focused = (this.getRootNode() as ShadowRoot).activeElement?.id;
+    const visible = column
+      ? availableLabels(
+          column,
+          this.pickerCounts,
+          (_, id) =>
+            focused === "filter-option-" + id ||
+            this.pickerInitialValues.has(id) ||
+            this.pickerValues.some((value) => filterValueKey(value) === id),
+        )
+      : [];
+    const labels = new Map(visible.map((label) => [label.toLowerCase(), label]));
     return [
       ...Array.from(labels, ([value, label]) => ({
         key: "text:" + value,
         label,
         value: { kind: "text" as const, value: label },
       })),
-      { key: "unavailable", label: "No match", value: { kind: "unavailable" } },
+      ...(column?.upstreamTls === "algorithms"
+        ? []
+        : [{ key: "unavailable", label: "No match", value: { kind: "unavailable" as const } }]),
     ];
   }
   refreshExtensionColumns(): void {
     this.classifications.disconnect();
     void this.classifications.connect();
   }
-  setExtensionColumn(key: string, event: Event): void {
+  private extensionHeading(key: string): HTMLElement | null {
+    return (this.getRootNode() as ShadowRoot).getElementById("extension-heading-" + key);
+  }
+  async setExtensionColumn(key: string, event: Event): Promise<void> {
     const checked = (event.currentTarget as HTMLInputElement).checked,
       previous = this.preferences.extensionColumns ?? [];
     if (checked && previous.length >= 8) {
       (event.currentTarget as HTMLInputElement).checked = false;
       return;
     }
+    const reveal = ++this.extensionReveal;
+    const scroller = this.sessionScroller,
+      left = scroller.scrollLeft;
     this.classifications.invalidate();
     this.patchPreferences({
       extensionColumns: checked ? [...previous, key] : previous.filter((value) => value !== key),
     });
+    if (!checked) {
+      return;
+    }
+    await this.$whenRendered();
+    if (
+      reveal !== this.extensionReveal ||
+      !this.isConnected ||
+      this.view !== "traffic" ||
+      this.timelineMode ||
+      scroller.scrollLeft !== left
+    ) {
+      return;
+    }
+    // Reveal the appended column once without moving focus out of the View menu.
+    if (this.extensionHeading(key)) {
+      scroller.scrollLeft = scroller.scrollWidth - scroller.clientWidth;
+    }
+  }
+  setExtensionHighlight(column: string, value: string, event: Event): void {
+    const color = (event.currentTarget as HTMLSelectElement).value as
+      ExtensionHighlight["color"] | "";
+    const rules = (this.preferences.extensionHighlights ?? []).filter(
+      (rule) => rule.column !== column || rule.value !== value,
+    );
+    if (color) {
+      rules.push({ column, value, color });
+    }
+    this.patchPreferences({ extensionHighlights: rules });
+    this.rebuildExtensionOptions();
   }
   private rebuildHeaderColumns(): void {
     const columns = (this.preferences.headerColumns ?? []).map((column) => ({
@@ -2781,6 +3017,7 @@ export class TrafficWorkspace extends WorkspaceElement {
   private pickerReturn: HTMLElement | null = null;
   private facetPending: Promise<void> | null = null;
   private facetAgain = false;
+  private facetRevision = 0;
   private trafficRevision = 0;
   private trafficClock: number | undefined;
   private trafficClockBusy = false;
@@ -2872,7 +3109,11 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.pickerPastePlaceholder = this.pickerLiteral
       ? "Enter one literal value; commas are kept"
       : "Enter values separated by commas or newlines";
-    this.pickerObservedLabel = dimension === "host" ? "Observed hosts" : "Observed values";
+    this.pickerObservedLabel = this.isTlsAlgorithmPicker()
+      ? "Algorithms and outcomes"
+      : dimension === "host"
+        ? "Observed hosts"
+        : "Observed values";
     this.pickerSavedLabel =
       dimension === "host" ? "Saved and custom hosts" : "Saved and custom values";
     this.pickerObservedOnlyLabel =
@@ -3908,7 +4149,7 @@ export class TrafficWorkspace extends WorkspaceElement {
         Number(this.pickerInitialValues.has(right.key)) -
         Number(this.pickerInitialValues.has(left.key)),
     );
-    const long = options.length > 10;
+    const long = options.length > 10 && !this.isTlsAlgorithmPicker();
     // Keep rows in their original section while editing, including zero-count
     // choices under More values. Reopening captures the new applied selection.
     const primary = (option: (typeof options)[number]) => {
@@ -4000,7 +4241,10 @@ export class TrafficWorkspace extends WorkspaceElement {
   pickerOptionBlurred(event: FocusEvent): void {
     // Pointer focus happens before click. Reflowing now can move Apply (or the
     // next checkbox) out from under the pointer and silently swallow that click.
-    if (!this.pickerObserved || (event.relatedTarget as HTMLElement | null)?.matches(":active")) {
+    if (
+      (!this.pickerObserved && !this.isTlsAlgorithmPicker()) ||
+      (event.relatedTarget as HTMLElement | null)?.matches(":active")
+    ) {
       return;
     }
     const generation = this.pickerGeneration;
@@ -4169,9 +4413,13 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.facetPending = (async () => {
       while (this.facetAgain && this.pickerOpen && this.isConnected) {
         this.facetAgain = false;
-        const generation = this.pickerGeneration,
-          revision = this.queryRevision,
-          dimension = this.pickerDimension,
+        const current = captureRenderScope(this, () => [
+          this.pickerOpen,
+          this.pickerGeneration,
+          this.queryRevision,
+          this.facetRevision,
+        ]);
+        const dimension = this.pickerDimension,
           search = this.pickerObserved ? this.pickerSearch : null;
         const captureRevision = this.trafficRevision,
           query = this.pickerQuery(),
@@ -4190,11 +4438,6 @@ export class TrafficWorkspace extends WorkspaceElement {
         }
         const append = observed && this.facetMore && this.pickerNextOffset !== null;
         this.facetMore = false;
-        const current = () =>
-          this.isConnected &&
-          this.pickerOpen &&
-          generation === this.pickerGeneration &&
-          revision === this.queryRevision;
         const required = [
           ...new Map(
             [
@@ -4215,12 +4458,7 @@ export class TrafficWorkspace extends WorkspaceElement {
           const extensionKey = extensionColumnKey(dimension);
           let page: TrafficFacetPage;
           if (extensionKey) {
-            const counts = await invoke<
-              Pick<
-                TrafficFacetPage,
-                "options" | "matchingEntries" | "draftEntries" | "omittedEntries"
-              >
-            >("extension_traffic_facets", { request: { query, column: extensionKey } });
+            const counts = await extensionFacets(query, extensionKey);
             page = {
               ...counts,
               dimension,
@@ -4304,7 +4542,8 @@ export class TrafficWorkspace extends WorkspaceElement {
           if (extensionKey && page.omittedEntries) {
             this.pickerOmission =
               page.omittedEntries.toLocaleString() +
-              " entries could not be classified within header metadata limits.";
+              (page.omittedEntries === 1 ? " entry" : " entries") +
+              " could not be classified. Narrow Traffic and try again.";
           }
           this.pickerScope =
             page.matchingEntries.toLocaleString() +
@@ -4321,6 +4560,7 @@ export class TrafficWorkspace extends WorkspaceElement {
           if (current()) {
             this.pickerLoading = false;
             this.pickerCountPreview = "After Apply · Count unavailable";
+            this.pickerCounts.clear();
             this.updatePickerPreview();
             this.pickerError = "Counts unavailable: " + describeError(error);
             await this.rebuildPickerOptions();
@@ -6061,6 +6301,9 @@ export class TrafficWorkspace extends WorkspaceElement {
         void this.refreshTimeline();
       }
     } else {
+      if (this.viewMenu?.matches(":popover-open")) {
+        this.viewMenu.hidePopover();
+      }
       this.classifications.disconnect();
       this.pauseTimeline();
       if (this.extensionTableColumns.length) {
@@ -6119,7 +6362,10 @@ export class TrafficWorkspace extends WorkspaceElement {
     const extra = this.extensionTableColumns.length + this.headerTableColumns.length;
     this.trafficColumnCount = this.columns.length + extra;
     this.tableWidth =
-      this.columns.reduce((sum, column) => sum + column.width, 0) + extra * 180 + "px";
+      this.columns.reduce((sum, column) => sum + column.width, 0) +
+      this.extensionTableColumns.reduce((sum, column) => sum + column.width, 0) +
+      this.headerTableColumns.length * 180 +
+      "px";
   }
   private rebuildRows(rows: SessionSummary[]): void {
     this.sessions = rows.map((row) => {
@@ -6166,6 +6412,13 @@ export class TrafficWorkspace extends WorkspaceElement {
               : label,
           };
         }),
+        highlight: loading
+          ? ""
+          : rowHighlight(extensionCells, this.preferences.extensionHighlights),
+        extensionDescription:
+          loading || !extensionCells.length
+            ? ""
+            : extensionCells.map((cell) => cell.title).join(", "),
         extensionCells: loading
           ? extensionCells.map((cell) => ({ ...cell, title: "" }))
           : extensionCells,
@@ -6212,6 +6465,7 @@ export class TrafficWorkspace extends WorkspaceElement {
         })),
       };
     });
+    this.updateExtensionRetry();
     this.updateSelectionLabels();
   }
   private updateSelectionLabels(): void {
@@ -6671,16 +6925,17 @@ export class TrafficWorkspace extends WorkspaceElement {
       return;
     }
     const root = this.getRootNode() as ShadowRoot;
+    // Bounds include CSS zoom. Sticky offsets are in unscaled CSS pixels.
+    const zoom = this.trafficTable.currentCSSZoom || 1;
     let offset = 0;
     let changed = false;
     const columns = this.columns.map((column) => {
       if (!column.pinned) {
         return column;
       }
-      const measured =
-        root.getElementById("header-" + column.id)?.getBoundingClientRect().width ?? column.width;
+      const heading = root.getElementById("header-" + column.id);
       const offsetCss = Math.round(offset) + "px";
-      offset += measured;
+      offset += heading ? heading.getBoundingClientRect().width / zoom : column.width;
       if (offsetCss === column.offsetCss) {
         return column;
       }
@@ -6743,6 +6998,7 @@ export class TrafficWorkspace extends WorkspaceElement {
     this.patchPreferences({
       columns: defaultWorkspace().columns,
       extensionColumns: [],
+      extensionHighlights: [],
       headerColumns: [],
       wrapCells: false,
       compactRows: true,
@@ -7960,8 +8216,16 @@ export class TrafficWorkspace extends WorkspaceElement {
         return;
       }
       this.measurePinnedColumns();
+      // Replacing traffic can leave the query unchanged. Supersede pending counts
+      // on explicit refreshes, but let slow scans finish during continuous capture.
+      if (force) {
+        this.facetRevision++;
+      }
       if (this.pickerOpen) {
         void this.loadFacets();
+      }
+      for (const key of this.highlightFacets.keys()) {
+        void this.loadHighlightFacets(key);
       }
       this.scheduleTrafficClock();
       if (this.disclosedStream) {
@@ -10504,6 +10768,7 @@ export class TrafficWorkspace extends WorkspaceElement {
   }
   disconnectedCallback(): void {
     this.cancelDetailsContextRead();
+    this.highlightFacets.clear();
     this.classifications.disconnect();
     this.headerMenuPlacement.close();
     window.clearTimeout(this.facetSearchTimer);

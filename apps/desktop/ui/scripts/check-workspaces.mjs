@@ -1184,12 +1184,13 @@ await page.addInitScript(
             return choices;
           }
           case "classify_traffic_rows": {
+            if (state.classificationFailure) throw new Error("Synthetic classification failure");
             state.classificationRequests ??= [];
             state.classificationRequests.push(structuredClone(args));
             const rows = args.ids.map((id) => ({
               id,
               values: Object.fromEntries(
-                args.columns.map((key) => [key, state.classificationValues ?? ["MS-FSSHTTP"]]),
+                args.columns.map((key) => [key, classificationLabels(id, key)]),
               ),
               limited: !!state.classificationLimited,
             }));
@@ -3205,6 +3206,7 @@ await page.addInitScript(
           case "matching_traffic_ids":
             return trafficRows(args.query).map((row) => row.id);
           case "extension_traffic_facets": {
+            if (state.failExtensionFacets) throw new Error("Synthetic extension count failure");
             const { query, column } = args.request,
               choice = state.extensionColumnChoices.find((choice) => choice.key === column);
             if (!choice) throw new Error("Extension column unavailable");
@@ -3218,14 +3220,24 @@ await page.addInitScript(
                 classificationLabels(row.id, column).some((label) => label.toLowerCase() === value),
               ).length,
             }));
-            options.push({
-              key: "unavailable",
-              label: "No match",
-              value: { kind: "unavailable" },
-              count: rows.filter((row) => !classificationLabels(row.id, column).length).length,
-            });
+            if (choice.upstreamTls !== "algorithms")
+              options.push({
+                key: "unavailable",
+                label: "No match",
+                value: { kind: "unavailable" },
+                count: rows.filter((row) => !classificationLabels(row.id, column).length).length,
+              });
             state.extensionFacetRequests ??= [];
             state.extensionFacetRequests.push(structuredClone(args.request));
+            if (state.deferExtensionFacets) {
+              state.deferExtensionFacets = false;
+              await new Promise((resolve) => {
+                state.releaseExtensionFacets = () => {
+                  delete state.releaseExtensionFacets;
+                  resolve();
+                };
+              });
+            }
             return {
               options,
               matchingEntries: rows.length,
@@ -6871,7 +6883,7 @@ try {
     assert.deepEqual(errors, []);
     await browser.close();
     process.stdout.write(
-      "Static header classifications, bounded windows, stale replies and inactive cleanup verified.\n",
+      "Header, CA and TLS algorithm classifications, highlights, bounded windows, stale replies and cleanup verified.\n",
     );
     process.exit(0);
   }

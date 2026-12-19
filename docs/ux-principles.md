@@ -255,6 +255,11 @@ when changing the experience.
 
 ## Present evidence and failures honestly
 
+- Keep optional Traffic row colors secondary to the evidence. Preserve a
+  readable text label and give selection, hover, keyboard focus and system
+  colors priority. Use soft theme fills and tune the foreground for comfortable
+  reading with at least 4.5:1 text contrast in both themes.
+
 - Agent script diagnostics follow the authorized exchange and unredacted-access
   setting. Keep callback outcomes separate from network outcomes and authored
   findings; distinguish skipped callbacks, silent success, withheld text and lost

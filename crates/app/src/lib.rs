@@ -75,6 +75,7 @@ mod streams;
 pub use streams::save_stream_content;
 pub use streams::{StreamLifetime, StreamPage, StreamQuery, StreamRow, StreamSummary};
 pub use transmog_core::stream::StreamMessage;
+mod tls_negotiation;
 mod trace_body;
 mod trace_format;
 mod trace_har;
@@ -228,8 +229,9 @@ use transmog_session::{
 };
 pub use version::application_version;
 pub use workspace::{
-    ColumnPreference, ResponseSetGuideAction, ResponseSetGuideHistory, ResponseSetGuideUpdate,
-    TrafficColumn, TrafficLayout, WorkspacePreferences,
+    ColumnPreference, ExtensionHighlight, HighlightColor, ResponseSetGuideAction,
+    ResponseSetGuideHistory, ResponseSetGuideUpdate, TrafficColumn, TrafficLayout,
+    WorkspacePreferences,
 };
 
 /// Stable application failure category suitable for presentation boundaries.
@@ -589,6 +591,7 @@ pub struct Application {
     inspection: Arc<std::sync::Mutex<capture_text::InspectionCache>>,
     searches: search::SearchRegistry,
     traffic_views: Arc<std::sync::Mutex<sessions::TrafficViews>>,
+    ca_keys: Arc<classifications::CurveCache>,
     traffic_clear_expirations: Arc<std::sync::Mutex<traffic_clear::UndoExpirations>>,
     comparisons: comparison::ComparisonRegistry,
     export_reviews: export_review::ReviewRegistry,
@@ -832,6 +835,7 @@ impl Application {
             inspection: Arc::default(),
             searches,
             traffic_views: Arc::new(std::sync::Mutex::new(sessions::TrafficViews::default())),
+            ca_keys: Arc::default(),
             traffic_clear_expirations: Arc::default(),
             comparisons: comparison::ComparisonRegistry::default(),
             export_reviews: export_review::ReviewRegistry::default(),

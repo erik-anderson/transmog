@@ -185,6 +185,6 @@ origin completion. It also checks binary, empty, compressed, and incomplete
 responses, output overwrite protection, and deterministic iterator cancellation
 and retention failures.
 
-This is a same-build demonstration, ABI revision 7. General AppConfig, host
+This is a same-build demonstration, ABI revision 8. General AppConfig, host
 integration callbacks, interception, replay, and package distribution remain
 deferred. The app and CLI continue using their Rust API directly.

@@ -817,6 +817,7 @@
     "wrapCells": false,
     "compactRows": true,
     "extensionColumns": [],
+    "extensionHighlights": [],
     "headerColumns": [],
     "columns": [
       {
@@ -940,6 +941,7 @@
     "wrapCells": false,
     "compactRows": true,
     "extensionColumns": [],
+    "extensionHighlights": [],
     "headerColumns": [],
     "columns": [
       {

@@ -4,10 +4,32 @@ export async function smokeClassifications(traffic) {
   const choices = await invoke("extension_traffic_columns");
   const choice = choices.find((column) => column.key === "test.development:protocol");
   if (!choice) throw new Error("Native static column declaration missing");
-  const matched = traffic.sessions.find((row) => row.path === "/extension-fixture");
+  const matched = traffic.sessions.find(
+    (row) => row.path === "/extension-fixture" && row.responseBytes === 23,
+  );
   const other = traffic.sessions.find((row) => row.path !== "/extension-fixture");
   const ids = [matched.id, ...(other ? [other.id] : [])];
-  const rows = await invoke("classify_traffic_rows", { ids, columns: [choice.key] });
+  const tls = choices.find((column) => column.key === "net.transmog.tls:p256-ca");
+  if (tls?.upstreamServerCaKey !== "secp256r1") throw new Error("Bundled P-256 CA column missing");
+  const algorithms = choices.find((column) => column.key === "net.transmog.tls:algorithms");
+  if (algorithms?.upstreamTls !== "algorithms")
+    throw new Error("Bundled TLS algorithms column missing");
+  if (
+    !algorithms.observedOnly?.includes("PQC · SLH-DSA") ||
+    algorithms.observedOnly.includes("PQC · X25519MLKEM768") ||
+    tls.observedOnly
+  )
+    throw new Error(
+      "Native TLS choices did not distinguish current offers from imported algorithms",
+    );
+  const rows = await invoke("classify_traffic_rows", {
+    ids,
+    columns: [choice.key, tls.key, algorithms.key],
+  });
+  if (rows.find((row) => row.id === matched.id)?.values[algorithms.key]?.[0] !== "Unknown exchange")
+    throw new Error("Missing negotiation evidence should leave the exchange unknown");
+  if (rows.find((row) => row.id === matched.id)?.values[tls.key]?.[0] !== "Insufficient evidence")
+    throw new Error("HTTPS without recorded certificates should have an unknown CA result");
   if (rows.find((row) => row.id === matched.id)?.values[choice.key]?.[0] !== "Synthetic protocol")
     throw new Error("Paired native header classification failed");
   if (other && rows.find((row) => row.id === other.id)?.values[choice.key]?.length)

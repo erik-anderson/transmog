@@ -25,7 +25,8 @@ extension-settings {display:block;}
 .extension-contribution h4 {font-size:.8125rem;overflow-wrap:anywhere;}
 .extension-contribution h4 span {color:var(--muted);font-weight:400;margin-inline-start:.4rem;}
 .extension-contribution dl {display:grid;grid-template-columns:9rem minmax(0,1fr);gap:.25rem .65rem;margin:.4rem 0;}
-.extension-contribution dt {color:var(--muted);}
+.extension-contribution dt {color:var(--muted);overflow-wrap:anywhere;}
+.extension-column dl {grid-template-columns:min(12rem,40%) minmax(0,1fr);}
 .extension-contribution dd {margin:0;overflow-wrap:anywhere;}
 .extension-contribution dd p + p {margin-top:.35rem;}
 @media(max-width:600px) {.extension-heading {flex-wrap:wrap;}.extension-heading > div {flex-basis:100%;}.extension-contribution dl {grid-template-columns:minmax(0,1fr);gap:.2rem;}.extension-contribution dd {margin-bottom:.3rem;}}

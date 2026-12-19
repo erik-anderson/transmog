@@ -5,9 +5,9 @@ the desktop. C++ hosts use `transmog::Application`; .NET calls C exports that
 delegate to that public C++ implementation. Crubit and Rust adapters are private
 build inputs. The opt-in SDK workspace adds no app or CLI dependency.
 
-This is a **same-build evaluation interface, ABI revision 7**. C++ body pages
-now expose `BodyPageView::bytes` as a `std::span<const std::uint8_t>`. Use
-`.data()` and `.size()` or iterate over the span directly. Rebuild C, C++, and
+This is a **same-build evaluation interface, ABI revision 8**. The workspace
+preferences layout now includes extension highlights. Session summaries and
+details include the browser cache flag. Rebuild C, C++, and
 .NET consumers with the matching native library. Native consumers need only
 the staged headers and library and a compatible platform runtime.
 Release packaging and compatibility across SDK builds remain deferred.
@@ -116,7 +116,7 @@ This generator is opt-in with the SDK and adds no app/CLI build dependency.
 | `create` | `Application::new(AppConfig::default())` |
 | `create_with_body_store(path)` | Same constructor with `BodyStoreConfig::product_default(path)` |
 | `status` | `AppStatus`; also reports construction errors |
-| `product_state`, `save_product_state` | Read/save `ProductState` |
+| `product_state`, `save_product_state` | Read `ProductState` and save product settings. Workspace layout, including Traffic highlights, is preserved across settings saves. |
 | `default_proxy_start_request`, `default_session_query_input` | Owned views of the corresponding Rust `Default` values |
 | `start_proxy` | `ProxyStartRequest`, with `HostIntegration=None` |
 | `stop_proxy`, `shutdown` | Reversible drain; final shutdown |
@@ -285,6 +285,8 @@ desktop adapts the same raw result to a Tauri `ArrayBuffer` response with a
 metadata header and byte payload. Transport encoding stays outside the shared
 Application operation.
 
+`BodyPageView::bytes` is a `std::span<const std::uint8_t>`. Use `.data()` and
+`.size()` or iterate over the span directly.
 `BodyPage` is a move-only owner that can outlive Application. Store the page in a
 variable before calling `view()`, `content_coding(index)`, or `error()`. C++
 rejects these calls on temporary pages because the returned bytes, metadata,

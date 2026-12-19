@@ -1,7 +1,7 @@
 //! Small app metadata is available without touching the ordinary tmext resource.
 use transmog_app::extensions::BundledExtension;
 
-pub(super) static RESOURCES: [BundledExtension; 2] = [
+pub(super) static RESOURCES: [BundledExtension; 3] = [
     BundledExtension {
         previous_ids: &["com.transmog.mapi"],
         manifest: include_bytes!(concat!(env!("OUT_DIR"), "/mapi-manifest.json")),
@@ -11,6 +11,11 @@ pub(super) static RESOURCES: [BundledExtension; 2] = [
         previous_ids: &[],
         manifest: include_bytes!(concat!(env!("OUT_DIR"), "/binary-manifest.json")),
         archive: binary_archive,
+    },
+    BundledExtension {
+        previous_ids: &[],
+        manifest: include_bytes!(concat!(env!("OUT_DIR"), "/tls-manifest.json")),
+        archive: || include_bytes!(concat!(env!("OUT_DIR"), "/tls.tmext")),
     },
 ];
 fn mapi_archive() -> &'static [u8] {
@@ -169,6 +174,17 @@ mod tests {
                 .catalog
                 .enabled
         );
+    }
+
+    #[test]
+    fn bundled_tls_columns_need_no_executable_files() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = Registry::load_with_bundled(root.path().into(), None, &RESOURCES);
+        let snapshot = registry.snapshot("net.transmog.tls").unwrap();
+        assert!(snapshot.files.is_empty());
+        assert_eq!(snapshot.manifest.visualizers, []);
+        assert_eq!(snapshot.manifest.traffic_columns[0].id, "p256-ca");
+        assert_eq!(snapshot.manifest.traffic_columns[1].id, "algorithms");
     }
 
     #[test]

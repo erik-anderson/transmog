@@ -8,7 +8,7 @@ export async function checkExtensionDeclarations(page, root) {
     structuredClone(globalThis.__workspaceFixture.extensionStatus),
   );
   const entries = await Promise.all(
-    ["binary", "mapi"].map(async (name) => ({
+    ["binary", "mapi", "tls"].map(async (name) => ({
       catalog: {
         manifest: JSON.parse(
           await readFile(resolve(root, `../../../extensions/${name}/manifest.json`), "utf8"),
@@ -68,6 +68,27 @@ export async function checkExtensionDeclarations(page, root) {
       },
       [...entries, differing, single],
     );
+    const tls = panel.getByRole("article", { name: "TLS certificates", exact: true });
+    await tls.getByText("Extension details", { exact: true }).click();
+    assert.doesNotMatch(
+      await tls.textContent(),
+      /javascript-es2022|Visualizers and declared inputs/,
+    );
+    await tls.getByText("Traffic columns", { exact: true }).click();
+    await tls.getByText("P-256 (secp256r1), excluding the leaf", { exact: true }).waitFor();
+    await tls.getByText("No match", { exact: true }).waitFor();
+    const algorithms = tls.locator(".extension-column").filter({ hasText: "TLS algorithms" });
+    await algorithms.getByText("PQC · X25519MLKEM768", { exact: true }).waitFor();
+    await algorithms.getByText("ML-DSA-65 handshake signature", { exact: true }).waitFor();
+    assert.doesNotMatch(await algorithms.textContent(), /Request headers|No match/);
+    await algorithms.scrollIntoViewIfNeeded();
+    await page.screenshot({
+      path: resolve(root, "../../../target/ui-check/tls-algorithm-settings.png"),
+    });
+    await tls.getByText("P-256 CA", { exact: true }).scrollIntoViewIfNeeded();
+    await page.screenshot({ path: resolve(root, "../../../target/ui-check/ca-settings.png") });
+    await tls.getByText("Traffic columns", { exact: true }).click();
+    await tls.getByText("Extension details", { exact: true }).click();
     const binary = panel.getByRole("article", { name: "Binary formats", exact: true });
     const mapi = panel.getByRole("article", { name: "MAPI/HTTP", exact: true });
     await binary.getByText("Visualizers and declared inputs", { exact: true }).click();

@@ -114,16 +114,33 @@ export function normalizeWorkspace(value: WorkspacePreferences | undefined): Wor
       columns.push({ ...fallback.columns.find((column) => column.id === id)! });
     }
   }
+  const validColumnKey = (key: unknown) =>
+    typeof key === "string" && /^[a-z0-9][-a-z0-9._]{0,127}:[a-z0-9][-a-z0-9._]{0,127}$/.test(key);
   const extensionColumns = value.extensionColumns ?? [];
   if (
     !Array.isArray(extensionColumns) ||
     extensionColumns.length > 8 ||
     new Set(extensionColumns).size !== extensionColumns.length ||
-    extensionColumns.some(
-      (key) =>
-        typeof key !== "string" ||
-        !/^[a-z0-9][-a-z0-9._]{0,127}:[a-z0-9][-a-z0-9._]{0,127}$/.test(key),
-    )
+    extensionColumns.some((key) => !validColumnKey(key))
+  ) {
+    return fallback;
+  }
+  const extensionHighlights = value.extensionHighlights ?? [];
+  if (
+    !Array.isArray(extensionHighlights) ||
+    extensionHighlights.length > 8 * 32 ||
+    extensionHighlights.some(
+      (rule) =>
+        !rule ||
+        !validColumnKey(rule.column) ||
+        typeof rule.value !== "string" ||
+        !rule.value.trim() ||
+        /\p{Cc}/u.test(rule.value) ||
+        new TextEncoder().encode(rule.value).length > 160 ||
+        !["amber", "blue", "violet", "rose"].includes(rule.color),
+    ) ||
+    new Set(extensionHighlights.map((rule) => rule.column + ":" + rule.value)).size !==
+      extensionHighlights.length
   ) {
     return fallback;
   }
@@ -143,7 +160,15 @@ export function normalizeWorkspace(value: WorkspacePreferences | undefined): Wor
   ) {
     return fallback;
   }
-  return { ...fallback, ...value, wrapCells: false, columns, extensionColumns, headerColumns };
+  return {
+    ...fallback,
+    ...value,
+    wrapCells: false,
+    columns,
+    extensionColumns,
+    extensionHighlights,
+    headerColumns,
+  };
 }
 
 export function displayColumns(columns: ColumnPreference[]) {

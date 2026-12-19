@@ -13,7 +13,7 @@ const output = await build({
   format: "esm",
   write: false,
 });
-const { contributionRows, matchingMessages } = await import(
+const { contributionRows, matchingMessages, extensionRow } = await import(
   "data:text/javascript;base64," + Buffer.from(output.outputFiles[0].text).toString("base64")
 );
 const manifest = async (name) =>
@@ -194,4 +194,18 @@ test("grouping is conservative about identity, behavior, and ambiguous pairs", (
   differentRules[1].matches[0].methods = ["POST"];
   assert.equal(contributionRows(differentRules).length, 1);
   assert.equal(contributionRows(differentRules)[0].matches.length, 2);
+});
+
+test("CA column declarations explain the named curve and root membership without visualizers", async () => {
+  const tls = await manifest("tls");
+  const row = extensionRow({
+    catalog: { manifest: tls, enabled: true, digest: "test", origin: "bundled" },
+  });
+  assert.equal(row.visualizers.length, 0);
+  const algorithms = row.columns.find((column) => column.id === "algorithms");
+  assert.equal(algorithms.algorithms, true);
+  assert.ok(algorithms.values.every((item) => item.matches[0]?.length));
+  assert.match(algorithms.values[0].matches[0], /Hybrid key exchange/);
+  assert.equal(row.columns[0].caCurve, "P-256 (secp256r1)");
+  assert.match(row.columns[0].values[0].matches[0], /Chromium’s public root set/);
 });

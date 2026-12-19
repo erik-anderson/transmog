@@ -103,7 +103,7 @@ export async function smokeExtensions(call, evaluate, screenshotPath, visualizer
       await wait(()=>!editor.extensionsBusy);
       if(!editor.extensionsText.startsWith('No active visualizers'))throw new Error('Settings reload did not stay idle without active instances');
       entry.querySelector('summary').click();
-      const columns=[...entry.querySelectorAll('summary')].find(summary=>summary.textContent==='Traffic columns and header rules');if(!columns)throw new Error('Static column declarations missing');columns.click();
+      const columns=[...entry.querySelectorAll('summary')].find(summary=>summary.textContent==='Traffic columns');if(!columns)throw new Error('Static column declarations missing');columns.click();
       entry.querySelector('.extension-input-details > summary').click();
       if(!entry.textContent.includes('Synthetic protocol')||!entry.textContent.includes('request x-example: equals Native header evidence'))throw new Error('Static header rules were not disclosed');
       const enabled=entry.querySelector('input[type="checkbox"]');enabled.focus();enabled.click();

@@ -370,5 +370,5 @@ Application::subscribe_session_updates(SessionUpdateCallback callback,
     return SessionUpdates(nullptr, Status::internal_error);
   }
 }
-std::uint32_t abi_version() noexcept { return 7; }
+std::uint32_t abi_version() noexcept { return 8; }
 } // namespace transmog

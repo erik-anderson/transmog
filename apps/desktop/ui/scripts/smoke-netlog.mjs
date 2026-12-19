@@ -41,6 +41,46 @@ async function checkSearchAlignment(scope) {
   assert.ok(overflow <= 1 && controls.unused <= 1, JSON.stringify(controls));
 }
 
+// Exercise the same imported handshake through native classification, the
+// full-capture counts and both Traffic menus. The signature is a secondary label.
+async function checkImportedAlgorithms(workspace) {
+  const previous = await workspace.evaluate(({ preferences }) => ({
+    extensionColumns: preferences.extensionColumns ?? [],
+    extensionHighlights: preferences.extensionHighlights ?? [],
+  }));
+  const menu = workspace.locator(".list-column-settings");
+  const picker = workspace.locator("#traffic-filter-picker");
+  const page = workspace.page();
+  try {
+    await workspace.getByRole("button", { name: "View", exact: true }).click();
+    await menu.locator(":scope > summary").click();
+    await menu.getByRole("checkbox", { name: "TLS algorithms · TLS certificates" }).check();
+    await menu.locator('summary[aria-label^="Highlight rows for TLS algorithms"]').click();
+    await menu.getByRole("combobox", { name: /TLS algorithms.*SLH-DSA/ }).selectOption("rose");
+    assert.equal(await menu.getByRole("combobox", { name: /TLS algorithms.*X448/ }).count(), 0);
+    await page.keyboard.press("Escape");
+    const marked = workspace.locator('tr[data-highlight="rose"]');
+    await marked.filter({ hasText: "X25519Kyber768Draft00" }).waitFor();
+    assert.match(await marked.getAttribute("aria-description"), /SLH-DSA/);
+    await workspace.getByRole("button", { name: /Filter TLS algorithms/ }).click();
+    await picker.getByRole("checkbox", { name: /SLH-DSA/ }).check();
+    assert.equal(await picker.getByRole("checkbox", { name: /X448/ }).count(), 0);
+    await picker.getByRole("button", { name: "Apply filter", exact: true }).click();
+    await page.waitForFunction(
+      () => document.querySelector("app-shell").traffic.totalMatched === 1,
+    );
+    assert.equal(await marked.count(), 1);
+    assert.match(await marked.innerText(), /status-200/);
+  } finally {
+    await workspace.evaluate(async (traffic, previous) => {
+      if (traffic.pickerOpen) await traffic.closePicker();
+      traffic.viewMenu.hidePopover();
+      await traffic.removeFilterDimension("extension:net.transmog.tls:algorithms");
+      traffic.patchPreferences(previous);
+    }, previous);
+  }
+}
+
 const browser = await chromium.connectOverCDP("http://127.0.0.1:" + values.port);
 try {
   const page = browser.contexts()[0].pages()[0];
@@ -658,6 +698,18 @@ try {
       method: "GET",
       url: "https://body.example/status-" + status,
     });
+    if (status === 200) {
+      add(status, "URL_REQUEST", "SOCKET_POOL_BOUND_TO_SOCKET", "NONE", {
+        source_dependency: { id: 201, type: "SOCKET" },
+      });
+      add(201, "SOCKET", "SSL_CONNECT", "END", {
+        version: "TLS 1.3",
+        cipher_suite: 4865,
+        is_resumed: false,
+        key_exchange_group: 25497,
+        peer_signature_algorithm: 0x0911,
+      });
+    }
     add(status, "URL_REQUEST", "HTTP_TRANSACTION_READ_RESPONSE_HEADERS", "NONE", {
       headers: ["HTTP/1.1 " + status + " Test"],
     });
@@ -699,6 +751,7 @@ try {
   await viewer.selectOption("metadata");
   await metadata.waitFor();
   assert.equal(JSON.parse(await metadata.innerText()).availability, "Not recorded");
+  await checkImportedAlgorithms(workspace);
   async function filterSelect(value) {
     await details.getByRole("combobox", { name: "Event type" }).selectOption(value);
   }

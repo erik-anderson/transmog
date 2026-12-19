@@ -757,6 +757,11 @@ export interface ColumnPreference {
   visible: boolean;
   pinned: boolean;
 }
+export interface ExtensionHighlight {
+  column: string;
+  value: string;
+  color: "amber" | "blue" | "violet" | "rose";
+}
 export interface WorkspacePreferences {
   responseSetGuide: ResponseSetGuideHistory;
   sidebarCollapsed: boolean;
@@ -770,6 +775,7 @@ export interface WorkspacePreferences {
   compactRows: boolean;
   columns: ColumnPreference[];
   extensionColumns: string[];
+  extensionHighlights: ExtensionHighlight[];
   headerColumns: HeaderColumn[];
 }
 export interface HeaderColumn {
@@ -785,7 +791,11 @@ export interface TrafficHeaderCell {
   values: Array<{ text: string; repeated: boolean }>;
   limited: boolean;
 }
+export const caCurveNames = { secp256r1: "P-256", secp384r1: "P-384", secp521r1: "P-521" } as const;
 export interface ExtensionTrafficColumn {
+  observedOnly?: string[];
+  upstreamServerCaKey?: keyof typeof caCurveNames;
+  upstreamTls?: "algorithms";
   key: string;
   name: string;
   extensionName: string;

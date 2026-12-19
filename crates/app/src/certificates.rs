@@ -4,7 +4,11 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use boring::x509::{X509, X509NameRef};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
-use transmog_core::{PublicCertificate, VerificationResult};
+use transmog_core::{
+    PublicCertificate, TlsEvidence, VerificationResult,
+    performance::{TransportObservation, TransportOutcome},
+};
+use transmog_extensions::CaKeyCurve;
 mod alps;
 mod context;
 pub use alps::AlpsContents;
@@ -38,6 +42,8 @@ pub struct CertificateView {
     pub der_base64: String,
     /// Explanation when the capture omitted or damaged the public DER.
     pub unavailable: String,
+    #[serde(skip)]
+    kind: KeyKind,
 }
 /// Certificate paths and diagnostics for one physical connection.
 #[derive(Clone, Debug, Serialize)]
@@ -59,6 +65,9 @@ pub struct CertificateConnection {
     pub alps: Option<AlpsContents>,
     /// Server path, leaf first, referencing the shared certificate list.
     pub server_chain: Vec<String>,
+    /// SHA-256 references to matching non-leaf issuers on this verified upstream path.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub p256_ca_fingerprints: Vec<String>,
     /// Client authentication path, if recorded.
     pub client_chain: Vec<String>,
     /// Recorded negotiation and verification failures.
@@ -141,6 +150,46 @@ fn certificate_summary(certificate: &PublicCertificate, view: &mut CertificateVi
     .into();
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KeyKind {
+    Curve(CaKeyCurve),
+    Other,
+    Unknown,
+}
+
+pub(crate) fn key_kind(parsed: &boring::x509::X509Ref) -> KeyKind {
+    use boring::{nid::Nid, pkey::Id};
+    let Ok(key) = parsed.public_key() else {
+        return KeyKind::Unknown;
+    };
+    if key.id() != Id::EC {
+        return KeyKind::Other;
+    }
+    match key.ec_key().ok().and_then(|ec| ec.group().curve_name()) {
+        Some(Nid::X9_62_PRIME256V1) => KeyKind::Curve(CaKeyCurve::Secp256r1),
+        Some(Nid::SECP384R1) => KeyKind::Curve(CaKeyCurve::Secp384r1),
+        Some(Nid::SECP521R1) => KeyKind::Curve(CaKeyCurve::Secp521r1),
+        Some(_) => KeyKind::Other,
+        None => KeyKind::Unknown,
+    }
+}
+
+pub(crate) fn verified_server_path(transport: &TransportObservation) -> Option<&TlsEvidence> {
+    let tls = transport.tls.as_ref()?;
+    let (leaf, issuers) = tls.server_chain.split_first()?;
+    (transport.leg == "upstream"
+        && transport.outcome == TransportOutcome::Connected
+        && matches!(tls.verification, Some(VerificationResult::Verified))
+        && matches!(
+            tls.chain_source.as_deref(),
+            Some("verification-path" | "resumed-session-verification-path" | "verified-path")
+        )
+        // An imported reference can repeat the leaf in an issuer slot.
+        // Such a path cannot establish a CA match or a complete negative.
+        && !issuers.iter().any(|issuer| issuer.sha256.eq_ignore_ascii_case(&leaf.sha256)))
+    .then_some(tls)
+}
+
 fn certificate_view(certificate: &PublicCertificate) -> CertificateView {
     let mut view = CertificateView {
         sha256: certificate.sha256.clone(),
@@ -149,6 +198,7 @@ fn certificate_view(certificate: &PublicCertificate) -> CertificateView {
         pem: String::new(),
         der_base64: String::new(),
         unavailable: String::new(),
+        kind: KeyKind::Unknown,
     };
     if certificate.der.is_empty() {
         certificate_summary(certificate, &mut view);
@@ -174,6 +224,17 @@ fn certificate_view(certificate: &PublicCertificate) -> CertificateView {
             .long_name()
             .unwrap_or("Unknown"),
     ));
+    view.kind = key_kind(&parsed);
+    if let KeyKind::Curve(curve) = view.kind {
+        view.fields.push(field(
+            "Named curve",
+            match curve {
+                CaKeyCurve::Secp256r1 => "P-256 (secp256r1)",
+                CaKeyCurve::Secp384r1 => "P-384 (secp384r1)",
+                CaKeyCurve::Secp521r1 => "P-521 (secp521r1)",
+            },
+        ));
+    }
     if let Ok(key) = parsed.public_key() {
         let algorithm = match key.id() {
             boring::pkey::Id::RSA => "RSA",
@@ -270,6 +331,7 @@ impl Application {
                 diagnostic_fields: Vec::new(),
                 alps: None,
                 server_chain: Vec::new(),
+                p256_ca_fingerprints: Vec::new(),
                 client_chain: Vec::new(),
                 errors: Vec::new(),
             };
@@ -429,6 +491,27 @@ impl Application {
                 connection.title,
                 context::display_text(&transport.connection_id)
             );
+            if let Some(tls) = verified_server_path(transport) {
+                for (index, reference) in tls.server_chain.iter().enumerate().skip(1) {
+                    let Some(cert) = certificates.get(&reference.sha256) else {
+                        continue;
+                    };
+                    if reference.der.is_empty()
+                        || cert.kind != KeyKind::Curve(CaKeyCurve::Secp256r1)
+                    {
+                        continue;
+                    }
+                    if connection.p256_ca_fingerprints.is_empty() {
+                        connection.title.push_str(" · P-256 CA");
+                    }
+                    connection
+                        .p256_ca_fingerprints
+                        .push(reference.sha256.clone());
+                    connection
+                        .fields
+                        .push(field(&format!("P-256 CA at depth {index}"), &cert.subject));
+                }
+            }
         }
         if connections.is_empty() && !from_netlog {
             connections.push(CertificateConnection {
@@ -440,6 +523,7 @@ impl Application {
                 diagnostic_fields: vec![],
                 alps: None,
                 server_chain: vec![],
+                p256_ca_fingerprints: vec![],
                 client_chain: vec![],
                 errors: vec![],
             });

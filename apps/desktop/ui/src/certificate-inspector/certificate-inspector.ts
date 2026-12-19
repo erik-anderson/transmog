@@ -38,6 +38,7 @@ interface Connection {
   diagnosticFields?: Field[];
   alps?: AlpsContents | null;
   serverChain: string[];
+  p256CaFingerprints?: string[];
   clientChain: string[];
   errors: string[];
 }
@@ -47,6 +48,7 @@ interface Inspection {
   certificates: Certificate[];
 }
 interface ChainRow {
+  p256Ca: boolean;
   id: string;
   label: string;
   selected: boolean;
@@ -175,7 +177,7 @@ export class CertificateInspector extends WebUIElement {
     const connection = this.inspection?.connections.find(
       (connection) => connection.id === this.connectionId,
     );
-    const rows = (ids: string[]) =>
+    const rows = (ids: string[], matches: string[] = []) =>
       ids.map((id, index) => {
         const certificate = this.inspection?.certificates.find(
           (certificate) => certificate.sha256 === id,
@@ -185,10 +187,14 @@ export class CertificateInspector extends WebUIElement {
           label:
             (index === 0 ? "Leaf · " : "Issuer · ") +
             (certificate ? this.displaySubject(certificate) : id),
+          p256Ca: index > 0 && matches.includes(id),
           selected: id === this.certificateId,
         };
       });
-    this.certificateServerChain = rows(connection?.serverChain ?? []);
+    this.certificateServerChain = rows(
+      connection?.serverChain ?? [],
+      connection?.p256CaFingerprints,
+    );
     this.certificateClientChain = rows(connection?.clientChain ?? []);
     const certificate = this.inspection?.certificates.find(
       (certificate) => certificate.sha256 === id,

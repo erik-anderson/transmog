@@ -6,8 +6,43 @@ import type {
   ExtensionRule,
 } from "./models.js";
 
+import { caCurveNames } from "../models.js";
+
 type Group<T> = [T, ...T[]];
 
+const caOutcomes = {
+  public: "Root is in Chromium’s public root set",
+  other: "Root is outside Chromium’s public root set",
+  trustUnknown: "Public root membership is unknown",
+  unknown: "The verified path is missing, incomplete or inconsistent",
+  notApplicable: "No established upstream TLS connection",
+};
+const tlsAlgorithms: Record<string, string> = {
+  x25519Mlkem768: "Hybrid key exchange with X25519 and ML-KEM-768",
+  p256Mlkem768: "Hybrid key exchange with P-256 and ML-KEM-768",
+  p384Mlkem1024: "Hybrid key exchange with P-384 and ML-KEM-1024",
+  p256Mlkem512: "Hybrid key exchange with P-256 and ML-KEM-512",
+  mlkem512X25519: "Hybrid key exchange with ML-KEM-512 and X25519",
+  sm2Mlkem768: "Hybrid key exchange with SM2 and ML-KEM-768",
+  mlkem1024X448: "Hybrid key exchange with ML-KEM-1024 and X448",
+  p256Kyber768Draft00: "Hybrid key exchange with P-256 and pre-standard Kyber768",
+  x25519Kyber768Draft00: "Hybrid key exchange with X25519 and pre-standard Kyber768",
+  mlkem512: "ML-KEM-512 key exchange",
+  mlkem768: "ML-KEM-768 key exchange",
+  mlkem1024: "ML-KEM-1024 key exchange",
+  mldsa44: "ML-DSA-44 handshake signature",
+  mldsa65: "ML-DSA-65 handshake signature",
+  mldsa87: "ML-DSA-87 handshake signature",
+  slhdsa: "SLH-DSA handshake signature (all parameter sets)",
+  x25519: "X25519 key exchange",
+  x448: "X448 key exchange",
+  p256: "P-256 key exchange",
+  p384: "P-384 key exchange",
+  p521: "P-521 key exchange",
+  noNewExchange: "Session resumed without a new key exchange",
+  unknown: "The group is unrecognized or handshake details are missing or inconsistent",
+  notApplicable: "No established upstream TLS connection",
+};
 const bodyLabel = { none: "No body access", optional: "Optional", required: "Required" };
 const headersLabel = (headers: string[]): string =>
   headers.length ? headers.join(", ") : "No headers";
@@ -246,11 +281,24 @@ export function extensionRow(entry: ExtensionEntry): ExtensionRow {
     columns: (manifest.trafficColumns ?? []).map((column) => ({
       id: column.id,
       name: column.name,
-      requestHeaders: headersLabel(column.inputs.request.headers),
-      responseHeaders: headersLabel(column.inputs.response.headers),
+      algorithms: "upstreamTls" in column.inputs,
+      caCurve:
+        "upstreamServerCaKey" in column.inputs
+          ? caCurveNames[column.inputs.upstreamServerCaKey] +
+            " (" +
+            column.inputs.upstreamServerCaKey +
+            ")"
+          : "",
+      requestHeaders: "request" in column.inputs ? headersLabel(column.inputs.request.headers) : "",
+      responseHeaders:
+        "response" in column.inputs ? headersLabel(column.inputs.response.headers) : "",
       values: column.values.map((value) => ({
         value: value.value,
-        matches: value.matches.map((rule) => ruleLabel(rule, directions([rule]))),
+        matches: value.algorithm
+          ? [tlsAlgorithms[value.algorithm]!]
+          : value.outcome
+            ? [caOutcomes[value.outcome]]
+            : (value.matches ?? []).map((rule) => ruleLabel(rule, directions([rule]))),
       })),
     })),
   };

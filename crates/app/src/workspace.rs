@@ -102,6 +102,32 @@ pub enum TrafficLayout {
     SideBySide,
 }
 
+/// Host-owned theme pairs for optional Traffic row highlights.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HighlightColor {
+    /// Warm gold.
+    Amber,
+    /// Cool blue.
+    Blue,
+    /// Soft violet.
+    Violet,
+    /// Soft red.
+    Rose,
+}
+
+/// One fixed extension label and its user-selected row color.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExtensionHighlight {
+    /// Package-qualified column identity.
+    pub column: String,
+    /// Manifest literal, never a value taken from traffic.
+    pub value: String,
+    /// Palette choice.
+    pub color: HighlightColor,
+}
+
 /// Durable layout and table presentation preferences.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -132,6 +158,9 @@ pub struct WorkspacePreferences {
     /// Optional package-qualified static classification columns, with no captured values.
     #[serde(default)]
     pub extension_columns: Vec<String>,
+    /// Saved label colors, including temporarily hidden extension columns.
+    #[serde(default)]
+    pub extension_highlights: Vec<ExtensionHighlight>,
     /// User-chosen request or response header names. Values are never saved here.
     #[serde(default)]
     pub header_columns: Vec<crate::HeaderColumn>,
@@ -156,6 +185,7 @@ impl Default for WorkspacePreferences {
             wrap_cells: false,
             compact_rows: true,
             extension_columns: Vec::new(),
+            extension_highlights: Vec::new(),
             header_columns: Vec::new(),
             columns: [
                 (RequestNumber, 72),
@@ -225,7 +255,16 @@ impl WorkspacePreferences {
     pub(crate) fn is_valid(&self) -> bool {
         let ids: std::collections::BTreeSet<_> =
             self.columns.iter().map(|column| column.id).collect();
+        let mut highlights = std::collections::BTreeSet::new();
         self.columns.len() == 18
+            && self.extension_highlights.len() <= 8 * 32
+            && self.extension_highlights.iter().all(|rule| {
+                transmog_extensions::valid_classification_key(&rule.column)
+                    && rule.value.len() <= 160
+                    && !rule.value.trim().is_empty()
+                    && !rule.value.chars().any(char::is_control)
+                    && highlights.insert((&rule.column, &rule.value))
+            })
             && crate::traffic_header_columns::valid_columns(&self.header_columns)
             && self.extension_columns.len() <= 8
             && self
@@ -253,5 +292,43 @@ impl WorkspacePreferences {
             ]
             .into_iter()
             .all(|split| (15..=85).contains(&split))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn highlight_rules_survive_hidden_columns_and_require_valid_keys_and_colors() {
+        let rule = ExtensionHighlight {
+            column: "net.transmog.tls:p256-ca".into(),
+            value: "Yes · public root".into(),
+            color: HighlightColor::Amber,
+        };
+        let mut preferences = WorkspacePreferences {
+            extension_highlights: vec![rule.clone()],
+            ..Default::default()
+        };
+        assert!(preferences.is_valid());
+        preferences.extension_highlights[0].column = "invalid".into();
+        assert!(!preferences.is_valid());
+        preferences.extension_highlights[0] = rule.clone();
+        preferences.extension_columns.push(rule.column.clone());
+        assert!(preferences.is_valid());
+        let mut json = serde_json::to_value(&preferences).unwrap();
+        assert_eq!(json["extensionHighlights"][0]["color"], "amber");
+        json["extensionHighlights"][0]["color"] = "#ffffff".into();
+        assert!(serde_json::from_value::<WorkspacePreferences>(json.clone()).is_err());
+        json.as_object_mut().unwrap().remove("extensionHighlights");
+        preferences.extension_highlights.clear();
+        assert_eq!(
+            serde_json::from_value::<WorkspacePreferences>(json).unwrap(),
+            preferences
+        );
+        preferences
+            .extension_highlights
+            .extend([rule.clone(), rule]);
+        assert!(!preferences.is_valid());
     }
 }

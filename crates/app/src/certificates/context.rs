@@ -300,7 +300,7 @@ fn summary(
 ) -> String {
     let mut summary = [
         version,
-        details.get("Negotiated group").map(String::as_str),
+        crate::tls_negotiation::current_group(transport),
         cipher,
     ]
     .into_iter()
@@ -394,6 +394,7 @@ mod tests {
             diagnostic_fields: vec![],
             alps: None,
             server_chain: vec![],
+            p256_ca_fingerprints: vec![],
             client_chain: vec![],
             errors: vec![],
         }
@@ -506,6 +507,47 @@ mod tests {
                 .iter()
                 .any(|field| field.label == "Session resumed" && field.value == "No")
         );
+    }
+
+    #[test]
+    fn connection_summary_uses_only_current_consistent_groups_and_keeps_raw_fields() {
+        let mut transport = TransportObservation {
+            tls_version: Some("TLSv1.3".into()),
+            tls: Some(TlsEvidence {
+                details: BTreeMap::from([("Negotiated group ID".into(), "0x11ec".into())]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut by_id = connection();
+        organize(&mut by_id, &transport);
+        assert_eq!(by_id.summary, "TLSv1.3 · X25519MLKEM768");
+        transport
+            .tls
+            .as_mut()
+            .unwrap()
+            .details
+            .insert("Negotiated group".into(), "X25519".into());
+        let mut conflict = connection();
+        organize(&mut conflict, &transport);
+        assert_eq!(conflict.summary, "TLSv1.3");
+        assert!(
+            conflict
+                .fields
+                .iter()
+                .any(|field| field.label == "Negotiated group" && field.value == "X25519")
+        );
+        transport
+            .tls
+            .as_mut()
+            .unwrap()
+            .details
+            .remove("Negotiated group ID");
+        transport.tls_version = Some("TLS 1.2".into());
+        transport.tls_resumed = Some(true);
+        let mut abbreviated = connection();
+        organize(&mut abbreviated, &transport);
+        assert_eq!(abbreviated.summary, "TLS 1.2 · Resumed");
     }
 
     #[test]

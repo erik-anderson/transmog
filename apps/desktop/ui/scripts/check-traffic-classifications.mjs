@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
+import { readFile } from "node:fs/promises";
 
 export async function checkTrafficClassifications(page, root) {
   const traffic = page.locator("traffic-workspace"),
@@ -114,6 +115,25 @@ export async function checkTrafficClassifications(page, root) {
       }),
       true,
       "A label reply rebuilt ordinary traffic cells or moved focus",
+    );
+    // An update to one exchange should leave the rest of a pending batch usable.
+    assert.deepEqual(
+      await page.evaluate(async () => {
+        const s = globalThis.__workspaceFixture,
+          c = document.querySelector("app-shell").traffic.classifications;
+        s.classificationValues = ["Pending headers"];
+        s.deferClassifications = true;
+        c.invalidate();
+        c.schedule([]);
+        const work = c.load(["unchanged", "refreshed"]);
+        c.invalidate(["refreshed"]);
+        await new Promise(requestAnimationFrame);
+        s.finishClassifications();
+        delete s.finishClassifications;
+        await work;
+        return [c.cells("unchanged")[0].labels, c.cells("refreshed")[0].labels];
+      }),
+      [["Pending headers"], []],
     );
     // Same exchange IDs with newer header evidence must reject the earlier reply.
     await page.evaluate(() => {
@@ -414,6 +434,7 @@ export async function checkTrafficClassifications(page, root) {
     await traffic.locator("#table-settings").waitFor({ state: "hidden" });
     assert.equal(await view.evaluate((button) => button.matches(":focus")), true);
 
+    await checkCertificateHighlights(page, root, traffic, view);
     await page.locator('a[data-view="settings"]').click();
     await page.waitForFunction(() => globalThis.__workspaceFixture.extensionListenerCount() === 0);
   } finally {
@@ -434,7 +455,13 @@ export async function checkTrafficClassifications(page, root) {
       s.finishClassifications?.();
       s.finishExtensionColumns?.();
       s.releaseFacets?.();
+      s.releaseExtensionFacets?.();
+      delete s.releaseExtensionFacets;
+      delete s.deferExtensionFacets;
+      delete s.failExtensionFacets;
       delete s.classificationsById;
+      delete s.classificationFailure;
+      delete s.classificationLimited;
       delete s.reviewColumnChoices;
       s.queryError = false;
       s.facetError = false;
@@ -443,4 +470,548 @@ export async function checkTrafficClassifications(page, root) {
     }, saved);
     await page.locator('a[data-view="traffic"]').click();
   }
+}
+
+async function checkCertificateHighlights(page, root, traffic, view) {
+  const tls = JSON.parse(
+    await readFile(resolve(root, "../../../extensions/tls/manifest.json"), "utf8"),
+  );
+  const column = tls.trafficColumns[0],
+    key = tls.id + ":" + column.id;
+  await page.evaluate(
+    ({ key, name, values, extensionName, upstreamServerCaKey }) => {
+      const s = globalThis.__workspaceFixture,
+        t = document.querySelector("app-shell").traffic;
+      s.extensionColumnChoices = [{ key, name, values, extensionName, upstreamServerCaKey }];
+      s.classificationsById = Object.fromEntries(
+        s.sessions.map((session, index) => [
+          session.id,
+          {
+            [key]:
+              index === 1
+                ? []
+                : index === 2
+                  ? [values[0], values[1], values[3]]
+                  : [values[index === 3 ? 3 : 0]],
+          },
+        ]),
+      );
+      t.preferences = { ...t.preferences, extensionColumns: [], extensionHighlights: [] };
+      s.emitNative("extensions-changed");
+    },
+    {
+      key,
+      name: column.name,
+      values: column.values.map((v) => v.value),
+      extensionName: tls.name,
+      upstreamServerCaKey: column.inputs.upstreamServerCaKey,
+    },
+  );
+  await page.setViewportSize({ width: 960, height: 700 });
+  await traffic.evaluate((t) => {
+    t.sessionScroller.scrollLeft = 0;
+  });
+  await view.click();
+  const menu = traffic.locator(".list-column-settings");
+  if (!(await menu.evaluate((el) => el.open))) await menu.locator(":scope > summary").click();
+  const box = menu.getByRole("checkbox", { name: "P-256 CA · TLS certificates" });
+  await box.check();
+  const heading = traffic.getByRole("button", { name: /Filter P-256 CA/ });
+  await heading.waitFor();
+  assert.match(await heading.getAttribute("title"), /P-256 keys.*Excludes the leaf/);
+  const bounds = await heading.boundingBox();
+  // The scroller rounds to CSS pixels but header bounds can be fractional.
+  assert.ok(
+    bounds.x >= 0 && bounds.x + bounds.width <= page.viewportSize().width + 1,
+    JSON.stringify(bounds),
+  );
+  assert.ok(await box.evaluate((el) => el.matches(":focus")));
+  const cells = traffic.locator("[data-extension-column]");
+  await cells.getByText("No match", { exact: true }).first().waitFor();
+  const multiple = cells.filter({ hasText: "+2" }).first();
+  await multiple.waitFor();
+  const labels = /Yes · public root, Yes · other root, Insufficient evidence/;
+  assert.match(await multiple.getAttribute("title"), labels);
+  assert.match(
+    await multiple.evaluate((td) => td.closest("tr").getAttribute("aria-description")),
+    labels,
+  );
+  await menu.locator(".highlight-options summary").click();
+  const palette = menu.getByRole("combobox", { name: /Yes · public/ });
+  assert.equal(await palette.inputValue(), "");
+  const row = traffic
+    .locator('tr[data-session-id]:not([data-selected],[data-loading="true"])')
+    .first();
+  await row
+    .locator('[data-extension-column="net.transmog.tls:p256-ca"]')
+    .getByText("Yes · public root")
+    .waitFor();
+  assert.equal(await row.getAttribute("data-highlight"), "");
+  for (const color of ["blue", "violet", "rose", "amber"]) {
+    await palette.selectOption(color);
+    await page.mouse.move(1, 1);
+    await traffic
+      .locator('tr[data-highlight="' + color + '"]')
+      .first()
+      .waitFor();
+    assert.match(await row.getAttribute("aria-description"), /P-256 CA.*Yes · public/);
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      const result = await row.evaluate(async (tr) => {
+        // The theme animates button text. Measure the settled link color.
+        await Promise.all(
+          tr
+            .querySelector(".session-link")
+            .getAnimations()
+            .map((a) => a.finished),
+        );
+        const normal = getComputedStyle(tr.querySelector("td:not([data-pinned])"));
+        const pinned = getComputedStyle(tr.querySelector("td[data-pinned]"));
+        function luminance(color) {
+          const rgb = color.startsWith("color(srgb")
+            ? color.slice(11, -1).trim().split(" ").map(Number)
+            : color.match(/[\d.]+/g).map((n) => Number(n) / 255);
+          const linear = rgb.map((value) =>
+            value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4,
+          );
+          return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+        }
+        const bg = luminance(normal.backgroundColor);
+        const contrast = (element) => {
+          const fg = luminance(getComputedStyle(element).color);
+          return (Math.max(bg, fg) + 0.05) / (Math.min(bg, fg) + 0.05);
+        };
+        const cached = tr.parentElement.querySelector('tr[data-tone="not-modified"]');
+        return {
+          fill: normal.backgroundColor,
+          pinned: pinned.backgroundColor,
+          ratio: Math.min(
+            contrast(tr.querySelector("[data-extension-column] .cell-value")),
+            contrast(tr.querySelector(".session-link")),
+            contrast(tr.querySelector(".navigation-badge")),
+            contrast(cached.querySelector("[data-extension-column] .cell-value")),
+          ),
+        };
+      });
+      assert.equal(result.fill, result.pinned);
+      assert.ok(result.ratio >= 4.5, JSON.stringify({ color, colorScheme, result }));
+    }
+  }
+  await menu.locator(".highlight-options").scrollIntoViewIfNeeded();
+  await page.screenshot({ path: resolve(root, "../../../target/ui-check/ca-highlights-dark.png") });
+  await page.keyboard.press("Escape");
+  await traffic.locator("#table-settings").waitFor({ state: "hidden" });
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.screenshot({
+    animations: "disabled",
+    path: resolve(root, "../../../target/ui-check/ca-highlights-light.png"),
+  });
+  const fill = () =>
+    row
+      .locator("td")
+      .first()
+      .evaluate((cell) => getComputedStyle(cell).backgroundColor);
+  const amber = await fill();
+  await row.hover();
+  assert.notEqual(await fill(), amber);
+  await page.mouse.move(1, 1);
+  assert.equal(await fill(), amber);
+  await page.emulateMedia({ forcedColors: "active" });
+  assert.notEqual(await fill(), amber);
+  await row.getByText("Yes · public root", { exact: true }).waitFor();
+  await page.emulateMedia({ forcedColors: "none", colorScheme: null });
+  await view.click();
+  const preview = menu.locator(".highlight-options summary .highlight-color");
+  await preview.waitFor();
+  assert.equal(await preview.getAttribute("data-highlight"), "amber");
+  await box.uncheck();
+  await traffic.locator('tr[data-highlight="amber"]').first().waitFor({ state: "detached" });
+  assert.deepEqual(
+    await page.evaluate(
+      () => document.querySelector("app-shell").traffic.preferences.extensionHighlights,
+    ),
+    [{ column: key, value: "Yes · public root", color: "amber" }],
+  );
+  await box.check();
+  await preview.waitFor();
+  await row
+    .locator("[data-extension-column]")
+    .getByText("Yes · public root", { exact: true })
+    .waitFor();
+  assert.equal(await row.getAttribute("data-highlight"), "amber");
+  await page.screenshot({
+    path: resolve(root, "../../../target/ui-check/ca-highlight-preview.png"),
+  });
+  await page.keyboard.press("Escape");
+  await page.setViewportSize({ width: 960, height: 700 });
+  await traffic.evaluate((t) => {
+    t.sessionScroller.scrollLeft = 0;
+  });
+  await page.evaluate(() => {
+    const s = globalThis.__workspaceFixture;
+    s.classificationLimited = true;
+    s.emitNative("extensions-changed");
+  });
+  await cells.getByText("Limited", { exact: true }).first().waitFor();
+  assert.match(await cells.first().getAttribute("title"), /work limit/);
+  assert.equal(await traffic.evaluate((t) => t.sessionScroller.scrollLeft), 0);
+  const retry = traffic.getByRole("button", { name: "Retry P-256 CA" });
+  assert.equal(await retry.count(), 0);
+  await page.evaluate(() => {
+    const s = globalThis.__workspaceFixture;
+    s.classificationLimited = false;
+    s.classificationFailure = true;
+    s.emitNative("extensions-changed");
+  });
+  await retry.waitFor();
+  assert.equal(await cells.first().textContent(), "Unavailable");
+  assert.match(await cells.first().getAttribute("title"), /Retry from the column heading/);
+  await retry.focus();
+  await page.screenshot({ path: resolve(root, "../../../target/ui-check/ca-retry.png") });
+  await page.evaluate(() => {
+    globalThis.__workspaceFixture.classificationFailure = false;
+  });
+  await page.keyboard.press("Enter");
+  await retry.waitFor({ state: "detached" });
+  await cells.getByText("Yes · public root", { exact: true }).first().waitFor();
+  assert.ok(await heading.evaluate((el) => el.matches(":focus")));
+  await page.screenshot({ path: resolve(root, "../../../target/ui-check/ca-recovered.png") });
+  // A transport failure during live capture must preserve the last result,
+  // including negative matches, secondary labels and the user's row color.
+  await traffic.evaluate((t) => {
+    globalThis.__workspaceFixture.classificationFailure = true;
+    const ids = t.sessions.map((entry) => entry.id);
+    t.classifications.invalidate(ids);
+    t.classifications.schedule(ids);
+  });
+  await retry.waitFor();
+  assert.equal(await row.getAttribute("data-highlight"), "amber");
+  assert.match(await row.getAttribute("aria-description"), /Yes · public root.*Previous result/);
+  assert.match(await multiple.textContent(), /\+2 · Previous/);
+  assert.match(await cells.filter({ hasText: "No match" }).first().textContent(), /· Previous/);
+  await page.screenshot({ path: resolve(root, "../../../target/ui-check/ca-refresh-failed.png") });
+  await page.evaluate(() => {
+    const s = globalThis.__workspaceFixture;
+    s.classificationFailure = false;
+    delete s.finishClassifications;
+    s.deferClassifications = true;
+  });
+  await retry.click();
+  await page.waitForFunction(() => !!globalThis.__workspaceFixture.finishClassifications);
+  assert.equal(await row.getAttribute("data-highlight"), "amber");
+  assert.match(await multiple.textContent(), /\+2 · Previous/);
+  await page.evaluate(() => globalThis.__workspaceFixture.finishClassifications());
+  await retry.waitFor({ state: "detached" });
+  assert.doesNotMatch(await multiple.textContent(), /Previous/);
+  assert.ok(await heading.evaluate((el) => el.matches(":focus")));
+  const previousZoom = await page.evaluate(() => {
+    const previous = document.documentElement.style.zoom;
+    document.documentElement.style.zoom = "1.25";
+    return previous;
+  });
+  try {
+    await heading.scrollIntoViewIfNeeded();
+    await page.screenshot({
+      path: resolve(root, "../../../target/ui-check/ca-pinned-zoom.png"),
+      animations: "disabled",
+    });
+    const pinned = await traffic.locator("th[data-pinned]").evaluateAll((nodes) =>
+      nodes.map((node) => {
+        const { left, right } = node.getBoundingClientRect();
+        return { left, right };
+      }),
+    );
+    assert.ok(pinned.length > 1);
+    for (const [i, cell] of pinned.entries()) {
+      if (i) assert.ok(Math.abs(pinned[i - 1].right - cell.left) <= 1, JSON.stringify(pinned));
+    }
+  } finally {
+    await page.evaluate((zoom) => {
+      document.documentElement.style.zoom = zoom;
+    }, previousZoom);
+  }
+  await checkTlsAlgorithms(page, root, traffic, view, tls);
+}
+
+async function checkTlsAlgorithms(page, root, traffic, view, tls) {
+  const algorithms = tls.trafficColumns.find((c) => c.id === "algorithms"),
+    key = tls.id + ":" + algorithms.id;
+  const hybrid = "PQC · X25519MLKEM768";
+  await page.evaluate(
+    ({ key, algorithms, extensionName, hybrid }) => {
+      const s = globalThis.__workspaceFixture;
+      const defaults = new Set([
+        "x25519Mlkem768",
+        "x25519",
+        "p256",
+        "p384",
+        "mldsa44",
+        "mldsa65",
+        "mldsa87",
+        "noNewExchange",
+        "unknown",
+        "notApplicable",
+      ]);
+      s.extensionColumnChoices.push({
+        key,
+        observedOnly: algorithms.values
+          .filter((item) => !defaults.has(item.algorithm))
+          .map((item) => item.value),
+        name: algorithms.name,
+        extensionName,
+        ...algorithms.inputs,
+        values: algorithms.values.map((item) => item.value),
+      });
+      const labels = [
+        [hybrid, "PQC · ML-DSA-65"],
+        [hybrid],
+        ["Classical · X25519"],
+        ["Unknown exchange"],
+      ];
+      s.sessions.forEach((row, i) => {
+        s.classificationsById[row.id][key] = labels[i] ?? ["N/A"];
+      });
+      s.emitNative("extensions-changed");
+    },
+    { key, algorithms, extensionName: tls.name, hybrid },
+  );
+  await view.click();
+  const menu = traffic.locator(".list-column-settings");
+  const check = menu.getByRole("checkbox", { name: "TLS algorithms · TLS certificates" });
+  await check.check();
+  const heading = traffic.getByRole("button", { name: /Filter TLS algorithms/ });
+  await heading.waitFor();
+  assert.match(await heading.getAttribute("title"), /post-quantum/);
+  const cells = traffic.locator('[data-extension-column="net.transmog.tls:algorithms"]');
+  const multiple = cells.filter({ hasText: "+1" }).first();
+  await multiple.waitFor();
+  assert.match(await multiple.getAttribute("title"), /X25519MLKEM768, PQC · ML-DSA-65/);
+  assert.ok(
+    await multiple.locator(".cell-value").evaluate((el) => el.scrollWidth <= el.clientWidth),
+  );
+  const disclosure = menu.locator(
+    'summary[aria-label="Highlight rows for TLS algorithms · TLS certificates"]',
+  );
+  const extraColor = menu.getByRole("combobox", { name: /TLS algorithms.*SLH-DSA/ });
+  const highlightChoices = menu.getByRole("combobox", { name: /Highlight TLS algorithms/ });
+  const requests = () =>
+    page.evaluate(
+      (key) =>
+        globalThis.__workspaceFixture.extensionFacetRequests?.filter((item) => item.column === key)
+          .length ?? 0,
+      key,
+    );
+  assert.equal(await requests(), 0, "Collapsed highlights should not scan the capture");
+  await disclosure.focus();
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(
+    (key) =>
+      globalThis.__workspaceFixture.extensionFacetRequests?.some((item) => item.column === key),
+    key,
+  );
+  assert.equal(await highlightChoices.count(), 10);
+  assert.equal(await extraColor.count(), 0);
+  await menu.getByRole("combobox", { name: /TLS algorithms.*ML-DSA-87/ }).waitFor();
+  const color = menu.getByRole("combobox", { name: /TLS algorithms.*X25519MLKEM768/ });
+  await color.selectOption("violet");
+  await color.scrollIntoViewIfNeeded();
+  await page.screenshot({
+    path: resolve(root, "../../../target/ui-check/tls-algorithm-colors.png"),
+    animations: "disabled",
+  });
+  await page.keyboard.press("Escape");
+  await traffic.locator('tr[data-highlight="violet"]').first().waitFor();
+  assert.equal(
+    await multiple.evaluate((td) => td.closest("tr").getAttribute("data-highlight")),
+    "amber",
+  );
+  await cells.getByText("Classical · X25519", { exact: true }).first().waitFor();
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.screenshot({
+    path: resolve(root, "../../../target/ui-check/tls-algorithms.png"),
+    animations: "disabled",
+  });
+  await view.click();
+  await menu.getByRole("checkbox", { name: "P-256 CA · TLS certificates" }).uncheck();
+  await page.keyboard.press("Escape");
+  await traffic.locator('tr[data-highlight="violet"]').nth(1).waitFor();
+  await page.setViewportSize({ width: 800, height: 600 });
+  const longest = "PQC · X25519Kyber768Draft00";
+  await page.evaluate(
+    ({ key, longest }) => {
+      const s = globalThis.__workspaceFixture;
+      s.classificationsById[s.sessions[3].id][key] = [longest, "PQC · SLH-DSA"];
+      s.emitNative("extensions-changed");
+    },
+    { key, longest },
+  );
+  const draft = cells.filter({ hasText: longest });
+  await draft.waitFor();
+  await draft.scrollIntoViewIfNeeded();
+  assert.match(await draft.getAttribute("title"), /Kyber768Draft00, PQC · SLH-DSA/);
+  assert.ok(
+    await draft.locator(".cell-value").evaluate((el) => el.scrollWidth <= el.clientWidth),
+    "The negotiated group is clipped when a PQC signature is also present",
+  );
+  await page.screenshot({
+    path: resolve(root, "../../../target/ui-check/tls-algorithms-compact.png"),
+    animations: "disabled",
+  });
+  await view.click();
+  await disclosure.click();
+  await extraColor.selectOption("rose");
+  assert.equal(await highlightChoices.count(), 12);
+  assert.equal(await menu.getByRole("combobox", { name: /TLS algorithms.*X448/ }).count(), 0);
+  await page.keyboard.press("Escape");
+  await traffic.locator('tr[data-highlight="rose"]').filter({ hasText: longest }).waitFor();
+  await heading.click();
+  const picker = traffic.locator("#traffic-filter-picker");
+  await picker.getByRole("heading", { name: /Algorithms and outcomes/ }).waitFor();
+  const signature = picker.getByRole("checkbox", { name: /SLH-DSA/ });
+  await signature.waitFor();
+  assert.equal(await picker.getByRole("checkbox", { name: /X448/ }).count(), 0);
+  await picker.getByRole("checkbox", { name: /ML-DSA-87/ }).waitFor();
+  await page.screenshot({
+    path: resolve(root, "../../../target/ui-check/tls-algorithm-filter.png"),
+    animations: "disabled",
+  });
+  await signature.check();
+  await picker.getByRole("button", { name: "Apply filter", exact: true }).click();
+  await page.waitForFunction(() => document.querySelector("app-shell").traffic.totalMatched === 1);
+  assert.ok(await draft.isVisible(), "Filtering must include matches after the first label");
+  await page.setViewportSize({ width: 1440, height: 900 });
+  // The in-flight result includes both an imported key exchange and signature.
+  // Close the disclosure before it arrives, then refresh without either one.
+  await page.evaluate(() => {
+    globalThis.__workspaceFixture.deferExtensionFacets = true;
+  });
+  await view.click();
+  await disclosure.click();
+  await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseExtensionFacets);
+  await page.keyboard.press("Escape");
+  await page.evaluate(async (key) => {
+    const s = globalThis.__workspaceFixture;
+    s.classificationsById[s.sessions[3].id][key] = ["Unknown exchange"];
+    await document.querySelector("app-shell").traffic.refreshSessions(undefined, true);
+  }, key);
+  await page.waitForFunction(() => document.querySelector("app-shell").traffic.totalMatched === 0);
+  await view.click();
+  await disclosure.click();
+  await extraColor.waitFor();
+  assert.equal(await extraColor.inputValue(), "rose");
+  await page.evaluate(async () => {
+    globalThis.__workspaceFixture.releaseExtensionFacets();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  assert.equal(await highlightChoices.count(), 11, "A stale result exposed unobserved algorithms");
+  await extraColor.selectOption("");
+  await page.keyboard.press("Escape");
+  await view.click();
+  await disclosure.click();
+  await color.waitFor();
+  assert.equal(await highlightChoices.count(), 10);
+  await page.keyboard.press("Escape");
+  await heading.click();
+  await signature.waitFor();
+  await page.waitForFunction(() => !document.querySelector("app-shell").traffic.pickerLoading);
+  assert.equal(
+    await signature.isChecked(),
+    true,
+    "A selected zero-count algorithm must stay removable",
+  );
+  assert.equal(await picker.getByRole("checkbox", { name: /Kyber768Draft00/ }).count(), 0);
+  await signature.uncheck();
+  await picker.getByRole("checkbox", { name: /X25519MLKEM768/ }).check();
+  assert.equal(await picker.getByRole("checkbox", { name: /No match/ }).count(), 0);
+  await picker.getByRole("button", { name: "Apply filter", exact: true }).click();
+  await page.waitForFunction(() => document.querySelector("app-shell").traffic.totalMatched === 2);
+  await traffic
+    .locator(".filter-chip")
+    .filter({ hasText: "TLS algorithms" })
+    .locator(".filter-chip-remove")
+    .click();
+  await page.waitForFunction(
+    () =>
+      document.querySelector("app-shell").traffic.totalMatched ===
+      globalThis.__workspaceFixture.sessions.length,
+  );
+
+  // Replacing the traffic while the editor is open must not steal focus or
+  // publish an obsolete response while the next one is still pending.
+  const refresh = (labels, defer = false) =>
+    page.evaluate(
+      async ({ key, labels, defer }) => {
+        const s = globalThis.__workspaceFixture;
+        s.classificationsById[s.sessions[3].id][key] = labels;
+        s.deferExtensionFacets = defer;
+        await document.querySelector("app-shell").traffic.refreshSessions(undefined, true);
+      },
+      { key, labels, defer },
+    );
+  const release = () => page.evaluate(() => globalThis.__workspaceFixture.releaseExtensionFacets());
+  const blocked = () =>
+    page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseExtensionFacets);
+  const unknown = ["Unknown exchange"];
+  const rare = [longest, "PQC · SLH-DSA"];
+  const failCounts = (fail) =>
+    page.evaluate((fail) => (globalThis.__workspaceFixture.failExtensionFacets = fail), fail);
+  await view.click();
+  await disclosure.click();
+  await color.waitFor();
+  await refresh(rare);
+  await extraColor.focus();
+  const kyberColor = menu.getByRole("combobox", { name: /TLS algorithms.*Kyber768Draft00/ });
+  await refresh(unknown);
+  await kyberColor.waitFor({ state: "detached" });
+  assert.equal(await extraColor.count(), 1, "Live traffic removed the active color control");
+  assert.ok(await extraColor.evaluate((el) => el.matches(":focus")));
+  await page.keyboard.press("Tab");
+  await extraColor.waitFor({ state: "detached" });
+  await refresh(rare);
+  await kyberColor.waitFor();
+  await failCounts(true);
+  await refresh(unknown);
+  await menu.getByText(/Couldn’t check other algorithms/).waitFor();
+  await kyberColor.waitFor({ state: "detached" });
+  await failCounts(false);
+  await refresh(rare, true);
+  await blocked();
+  await refresh(unknown, true);
+  await release();
+  await blocked();
+  assert.equal(
+    await highlightChoices.count(),
+    10,
+    "Stale highlight choices appeared during refresh",
+  );
+  await release();
+  await page.keyboard.press("Escape");
+  await heading.click();
+  await page.waitForFunction(() => !document.querySelector("app-shell").traffic.pickerLoading);
+  await refresh(rare);
+  await signature.focus();
+  await refresh(unknown);
+  await picker.getByRole("checkbox", { name: /Kyber768Draft00/ }).waitFor({ state: "detached" });
+  assert.ok(await signature.evaluate((el) => el.matches(":focus")));
+  await page.keyboard.press("Tab");
+  await signature.waitFor({ state: "detached" });
+  await refresh(rare);
+  await signature.waitFor();
+  await failCounts(true);
+  await refresh(unknown);
+  await picker
+    .getByText(/Counts unavailable/)
+    .first()
+    .waitFor();
+  await signature.waitFor({ state: "detached" });
+  await failCounts(false);
+  await refresh(rare, true);
+  await blocked();
+  await refresh(unknown, true);
+  await release();
+  await blocked();
+  assert.equal(await signature.count(), 0, "Stale filter choices appeared during refresh");
+  await release();
+  await page.keyboard.press("Escape");
 }

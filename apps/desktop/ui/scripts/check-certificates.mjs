@@ -78,7 +78,8 @@ export async function checkCertificates(page, root) {
   inspection.connections[0].title = "Transmog → server · TLS failed · failed";
   inspection.connections.push({
     id: "upstream:connected",
-    title: "Transmog → server · Connected · origin",
+    title: "Transmog → server · Connected · origin · P-256 CA",
+    p256CaFingerprints: [certificates[1].sha256],
     fields: [
       { label: "Outcome", value: "Connected" },
       { label: "Recorded verification", value: "Verified by the original connection" },
@@ -193,6 +194,13 @@ export async function checkCertificates(page, root) {
   await trigger.click();
   await page.getByRole("tab", { name: "Certificates", exact: true }).click();
   const dialog = page.locator(".details-dialog[open]");
+  const chain = dialog.locator(".certificate-chain").first();
+  await chain.getByRole("button", { name: /Issuer .*P-256 CA/ }).waitFor();
+  assert.equal(await dialog.locator(".ca-match").count(), 1);
+  assert.match(await chain.locator("button[data-selected]").textContent(), /^Leaf/);
+  await page.screenshot({
+    path: resolve(root, "../../../target/ui-check/ca-certificate-chain.png"),
+  });
   await page.getByRole("tab", { name: "Connection", exact: true }).click();
   const connection = dialog.getByRole("combobox", { name: "Certificate connection" });
   await dialog.getByText("mldsa65", { exact: true }).waitFor();
@@ -367,7 +375,8 @@ export async function checkCertificates(page, root) {
   await page.getByRole("tab", { name: "Certificates", exact: true }).click();
   await dialog.getByText(inspection.connections[0].errors[0], { exact: true }).waitFor();
   await dialog.getByText("Client authentication certificate chain", { exact: true }).waitFor();
-  await dialog.locator(".certificate-chain").first().getByRole("button").nth(1).click();
+  assert.equal(await dialog.locator(".ca-match").count(), 0);
+  await chain.getByRole("button").nth(1).click();
   assert.match(await dialog.locator(".certificate-subject").textContent(), /fixture root/);
   await dialog.getByRole("button", { name: "PEM", exact: true }).click();
   assert.match(await dialog.locator(".certificate-pem").textContent(), /BEGIN CERTIFICATE/);

@@ -118,6 +118,37 @@ pub struct TlsEvidence {
     pub details: BTreeMap<String, String>,
 }
 impl TlsEvidence {
+    /// Canonical capture strings shared by the recorder and older TMCap/SAZ readers.
+    pub const PUBLIC_TRUST: &str = "Public trust program";
+    /// Encode the verifier result without changing the connection definition hash format.
+    #[must_use]
+    pub const fn public_trust_label(known: bool) -> &'static str {
+        if known {
+            "Selected path ends at a known public root"
+        } else {
+            "Selected path does not end at a known public root"
+        }
+    }
+    /// Root membership of the recorded path. Unrecognized or missing evidence stays unknown.
+    #[must_use]
+    pub fn known_public_root(&self) -> Option<bool> {
+        let recorded = self.details.get(Self::PUBLIC_TRUST);
+        let native = recorded.and_then(|label| {
+            [true, false]
+                .into_iter()
+                .find(|known| label == Self::public_trust_label(*known))
+        });
+        let netlog = self.details.get("Chromium is_issued_by_known_root");
+        match (recorded, netlog) {
+            (Some(_), None) => native,
+            (None, Some(value)) if self.chain_source.as_deref() == Some("verified-path") => {
+                value.parse().ok()
+            }
+            (Some(_), Some(value)) if value.parse().ok() == native => native,
+            _ => None,
+        }
+    }
+
     /// Checks finite shape before accepting saved evidence.
     #[must_use]
     pub fn valid(&self) -> bool {

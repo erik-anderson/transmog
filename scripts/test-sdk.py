@@ -86,7 +86,7 @@ def main():
         return function
     pointer, size = ctypes.c_void_p, ctypes.c_size_t
     version = bind("abi_version", [], ctypes.c_uint32)
-    require(version() == 7, "Expected application SDK ABI 7")
+    require(version() == 8, "Expected application SDK ABI 8")
     create = bind("application_create", [], pointer)
     create_with_bodies = bind("application_create_with_body_store", [pointer, size], pointer)
     valid = bind("application_valid", [pointer], ctypes.c_int32)
@@ -280,6 +280,12 @@ def main():
         state["privacy"]["bufferLimit"] = {"kind": "Custom", "bytes": 64 * 1024 * 1024}
         saved = call(app, "save_product_state", state)
         require(saved == state, "SDK changed the ProductState schema")
+        # A settings save must preserve the separately owned workspace layout.
+        stale = dict(state, workspace=dict(state["workspace"], extensionHighlights=[
+            {"column": "net.transmog.tls:algorithms", "value": "PQC · X25519MLKEM768", "color": "violet"}
+        ]))
+        require(call(app, "save_product_state", stale) == saved,
+                "A settings save overwrote Traffic highlights with a stale layout")
         request = {"caCertificatePath": "", "caPrivateKeyPath": "", "listen": "127.0.0.1:0",
                    "route": "http1", "allowRemoteClients": False, "recordingOnly": False}
         started = call(app, "start_proxy", request)

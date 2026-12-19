@@ -1,4 +1,4 @@
-//! Bounded visible-row classifications from cached declarations and borrowed client headers.
+//! Bounded visible-row classifications from retained headers or recorded upstream TLS.
 use crate::{AppError, Application, ErrorCategory};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -8,8 +8,12 @@ use std::{
 };
 use transmog_core::{HeaderField, observe::ExchangeBoundary};
 use transmog_extensions::{
-    ClassificationColumn, Direction, ExchangeMetadata, HeaderMetadata, MessageMetadata, matches,
+    ClassificationColumn, ColumnInputs, Direction, ExchangeMetadata, HeaderMetadata,
+    MessageMetadata, matches,
 };
+mod ca_keys;
+mod tls;
+pub(crate) use ca_keys::CurveCache;
 #[cfg(test)]
 mod tests;
 
@@ -51,20 +55,34 @@ pub struct ClassificationFacetPage {
 struct PreparedColumns {
     columns: Vec<(String, ClassificationColumn)>,
     names: [BTreeSet<String>; 2],
+    tls: tls::Inputs,
 }
 
 impl PreparedColumns {
     fn new(columns: Vec<(String, ClassificationColumn)>) -> Self {
         let mut names = [BTreeSet::new(), BTreeSet::new()];
+        let mut tls = tls::Inputs::default();
         for (_, column) in &columns {
-            for (index, access) in [&column.inputs.request, &column.inputs.response]
-                .into_iter()
-                .enumerate()
-            {
+            let inputs = match &column.inputs {
+                ColumnInputs::Headers(inputs) => inputs,
+                ColumnInputs::ServerCa { .. } => {
+                    tls.ca = true;
+                    continue;
+                }
+                ColumnInputs::Negotiation { .. } => {
+                    tls.algorithms = true;
+                    continue;
+                }
+            };
+            for (index, access) in [&inputs.request, &inputs.response].into_iter().enumerate() {
                 names[index].extend(access.headers.iter().map(|name| name.to_ascii_lowercase()));
             }
         }
-        Self { columns, names }
+        Self {
+            columns,
+            names,
+            tls,
+        }
     }
 
     fn row(
@@ -74,7 +92,9 @@ impl PreparedColumns {
         budget: &mut Budget,
     ) -> Option<TrafficClassification> {
         let exchange = crate::response_assets::parse_exchange_id(id).ok()?;
-        app.service.catalog().with_heads(exchange, |heads| {
+        let (mut row, evidence) = app.service.catalog().with_heads(exchange, |heads| {
+            let evidence =
+                (self.tls.ca || self.tls.algorithms).then(|| self.tls.project(&heads, budget));
             let request = heads
                 .request_heads
                 .iter()
@@ -89,8 +109,18 @@ impl PreparedColumns {
                         && (head.head.status >= 200 || head.head.status == 101)
                 })
                 .map(|head| head.head.headers.fields());
-            classify(id, request, response, &self.columns, &self.names, budget)
-        })
+            let row = classify(id, request, response, &self.columns, &self.names, budget);
+            (row, evidence)
+        })?;
+        if let Some(evidence) = evidence
+            && !row.limited
+            && !evidence
+                .is_some_and(|paths| paths.apply(&app.ca_keys, &self.columns, &mut row, budget))
+        {
+            row.values.clear();
+            row.limited = true;
+        }
+        Some(row)
     }
 }
 
@@ -148,7 +178,7 @@ impl PreparedFilter<'_> {
     }
 }
 
-/// Header-derived labels for one retained row. Values always originate in the manifest.
+/// Static extension labels for one retained row. Values always originate in the manifest.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrafficClassification {
@@ -202,6 +232,7 @@ struct Budget {
     bytes: usize,
     output: usize,
     work: Cell<usize>,
+    parses: usize,
 }
 impl Default for Budget {
     fn default() -> Self {
@@ -209,6 +240,7 @@ impl Default for Budget {
             bytes: 4 * 1024 * 1024,
             output: 4 * 1024 * 1024,
             work: Cell::new(262_144),
+            parses: 512,
         }
     }
 }
@@ -219,6 +251,7 @@ impl Budget {
             bytes: 64 * 1024 * 1024,
             output: 16 * 1024 * 1024,
             work: Cell::new(8 * 1024 * 1024),
+            parses: 8192,
         }
     }
     fn fields<'a>(
@@ -284,7 +317,7 @@ impl Application {
         Ok(columns)
     }
 
-    /// Adds only explicitly requested header predicates to an existing metadata scope.
+    /// Adds only explicitly requested column predicates to an existing metadata scope.
     pub(crate) fn restrict_classifications(
         &self,
         query: &crate::SessionQueryInput,
@@ -333,7 +366,7 @@ impl Application {
             if row.limited {
                 return Err(AppError::new(
                     ErrorCategory::Limit,
-                    "Extension filtering exceeded its header metadata limit. Narrow Traffic with other filters first.",
+                    "Extension filtering exceeded its metadata limit. Narrow Traffic with other filters first.",
                     false,
                 ));
             }
@@ -344,7 +377,7 @@ impl Application {
         Ok(Some(Arc::new(selected)))
     }
 
-    /// Counts fixed labels across retained headers; never opens body sources or extension code.
+    /// Counts fixed labels across retained metadata; never opens body sources or extension code.
     /// # Errors
     /// Returns invalid filters, unavailable declarations or expired traffic scope.
     pub fn extension_traffic_facets(
@@ -418,13 +451,18 @@ impl Application {
                 count,
             })
             .collect::<Vec<_>>();
-        options.push(crate::TrafficFacetOption {
-            match_reason: String::new(),
-            key: "unavailable".into(),
-            label: "No match".into(),
-            value: crate::TrafficFilterValue::Unavailable,
-            count: unmatched,
-        });
+        if !matches!(
+            prepared.columns[0].1.inputs,
+            ColumnInputs::Negotiation { .. }
+        ) {
+            options.push(crate::TrafficFacetOption {
+                match_reason: String::new(),
+                key: "unavailable".into(),
+                label: "No match".into(),
+                value: crate::TrafficFilterValue::Unavailable,
+                count: unmatched,
+            });
+        }
         Ok(ClassificationFacetPage {
             options,
             matching_entries: ids.len(),
@@ -490,6 +528,9 @@ fn classify(
         values: BTreeMap::new(),
         limited: false,
     };
+    if names.iter().all(BTreeSet::is_empty) {
+        return result;
+    }
     let Some(request_fields) = budget.fields(request.unwrap_or_default(), &names[0]) else {
         result.limited = true;
         return result;
@@ -512,6 +553,9 @@ fn classify(
         response: response.map(|_| message(Direction::Response, &responses)),
     };
     for (key, column) in columns {
+        if !matches!(column.inputs, ColumnInputs::Headers(_)) {
+            continue;
+        }
         let mut values = Vec::new();
         for value in &column.values {
             if value.matches.iter().any(|rule| {

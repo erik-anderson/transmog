@@ -381,7 +381,7 @@ export async function checkExtensions(page, root) {
     )
     .waitFor();
   await developer.getByText("Required · HTTP decoding on demand", { exact: true }).waitFor();
-  await developer.getByText("Traffic columns and header rules", { exact: true }).click();
+  await developer.getByText("Traffic columns", { exact: true }).click();
   await developer.getByText("MS-FSSHTTP", { exact: true }).waitFor();
   await developer
     .getByText("Response · application/soap+xml · request soapaction: equals CellStorageService", {

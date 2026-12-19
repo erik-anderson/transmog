@@ -1,16 +1,69 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { ExtensionTrafficColumn, TrafficClassification } from "./models.js";
+import type {
+  ExtensionHighlight,
+  ExtensionTrafficColumn,
+  TrafficClassification,
+  TrafficFacetPage,
+  TrafficQuery,
+} from "./models.js";
 
-export type ClassificationCell = { key: string; text: string; title: string };
+export function extensionFacets(query: TrafficQuery, column: string) {
+  return invoke<
+    Pick<TrafficFacetPage, "options" | "matchingEntries" | "draftEntries" | "omittedEntries">
+  >("extension_traffic_facets", { request: { query, column } });
+}
+
+// Preserve declaration order and original casing even when counts use folded filter keys.
+export function availableLabels(
+  column: ExtensionTrafficColumn,
+  counts: ReadonlyMap<string, number> | undefined,
+  retained: (label: string, key: string) => boolean,
+): string[] {
+  return column.values.filter((label) => {
+    if (!column.observedOnly?.includes(label)) {
+      return true;
+    }
+    const key = "text:" + label.toLowerCase();
+    return (counts?.get(key) ?? 0) > 0 || retained(label, key);
+  });
+}
+
+export type ClassificationCell = {
+  key: string;
+  text: string;
+  extra?: string;
+  failed?: boolean;
+  hasResult?: boolean;
+  title: string;
+  labels: string[];
+};
+
+// Cells and labels already follow visible column and manifest order respectively.
+// Match exact literals, including labels containing the display separator.
+export function rowHighlight(
+  cells: ClassificationCell[],
+  rules: ExtensionHighlight[] | undefined,
+): string {
+  if (rules?.length) {
+    for (const cell of cells) {
+      for (const label of cell.labels) {
+        const rule = rules.find((entry) => entry.column === cell.key && entry.value === label);
+        if (rule) {
+          return rule.color;
+        }
+      }
+    }
+  }
+  return "";
+}
 /** Optional viewport work. It never runs in the traffic query or row-render transaction. */
 export class TrafficClassifications {
   choices: ExtensionTrafficColumn[] = [];
   private catalogError = "";
-  private rowError = "";
   private observerError = "";
   get error(): string {
-    return this.catalogError || this.observerError || this.rowError;
+    return this.catalogError || this.observerError;
   }
   private index = new Map<string, ExtensionTrafficColumn>();
   private selectedKeys: string[] | undefined;
@@ -43,7 +96,8 @@ export class TrafficClassifications {
       this.placeholders = this.resolved.map((column) => ({
         key: column.key,
         text: "…",
-        title: column.name + " · " + column.extensionName + " · Loading header classifications",
+        labels: [],
+        title: column.name + " · " + column.extensionName + " · Loading classifications",
       }));
     }
     return this.resolved;
@@ -98,16 +152,19 @@ export class TrafficClassifications {
     this.pending.clear();
   }
   invalidate(ids?: string[]): void {
-    this.generation++;
-    this.cancelIdle();
-    this.pending.clear();
     if (ids) {
+      // A live page refresh can overlap a batch for a different page. Keep
+      // replies for unaffected rows, even under continuous capture updates.
       for (const id of ids) {
+        this.pending.delete(id);
         if (this.cache.has(id)) {
           this.stale.add(id);
         }
       }
     } else {
+      this.generation++;
+      this.cancelIdle();
+      this.pending.clear();
       this.cache.clear();
       this.stale.clear();
     }
@@ -124,7 +181,6 @@ export class TrafficClassifications {
       this.invalidate();
       this.setChoices(choices);
       this.catalogError = "";
-      this.rowError = "";
       await this.columnsChanged();
     } catch {
       if (this.connected && generation === this.catalogGeneration) {
@@ -155,29 +211,58 @@ export class TrafficClassifications {
       { timeout: 250 },
     );
   }
-  private present(row: TrafficClassification): ClassificationCell[] {
-    const cells = this.resolved.map((column) => {
-      const text = row.limited ? "Limited" : (row.values[column.key] ?? []).join(" · ") || "—";
+  retry(): void {
+    for (const [id, cells] of this.cache) {
+      if (cells[0]?.failed) {
+        this.stale.add(id);
+      }
+    }
+    this.schedule(this.latest);
+  }
+  private present(row: TrafficClassification, failed = false): ClassificationCell[] {
+    const previous = this.cache.get(row.id);
+    const cells = this.resolved.map((column, index) => {
+      const last = previous?.[index];
+      // Only a failed refresh of the same row and declaration can reuse
+      // evidence. Catalog and selection changes clear the cache entirely.
+      if (failed && last?.hasResult && last.key === column.key) {
+        return last.failed
+          ? last
+          : {
+              ...last,
+              failed: true,
+              extra: last.extra ? last.extra + " · Previous" : "· Previous",
+              title:
+                last.title + " · Previous result. Refresh failed. Retry from the column heading.",
+            };
+      }
+      const values = row.values[column.key];
+      const labels = row.limited ? [] : (values ?? []);
+      const text = row.limited ? "Limited" : values ? (labels[0] ?? "No match") : "Unavailable";
+      const description = failed
+        ? "Could not load labels. Retry from the column heading."
+        : row.limited
+          ? "Classification reached its work limit."
+          : labels.join(", ") || text;
       return {
         key: column.key,
         text,
-        title: row.limited
-          ? "Header classification exceeded its metadata limit."
-          : column.name +
-            " · " +
-            column.extensionName +
-            " · " +
-            text +
-            " · Fixed labels matched from retained headers",
+        extra: labels.length > 1 ? "+" + (labels.length - 1) : "",
+        failed,
+        hasResult: !row.limited && values !== undefined,
+        labels,
+        title: column.name + " · " + column.extensionName + " · " + description,
       };
     });
-    const previous = this.cache.get(row.id);
     return previous?.length === cells.length &&
       previous.every(
         (cell, index) =>
           cell.key === cells[index]!.key &&
+          cell.failed === cells[index]!.failed &&
           cell.text === cells[index]!.text &&
-          cell.title === cells[index]!.title,
+          cell.title === cells[index]!.title &&
+          cell.labels.length === cells[index]!.labels.length &&
+          cell.labels.every((label, i) => label === cells[index]!.labels[i]),
       )
       ? previous
       : cells;
@@ -208,29 +293,20 @@ export class TrafficClassifications {
         return;
       }
       const returned = new Map(rows.map((row) => [row.id, row]));
-      for (const id of missing) {
+      for (const id of this.pending) {
         const cells = this.present(returned.get(id) ?? { id, values: {}, limited: false });
         changed ||= cells !== this.cache.get(id);
         this.cache.delete(id);
         this.cache.set(id, cells);
         this.stale.delete(id);
       }
-      while (this.cache.size > 1024) {
-        const first = this.cache.keys().next().value!;
-        this.cache.delete(first);
-        this.stale.delete(first);
-      }
-      changed ||= !!this.rowError;
-      this.rowError = "";
     } catch {
       if (this.connected && generation === this.generation) {
-        this.rowError =
-          "Header classifications could not be loaded. Retry to check the retained headers.";
-        for (const id of missing) {
-          this.cache.set(id, this.present({ id, values: {}, limited: true }));
+        for (const id of this.pending) {
+          this.cache.set(id, this.present({ id, values: {}, limited: false }, true));
           this.stale.delete(id);
         }
-        changed = true;
+        changed = this.pending.size > 0;
       }
     } finally {
       this.loading = false;
@@ -240,9 +316,7 @@ export class TrafficClassifications {
         this.stale.delete(first);
       }
       if (generation === this.generation) {
-        for (const id of missing) {
-          this.pending.delete(id);
-        }
+        this.pending.clear();
       }
       if (this.connected) {
         if (changed) {

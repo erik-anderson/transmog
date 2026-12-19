@@ -418,3 +418,594 @@ fn prepared_alternatives_preserve_unicode_or_and_limited_evidence() {
     };
     assert!(!selected.prepare(&column).matches(&row(vec![], false)));
 }
+
+fn upstream_fixture() -> transmog_core::performance::TransportObservation {
+    use transmog_core::{
+        PublicCertificate, TlsEvidence, VerificationResult,
+        performance::{TransportObservation, TransportOutcome},
+    };
+    use transmog_tls::{EndpointIdentity, ProxyCa};
+    let ca = ProxyCa::generate("Recorded P-256 CA", 2).unwrap();
+    let leaf = ca
+        .issue(EndpointIdentity::parse("localhost").unwrap(), 1)
+        .unwrap();
+    let chain = [&leaf.certificate, ca.certificate()]
+        .into_iter()
+        .map(|cert| {
+            let der = cert.to_der().unwrap();
+            PublicCertificate {
+                sha256: transmog_extensions::sha256(&der),
+                der: der.into(),
+                ..Default::default()
+            }
+        })
+        .collect();
+    TransportObservation {
+        leg: "upstream".into(),
+        connection_id: "connected".into(),
+        outcome: TransportOutcome::Connected,
+        tls: Some(TlsEvidence {
+            verification: Some(VerificationResult::Verified),
+            server_chain: chain,
+            chain_source: Some("verification-path".into()),
+            details: BTreeMap::from([(
+                TlsEvidence::PUBLIC_TRUST.into(),
+                TlsEvidence::public_trust_label(true).into(),
+            )]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn with_paths(
+    app: &Application,
+    id: u64,
+    paths: Vec<transmog_core::performance::TransportObservation>,
+) -> String {
+    let mut metadata = CapturedMetadata::from_session(
+        &SessionMetadata {
+            session_id: SessionId(1),
+            downstream_connection_id: ConnectionId(1),
+            stream_id: StreamId(1),
+            client_addr: "127.0.0.1:1000".parse().unwrap(),
+            client_identity: ClientIdentity::default(),
+            proxy_addr: "127.0.0.1:8888".parse().unwrap(),
+            ingress_version: HttpLegVersion::Http1,
+            egress_version: None,
+        },
+        Target {
+            scheme: "https".into(),
+            authority: "localhost".into(),
+            host: "localhost".into(),
+            port: 443,
+            path: "/".into(),
+            query: None,
+        },
+    );
+    let exchange_id = ExchangeId(id.into());
+    metadata.exchange_id = exchange_id;
+    let target = metadata.original_target.as_target().clone();
+    let catalog = app.service.catalog();
+    catalog.apply(ObserverEvent {
+        exchange_id,
+        sequence: 1,
+        kind: ObserverEventKind::ExchangeStarted {
+            metadata: Arc::new(metadata),
+        },
+    });
+    catalog.apply(ObserverEvent {
+        exchange_id,
+        sequence: 2,
+        kind: ObserverEventKind::RequestHeadObserved {
+            boundary: ExchangeBoundary::ClientRequest,
+            head: RequestHead {
+                method: "GET".into(),
+                target,
+                headers: HeaderBlock::from_fields(vec![]),
+                source_version: HttpLegVersion::Http1,
+            },
+        },
+    });
+    catalog.apply(ObserverEvent {
+        exchange_id,
+        sequence: 3,
+        kind: ObserverEventKind::Performance(transmog_core::performance::PerformanceEvidence {
+            transports: paths,
+            ..Default::default()
+        }),
+    });
+    format!("{id:032x}")
+}
+
+fn recorded_paths(app: &Application) -> Vec<String> {
+    use transmog_core::{TlsEvidence, performance::TransportOutcome};
+    let path = upstream_fixture();
+    let mut failed = path.clone();
+    failed.connection_id = "failed".into();
+    failed.outcome = TransportOutcome::TlsFailed;
+    let mut downstream = path.clone();
+    downstream.leg = "client".into();
+    let mut peer = path.clone();
+    peer.tls.as_mut().unwrap().chain_source = Some("peer-presented".into());
+    let mut other = path.clone();
+    other.connection_id = "resumed".into();
+    let tls = other.tls.as_mut().unwrap();
+    tls.chain_source = Some("resumed-session-verification-path".into());
+    tls.details.insert(
+        TlsEvidence::PUBLIC_TRUST.into(),
+        TlsEvidence::public_trust_label(false).into(),
+    );
+    let mut imported = path.clone();
+    let tls = imported.tls.as_mut().unwrap();
+    tls.chain_source = Some("verified-path".into());
+    tls.details.clear();
+    let mut missing = path.clone();
+    missing.tls.as_mut().unwrap().server_chain[1].der = Arc::default();
+    let mut leaf = path.clone();
+    let tls = leaf.tls.as_mut().unwrap();
+    tls.client_chain = tls.server_chain.clone();
+    tls.server_chain[1] = non_matching_ca();
+    let mut intermediate = path.clone();
+    intermediate
+        .tls
+        .as_mut()
+        .unwrap()
+        .server_chain
+        .push(non_matching_ca());
+    vec![
+        with_paths(app, 1, vec![failed.clone(), path.clone(), other]),
+        with_paths(app, 2, vec![downstream, failed]),
+        with_paths(app, 3, vec![peer]),
+        with_paths(app, 4, vec![imported]),
+        with_paths(app, 5, vec![missing]),
+        with_paths(app, 6, vec![leaf]),
+        with_paths(app, 7, vec![intermediate]),
+        with_paths(app, 8, vec![path]),
+    ]
+}
+
+fn tls_application(root: &std::path::Path) -> Application {
+    let registry = transmog_extension_registry::Registry::load(root.join("installed"), None);
+    registry
+        .register_directory(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../extensions/tls")
+                .canonicalize()
+                .unwrap(),
+            false,
+        )
+        .unwrap();
+    Application::new(AppConfig {
+        extensions: Some(registry),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+#[test]
+fn verified_ca_keys_drive_cells_filters_counts_and_certificate_details() {
+    let root = tempfile::tempdir().unwrap();
+    let app = tls_application(root.path());
+    let key = String::from("net.transmog.tls:p256-ca");
+    assert_eq!(
+        app.extension_traffic_columns()[0].upstream_server_ca_key,
+        Some(transmog_extensions::CaKeyCurve::Secp256r1)
+    );
+    let ids = recorded_paths(&app);
+    let rows = app
+        .classify_traffic_rows(&ids, std::slice::from_ref(&key))
+        .unwrap();
+    assert_eq!(rows.len(), 8);
+    for (row, expected) in rows.iter().zip([
+        vec!["Yes · public root", "Yes · other root"],
+        vec!["N/A"],
+        vec!["Insufficient evidence"],
+        vec!["Yes · root set unknown"],
+        vec!["Insufficient evidence"],
+        vec![],
+        vec!["Yes · public root"],
+        vec!["Yes · public root"],
+    ]) {
+        assert!(!row.limited);
+        assert_eq!(row.values[&key], expected, "{}", row.id);
+    }
+    let query = crate::SessionQueryInput {
+        extension_filters: vec![ClassificationFilter {
+            column: key.clone(),
+            values: vec![crate::TrafficFilterValue::Text("Yes · public root".into())],
+        }],
+        limit: Some(1),
+        ..Default::default()
+    };
+    assert_eq!(app.query_sessions(query.clone()).unwrap().total_matched, 3);
+    let facet = app
+        .extension_traffic_facets(&ClassificationFacetInput { column: key, query })
+        .unwrap();
+    assert_eq!(facet.draft_entries, 3);
+    assert_eq!(facet.options.last().unwrap().count, 1);
+    let details = app.inspect_certificates(&ids[0]).unwrap();
+    for connection in &details.connections {
+        if connection.title.contains("P-256 CA") {
+            assert_eq!(
+                connection.p256_ca_fingerprints,
+                connection.server_chain[1..]
+            );
+        } else {
+            assert_eq!(connection.p256_ca_fingerprints, Vec::<String>::new());
+        }
+    }
+    let intermediate = app.inspect_certificates(&ids[6]).unwrap();
+    let connection = &intermediate.connections[0];
+    assert_eq!(
+        connection.p256_ca_fingerprints,
+        connection.server_chain[1..2]
+    );
+    assert_eq!(
+        details
+            .connections
+            .iter()
+            .filter(|c| c.title.contains("P-256 CA"))
+            .count(),
+        2
+    );
+    assert!(
+        details
+            .certificates
+            .iter()
+            .any(|c| c.fields.iter().any(|f| f.value == "P-256 (secp256r1)"))
+    );
+}
+
+fn non_matching_ca() -> transmog_core::PublicCertificate {
+    use boring::{
+        ec::{EcGroup, EcKey},
+        nid::Nid,
+        pkey::PKey,
+        x509::X509,
+    };
+    let key = PKey::from_ec_key(
+        EcKey::generate(&EcGroup::from_curve_name(Nid::SECP384R1).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let mut cert = X509::builder().unwrap();
+    cert.set_pubkey(&key).unwrap();
+    cert.set_not_before(&boring::asn1::Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    cert.set_not_after(&boring::asn1::Asn1Time::days_from_now(1).unwrap())
+        .unwrap();
+    cert.sign(&key, boring::hash::MessageDigest::sha256())
+        .unwrap();
+    let der = cert.build().to_der().unwrap();
+    transmog_core::PublicCertificate {
+        sha256: transmog_extensions::sha256(&der),
+        der: der.into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn recorded_root_membership_handles_missing_and_conflicting_netlog_facts() {
+    use transmog_core::TlsEvidence;
+    let mut tls = TlsEvidence {
+        chain_source: Some("verified-path".into()),
+        ..Default::default()
+    };
+    assert_eq!(tls.known_public_root(), None);
+    tls.details
+        .insert("Chromium is_issued_by_known_root".into(), "true".into());
+    assert_eq!(tls.known_public_root(), Some(true));
+    tls.details.insert(
+        TlsEvidence::PUBLIC_TRUST.into(),
+        TlsEvidence::public_trust_label(false).into(),
+    );
+    assert_eq!(tls.known_public_root(), None);
+}
+
+#[test]
+fn repeated_leaf_in_a_recorded_path_is_never_an_issuer() {
+    let root = tempfile::tempdir().unwrap();
+    let app = tls_application(root.path());
+    let mut path = upstream_fixture();
+    let chain = &mut path.tls.as_mut().unwrap().server_chain;
+    chain[1] = chain[0].clone();
+    let id = with_paths(&app, 1, vec![path]);
+    let key = "net.transmog.tls:p256-ca";
+    let rows = app
+        .classify_traffic_rows(std::slice::from_ref(&id), &[key.into()])
+        .unwrap();
+    assert_eq!(rows[0].values[key], ["Insufficient evidence"]);
+    let view = app.inspect_certificates(&id).unwrap();
+    assert_eq!(view.connections[0].server_chain.len(), 1);
+    assert_eq!(
+        view.connections[0].p256_ca_fingerprints,
+        Vec::<String>::new()
+    );
+    assert!(!view.connections[0].title.contains("P-256 CA"));
+}
+
+#[test]
+fn ca_classification_respects_parse_limits_and_reuses_cached_curves() {
+    let app = Application::new(AppConfig::default()).unwrap();
+    let id = with_paths(&app, 1, vec![upstream_fixture()]);
+    let manifest: Manifest =
+        serde_json::from_str(include_str!("../../../../extensions/tls/manifest.json")).unwrap();
+    let key = "net.transmog.tls:p256-ca";
+    let columns = PreparedColumns::new(vec![(key.into(), manifest.traffic_columns[0].clone())]);
+    let mut budget = Budget {
+        parses: 0,
+        ..Default::default()
+    };
+    let limited = columns.row(&app, &id, &mut budget).unwrap();
+    assert!(limited.limited && limited.values.is_empty());
+    budget.parses = 1;
+    for _ in 0..2 {
+        let row = columns.row(&app, &id, &mut budget).unwrap();
+        assert!(!row.limited);
+        assert_eq!(row.values[key], ["Yes · public root"]);
+        assert_eq!(budget.parses, 0);
+    }
+}
+
+#[test]
+fn tls_algorithms_use_current_established_upstream_handshakes_for_cells_and_filters() {
+    let root = tempfile::tempdir().unwrap();
+    let app = tls_application(root.path());
+    let key = String::from("net.transmog.tls:algorithms");
+    let ca = String::from("net.transmog.tls:p256-ca");
+    let choices = app.extension_traffic_columns();
+    let choice = choices.iter().find(|column| column.key == key).unwrap();
+    assert_eq!(
+        choice.upstream_tls,
+        Some(transmog_extensions::TlsInput::Algorithms)
+    );
+    assert_eq!(choice.upstream_server_ca_key, None);
+    assert_eq!(
+        choice
+            .values
+            .iter()
+            .filter(|v| !choice.observed_only.contains(v))
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [
+            "PQC · X25519MLKEM768",
+            "PQC · ML-DSA-44",
+            "PQC · ML-DSA-65",
+            "PQC · ML-DSA-87",
+            "Classical · X25519",
+            "Classical · P-256",
+            "Classical · P-384",
+            "No new exchange",
+            "Unknown exchange",
+            "N/A"
+        ]
+    );
+    let ca_choice = choices.iter().find(|column| column.key == ca).unwrap();
+    assert_eq!(ca_choice.observed_only, [] as [String; 0]);
+
+    let ids = recorded_algorithms(&app);
+    let rows = app
+        .classify_traffic_rows(&ids, &[ca.clone(), key.clone()])
+        .unwrap();
+    let pq = "PQC · X25519MLKEM768";
+    let x = "Classical · X25519";
+    assert_eq!(rows.len(), ids.len());
+    for (row, expected) in rows.iter().zip([
+        vec![pq, "PQC · ML-DSA-65"],
+        vec!["N/A"],
+        vec![x],
+        vec!["PQC · ML-DSA-44", x],
+        vec![pq],
+        vec!["No new exchange"],
+        vec!["Unknown exchange"],
+        vec![pq, "PQC · ML-DSA-87"],
+        vec!["Unknown exchange"],
+        vec![pq, "PQC · ML-DSA-65", x],
+    ]) {
+        assert!(!row.limited);
+        assert_eq!(row.values[&key], expected, "{}", row.id);
+    }
+    assert_eq!(rows[0].values[&ca], ["Yes · public root"]);
+    assert_eq!(rows[7].values[&ca], ["Insufficient evidence"]);
+    let query = crate::SessionQueryInput {
+        extension_filters: vec![ClassificationFilter {
+            column: key.clone(),
+            values: vec![crate::TrafficFilterValue::Text(pq.into())],
+        }],
+        ..Default::default()
+    };
+    assert_eq!(app.query_sessions(query.clone()).unwrap().total_matched, 4);
+    let facets = app
+        .extension_traffic_facets(&ClassificationFacetInput { column: key, query })
+        .unwrap();
+    assert_eq!(facets.draft_entries, 4);
+    assert_eq!(facets.options.len(), choice.values.len());
+    assert_eq!(
+        facets.options.iter().find(|o| o.label == x).unwrap().count,
+        3
+    );
+}
+
+#[test]
+fn tls_algorithms_do_not_read_certificates_or_exceed_the_output_budget() {
+    let app = Application::new(AppConfig::default()).unwrap();
+    let mut path = upstream_fixture();
+    let tls = path.tls.as_mut().unwrap();
+    tls.details
+        .insert("Negotiated group".into(), "P-256".into());
+    let id = with_paths(&app, 1, vec![path]);
+    let manifest: Manifest =
+        serde_json::from_str(include_str!("../../../../extensions/tls/manifest.json")).unwrap();
+    let key = "net.transmog.tls:algorithms";
+    let columns = PreparedColumns::new(vec![(key.into(), manifest.traffic_columns[1].clone())]);
+    let mut budget = Budget {
+        parses: 0,
+        bytes: 0,
+        ..Default::default()
+    };
+    let result = columns.row(&app, &id, &mut budget).unwrap();
+    assert_eq!(result.values[key], ["Classical · P-256"]);
+    budget.output = 0;
+    let limited = columns.row(&app, &id, &mut budget).unwrap();
+    assert!(limited.limited && limited.values.is_empty());
+}
+
+#[test]
+fn tls_algorithms_reject_historical_or_inconsistent_exchange_evidence() {
+    let root = tempfile::tempdir().unwrap();
+    let app = tls_application(root.path());
+    let key = "net.transmog.tls:algorithms";
+    let mut path = upstream_fixture();
+    let details = &mut path.tls.as_mut().unwrap().details;
+    details.insert("Negotiated group ID".into(), "0x11ec".into());
+    details.insert("Negotiated TLS version".into(), "TLSv1.2".into());
+    details.insert("Peer handshake signature".into(), "mldsa44".into());
+    let mut abbreviated = path.clone();
+    abbreviated.tls_resumed = Some(true);
+    let mut unversioned = abbreviated.clone();
+    unversioned
+        .tls
+        .as_mut()
+        .unwrap()
+        .details
+        .remove("Negotiated TLS version");
+    let mut bad_id = unversioned.clone();
+    bad_id.tls_resumed = Some(false);
+    bad_id.tls.as_mut().unwrap().details = BTreeMap::from([
+        ("Negotiated group ID".into(), "+4588".into()),
+        (
+            "Peer handshake signature".into(),
+            "slhdsa_sha2_128s_extra".into(),
+        ),
+    ]);
+    let mut hybrid = bad_id.clone();
+    hybrid.tls.as_mut().unwrap().details = BTreeMap::from([
+        ("Negotiated group ID".into(), "4586".into()),
+        ("Peer handshake signature".into(), "0x091c".into()),
+    ]);
+    let mut conflict = path.clone();
+    conflict.tls_version = Some("TLS 1.3".into());
+    let mut inconsistent_resume = hybrid.clone();
+    inconsistent_resume
+        .tls
+        .as_mut()
+        .unwrap()
+        .details
+        .insert("Session resumed".into(), "Yes".into());
+    let mut marker = hybrid.clone();
+    marker.tls_resumed = None;
+    marker.tls.as_mut().unwrap().details = BTreeMap::from([(
+        "Key exchange".into(),
+        "Not performed (TLS 1.2 session resumed)".into(),
+    )]);
+    let mut fresh = marker.clone();
+    fresh.tls_resumed = Some(false);
+    let mut tls13 = marker.clone();
+    tls13.tls_version = Some("TLS 1.3".into());
+    let mut malformed = hybrid.clone();
+    malformed
+        .tls
+        .as_mut()
+        .unwrap()
+        .details
+        .insert("Session resumed".into(), "?".into());
+    let ids = [
+        path,
+        abbreviated,
+        unversioned,
+        bad_id,
+        hybrid,
+        conflict,
+        inconsistent_resume,
+        marker,
+        fresh,
+        tls13,
+        malformed,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, transport)| with_paths(&app, i as u64 + 1, vec![transport]))
+    .collect::<Vec<_>>();
+    let rows = app.classify_traffic_rows(&ids, &[key.into()]).unwrap();
+    assert_eq!(rows[0].values[key], ["Unknown exchange"]);
+    assert_eq!(rows[1].values[key], ["No new exchange"]);
+    assert_eq!(rows[2].values[key], ["Unknown exchange"]);
+    assert_eq!(rows[3].values[key], ["Unknown exchange"]);
+    assert_eq!(
+        rows[4].values[key],
+        ["PQC · ML-KEM-512 + X25519", "PQC · SLH-DSA"]
+    );
+    assert_eq!(rows[5].values[key], ["Unknown exchange"]);
+    assert_eq!(rows[6].values[key], ["Unknown exchange"]);
+    assert_eq!(rows[7].values[key], ["No new exchange"]);
+    for row in &rows[8..] {
+        assert_eq!(row.values[key], ["Unknown exchange"]);
+    }
+}
+
+fn recorded_algorithms(app: &Application) -> [String; 10] {
+    use transmog_core::performance::TransportOutcome;
+    let mut hybrid = upstream_fixture();
+    hybrid.tls_version = Some("TLSv1.3".into());
+    let details = &mut hybrid.tls.as_mut().unwrap().details;
+    details.insert("Negotiated group".into(), "X25519MLKEM768".into());
+    details.insert("Negotiated group ID".into(), "0x11ec".into());
+    details.insert("Peer handshake signature".into(), "mldsa65".into());
+    let mut failed = hybrid.clone();
+    failed.outcome = TransportOutcome::TlsFailed;
+    let mut downstream = hybrid.clone();
+    downstream.leg = "client".into();
+    let mut classical = upstream_fixture();
+    classical.connection_id = "classical".into();
+    let details = &mut classical.tls.as_mut().unwrap().details;
+    details.insert("Negotiated group".into(), "X25519".into());
+    details.insert(
+        "Peer handshake signature".into(),
+        "ecdsa_secp256r1_sha256".into(),
+    );
+    let mut signature = classical.clone();
+    signature
+        .tls
+        .as_mut()
+        .unwrap()
+        .details
+        .insert("Local handshake signature".into(), "mldsa44".into());
+    let mut resumed = hybrid.clone();
+    resumed.tls_resumed = Some(true);
+    let mut abbreviated = resumed.clone();
+    abbreviated.tls_version = Some("TLS 1.2".into());
+    let mut conflict = classical.clone();
+    conflict
+        .tls
+        .as_mut()
+        .unwrap()
+        .details
+        .insert("Negotiated group ID".into(), "0x11ec".into());
+    let mut imported = upstream_fixture();
+    let tls = imported.tls.as_mut().unwrap();
+    tls.server_chain.clear();
+    tls.verification = None;
+    tls.details = BTreeMap::from([
+        ("Negotiated group ID".into(), "4588".into()),
+        ("Peer handshake signature".into(), "0x0906".into()),
+    ]);
+    let mut missing = upstream_fixture();
+    let tls = missing.tls.as_mut().unwrap();
+    tls.offered_ciphers.push("X25519MLKEM768".into());
+    tls.details
+        .insert("Original session group".into(), "X25519MLKEM768".into());
+    tls.details
+        .insert("Original peer handshake signature".into(), "mldsa65".into());
+    [
+        with_paths(app, 1, vec![failed.clone(), hybrid.clone()]),
+        with_paths(app, 2, vec![downstream, failed]),
+        with_paths(app, 3, vec![classical.clone()]),
+        with_paths(app, 4, vec![signature]),
+        with_paths(app, 5, vec![resumed]),
+        with_paths(app, 6, vec![abbreviated]),
+        with_paths(app, 7, vec![conflict]),
+        with_paths(app, 8, vec![imported]),
+        with_paths(app, 9, vec![missing]),
+        with_paths(app, 10, vec![classical, hybrid]),
+    ]
+}

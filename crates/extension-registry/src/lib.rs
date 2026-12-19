@@ -59,8 +59,17 @@ pub struct ClassificationChoice {
     pub name: String,
     /// Package name for disambiguating headings in View settings.
     pub extension_name: String,
-    /// Fixed filter alternatives; no capture scan is needed to discover them.
+    /// Negotiation metadata classified by this column, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_tls: Option<transmog_extensions::TlsInput>,
+    /// Named curve for CA columns. Header columns need no certificate input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_server_ca_key: Option<transmog_extensions::CaKeyCurve>,
+    /// All declared labels, in classification and highlight priority order.
     pub values: Vec<String>,
+    /// Labels offered in Traffic only when observed or already selected.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub observed_only: Vec<String>,
 }
 /// Exact active contribution identity, separate from its package and UI owner.
 #[derive(Clone, Debug, Serialize)]
@@ -326,6 +335,7 @@ impl Registry {
     }
     /// Lists headings from enabled declarations without copying matching rules or file inventories.
     pub fn classification_choices(&self) -> Vec<ClassificationChoice> {
+        use transmog_extensions::TlsAlgorithm;
         let state = self
             .inner
             .state
@@ -348,10 +358,42 @@ impl Registry {
                         ),
                         name: column.name.clone(),
                         extension_name: entry.catalog.manifest.name.clone(),
+                        upstream_tls: match column.inputs {
+                            transmog_extensions::ColumnInputs::Negotiation { upstream_tls } => {
+                                Some(upstream_tls)
+                            }
+                            _ => None,
+                        },
+                        upstream_server_ca_key: match column.inputs {
+                            transmog_extensions::ColumnInputs::Headers(_)
+                            | transmog_extensions::ColumnInputs::Negotiation { .. } => None,
+                            transmog_extensions::ColumnInputs::ServerCa {
+                                upstream_server_ca_key,
+                            } => Some(upstream_server_ca_key),
+                        },
                         values: column
                             .values
                             .iter()
                             .map(|value| value.value.clone())
+                            .collect(),
+                        // Match the upstream offers in proxy-tls/src/algorithms.rs. Other
+                        // groups and signatures are still recognizable in imported traffic.
+                        observed_only: column
+                            .values
+                            .iter()
+                            .filter_map(|value| match value.algorithm? {
+                                TlsAlgorithm::X25519Mlkem768
+                                | TlsAlgorithm::X25519
+                                | TlsAlgorithm::P256
+                                | TlsAlgorithm::P384
+                                | TlsAlgorithm::Mldsa44
+                                | TlsAlgorithm::Mldsa65
+                                | TlsAlgorithm::Mldsa87
+                                | TlsAlgorithm::NoNewExchange
+                                | TlsAlgorithm::Unknown
+                                | TlsAlgorithm::NotApplicable => None,
+                                _ => Some(value.value.clone()),
+                            })
                             .collect(),
                     })
             })

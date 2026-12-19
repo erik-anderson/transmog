@@ -79,6 +79,83 @@ The inspector shows invisible controls, including NUL, as Unicode escapes, with
 a note when presentation differs from the recorded text.
 The original values remain unchanged in TMCap and SAZ exports.
 
+### TLS algorithms in Traffic
+
+The **TLS algorithms** column in **TLS certificates** checks established
+upstream connections, including connections reused by multiple requests.
+It reads the current negotiated group and checks peer and local handshake
+signatures for ML-DSA and SLH-DSA. The column is independent of **P-256 CA**. Open
+**Details → Connection** to see each connection's evidence.
+
+| Result | Interpretation |
+| --- | --- |
+| **PQC · X25519MLKEM768** | Hybrid key exchange combining X25519 and ML-KEM-768. |
+| **PQC · ML-DSA-65** | A handshake signature used ML-DSA-65. The key exchange can still be classical. |
+| **Classical · X25519** | X25519 was the negotiated group. This label describes only the key exchange. |
+| **No new exchange** | TLS 1.2 or earlier resumed a session without a new key exchange. |
+| **Unknown exchange** | No usable group was recorded, or the name and ID disagree. |
+| **N/A** | No established upstream TLS connection applied to this request. |
+
+**PQC** identifies a post-quantum component of the handshake. Certificate trust
+and certificate signatures are separate questions. Hover over a **+N** result
+to see all distinct labels, including any classical groups. Filters and row
+colors also apply to the additional labels.
+
+The column recognizes [IANA TLS identifiers](https://www.iana.org/assignments/tls-parameters/)
+for X25519, X448, P-256, P-384, P-521, ML-KEM-512/768/1024, the hybrid groups
+4585–4591, and the two historical Kyber768 draft groups. It shows each
+ML-DSA variant separately and groups SLH-DSA parameter sets under one label.
+
+Chromium NetLog imports retain the numeric group and peer signature from a
+completed SSL connection, even if a later read fails. When a socket negotiates
+again, the importer keeps the certificate evidence for the selected handshake
+separate from earlier and unfinished attempts. A failed handshake alone does
+not count. TLS 1.3 resumption can show a fresh group. A resumed session
+with no recorded version shows **Unknown exchange**. Original session groups
+and signatures do not count.
+
+### P-256 CA in Traffic
+
+The [Chrome Root Program announcement](https://groups.google.com/a/ccadb.org/g/public/c/E4M_IG6VT_o)
+describes a planned restriction on P-256 CA keys in server paths to Chrome Root
+Store anchors starting March 15, 2027 in Chrome 164. The bundled **P-256 CA**
+column describes the path recorded at capture time. A browser can build a
+different path. This feature leaves trust decisions and connection handling unchanged.
+
+For each established upstream connection, Transmog checks the verified server
+path after the leaf, including intermediate CAs, cross-certificates and the
+trust anchor. It reads the EC public key's named curve from the certificate
+([RFC 5480](https://www.rfc-editor.org/rfc/rfc5480.html#section-2.1.1.1)).
+A P-256 leaf, handshake group, signature algorithm, client certificate or local
+interception credential cannot trigger a match. Reused requests share the
+connection's result. Counts are per request.
+
+| P-256 CA | Evidence for this request |
+| --- | --- |
+| **Yes · public root** | A CA matched and the anchor was in the recorded Chromium public TLS root set. |
+| **Yes · other root** | A CA matched and the anchor was outside that set, for example a private CA. |
+| **Yes · root set unknown** | A CA matched on a verified path but root membership is unclear. |
+| **Insufficient evidence** | Missing or conflicting evidence prevents a conclusion. Examples include opaque tunnels and fingerprint-only captures. |
+| **N/A** | The request used plain HTTP or had only failed connection attempts. |
+| **No match** | All applicable paths were checked and none contained a P-256 CA. |
+
+A single matching CA suffices for a positive finding. A negative requires
+complete evidence. A recorded path that repeats the leaf as an issuer is
+inconsistent and yields **Insufficient evidence**. Multiple connections can
+contribute different labels.
+A recorded verification path qualifies on resumption. A restored or
+[peer-supplied list](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.4.2)
+alone stays **Insufficient evidence** because it can omit a root or include unused certificates.
+Public membership comes from the recorded verifier result or Chromium NetLog's
+`is_issued_by_known_root` on a verified path. Missing or conflicting membership
+leaves root membership unknown. Transmog does not fetch issuers or reverify the capture.
+
+In **Details → Certificates**, look for **P-256 CA** beside the connection
+and each matching issuer in the server chain. The leaf is selected initially.
+Select a marked issuer to inspect its named curve and fingerprint. The
+**Connection** tab lists each matching subject and its depth, counting the
+leaf as zero.
+
 ## Interception root lifecycle
 
 Generating or loading an interception CA does not itself grant upstream trust.

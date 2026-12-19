@@ -1,3 +1,4 @@
+import type { caCurveNames } from "../models.js";
 export interface ExtensionStatus {
   entries: ExtensionEntry[];
   warning: string | null;
@@ -88,12 +89,22 @@ export interface ContributionRow {
 export interface ExtensionColumn {
   id: string;
   name: string;
-  inputs: ExtensionContribution["inputs"];
-  values: Array<{ value: string; matches: ExtensionRule[] }>;
+  inputs:
+    | ExtensionContribution["inputs"]
+    | { upstreamServerCaKey: keyof typeof caCurveNames }
+    | { upstreamTls: "algorithms" };
+  values: Array<{
+    value: string;
+    matches?: ExtensionRule[];
+    algorithm?: string;
+    outcome?: "public" | "other" | "trustUnknown" | "unknown" | "notApplicable";
+  }>;
 }
 export interface ExtensionColumnRow {
   id: string;
   name: string;
+  caCurve: string;
+  algorithms: boolean;
   requestHeaders: string;
   responseHeaders: string;
   values: Array<{ value: string; matches: string[] }>;

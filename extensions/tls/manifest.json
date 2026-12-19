@@ -1,0 +1,55 @@
+{
+  "formatVersion": 1,
+  "apiVersion": 1,
+  "runtime": "javascript-es2022",
+  "id": "net.transmog.tls",
+  "version": "1.0.0",
+  "name": "TLS certificates",
+  "files": [],
+  "visualizers": [],
+  "trafficColumns": [
+    {
+      "id": "p256-ca",
+      "name": "P-256 CA",
+      "inputs": { "upstreamServerCaKey": "secp256r1" },
+      "values": [
+        { "outcome": "public", "value": "Yes · public root" },
+        { "outcome": "other", "value": "Yes · other root" },
+        { "outcome": "trustUnknown", "value": "Yes · root set unknown" },
+        { "outcome": "unknown", "value": "Insufficient evidence" },
+        { "outcome": "notApplicable", "value": "N/A" }
+      ]
+    },
+    {
+      "id": "algorithms",
+      "name": "TLS algorithms",
+      "inputs": { "upstreamTls": "algorithms" },
+      "values": [
+        { "algorithm": "x25519Mlkem768", "value": "PQC · X25519MLKEM768" },
+        { "algorithm": "p256Mlkem768", "value": "PQC · P-256 + ML-KEM-768" },
+        { "algorithm": "p384Mlkem1024", "value": "PQC · P-384 + ML-KEM-1024" },
+        { "algorithm": "p256Mlkem512", "value": "PQC · P-256 + ML-KEM-512" },
+        { "algorithm": "mlkem512X25519", "value": "PQC · ML-KEM-512 + X25519" },
+        { "algorithm": "sm2Mlkem768", "value": "PQC · SM2 + ML-KEM-768" },
+        { "algorithm": "mlkem1024X448", "value": "PQC · ML-KEM-1024 + X448" },
+        { "algorithm": "x25519Kyber768Draft00", "value": "PQC · X25519Kyber768Draft00" },
+        { "algorithm": "p256Kyber768Draft00", "value": "PQC · P-256 + Kyber768 draft" },
+        { "algorithm": "mlkem512", "value": "PQC · ML-KEM-512" },
+        { "algorithm": "mlkem768", "value": "PQC · ML-KEM-768" },
+        { "algorithm": "mlkem1024", "value": "PQC · ML-KEM-1024" },
+        { "algorithm": "mldsa44", "value": "PQC · ML-DSA-44" },
+        { "algorithm": "mldsa65", "value": "PQC · ML-DSA-65" },
+        { "algorithm": "mldsa87", "value": "PQC · ML-DSA-87" },
+        { "algorithm": "slhdsa", "value": "PQC · SLH-DSA" },
+        { "algorithm": "x25519", "value": "Classical · X25519" },
+        { "algorithm": "x448", "value": "Classical · X448" },
+        { "algorithm": "p256", "value": "Classical · P-256" },
+        { "algorithm": "p384", "value": "Classical · P-384" },
+        { "algorithm": "p521", "value": "Classical · P-521" },
+        { "algorithm": "noNewExchange", "value": "No new exchange" },
+        { "algorithm": "unknown", "value": "Unknown exchange" },
+        { "algorithm": "notApplicable", "value": "N/A" }
+      ]
+    }
+  ]
+}

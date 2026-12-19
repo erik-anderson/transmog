@@ -1796,6 +1796,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let app = application(root.path());
         let path = root.path().join("quic-evidence.netlog");
+        let leaf = include_str!("../tests/fixtures/certificates/leaf.pem");
         let log = json!({"constants":{},"events":[
             {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_START_JOB","phase":"PHASE_BEGIN","time":1,"params":{"url":"https://example.invalid/quic","method":"GET"}},
             {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_STREAM_REQUEST_STARTED_JOB","time":2,"params":{"source_dependency":{"id":10,"type":"HTTP_STREAM_JOB"}}},
@@ -1804,6 +1805,7 @@ mod tests {
             {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_STREAM_REQUEST_BOUND_TO_JOB","time":5,"params":{"source_dependency":{"id":11,"type":"HTTP_STREAM_JOB"}}},
             {"source":{"id":11,"type":"HTTP_STREAM_JOB"},"type":"BOUND","time":6,"params":{"source_dependency":{"id":22,"type":"QUIC_SESSION"}}},
             {"source":{"id":22,"type":"QUIC_SESSION"},"type":"QUIC_SESSION_VERSION_NEGOTIATED","time":7,"params":{"version":"RFCv1"}},
+            {"source":{"id":22,"type":"QUIC_SESSION"},"type":"CERT_VERIFY_PROC","phase":"PHASE_END","time":7.5,"params":{"net_error":-202,"verified_cert":{"certificates":[leaf]}}},
             {"source":{"id":22,"type":"QUIC_SESSION"},"type":"QUIC_SESSION_CERTIFICATE_VERIFIED","time":8},
             {"source":{"id":22,"type":"QUIC_SESSION"},"type":"QUIC_SESSION_CRYPTO_HANDSHAKE_COMPLETE","time":9},
             {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_TRANSACTION_QUIC_SEND_REQUEST_HEADERS","time":10,"params":{"headers":[":method: GET"]}},
@@ -1822,7 +1824,7 @@ mod tests {
             .unwrap();
         for (title, record) in [
             ("QUIC certificate verification failed", 3),
-            ("QUIC certificate verified", 7),
+            ("QUIC certificate verified", 8),
         ] {
             assert!(
                 context
@@ -1852,6 +1854,13 @@ mod tests {
             transmog_core::performance::TransportOutcome::Connected
         );
         assert_eq!(established.tls_version, None);
+        assert!(matches!(
+            established.tls.as_ref().unwrap().verification,
+            Some(transmog_core::VerificationResult::Rejected {
+                error_code: -202,
+                ..
+            })
+        ));
     }
 
     #[tokio::test]
@@ -2838,7 +2847,7 @@ mod tests {
         };
         json!({"constants": {}, "events": [
             start(1, 1, "first"),
-            socket("SSL_CONNECT", "PHASE_END", 2, json!({"version": "TLS 1.3"})),
+            socket("SSL_CONNECT", "PHASE_END", 2, json!({"version": "TLS 1.3", "cipher_suite":4865, "key_exchange_group":4588, "is_resumed":false})),
             event(21, "HTTP_STREAM_JOB", "SOCKET_POOL_BOUND_TO_SOCKET", "PHASE_NONE", 3,
                 dependency(26, "SOCKET")),
             socket("SOCKET_IN_USE", "PHASE_BEGIN", 4, dependency(21, "HTTP_STREAM_JOB")),
@@ -2992,6 +3001,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn netlog_second_handshake_does_not_inherit_the_first_verified_path() {
+        let root = tempfile::tempdir().unwrap();
+        let app = application(root.path());
+        let path = root.path().join("two-handshakes.netlog");
+        let leaf = include_str!("../tests/fixtures/certificates/leaf.pem");
+        let issuer = include_str!("../tests/fixtures/certificates/root.pem");
+        let log = json!({"constants":{},"events":[
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"URL_REQUEST_START_JOB","phase":"PHASE_BEGIN","time":1,"params":{"url":"https://example.invalid/","method":"GET"}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"BOUND","time":2,"params":{"source_dependency":{"id":2,"type":"SOCKET"}}},
+            {"source":{"id":2,"type":"SOCKET"},"type":"CERT_VERIFIER_REQUEST_BOUND_TO_JOB","time":3,"params":{"source_dependency":{"id":3,"type":"CERT_VERIFIER_JOB"}}},
+            {"source":{"id":3,"type":"CERT_VERIFIER_JOB"},"type":"CERT_VERIFIER_JOB","phase":"PHASE_END","time":4,"params":{"is_issued_by_known_root":true,"cert_status":0,"verified_cert":{"certificates":[leaf,issuer]}}},
+            {"source":{"id":2,"type":"SOCKET"},"type":"SSL_CONNECT","phase":"PHASE_END","time":5,"params":{"version":"TLS 1.3","cipher_suite":4865,"key_exchange_group":4588}},
+            {"source":{"id":2,"type":"SOCKET"},"type":"SSL_CERTIFICATES_RECEIVED","time":6,"params":{"certificates":[leaf]}},
+            {"source":{"id":2,"type":"SOCKET"},"type":"SSL_CONNECT","phase":"PHASE_END","time":7,"params":{"version":"TLS 1.3","cipher_suite":4865,"key_exchange_group":29}},
+            {"source":{"id":2,"type":"SOCKET"},"type":"SSL_CONNECT","phase":"PHASE_BEGIN","time":7.1},
+            {"source":{"id":3,"type":"CERT_VERIFIER_JOB"},"type":"CERT_VERIFIER_JOB","phase":"PHASE_END","time":7.2,"params":{"is_issued_by_known_root":false,"cert_status":0,"verified_cert":{"certificates":[leaf,issuer]}}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_TRANSACTION_SEND_REQUEST_HEADERS","time":8,"params":{"line":"GET / HTTP/1.1","headers":[]}},
+            {"source":{"id":1,"type":"URL_REQUEST"},"type":"REQUEST_ALIVE","phase":"PHASE_END","time":9}
+        ]});
+        std::fs::write(&path, log.to_string()).unwrap();
+        let id = load(&app, path, "two-handshakes").await;
+        let detail = app.session_detail(&id).unwrap();
+        let tls = detail.performance.transports[0].tls.as_ref().unwrap();
+        assert_eq!(tls.details["Negotiated group"], "X25519");
+        assert_eq!(tls.chain_source.as_deref(), Some("peer-presented"));
+        assert_eq!(tls.server_chain.len(), 1);
+        assert_eq!(tls.verification, None);
+        assert_eq!(tls.known_public_root(), None);
+        assert!(!tls.details.contains_key("Chromium cert_status"));
+    }
+
+    #[tokio::test]
     async fn netlog_response_preserves_http_evidence_after_an_earlier_tls_attempt_failed() {
         use transmog_core::performance::TransportOutcome;
 
@@ -3007,9 +3048,12 @@ mod tests {
             {"source":{"id":21,"type":"SOCKET"},"type":"SSL_HANDSHAKE_ERROR","time":4.5,"params":{"net_error":-107}},
             {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_STREAM_REQUEST_STARTED_JOB","time":5,"params":{"source_dependency":{"id":11,"type":"HTTP_STREAM_JOB"}}},
             {"source":{"id":11,"type":"HTTP_STREAM_JOB"},"type":"SOCKET_POOL_BOUND_TO_SOCKET","time":6,"params":{"source_dependency":{"id":22,"type":"SOCKET"}}},
-            {"source":{"id":22,"type":"SOCKET"},"type":"SSL_CONNECT","phase":"PHASE_END","time":7,"params":{"version":"TLS 1.3","cipher_suite":4865,"is_resumed":false,"next_proto":"http/1.1","remote_address":"192.0.2.22:443"}},
+            {"source":{"id":22,"type":"SOCKET"},"type":"SSL_CONNECT","phase":"PHASE_END","time":7,"params":{"version":"TLS 1.3","cipher_suite":4865,"is_resumed":false,"key_exchange_group":4588,"peer_signature_algorithm":2309,"next_proto":"http/1.1","remote_address":"192.0.2.22:443"}},
             {"source":{"id":22,"type":"SOCKET"},"type":"CERT_VERIFIER_REQUEST_BOUND_TO_JOB","time":7,"params":{"source_dependency":{"id":23,"type":"CERT_VERIFIER_JOB"}}},
-            {"source":{"id":23,"type":"CERT_VERIFIER_JOB"},"type":"CERT_VERIFIER_JOB","phase":"PHASE_END","time":7,"params":{"net_error":-202,"verified_cert":{"certificates":[leaf]}}},
+            {"source":{"id":23,"type":"CERT_VERIFIER_JOB"},"type":"BOUND","time":7,"params":{"source_dependency":{"id":24,"type":"CERT_VERIFY_PROC"}}},
+            {"source":{"id":24,"type":"CERT_VERIFY_PROC"},"type":"CERT_VERIFY_PROC","phase":"PHASE_END","time":7,"params":{"is_issued_by_known_root":true,"verified_cert":{"certificates":[leaf]}}},
+            {"source":{"id":23,"type":"CERT_VERIFIER_JOB"},"type":"CERT_VERIFIER_JOB","phase":"PHASE_END","time":7,"params":{"net_error":"-202","verified_cert":{"certificates":[leaf]}}},
+            {"source":{"id":22,"type":"SOCKET"},"type":"SSL_CONNECT","phase":"PHASE_BEGIN","time":7,"params":{"version":"TLS 1.2","is_resumed":true,"cipher_suite":49199}},
             {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_STREAM_REQUEST_BOUND_TO_JOB","time":8,"params":{"source_dependency":{"id":11,"type":"HTTP_STREAM_JOB"}}},
             {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_TRANSACTION_SEND_REQUEST_HEADERS","time":9,"params":{"line":"GET / HTTP/1.1","headers":[]}},
             {"source":{"id":1,"type":"URL_REQUEST"},"type":"HTTP_TRANSACTION_READ_RESPONSE_HEADERS","time":10,"params":{"headers":["HTTP/1.1 200 OK"]}},
@@ -3082,20 +3126,34 @@ mod tests {
             assert_eq!(connected.connection_id, "22");
             assert_eq!(connected.outcome, TransportOutcome::Connected);
             assert_eq!(connected.peer.as_deref(), Some("192.0.2.22:443"));
-            let connected_tls = connected.tls.as_ref().unwrap();
-            assert_eq!(connected_tls.server_chain.len(), 1);
-            assert_eq!(
-                connected_tls.verification,
-                Some(transmog_core::VerificationResult::Rejected {
-                    error_code: -202,
-                    depth: None
-                })
-            );
-            assert_eq!(
-                connected_tls.errors,
-                ["Chromium CERT_VERIFIER_JOB: network error -202"]
-            );
+            assert_eq!(connected.tls_version.as_deref(), Some("TLS 1.3"));
+            assert_eq!(connected.tls_resumed, Some(false));
+            assert_eq!(connected.cipher.as_deref(), Some("4865"));
+            check_netlog_handshake(connected.tls.as_ref().unwrap());
         }
+    }
+
+    fn check_netlog_handshake(connected_tls: &transmog_core::TlsEvidence) {
+        assert_eq!(connected_tls.details["Negotiated group ID"], "0x11ec");
+        assert_eq!(connected_tls.details["Negotiated group"], "X25519MLKEM768");
+        assert_eq!(
+            connected_tls.details["Key exchange"],
+            "Hybrid post-quantum key exchange"
+        );
+        assert_eq!(connected_tls.details["Peer handshake signature"], "0x0905");
+        assert_eq!(connected_tls.server_chain.len(), 1);
+        assert_eq!(connected_tls.known_public_root(), None);
+        assert_eq!(
+            connected_tls.verification,
+            Some(transmog_core::VerificationResult::Rejected {
+                error_code: -202,
+                depth: None
+            })
+        );
+        assert_eq!(
+            connected_tls.errors,
+            ["Chromium CERT_VERIFIER_JOB: network error -202"]
+        );
     }
 
     #[tokio::test]
@@ -3162,9 +3220,14 @@ mod tests {
                     let transport = transports.last().unwrap();
                     let tls = transport.tls.as_ref().unwrap();
                     assert_eq!(transport.connection_id, connection_id);
-                    assert_eq!(transport.outcome, TransportOutcome::TlsFailed);
                     assert_eq!(tls.details["Chromium ssl_lib_error"], ssl_lib_error);
                     assert_eq!(tls.errors, ["Chromium SSL_READ_ERROR: network error -107"]);
+                    if path == "/second" {
+                        assert_eq!(transport.outcome, TransportOutcome::Connected);
+                        assert_eq!(tls.details["Negotiated group"], "X25519MLKEM768");
+                    } else {
+                        assert_eq!(transport.outcome, TransportOutcome::TlsFailed);
+                    }
                     if setup.is_some() {
                         assert_eq!(transports[0].tls_version.as_deref(), Some("TLS 1.2"));
                     }

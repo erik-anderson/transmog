@@ -150,16 +150,39 @@ by at least two requests in the filtered list, including requests outside the
 visible window. Both actions use complete recorded values and skip redacted
 fields. The column menu also lets you remove the column.
 
-**View → List columns → Extension columns** optionally adds fixed protocol labels
-from installed extensions. Their request/response header rules run natively on
-bounded visible-row metadata, without starting extension code or reading bodies.
-Choose up to eight; disabling an extension removes its columns. Column choices
-update automatically when extensions change. A small extension icon distinguishes
-their headings; click one to filter its fixed labels or **No match**. These
-filters combine with ordinary Traffic filters and use bounded retained headers
-across matching entries, without opening bodies. A **Limited**
-cell means its header classification exceeded the metadata budget. Manage their
-declared header names and conditions in [Extensions settings](extensions.md).
+**View → List columns → Extension columns** offers up to eight columns based on
+headers or recorded TLS evidence. Enable **P-256 CA** to find requests sent over
+connections with a P-256 CA above the leaf. Click the heading and select
+**Yes · public root** to focus on matches with a recorded public root. Open
+**Details → Certificates** and select the issuer marked **P-256 CA**. See
+[what each label means](certificate-model.md#p-256-ca-in-traffic).
+
+Enable **TLS algorithms** independently to see the negotiated upstream key
+exchange and any ML-DSA or SLH-DSA handshake signatures. **PQC · X25519MLKEM768** marks
+a hybrid exchange. Click the heading to filter by algorithm, or expand
+**Highlight rows** and choose a color for the algorithms you want to track.
+Open **Details → Connection** to inspect [the recorded handshake](certificate-model.md#tls-algorithms-in-traffic).
+
+Both menus always offer X25519MLKEM768, X25519, P-256, P-384, the three ML-DSA
+signatures and the exchange status labels. Other algorithms appear when a
+request matching the other filters uses them, even on a row outside the current
+view. You can still clear a selected filter or change a saved color when its
+algorithm has no matches.
+
+Highlighting starts **Off** for each label. Choose **Off** to clear a color.
+Hiding the column suspends its colors until you show it again. Selection and
+hover take precedence. Labels still work with system forced colors.
+
+An extension icon marks these headings. Click one to filter on fixed labels
+or **No match** where available. Filters combine with ordinary Traffic filters.
+A count such as **+2** indicates additional labels. Hover over the cell to see
+them all.
+
+**Limited** means classification reached a work limit. A failed refresh keeps the
+last label and color marked **Previous**. Cells without a result show **Unavailable**.
+Choose **Retry** in the heading to try again.
+Classification runs without opening bodies or starting extension code. Review
+inputs and rules in [Extensions settings](extensions.md).
 
 The Body viewer's **Auto** option can show a matching extension after it reports a
 complete parse. Failed or incomplete automatic parses fall back to the ordinary

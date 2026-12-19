@@ -564,6 +564,41 @@ typedef struct transmog_sdk_slice_column_preference {
   const transmog_sdk_column_preference *end() const noexcept { return size ? data + size : data; }
 #endif
 } transmog_sdk_slice_column_preference;
+// Host-owned theme pairs for optional Traffic row highlights.
+#ifdef __cplusplus
+enum class transmog_sdk_highlight_color : uint32_t {
+  Amber = 0,
+  Blue = 1,
+  Violet = 2,
+  Rose = 3,
+};
+#else
+typedef uint32_t transmog_sdk_highlight_color;
+enum {
+  TRANSMOG_HIGHLIGHT_COLOR_AMBER = 0,
+  TRANSMOG_HIGHLIGHT_COLOR_BLUE = 1,
+  TRANSMOG_HIGHLIGHT_COLOR_VIOLET = 2,
+  TRANSMOG_HIGHLIGHT_COLOR_ROSE = 3,
+};
+#endif
+// One fixed extension label and its user-selected row color.
+typedef struct transmog_sdk_extension_highlight {
+  // Package-qualified column identity.
+  transmog_sdk_text column;
+  // Manifest literal, never a value taken from traffic.
+  transmog_sdk_text value;
+  // Palette choice.
+  transmog_sdk_highlight_color color;
+} transmog_sdk_extension_highlight;
+typedef struct transmog_sdk_slice_extension_highlight {
+  const transmog_sdk_extension_highlight *data;
+  size_t size;
+#ifdef __cplusplus
+  const transmog_sdk_extension_highlight &operator[](size_t index) const noexcept { return data[index]; }
+  const transmog_sdk_extension_highlight *begin() const noexcept { return data; }
+  const transmog_sdk_extension_highlight *end() const noexcept { return size ? data + size : data; }
+#endif
+} transmog_sdk_slice_extension_highlight;
 // Direction of a header displayed in Traffic.
 #ifdef __cplusplus
 enum class transmog_sdk_header_column_side : uint32_t {
@@ -619,6 +654,8 @@ typedef struct transmog_sdk_workspace_preferences {
   transmog_sdk_slice_column_preference columns;
   // Optional package-qualified static classification columns, with no captured values.
   transmog_sdk_slice_text extension_columns;
+  // Saved label colors, including temporarily hidden extension columns.
+  transmog_sdk_slice_extension_highlight extension_highlights;
   // User-chosen request or response header names. Values are never saved here.
   transmog_sdk_slice_header_column header_columns;
 } transmog_sdk_workspace_preferences;
@@ -1097,6 +1134,8 @@ typedef struct transmog_sdk_session_summary {
   transmog_sdk_optional_stream_protocol stream_protocol;
   // Last response status, if observed.
   transmog_sdk_optional_u16 status;
+  // Browser cache supplied a response with no recorded status.
+  uint32_t browser_cached;
   // Display duration: stream lifetime for WS/SSE; HTTP duration otherwise.
   transmog_sdk_optional_u64 duration_ms;
   // Original HTTP exchange duration, independent of stream lifetime.
@@ -2265,6 +2304,8 @@ typedef struct transmog_sdk_session_detail {
   transmog_sdk_text terminal;
   // Stable exchange state, independent of the terminal explanation.
   transmog_sdk_text terminal_state;
+  // The browser delivered a cached response without a recorded HTTP status.
+  uint32_t browser_cached;
   // Bounded WebSocket terminal evidence.
   transmog_sdk_optional_text websocket;
   // Missing observer sequence count for this exchange.
@@ -2369,6 +2410,9 @@ using TrafficLayout = transmog_sdk_traffic_layout;
 using TrafficColumn = transmog_sdk_traffic_column;
 using ColumnPreference = transmog_sdk_column_preference;
 using SliceColumnPreference = transmog_sdk_slice_column_preference;
+using HighlightColor = transmog_sdk_highlight_color;
+using ExtensionHighlight = transmog_sdk_extension_highlight;
+using SliceExtensionHighlight = transmog_sdk_slice_extension_highlight;
 using HeaderColumnSide = transmog_sdk_header_column_side;
 using HeaderColumn = transmog_sdk_header_column;
 using SliceHeaderColumn = transmog_sdk_slice_header_column;
