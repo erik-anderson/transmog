@@ -23,6 +23,7 @@ const LINKS_PER_PAGE: usize = 32;
 const MAX_RECENT_CANCELLATIONS: usize = 128;
 pub(crate) const MAX_REQUEST_EVIDENCE_BYTES: usize = 512 * 1024;
 pub(crate) const CACHED_RESPONSE: &str = "Served from browser cache";
+pub(crate) const CACHED_REDIRECT: &str = "Browser followed a cached redirect";
 pub(crate) const ENDED_WITHOUT_HEAD: &str = "Request ended. Response details unavailable.";
 pub(crate) const END_MISSING: &str = "Request end was not recorded";
 pub(crate) const FOLLOWED_BROWSER_REDIRECT: &str = "Browser followed the redirect";
@@ -382,6 +383,8 @@ pub struct NetlogEvent {
     pub offset_ms: Option<f64>,
     /// Snapshot of a request already alive when recording began.
     pub already_active: bool,
+    /// Legacy passive records predate the start of active logging.
+    pub passive: bool,
     /// Elapsed time for a paired operation, on its end record.
     pub duration_ms: Option<f64>,
     pub(crate) source_info: Option<sources::SourceInfo>,

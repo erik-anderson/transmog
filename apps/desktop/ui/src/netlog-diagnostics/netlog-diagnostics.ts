@@ -22,6 +22,8 @@ import type {
   NetlogRequestLink,
   NetlogSourceId,
   NetlogSummary,
+  SnapshotContext,
+  SnapshotSection,
 } from "./models.js";
 
 const pageSize = 50;
@@ -152,7 +154,8 @@ export class NetlogDiagnostics extends WebUIElement {
   @observable timelineEnd = "";
   @observable activeRange: Interval | null = null;
   @observable utc = false;
-  @observable cacheRows: NonNullable<NetlogSummary["cache"]>["rows"] = [];
+  @observable cache: SnapshotContext["cache"] = null;
+  @observable cacheRows: NonNullable<SnapshotContext["cache"]>["rows"] = [];
   @observable cacheMatches = 0;
   @observable cacheSearch = "";
   @observable cacheState = "";
@@ -181,7 +184,10 @@ export class NetlogDiagnostics extends WebUIElement {
   @observable sourceTrail: SourceVisit[] = [];
   @observable socketFailureCount = "";
   @observable snapshotLimit = 50;
-  @observable sections: NonNullable<NetlogSummary["snapshots"]> = [];
+  @observable sections: SnapshotSection[] = [];
+  @observable snapshotContexts: SnapshotContext[] = [];
+  @observable displayedContext = 1;
+  private contextNumber = 1;
   @observable moreSnapshots = false;
   @observable selectedRecords = false;
   @observable comparison: SourceSet = [];
@@ -488,8 +494,26 @@ export class NetlogDiagnostics extends WebUIElement {
     void this.loadEvents();
   }
 
+  selectContext(event: Event): void {
+    this.contextNumber = Number((event.currentTarget as HTMLSelectElement).value);
+    this.cacheLimit = this.snapshotLimit = pageSize;
+    this.refreshSnapshots();
+  }
+
   private refreshSnapshots(): void {
-    const sections = this.summary?.snapshots.filter((section) => section.tab === this.tab) ?? [];
+    const available =
+      this.summary?.contexts.filter(
+        (context) =>
+          (this.tab === "DNS" && context.cache) || context.sections.some((s) => s.tab === this.tab),
+      ) ?? [];
+    const context = available.find((item) => item.number === this.contextNumber) ?? available[0];
+    this.snapshotContexts = available;
+    // A tab may have data for only some network contexts. Its fallback
+    // must not replace the user's choice when returning to another tab.
+    this.displayedContext = context?.number ?? this.contextNumber;
+    this.cache = this.tab === "DNS" ? (context?.cache ?? null) : null;
+    this.refreshCache();
+    const sections = context?.sections.filter((section) => section.tab === this.tab) ?? [];
     this.sections = sections.map((section) => ({
       ...section,
       rows: section.rows.slice(0, this.snapshotLimit),
@@ -807,7 +831,7 @@ export class NetlogDiagnostics extends WebUIElement {
   private refreshCache(): void {
     const needle = this.cacheSearch.toLowerCase().trim();
     const rows =
-      this.summary?.cache?.rows.filter(
+      this.cache?.rows.filter(
         (row) =>
           (!needle ||
             [row.host, row.result, row.key].some((item) => item.toLowerCase().includes(needle))) &&
@@ -894,6 +918,7 @@ export class NetlogDiagnostics extends WebUIElement {
       sourceSort: this.sourceSort,
       activeRange: this.activeRange,
       utc: this.utc,
+      contextNumber: this.contextNumber,
       cacheSearch: this.cacheSearch,
       cacheState: this.cacheState,
       cacheLimit: this.cacheLimit,
@@ -949,7 +974,7 @@ export class NetlogDiagnostics extends WebUIElement {
     this.resumeEvents = view.prior;
     this.zoom = view.zoom;
     this.tab = view.tab;
-    this.refreshSnapshots();
+    this.contextNumber = view.contextNumber;
     this.utc = view.utc;
     this.refreshClock();
     this.rangeAnchor = view.rangeAnchor;
@@ -959,7 +984,7 @@ export class NetlogDiagnostics extends WebUIElement {
     this.cacheSearch = view.cacheSearch;
     this.cacheState = view.cacheState;
     this.cacheLimit = view.cacheLimit;
-    this.refreshCache();
+    this.refreshSnapshots();
     this.matchCount = view.matchCount;
     this.grouped = view.grouped;
     this.comparison = view.comparison;
@@ -1066,6 +1091,7 @@ export class NetlogDiagnostics extends WebUIElement {
         utc: this.utc,
         rangeAnchor: this.rangeAnchor,
         rangeEnd: this.rangeEnd,
+        contextNumber: this.contextNumber,
         cacheSearch: this.cacheSearch,
         cacheState: this.cacheState,
         cacheLimit: this.cacheLimit,
@@ -1664,7 +1690,7 @@ export class NetlogDiagnostics extends WebUIElement {
     this.cacheSearch = "";
     this.cacheState = "";
     this.cacheLimit = pageSize;
-    this.refreshCache();
+    this.contextNumber = 1;
     this.resetTimeline();
     this.anchor = null;
     this.selectionNotice = "";

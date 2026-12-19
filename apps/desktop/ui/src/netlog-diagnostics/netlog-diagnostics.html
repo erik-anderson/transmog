@@ -134,10 +134,19 @@
       </if>
     </section>
   </section>
-  <if condition="tab == 'DNS' && summary.cache">
+  <if condition="snapshotContexts.length > 1">
+    <div class="time-actions"><label>Snapshot context
+      <select @change="{selectContext(e)}"><for each="context in snapshotContexts"><option value="{{context.number}}" :selected="{{context.number == displayedContext}}">Network context {{context.number}}</option></for></select>
+    </label></div>
+  </if>
+  <if condition="snapshotContexts.length == 1 && summary.multipleContexts">
+    <p class="field-help">Snapshot from network context {{displayedContext}}</p>
+  </if>
+  <if condition="tab == 'DNS' && cache">
     <section class="resolver-cache" aria-label="Host resolver cache">
       <div class="time-actions">
         <h3>Host resolver cache</h3>
+        <if condition="cache.rows.length">
         <input type="search" aria-label="Filter DNS cache" placeholder="Host, address or network key" :value="{{cacheSearch}}" @input="{filterCache(e)}">
         <select aria-label="DNS cache status" @change="{setCacheState(e)}">
           <option value="" :selected="{{cacheState == ''}}">All entries</option>
@@ -147,8 +156,9 @@
           <option value="Unknown" :selected="{{cacheState == 'Unknown'}}">Unknown</option>
         </select>
         <span role="status">{{cacheMatches}} matches</span>
+        </if>
       </div>
-      <p class="field-help">{{summary.cache.summary}} · Snapshot at export. Expiry is checked against the last recorded time and network changes.</p>
+      <p class="field-help">{{cache.summary}}<if condition="cache.rows.length && cache.reference"> · {{cache.reference}}</if></p>
       <if condition="cacheRows.length">
       <div class="cache-scroll" tabindex="0" role="region" aria-label="Cached DNS entries">
       <table data-copy-surface>
@@ -162,7 +172,7 @@
       </div>
       <if condition="cacheMatches > cacheRows.length"><button type="button" class="secondary compact-button" @click="{moreCache()}">Show more cache entries</button></if>
       </if>
-      <if condition="!cacheRows.length"><p>No matching cache entries.</p></if>
+      <if condition="cache.rows.length && !cacheRows.length"><p>No matching cache entries.</p></if>
     </section>
   </if>
   <details class="browser-details" ?open="{{tab == 'Browser'}}"><summary>Browser details</summary>
@@ -315,7 +325,7 @@
       <if condition="selected.info.limited"><p>Some related sources or names are omitted here. See individual events for recorded details.</p></if>
     </if>
     <if condition="grouped && selected.info && events.length">
-      <if condition="!utc"><p class="field-help">Elapsed from source start<if condition="selected.start"> (capture {{selected.start}})</if></p></if>
+      <if condition="!utc"><p class="field-help"><if condition="selected.info.createdMs != null">Elapsed from source start</if><if condition="selected.info.createdMs == null">Elapsed from first observed event</if><if condition="selected.start"> (capture {{selected.start}})</if></p></if>
     </if>
     <if condition="grouped && utc && pageClock"><p class="field-help">First timed event on page · {{pageClock}}</p></if>
     <ul class="evidence-list" aria-busy="{{eventBusy}}">
@@ -330,7 +340,7 @@
         <if condition="event.open">
         <div ?data-detail="{{event.line}}">
         <div class="event-heading"><strong data-copy-text data-copy-surface>{{event.heading}}</strong><if condition="event.host"><strong data-copy-surface data-copy-text>{{event.host}}</strong></if><if condition="event.timing"><span>{{event.timing}}</span></if><span class="field-help">{{event.sourceType}} <if condition="event.sourceOriginalId">{{event.sourceOriginalId}}</if><if condition="!event.sourceOriginalId">{{event.sourceId}}</if><if condition="event.sourceScope"> ({{event.sourceScope}})</if> · {{event.phase}}<if condition="event.failed"> · Failed</if></span></div>
-        <p class="field-help"><if condition="event.alreadyActive">Already active at capture start · </if>Record {{event.index}} · <if condition="event.heading != event.eventType"><code data-copy-text data-copy-surface>{{event.eventType}}</code></if><if condition="event.timestampMs != null"> <span>Recorded time {{event.timestampMs}} ms</span><if condition="event.clock"> · {{event.clock}}</if></if><if condition="event.originalRecordIndex != null"> · Record index {{event.originalRecordIndex}}</if></p>
+        <p class="field-help"><if condition="event.passive">Passively recorded before capture · </if><if condition="event.alreadyActive">Already active at capture start · </if>Record {{event.index}} · <if condition="event.heading != event.eventType"><code data-copy-text data-copy-surface>{{event.eventType}}</code></if><if condition="event.timestampMs != null"> <span>Recorded time {{event.timestampMs}} ms</span><if condition="event.clock"> · {{event.clock}}</if></if><if condition="event.originalRecordIndex != null"> · Record index {{event.originalRecordIndex}}</if></p>
         <dl data-copy-surface><for each="field in event.fields"><div><dt>{{field.label}}</dt><dd>{{field.value}}</dd></div></for></dl>
         <for each="dependency in event.links"><div class="inline-actions">
           <button type="button" class="text-button" data-source-link="record-{{event.index}}-{{dependency.sourceId}}" @click="{selectSource(dependency.sourceId,e,true)}">Related source {{dependency.sourceType}} <if condition="dependency.sourceDisplayId">{{dependency.sourceDisplayId}}</if><if condition="!dependency.sourceDisplayId">{{dependency.sourceId}}</if></button>

@@ -149,12 +149,13 @@ export function recordLine(event: NetlogEvent, source?: SourceInfo | null) {
     .filter(Boolean)
     .join(" · ");
   const phase = event.phase === "PHASE_BEGIN" ? "Start" : event.phase === "PHASE_END" ? "End" : "";
+  const start = source?.createdMs ?? source?.startMs;
   const time = !source
     ? event.offsetMs == null
       ? "—"
       : signed(event.offsetMs)
-    : source.startMs != null && event.timestampMs != null
-      ? ms(event.timestampMs - source.startMs)
+    : start != null && event.timestampMs != null
+      ? ms(event.timestampMs - start)
       : "—";
   const duration = event.durationMs == null ? "" : "Took " + ms(event.durationMs);
   const name = recordNames.get(event.eventType) ?? event.eventType;
@@ -239,6 +240,7 @@ export function sourceView(
   const result = info
     ? [info.failure, info.outcome].filter(Boolean).join(" · ")
     : sourceResult(event.fields, event.failed);
+  const start = info?.createdMs ?? info?.startMs;
   // A filtered source can be represented by an untimed event.
   const origin =
     captureStartMs ??
@@ -261,7 +263,7 @@ export function sourceView(
     recordCount: info
       ? info.count.toLocaleString() + (info.count === 1 ? " record" : " records")
       : "",
-    start: info?.startMs != null && origin != null ? signed(info.startMs - origin) : "",
+    start: start != null && origin != null ? signed(start - origin) : "",
     info,
     failed: display.some((hop) => hop.resultKind)
       ? display.some((hop) => hop.resultKind === "failed" || hop.resultKind === "httpError")

@@ -32,10 +32,7 @@ export function captureDetails(trace?: TraceMetadata): CaptureDetails {
   const context = record(trace?.context);
   const network = record(context?.networkContext);
   const rawNetlog = record(context?.netlog);
-  const netlog = normalizeNetlog(rawNetlog, context);
-  if (netlog) {
-    netlog.snapshots = snapshots(context?.polledData, trace?.contextTruncated === true);
-  }
+  const netlog = normalizeNetlog(rawNetlog, context, trace?.contextTruncated === true);
   const networkContext =
     typeof context?.networkContext === "string"
       ? context.networkContext
@@ -216,6 +213,7 @@ const sources = (value: unknown) =>
 function normalizeNetlog(
   raw: Record<string, unknown> | null,
   context: Record<string, unknown> | null,
+  truncated: boolean,
 ): NetlogSummary | null {
   if (!raw || typeof raw.eventCount !== "number") {
     return null;
@@ -223,6 +221,12 @@ function normalizeNetlog(
   const offset = clockOffset(raw) ?? clockOffset(context?.constants);
   const firstTick = typeof raw.captureStartMs === "number" ? raw.captureStartMs : null;
   const lastTick = typeof raw.captureEndMs === "number" ? raw.captureEndMs : null;
+  const polled = context?.polledData;
+  const contexts = (Array.isArray(polled) ? polled : [polled]).flatMap((input: unknown, index) => {
+    const cache = resolverCache(input, context?.constants, lastTick, offset);
+    const sections = snapshots(input, truncated && !polled);
+    return cache || sections.length ? [{ number: index + 1, cache, sections }] : [];
+  });
   const activity = activitySeries(raw.activity, count(raw.intervalMs), firstTick);
   const outcomes = record(raw.outcomes);
   const names = [
@@ -241,7 +245,8 @@ function normalizeNetlog(
     lastTick,
     clockOffset: offset,
     bins: timeBins(activity, firstTick, offset),
-    cache: resolverCache(context?.polledData, context?.constants, lastTick),
+    multipleContexts: Array.isArray(polled) && polled.length > 1,
+    contexts,
     eventCount: count(raw.eventCount),
     requestSourceCount: count(raw.requestSourceCount),
     outcomes: names.flatMap(([kind, singular, plural]) => {
@@ -280,7 +285,6 @@ function normalizeNetlog(
     socketFailures: count(raw.socketFailures),
     intervalMs: count(raw.intervalMs),
     activity,
-    snapshots: [],
     tlsHandshakes: count(raw.tlsHandshakes),
     tlsFailures: count(raw.tlsFailures),
     browser: fields(raw.browser),

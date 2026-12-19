@@ -517,7 +517,7 @@ pub(super) fn read(
             if terminal.phase == "PHASE_COMPLETE" && (terminal.failed || cancelled) {
                 terminal.timestamp_ms = reader.end_time(record)?;
             }
-            let local_redirect =
+            let redirect_without_status =
                 terminal.event_type == "URL_REQUEST_REDIRECTED" && request.status.is_none();
             let mut finding = NetlogFinding {
                 title: if cancelled {
@@ -530,7 +530,9 @@ pub(super) fn read(
                         )
                 } else if terminal.failed {
                     "The browser recorded a request failure.".to_owned()
-                } else if local_redirect {
+                } else if redirect_without_status && request.cached {
+                    "The browser followed a cached redirect.".to_owned()
+                } else if redirect_without_status {
                     "The browser followed a local redirect.".to_owned()
                 } else if request.cached {
                     "Served from browser cache. HTTP status wasn’t recorded.".into()
@@ -549,7 +551,7 @@ pub(super) fn read(
             {
                 finding.records.push(error_record);
             }
-            if local_redirect
+            if redirect_without_status
                 && let Some(record) = observations["redirects"][0]["eventIndex"]
                     .as_u64()
                     .and_then(|index| usize::try_from(index).ok())
@@ -559,7 +561,7 @@ pub(super) fn read(
             }
             if !terminal.failed
                 && !cancelled
-                && !local_redirect
+                && !redirect_without_status
                 && let Some(end) = terminal.timestamp_ms
                 && let Some(start) = start
                 && let Some(failed) = preceding_failure(reader, request, start, end, record)?

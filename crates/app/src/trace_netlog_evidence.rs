@@ -60,15 +60,16 @@ impl Builder {
         let kind = names.event(event);
         let source_type = names.source(&event["source"]);
         let category = category(kind, source_type);
-        let failed = failed(kind, &event["params"]);
         let mut row = project_record(names, record, original, event);
+        let failed = row.failed;
         if complete {
             row.phase = "PHASE_COMPLETE".into();
         }
         let url = event["params"]["url"].is_string();
         let job = kind == "URL_REQUEST_START_JOB" && names.phase(event) != "PHASE_END";
         let transport = transport_event(kind, &event["params"]);
-        let earlier = row.already_active
+        let earlier = row.passive
+            || row.already_active
             || row
                 .timestamp_ms
                 .zip(self.sources.start)
@@ -101,7 +102,12 @@ impl Builder {
         }
         writer.event(record, range, &row, synthetic, flags)?;
         let net_error = integer(&event["params"]["net_error"]);
-        self.sources.record(&row, synthetic, net_error);
+        self.sources.record(
+            &row,
+            synthetic,
+            net_error,
+            number(&event["source"]["start_time"]),
+        );
         if synthetic {
             return Ok(());
         }
@@ -136,7 +142,10 @@ impl Builder {
                     &row,
                     self.sources.outcome(id),
                 );
-            } else if matches!(category, "socket" | "tls") {
+            } else if matches!(category, "socket" | "tls")
+                && net_error
+                    .is_none_or(|code| expected_result(kind, &event["params"], code).is_none())
+            {
                 summarize_source(
                     &mut self.summary.connections,
                     &mut self.connection_sources,
@@ -378,8 +387,31 @@ fn category(event: &str, source: &str) -> &'static str {
     }
 }
 
+// These codes describe a lookup miss or routine teardown. Retain the
+// recorded code in details without reporting a failed operation.
+fn expected_result(kind: &str, params: &Value, code: i64) -> Option<&'static str> {
+    match (kind, code) {
+        ("HTTP_CACHE_OPEN_ENTRY", -2) => Some("Cache miss"),
+        ("QUIC_SESSION_POOL_CLOSE_ALL_SESSIONS", -3)
+            if params["quic_error"] == "QUIC_CONNECTION_CANCELLED"
+                && [
+                    "before_all_sessions_size",
+                    "after_all_sessions_size",
+                    "before_active_sessions_size",
+                    "after_active_sessions_size",
+                ]
+                .iter()
+                .all(|key| integer(&params[*key]) == Some(0)) =>
+        {
+            Some("Empty QUIC pool closed")
+        }
+        _ => None,
+    }
+}
+
 fn failed(kind: &str, params: &Value) -> bool {
-    integer(&params["net_error"]).is_some_and(|code| code < -1)
+    integer(&params["net_error"])
+        .is_some_and(|code| code < -1 && expected_result(kind, params, code).is_none())
         || kind == "TCP_CONNECT_ATTEMPT"
             && integer(&params["os_error"]).is_some_and(|code| code != 0)
         || kind == "DNS_TRANSACTION_RESPONSE"
@@ -529,6 +561,7 @@ fn event_projection(
         already_active: kind == "REQUEST_ALIVE"
             && names.phase(event) == "PHASE_BEGIN"
             && params["is_pending"].is_boolean(),
+        passive: event["wasPassivelyCaptured"] == true,
         source_info: None,
         phase: decoded_name(names.phase(event), &event["phase"]),
         category: category.into(),
@@ -681,6 +714,10 @@ fn network_result_fields(
             .get(&code)
             .and_then(|name| symbol(name))
             .map_or_else(|| code.to_string(), |name| format!("{name} ({code})"));
+        if let Some(label) = expected_result(kind, params, code) {
+            push_field(fields, "Network result", Some(format!("{label} · {value}")));
+            return;
+        }
         if code < -1 {
             push_field(fields, "Network error", Some(value));
             return;
@@ -1057,10 +1094,12 @@ fn redirect_reason(reason: Option<&str>) -> Option<&'static str> {
     }
 }
 
-fn header_value<'a>(headers: &'a Value, name: &str) -> Option<&'a str> {
+fn header_value(headers: &Value, name: &str) -> Option<String> {
     header_lines(headers).find_map(|line| {
-        let (label, value) = line.split_once(':')?;
-        label.eq_ignore_ascii_case(name).then(|| value.trim())
+        let (label, value) = str::from_utf8(&line).ok()?.split_once(':')?;
+        label
+            .eq_ignore_ascii_case(name)
+            .then(|| value.trim().to_owned())
     })
 }
 
@@ -1087,10 +1126,12 @@ impl Redirect {
                 self.synthetic = Some(index);
                 let headers = &params["headers"];
                 self.browser_status = recorded_status(headers);
-                self.reason = self
-                    .reason
-                    .or_else(|| redirect_reason(header_value(headers, "Non-Authoritative-Reason")));
-                self.destination = header_value(headers, "Location").and_then(display_text);
+                self.reason = self.reason.or_else(|| {
+                    redirect_reason(header_value(headers, "Non-Authoritative-Reason").as_deref())
+                });
+                self.destination = header_value(headers, "Location")
+                    .as_deref()
+                    .and_then(display_text);
             }
             "URL_REQUEST_REDIRECTED" => {
                 self.followed = Some(index);
@@ -1167,7 +1208,9 @@ fn early_hints(
     let mut seen = HashSet::new();
     let header_names = header_lines(headers)
         .filter_map(|line| {
-            let name = line.split_once(':')?.0.trim();
+            let name = str::from_utf8(&line[..line.iter().position(|&b| b == b':')?])
+                .ok()?
+                .trim();
             transmog_core::HeaderField::from_recorded(name, "").ok()?;
             Some(name.to_ascii_lowercase())
         })
@@ -1262,6 +1305,128 @@ mod tests {
             json!({"source":{"id":id,"type":source},"type":kind,"phase":phase,"time":time});
         event["params"] = params;
         event
+    }
+
+    #[test]
+    fn netlog_expected_cache_and_pool_results_stay_out_of_failure_queries_and_bins() {
+        let close = |id, params| {
+            event(
+                id,
+                "QUIC_SESSION_POOL",
+                "QUIC_SESSION_POOL_CLOSE_ALL_SESSIONS",
+                "PHASE_NONE",
+                id,
+                params,
+            )
+        };
+        let empty = json!({"net_error":-3, "quic_error":"QUIC_CONNECTION_CANCELLED",
+            "before_all_sessions_size":0, "before_active_sessions_size":0,
+            "after_all_sessions_size":0, "after_active_sessions_size":0});
+        let mut active = empty.clone();
+        active["before_all_sessions_size"] = json!(1);
+        let mut different = empty.clone();
+        different["quic_error"] = json!("QUIC_INTERNAL_ERROR");
+        let imported = super::super::import_fixture(
+            &json!({"constants":{},"events":[
+                event(1,"URL_REQUEST","HTTP_CACHE_OPEN_ENTRY","PHASE_END",1,json!({"net_error":-2})),
+                close(2,empty),
+                event(3,"URL_REQUEST","HTTP_CACHE_OPEN_ENTRY","PHASE_END",3,json!({"net_error":-400})),
+                event(4,"URL_REQUEST","HTTP_TRANSACTION_READ_HEADERS","PHASE_END",4,json!({"net_error":-2})),
+                close(5,active), close(6,different), close(7,json!({"net_error":-3})),
+            ]}),1,"expected-results",&AtomicBool::default(),&|_,_|{},false,
+        ).unwrap();
+        let summary = &imported.context["netlog"];
+        assert_eq!(summary["failedEventCount"], 5);
+        assert!(
+            !summary["connections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["sourceId"] == 2)
+        );
+        assert_eq!(
+            summary["activity"]
+                .as_object()
+                .unwrap()
+                .values()
+                .map(|bin| bin[5].as_u64().unwrap())
+                .sum::<u64>(),
+            5
+        );
+        let evidence = imported.netlog_evidence.unwrap();
+        let all = evidence.events(&NetlogEventQuery::default(), |_| true);
+        for row in &all.events[..2] {
+            assert!(!row.failed);
+            assert!(
+                row.fields
+                    .iter()
+                    .any(|field| field.label == "Network result")
+            );
+        }
+        let failures = evidence.events(
+            &NetlogEventQuery {
+                failures_only: true,
+                ..Default::default()
+            },
+            |_| true,
+        );
+        assert!(failures.events.iter().map(|event| event.index).eq(2..7));
+    }
+
+    #[test]
+    fn netlog_separates_passive_records_source_creation_and_observed_time() {
+        let socket = |id, time| event(id, "SOCKET", "SOCKET_ALIVE", "PHASE_NONE", time, json!({}));
+        let mut first = socket(1, 1);
+        first["wasPassivelyCaptured"] = json!(true);
+        let mut last = socket(2, 72_000_011);
+        last["source"]["start_time"] = json!("71997256");
+        let mut overlapping = socket(3, 72_000_003);
+        overlapping["wasPassivelyCaptured"] = json!(true);
+        let imported = super::super::import_fixture(
+            &json!({"constants":{},"events":[first,socket(4,72_000_001),overlapping,last,socket(2,72_000_012)]}),
+            1,"clocks",&AtomicBool::default(),&|_,_|{},false,
+        ).unwrap();
+        let summary = &imported.context["netlog"];
+        assert_eq!(summary["captureStartMs"].as_f64(), Some(72_000_001.0));
+        assert_eq!(summary["captureEndMs"].as_f64(), Some(72_000_012.0));
+        assert_eq!(summary["earlierEventCount"], 2);
+        let evidence = imported.netlog_evidence.unwrap();
+        let earlier = evidence.events(
+            &NetlogEventQuery {
+                earlier_only: true,
+                ..Default::default()
+            },
+            |_| true,
+        );
+        assert!(
+            earlier
+                .events
+                .iter()
+                .all(|e| e.passive && !e.already_active)
+        );
+        assert!(earlier.events.iter().map(|event| event.index).eq([0, 2]));
+        let range = evidence.events(
+            &NetlogEventQuery {
+                start_ms: Some(72_000_001.0),
+                end_ms: Some(72_000_013.0),
+                ..Default::default()
+            },
+            |_| true,
+        );
+        assert!(range.events.iter().map(|event| event.index).eq([1, 3, 4]));
+        let page = evidence.events(
+            &NetlogEventQuery {
+                group_sources: true,
+                source_sort: Some("start".into()),
+                ..Default::default()
+            },
+            |_| true,
+        );
+        assert_eq!(page.events[1].source_id, Some(2));
+        let info = serde_json::to_value(&page.events[1].source_info).unwrap();
+        assert_eq!(info["createdMs"], 71_997_256.0);
+        assert_eq!(info["startMs"], 72_000_011.0);
+        assert_eq!(info["endMs"], 72_000_012.0);
     }
 
     fn split_failure_events() -> Vec<Value> {

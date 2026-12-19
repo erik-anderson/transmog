@@ -12,6 +12,7 @@ use super::{
 };
 use crate::traces::{RequestHeadGaps, saved_failure};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::Read;
 use std::ops::{ControlFlow, Deref};
@@ -210,7 +211,16 @@ impl<'a> Names<'a> {
 
 type StatusLine = (u16, String, String);
 
-fn header_lines(value: &Value) -> impl Iterator<Item = &str> {
+// Chromium's NetLogStringValue tags whole lines, including the field name.
+// Only tagged data is escaped. A field value can contain arbitrary obs-text.
+fn http_line(line: &str) -> Cow<'_, [u8]> {
+    match line.strip_prefix("%ESCAPED:\u{200b} ") {
+        Some(encoded) => percent_encoding::percent_decode_str(encoded).into(),
+        None => Cow::Borrowed(line.as_bytes()),
+    }
+}
+
+fn header_lines(value: &Value) -> impl Iterator<Item = Cow<'_, [u8]>> {
     value
         .as_array()
         .into_iter()
@@ -218,22 +228,29 @@ fn header_lines(value: &Value) -> impl Iterator<Item = &str> {
         .filter_map(Value::as_str)
         .chain(value.as_str())
         .flat_map(str::lines)
+        .map(http_line)
 }
 
-fn request_method(params: &Value) -> Option<&str> {
-    params["line"]
-        .as_str()
-        .and_then(|line| line.split_ascii_whitespace().next())
-        .into_iter()
-        .chain(
-            header_lines(&params["headers"])
-                .filter_map(|line| line.strip_prefix(":method:").map(str::trim)),
-        )
-        .find(|method| http::Method::from_bytes(method.as_bytes()).is_ok())
+fn request_method(params: &Value) -> Option<String> {
+    let method = |bytes: &[u8]| http::Method::from_bytes(bytes).ok().map(|m| m.to_string());
+    // Only the method has to be ASCII. A tagged request target can contain
+    // bytes which aren't valid UTF-8.
+    if let Some(line) = params["line"].as_str()
+        && let Some(token) = http_line(line)
+            .trim_ascii_start()
+            .split(u8::is_ascii_whitespace)
+            .next()
+        && let Some(value) = method(token)
+    {
+        return Some(value);
+    }
+    header_lines(&params["headers"])
+        .find_map(|line| method(line.strip_prefix(b":method:")?.trim_ascii()))
 }
 
 fn recorded_status(value: &Value) -> Option<u16> {
     header_lines(value).find_map(|line| {
+        let line = String::from_utf8_lossy(&line);
         if line.starts_with("HTTP/") {
             line.split_whitespace().nth(1)?.parse().ok()
         } else {
@@ -283,31 +300,73 @@ fn fields(
     let mut headers = HeaderBlock::default();
     let mut status = None;
     for line in header_lines(value) {
-        if line.starts_with("HTTP/") {
+        if line.contains(&b'\r') || line.contains(&b'\n') {
+            return Err(invalid(
+                "NetLog contains a line break inside an HTTP header",
+            ));
+        }
+        if line.starts_with(b"HTTP/") {
+            let line = String::from_utf8_lossy(&line);
             let mut parts = line.splitn(3, ' ');
             let protocol = parts.next().unwrap_or_default().into();
             if let Some(code) = parts.next().and_then(|s| s.parse().ok()) {
                 status = Some((code, protocol, parts.next().unwrap_or_default().into()));
             }
-        } else if let Some(rest) = line.strip_prefix(":status:") {
-            if let Ok(code) = rest.trim().parse() {
+        } else if let Some(rest) = line.strip_prefix(b":status:") {
+            if let Ok(code) = String::from_utf8_lossy(rest).trim().parse() {
                 status = Some((code, "HTTP/2".into(), String::new()));
             }
-        } else if !line.starts_with(':')
-            && let Some((key, value)) = line.split_once(':')
+        } else if !line.starts_with(b":")
+            && let Some(colon) = line.iter().position(|&byte| byte == b':')
         {
-            let (name, value) = (key.trim(), value.trim());
-            let field =
-                if headers_may_be_redacted && let Some(bytes) = stripped_header_size(name, value) {
-                    HeaderField::from_redacted(name, Some(bytes))
-                } else {
-                    HeaderField::from_recorded(name, value)
-                };
+            let name = str::from_utf8(&line[..colon])
+                .map_err(|_| invalid("NetLog contains an invalid HTTP header name"))?
+                .trim_ascii();
+            let value = line[colon + 1..].trim_ascii();
+            let field = if headers_may_be_redacted
+                && let Ok(text) = str::from_utf8(value)
+                && let Some(bytes) = stripped_header_size(name, text)
+            {
+                HeaderField::from_redacted(name, Some(bytes))
+            } else {
+                HeaderField::from_recorded(name, value)
+            };
             headers.push(field.map_err(|_| invalid("NetLog contains an invalid HTTP header"))?);
         }
     }
     Ok((headers, status))
 }
+
+#[cfg(test)]
+#[test]
+fn netlog_decodes_only_tagged_http_lines_once_and_preserves_header_bytes() {
+    use serde_json::json;
+    let headers = json!([
+        "%ESCAPED:\u{200b} HTTP/1.1 200 Cr%C3%A8me",
+        "%ESCAPED:\u{200b} X-Example: caf%C3%A9 25%25 %2520",
+        "%ESCAPED:\u{200b} X-Raw: %FF",
+        "X-Literal: %25 %C3%A9",
+        "%ESCAPED: ordinary header",
+        "%ESCAPED:\u{200b} X-Malformed: %ZZ"
+    ]);
+    assert_eq!(recorded_status(&headers), Some(200));
+    let (block, status) = fields(&headers, false).unwrap();
+    assert_eq!(status, Some((200, "HTTP/1.1".into(), "Crème".into())));
+    let mut fields_iter = block.iter();
+    let first = fields_iter.next().unwrap();
+    assert_eq!(first.name(), b"X-Example");
+    assert_eq!(first.value(), "café 25% %20".as_bytes());
+    assert_eq!(fields_iter.next().unwrap().value(), &[255]);
+    assert_eq!(fields_iter.next().unwrap().value(), b"%25 %C3%A9");
+    assert_eq!(fields_iter.next().unwrap().name(), b"%ESCAPED");
+    assert_eq!(fields_iter.next().unwrap().value(), b"%ZZ");
+    assert_eq!(
+        request_method(&json!({"line":"%ESCAPED:\u{200b} HEAD /%FF HTTP/1.1\r\n"})).as_deref(),
+        Some("HEAD")
+    );
+    assert!(fields(&json!(["%ESCAPED:\u{200b} X: %0D%0AX: injected"]), false).is_err());
+}
+
 fn wall(ticks: Option<f64>, offset: Option<f64>) -> Option<SystemTime> {
     let millis = ticks? + offset?;
     // Converting the full epoch time to floating-point seconds can move a
@@ -1040,6 +1099,8 @@ pub(super) fn import(
                 let mut encoded_chunk_seen = false;
                 let mut filtered_count: Option<u64> = None;
                 let mut cache_read = None;
+                let mut cache_info = false;
+                let mut followed_from_cache = false;
                 let mut delivery_started = false;
                 let mut sent = false;
                 let mut request_finished = false;
@@ -1093,6 +1154,9 @@ pub(super) fn import(
                     if event_name == "URL_REQUEST_REDIRECTED" && event.index.is_some() {
                         redirected = Some(ticks);
                         redirect_record = event.index;
+                        followed_from_cache = cache_info
+                            && next_url.is_some()
+                            && params["location"].as_str() == next_url;
                     }
                     restarting |= restart_marker(event_name, phase, stored.synthetic);
                     if event_name == "REQUEST_ALIVE" && phase == "PHASE_END" {
@@ -1123,6 +1187,8 @@ pub(super) fn import(
                         filtered_seen = false;
                         encoded_chunk_seen = false;
                         cache_read = None;
+                        cache_info = false;
+                        followed_from_cache = false;
                         delivery_started = false;
                         sent = false;
                         // Chromium can log a provisional 421 or 425 before it
@@ -1155,6 +1221,11 @@ pub(super) fn import(
                     }
                     if sending || event_name.contains("SEND_REQUEST_HEADERS") {
                         sent = true;
+                    }
+                    if event_name == "HTTP_CACHE_READ_INFO" {
+                        cache_info = phase == "PHASE_END"
+                            && (params.get("net_error").is_none()
+                                || integer(&params["net_error"]) == Some(0));
                     }
                     if phase == "PHASE_END"
                         && integer(&params["net_error"]).is_none_or(|code| code == 0)
@@ -1217,7 +1288,7 @@ pub(super) fn import(
                         if request_head_gaps.method
                             && let Some(method) = request_method(params)
                         {
-                            request.method = method.into();
+                            request.method = method;
                             request_head_gaps.method = false;
                         }
                         request_protocol = if event_name.contains("HTTP2") {
@@ -1318,11 +1389,22 @@ pub(super) fn import(
                 let interrupted = request_cancelled || failed.is_some();
                 let ended_without_head =
                     request_finished && !interrupted && response.is_none() && !local_redirect;
-                let cached = ended_without_head
+                // A cached redirect can transition directly from the cached
+                // head to the next job, without a body read or a wire status.
+                let cached_redirect = followed_from_cache
                     && !sent
-                    && cache_read.is_some()
-                    && (delivery_started || filtered_seen);
-                if ended_without_head {
+                    && !request_finished
+                    && !interrupted
+                    && !local_redirect
+                    && response.is_none();
+                let cached = cached_redirect
+                    || ended_without_head
+                        && !sent
+                        && cache_read.is_some()
+                        && (delivery_started || filtered_seen);
+                if cached_redirect {
+                    outcome_record = redirect_record;
+                } else if ended_without_head {
                     outcome_record = if cached { cache_read } else { finished_record };
                 }
                 observations.outcome = outcome_record.map(|event_index| {
@@ -1348,6 +1430,7 @@ pub(super) fn import(
                         && !request_finished
                         && !interrupted
                         && (local_redirect
+                            || cached_redirect
                             || response
                                 .as_ref()
                                 .is_some_and(|head| redirect_status(head.status)))
@@ -1426,7 +1509,13 @@ pub(super) fn import(
                     response.clone(),
                     wall(terminal_ticks, offset),
                 );
-                if redirect.is_some() {
+                if cached_redirect {
+                    snapshot.terminal = Some(SessionTerminal::BrowserResponse { cached: true });
+                    timings.insert(
+                        "NetLog completion".into(),
+                        crate::netlog_evidence::CACHED_REDIRECT.into(),
+                    );
+                } else if redirect.is_some() {
                     if local_redirect {
                         snapshot.terminal = Some(SessionTerminal::BrowserLocalRedirect);
                     }
@@ -2045,10 +2134,10 @@ pub(super) fn import(
                     "failed"
                 } else if !hop_finished {
                     "incomplete"
-                } else if cached {
-                    "cached"
                 } else if redirect.is_some() {
                     "redirect"
+                } else if cached {
+                    "cached"
                 } else if let Some(head) = &response {
                     if head.status >= 400 {
                         "httpError"

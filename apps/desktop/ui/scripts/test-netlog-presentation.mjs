@@ -23,6 +23,7 @@ const {
   captureDetails,
   sourceLabel,
   sourceView,
+  recordLine,
   activitySeries,
   parseSearch,
 } = await import(
@@ -75,6 +76,83 @@ test("Capture duration is independent of browser uptime, bin rounding and omitte
   assert.equal(eventTiming({ offsetMs: -12.125 }), "-12.125 ms");
   assert.equal(sourceLabel([]), "");
   assert.equal(sourceLabel([{ label: "Remote address", value: "127.0.0.1:443" }]), "127.0.0.1:443");
+});
+
+test("Source creation is independent of the observed interval and capture clock", () => {
+  const info = {
+    createdMs: 0,
+    startMs: 2755,
+    endMs: 2800,
+    count: 2,
+    hosts: [],
+    related: [],
+    hops: [],
+  };
+  const event = {
+    fields: [],
+    timestampMs: 2755,
+    offsetMs: 2748,
+    sourceType: "SOCKET",
+    sourceId: 1,
+    sourceInfo: info,
+  };
+  assert.equal(recordLine(event, info).time, "2.755 s");
+  assert.equal(recordLine(event).time, "+2.748 s");
+  assert.equal(sourceView(event, 7).start, "-7 ms");
+  assert.equal(sourceView(event, 7).elapsed, "45 ms");
+  assert.equal(recordLine(event, { ...info, createdMs: null }).time, "0 ms");
+});
+
+test("DNS snapshots isolate contexts and use a valid export date on the tick clock", () => {
+  const context = (changes) => ({
+    hostResolverInfo: {
+      cache: {
+        capacity: changes * 10,
+        network_changes: changes,
+        entries: [{ hostname: "same.example", expiration: "200", network_changes: 1 }],
+      },
+    },
+    proxySettings: { effective: { single_proxy: "proxy" + changes + ".example" } },
+  });
+  const offset = 1767225600000;
+  const read = (polledData, numericDate, tickOffset = offset) =>
+    captureDetails({
+      id: "netlog",
+      name: "netlog",
+      notes: [],
+      context: {
+        polledData,
+        constants: { clientInfo: { numericDate }, timeTickOffset: tickOffset },
+        netlog: { eventCount: 1, captureEndMs: 100 },
+      },
+    }).netlog;
+  const sparse = read([null, {}, context(1)], offset + 250);
+  assert.equal(sparse.multipleContexts, true);
+  assert.deepEqual(
+    sparse.contexts.map((c) => c.number),
+    [3],
+  );
+  assert.equal(read(context(1), offset + 250).multipleContexts, false);
+  const { contexts } = read([null, context(1), {}, context(2)], offset + 250);
+  assert.deepEqual(
+    contexts.map((c) => c.number),
+    [2, 4],
+  );
+  assert.deepEqual(
+    contexts.map((c) => c.cache.rows[0].state),
+    ["Expired", "Network changed"],
+  );
+  assert.match(contexts[0].cache.summary, /Capacity 10/u);
+  assert.match(contexts[1].cache.summary, /Capacity 20/u);
+  assert.match(contexts[1].sections[0].rows[0].detail, /proxy2.example/u);
+  assert.equal(read(context(1), offset + 250).contexts[0].cache.reference, "At export");
+  for (const time of [undefined, offset + 50, 0, "invalid"]) {
+    const cache = read(context(1), time).contexts[0].cache;
+    assert.equal(cache.rows[0].state, "Active");
+    assert.match(cache.reference, /last recorded event/u);
+  }
+  assert.equal(read(context(1), offset + 250, null).contexts[0].cache.rows[0].state, "Active");
+  assert.deepEqual(read([], undefined).contexts, []);
 });
 
 test("source search identifies redirect steps and accepts Viewer duration order", () => {

@@ -58,9 +58,9 @@ export interface NetlogSummary {
   firstTick: number | null;
   lastTick: number | null;
   bins: ReturnType<typeof timeBins>;
-  cache: ReturnType<typeof resolverCache>;
+  multipleContexts: boolean;
+  contexts: SnapshotContext[];
   activity: ReturnType<typeof activitySeries>;
-  snapshots: SnapshotSection[];
   tlsHandshakes: number;
   tlsFailures: number;
   browser: NetlogField[];
@@ -71,6 +71,12 @@ export interface NetlogSummary {
   requestEvidenceLimited: boolean;
   requestEvidencePaged: boolean;
   originalEventsAvailable?: boolean;
+}
+
+export interface SnapshotContext {
+  number: number;
+  cache: ReturnType<typeof resolverCache>;
+  sections: SnapshotSection[];
 }
 
 export interface SnapshotSection {
@@ -97,6 +103,7 @@ export interface SourceInfo {
   outcome: string | null;
   failure: string | null;
   count: number;
+  createdMs?: number | null;
   startMs: number | null;
   endMs: number | null;
   limited: boolean;
@@ -114,6 +121,7 @@ export interface SourceInfo {
 export interface NetlogEvent {
   sourceInfo?: SourceInfo | null;
   alreadyActive?: boolean;
+  passive?: boolean;
   offsetMs?: number | null;
   durationMs?: number | null;
   index: number;

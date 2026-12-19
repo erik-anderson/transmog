@@ -138,14 +138,27 @@ const addressFamilies = new Map([
   ["UNSPECIFIED", "Any"],
 ]);
 
-export function resolverCache(input: unknown, constants: unknown, last: number | null) {
+export function resolverCache(
+  input: unknown,
+  constants: unknown,
+  last: number | null,
+  offset = clockOffset(constants),
+) {
   const cache = object(object(object(input).hostResolverInfo).cache);
   if (!Object.keys(cache).length) {
     return null;
   }
   const changes = numeric(cache.network_changes);
   const capacity = numeric(cache.capacity);
-  const offset = clockOffset(constants);
+  // Older net-internals exports recorded the actual save date in epoch ms.
+  // Cache expirations and capture bounds use monotonic ticks.
+  const exported = numeric(object(object(constants).clientInfo).numericDate);
+  const exportTick =
+    exported != null && exported > 0 && exported <= 8.64e15 && offset != null
+      ? exported - offset
+      : null;
+  const atExport = exportTick != null && exportTick >= 0 && (last == null || exportTick >= last);
+  const reference = atExport ? exportTick : last;
   const names = object(object(constants).netError);
   const families = object(object(constants).addressFamily);
   const entries = Array.isArray(cache.entries) ? cache.entries : [];
@@ -154,12 +167,12 @@ export function resolverCache(input: unknown, constants: unknown, last: number |
     const expires = numeric(entry.expiration);
     const generation = numeric(entry.network_changes);
     const stale = generation != null && changes != null && generation < changes;
-    const expired = expires != null && last != null && expires <= last;
+    const expired = expires != null && reference != null && expires <= reference;
     const state = stale
       ? "Network changed"
       : expired
         ? "Expired"
-        : last != null && expires != null && generation != null && generation === changes
+        : reference != null && expires != null && generation != null && generation === changes
           ? "Active"
           : "Unknown";
     const code = numeric(entry.error ?? entry.net_error);
@@ -210,12 +223,17 @@ export function resolverCache(input: unknown, constants: unknown, last: number |
   const unknown = rows.length - active - expired;
   return {
     rows,
+    reference: atExport
+      ? "At export"
+      : last != null
+        ? "Expiry estimated at the last recorded event"
+        : "",
     summary: [
       rows.length + " entries",
       capacity == null ? "" : "Capacity " + capacity,
       changes == null ? "" : "Network changes " + changes,
-      active + " active",
-      expired + " expired or stale",
+      rows.length ? active + " active" : "",
+      rows.length ? expired + " expired or stale" : "",
       unknown ? unknown + " unknown" : "",
     ]
       .filter(Boolean)

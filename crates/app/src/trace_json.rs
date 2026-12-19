@@ -2143,6 +2143,130 @@ mod tests {
         json!({"constants":{"logCaptureMode":"Default","timeTickOffset":"1767225600000"},"events":events})
     }
 
+    fn netlog_cached_redirects() -> Value {
+        let mut events = vec![];
+        for (id, name) in [
+            (1, "followed"),
+            (2, "truncated"),
+            (3, "cancelled"),
+            (4, "mismatch"),
+            (5, "sent"),
+            (6, "miss"),
+        ] {
+            let mut push = |kind: &str, phase: &str, params: Value| {
+                events.push(json!({"source":{"id":id,"type":"URL_REQUEST"},"type":kind,"phase":phase,"time":events.len(),"params":params}));
+            };
+            push(
+                "URL_REQUEST_START_JOB",
+                "PHASE_BEGIN",
+                json!({"url":format!("https://example.invalid/{name}"),"method":"GET"}),
+            );
+            push(
+                "HTTP_CACHE_READ_INFO",
+                "PHASE_END",
+                if id == 6 {
+                    json!({"net_error":-2})
+                } else {
+                    json!({})
+                },
+            );
+            if id == 5 {
+                push("HTTP_TRANSACTION_SEND_REQUEST", "PHASE_BEGIN", json!({}));
+            }
+            push(
+                "URL_REQUEST_REDIRECTED",
+                "PHASE_NONE",
+                json!({"location":"https://example.invalid/landed"}),
+            );
+            if id == 3 {
+                push("CANCELLED", "PHASE_NONE", json!({}));
+            }
+            push("URL_REQUEST_START_JOB", "PHASE_END", json!({}));
+            if id != 2 {
+                let url = if id == 4 {
+                    "https://example.invalid/different"
+                } else {
+                    "https://example.invalid/landed"
+                };
+                push(
+                    "URL_REQUEST_START_JOB",
+                    "PHASE_BEGIN",
+                    json!({"url":url,"method":"GET"}),
+                );
+                push(
+                    "HTTP_TRANSACTION_READ_RESPONSE_HEADERS",
+                    "PHASE_NONE",
+                    json!({"headers":["HTTP/1.1 200 OK"]}),
+                );
+                push("REQUEST_ALIVE", "PHASE_END", json!({}));
+            }
+        }
+        json!({"constants":{"timeTickOffset":"1767225600000"},"events":events})
+    }
+
+    #[tokio::test]
+    async fn netlog_cached_redirect_requires_a_followed_hop_and_survives_a_saved_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let app = application(root.path());
+        let path = root.path().join("cached-redirect.netlog");
+        std::fs::write(&path, netlog_cached_redirects().to_string()).unwrap();
+        let trace = import_trace(&app, path, "redirect").await.trace;
+        let rows = app
+            .query_sessions(crate::SessionQueryInput::default())
+            .unwrap()
+            .sessions;
+        let hop = rows.iter().find(|row| row.path == "/followed").unwrap();
+        let outcome = app
+            .load_netlog_request_context(trace.id, "1:1".into(), hop.id.clone(), None)
+            .await
+            .unwrap()
+            .outcome
+            .unwrap();
+        assert_eq!(outcome.title, "The browser followed a cached redirect.");
+        assert_eq!(outcome.records, [2]);
+        let copy = root.path().join("cached-redirect.tmcap");
+        app.save_traffic_trace(copy.clone(), TraceSaveOptions::default())
+            .await
+            .unwrap();
+        let restored = application(root.path());
+        import_trace(&restored, copy, "redirect-copy").await;
+        for app in [&app, &restored] {
+            let rows = app
+                .query_sessions(crate::SessionQueryInput::default())
+                .unwrap()
+                .sessions;
+            let hop = rows.iter().find(|row| row.path == "/followed").unwrap();
+            assert_eq!(hop.status, None);
+            assert_eq!(hop.terminal, "completed");
+            assert!(hop.browser_cached);
+            assert_eq!(rows.iter().filter(|row| row.browser_cached).count(), 1);
+            assert_eq!(
+                app.session_detail(&hop.id).unwrap().saved_evidence["NetLog completion"],
+                "Browser followed a cached redirect"
+            );
+            assert_eq!(
+                rows.iter()
+                    .find(|r| r.path == "/truncated")
+                    .unwrap()
+                    .terminal,
+                "incomplete"
+            );
+            assert_eq!(
+                rows.iter()
+                    .find(|r| r.path == "/cancelled")
+                    .unwrap()
+                    .terminal,
+                "cancelled"
+            );
+            assert_eq!(
+                rows.iter()
+                    .filter(|r| r.path == "/landed" && r.status == Some(200))
+                    .count(),
+                4
+            );
+        }
+    }
+
     #[tokio::test]
     async fn netlog_cache_delivery_without_headers_survives_a_saved_copy() {
         let root = tempfile::tempdir().unwrap();

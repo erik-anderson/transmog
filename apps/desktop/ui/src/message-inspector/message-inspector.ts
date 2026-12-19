@@ -1769,13 +1769,15 @@ export class MessageInspector extends WebUIElement {
       const count = this.side === "response" ? evidence?.["NetLog filtered bytes"] : undefined;
       const completion = this.side === "response" ? evidence?.["NetLog completion"] : undefined;
       const outcome =
-        this.side === "response" && detail.browserCached
-          ? "Served from browser cache. HTTP status wasn’t recorded. "
-          : completion === "Request end was not recorded"
-            ? "Outcome unknown. The request end wasn’t recorded. "
-            : completion === "Request ended. Response details unavailable."
-              ? completion + " "
-              : "";
+        completion === "Browser followed a cached redirect"
+          ? "The browser followed a cached redirect. HTTP status wasn’t recorded. "
+          : this.side === "response" && detail.browserCached
+            ? "Served from browser cache. HTTP status wasn’t recorded. "
+            : completion === "Request end was not recorded"
+              ? "Outcome unknown. The request end wasn’t recorded. "
+              : completion === "Request ended. Response details unavailable."
+                ? completion + " "
+                : "";
       this.bodySummary =
         availability === "No body expected"
           ? "0 B"

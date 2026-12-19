@@ -79,7 +79,8 @@ and closes with its originating window.
   is available, the duration stays blank.
   Select a source to see what happened before and after a failure. Choose
   **Back to sources** to restore the full list. The time beside each event
-  is measured from the start of that source. Select
+  is measured from Chromium’s recorded creation time for that source.
+  If that time is missing, the history uses the first observed event. Select
   an event to inspect its recorded fields or choose **Expand events** to
   inspect the whole page. **Final error** opens the record that established
   a network failure. **Back to source history** resumes your previous page.
@@ -89,7 +90,8 @@ and closes with its originating window.
   return after opening the capture in a separate window.
 - **Timeline** starts at the first observed timed event and ends at the last
   observation, including measured span ends. **View earlier events** shows
-  earlier timestamps and requests already active at the start of recording.
+  earlier timestamps, requests already active at the start of recording and
+  passive records from legacy logs. These records stay outside the chart.
   When a gap spans several intervals, **Select busiest period** selects the
   contiguous activity around the busiest column. **Zoom to selection** uses
   the event index to show the same activity series at finer resolution,
@@ -107,8 +109,9 @@ and closes with its originating window.
 - **DNS** shows recorded lookups, names, addresses and errors. When the log
   includes a host resolver cache, filter it by name, address, network key or
   status. Select a hostname to find its recorded events. Cache errors can
-  still be active. Transmog checks expiry against the last recorded time and
-  compares network change counts. **Unknown** means the log lacks enough
+  still be active. Transmog compares network change counts and checks expiry
+  at the recorded export time when available, falling back to the last timed
+  event. **Unknown** means the log lacks enough
   evidence to establish freshness. The cache is a snapshot at export.
 - **Connections** shows connection jobs, endpoints, sockets and secure
   handshakes. **Pending** means Chromium recorded an operation still in progress
@@ -122,6 +125,10 @@ and closes with its originating window.
 - **Browser** shows the recorded browser, extensions and proxy settings.
   Browser snapshots describe the state at export. They may differ from the
   settings or cache entries present during an earlier request.
+  When a log has several network contexts, use **Snapshot context** in DNS,
+  Connections or Browser to inspect each context’s settings and cache separately.
+  If only one context has data for a tab, the tab shows its original context
+  number. Returning to a tab that supports your selection restores it.
 
 A hostname can come from the start of an operation or from a related source
 such as a socket's connection job. If several names appear together, check the
@@ -240,7 +247,15 @@ Traffic labels a completed cache delivery **Cached** when Chromium recorded
 successful cache reads and delivery without network headers. The HTTP status
 can be unknown. A lookup by itself does not establish a hit. A recorded 304,
 failure or cancellation keeps its own outcome. If the log ends mid-request,
-the outcome can be unknown.
+the outcome can be unknown. A cached redirect can complete without a body
+read. Transmog checks that the browser read the cached headers, followed the
+redirect and started the matching destination job. Traffic shows **Cached**
+and the response details identify the redirect.
+
+The importer decodes Chromium’s tagged non-ASCII HTTP lines before reading
+status codes and headers. Original events retain their recorded encoding.
+Routine cache lookup misses and cancellation of an empty QUIC pool remain
+in Events and are excluded from failure counts.
 
 **Body not recorded** means the log omitted the payload. Filtered byte counts
 can still be available. HEAD responses and HTTP 204, 205 and 304 responses

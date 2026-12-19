@@ -10,15 +10,21 @@ export async function checkNetlogImport(page, root, view) {
         originalId: "14:1",
         context: {
           partial: true,
-          polledData: {
-            hostResolverInfo: {
-              cache: { entries: [{ hostname: "cached.example", net_error: -105, ttl: 60 }] },
+          polledData: [
+            {
+              hostResolverInfo: {
+                cache: { entries: [{ hostname: "cached.example", net_error: -105, ttl: 60 }] },
+              },
+              spdySessionInfo: [
+                { host_port_pair: "h2.example:443", source_id: 14, active_streams: 2 },
+              ],
+              proxySettings: { effective: { single_proxy: "[direct://]" } },
             },
-            spdySessionInfo: [
-              { host_port_pair: "h2.example:443", source_id: 14, active_streams: 2 },
-            ],
-            proxySettings: { effective: { single_proxy: "[direct://]" } },
-          },
+            {
+              hostResolverInfo: { cache: { entries: [{ hostname: "other-context.example" }] } },
+              proxySettings: { effective: { single_proxy: "proxy.example:8888" } },
+            },
+          ],
           netlog: {
             originalEventsAvailable: true,
             eventCount: sessions ? 2 : 1,
@@ -805,6 +811,10 @@ export async function checkNetlogImport(page, root, view) {
   await captures.getByText("1 event", { exact: true }).waitFor();
   await tab("DNS").click();
   await captures.getByText("cached.example", { exact: true }).waitFor();
+  const contextSelect = captures.getByRole("combobox", { name: "Snapshot context" });
+  await contextSelect.selectOption("2");
+  await captures.getByText("other-context.example", { exact: true }).waitFor();
+  assert.equal(await captures.getByText("cached.example", { exact: true }).count(), 0);
   await captures.getByText("HOST_RESOLVER 13 (pid 7)", { exact: true }).waitFor();
   const summaryLink = (id) => captures.getByRole("button", { name: "Request " + id, exact: true });
   const refreshSummary = (ids, defer = false) =>
@@ -825,6 +835,7 @@ export async function checkNetlogImport(page, root, view) {
   await summaryLink("102:1").waitFor({ state: "hidden" });
   await page.evaluate(() => globalThis.__workspaceFixture.finishSummaryLinks());
   await tab("DNS").press("ArrowRight");
+  await captures.getByText("Snapshot from network context 1", { exact: true }).waitFor();
   await captures.getByText("h2.example:443", { exact: true }).waitFor();
   await captures.locator(".finding-row:visible > summary").first().click();
   await summaryLink("101:1").waitFor();
@@ -832,6 +843,9 @@ export async function checkNetlogImport(page, root, view) {
   await refreshSummary(["101:1", "102:1"]);
   await summaryLink("102:1").waitFor();
   await tab("Browser").click();
+  assert.equal(await contextSelect.inputValue(), "2");
+  await captures.getByText("Proxy proxy.example:8888", { exact: true }).waitFor();
+  await contextSelect.selectOption("1");
   await captures.getByText("Proxy [direct://]", { exact: true }).first().waitFor();
 
   await captures.getByText("Chromium fixture", { exact: true }).waitFor();

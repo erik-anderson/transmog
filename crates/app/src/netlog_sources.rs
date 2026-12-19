@@ -19,6 +19,7 @@ struct Source {
     address: Option<String>,
     failure: Option<String>,
     outcome: Option<String>,
+    created: Option<f64>,
     first_time: Option<f64>,
     // A single timestamp establishes a start, but no measured interval.
     last_time: Option<f64>,
@@ -26,6 +27,17 @@ struct Source {
     related: Vec<u64>,
     limited: bool,
     via: Option<u64>,
+}
+
+impl Source {
+    fn creation(&self) -> Option<f64> {
+        self.created
+            .filter(|&tick| self.first_time.is_none_or(|first| tick <= first))
+    }
+
+    fn start(&self) -> Option<f64> {
+        self.creation().or(self.first_time)
+    }
 }
 
 // Ordinary NetLogs use the numeric source ID directly. Only normalized trace
@@ -103,6 +115,7 @@ pub(crate) struct SourceInfo {
     failure: Option<String>,
     outcome: Option<String>,
     count: usize,
+    created_ms: Option<f64>,
     start_ms: Option<f64>,
     end_ms: Option<f64>,
     related: Vec<Related>,
@@ -294,7 +307,7 @@ impl SourceIndex {
         let mut rows: Vec<_> = self.rows.iter().collect();
         let time = |row: &Source| {
             if key == "start" {
-                row.first_time
+                row.start()
             } else {
                 row.last_time
                     .zip(row.first_time)
@@ -339,6 +352,7 @@ impl SourceIndex {
         // A synthesized span end can extend the chart but cannot anchor it.
         if let Some(t) = event.timestamp_ms
             && !event.already_active
+            && !event.passive
         {
             if !synthetic {
                 self.start.get_or_insert(t);
@@ -347,11 +361,18 @@ impl SourceIndex {
         }
     }
 
-    pub(crate) fn record(&mut self, event: &NetlogEvent, synthetic: bool, net_error: Option<i64>) {
+    pub(crate) fn record(
+        &mut self,
+        event: &NetlogEvent,
+        synthetic: bool,
+        net_error: Option<i64>,
+        created: Option<f64>,
+    ) {
         self.record_time(event, synthetic);
         let Some(id) = event.source_id else { return };
         let kind = event.event_type.as_str();
         let row = self.rows.entry(id).or_default();
+        row.created = row.created.or(created);
         if let Some(t) = event.timestamp_ms {
             if let Some(first) = row.first_time {
                 row.first_time = Some(first.min(t));
@@ -573,6 +594,10 @@ impl SourceIndex {
             .is_some_and(|host| host.to_lowercase().contains(text))
     }
 
+    fn capture_offset(&self, tick: Option<f64>) -> Option<f64> {
+        tick.zip(self.start).map(|(time, start)| time - start)
+    }
+
     pub(crate) fn annotate(
         &self,
         event: &mut NetlogEvent,
@@ -582,10 +607,7 @@ impl SourceIndex {
         hop_host: Option<&String>,
         available: &impl Fn(&str) -> bool,
     ) {
-        event.offset_ms = event
-            .timestamp_ms
-            .zip(self.start)
-            .map(|(t, start)| t - start);
+        event.offset_ms = self.capture_offset(event.timestamp_ms);
         for dependency in &mut event.dependencies {
             dependency.source_display_id = self
                 .rows
@@ -642,7 +664,7 @@ impl SourceIndex {
                         (Some(failure), Some(outcome)) => Some(format!("{outcome} · {failure}")),
                         _ => peer.failure.clone().or_else(|| peer.outcome.clone()),
                     },
-                    start_ms: peer.first_time.zip(self.start).map(|(t, start)| t - start),
+                    start_ms: self.capture_offset(peer.start()),
                 })
             })
             .collect::<Vec<_>>();
@@ -677,6 +699,7 @@ impl SourceIndex {
             failure: row.failure.clone(),
             outcome: row.outcome.clone(),
             count: row.count,
+            created_ms: row.creation(),
             start_ms: row.first_time,
             end_ms: row.last_time,
             related,

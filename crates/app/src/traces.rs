@@ -4419,12 +4419,13 @@ fn append_native(
             completion,
             Some(
                 crate::netlog_evidence::CACHED_RESPONSE
+                    | crate::netlog_evidence::CACHED_REDIRECT
                     | crate::netlog_evidence::ENDED_WITHOUT_HEAD
             )
         )
     {
         snapshot.terminal = Some(SessionTerminal::BrowserResponse {
-            cached: completion == Some(crate::netlog_evidence::CACHED_RESPONSE),
+            cached: completion != Some(crate::netlog_evidence::ENDED_WITHOUT_HEAD),
         });
     }
     let incomplete_stream = !row.completed && !row.failed
@@ -4692,6 +4693,21 @@ impl std::io::Write for PreviewAllowance {
     }
 }
 
+// Like the NetLog summary, keep this pair independent of the variable-size
+// preview budget. The resolver cache alone can fill the entire first page.
+fn netlog_preview_clock(constants: &Value) -> Option<Value> {
+    let scalar = |value: &Value| {
+        value.is_number()
+            || value.as_str().is_some_and(|text| {
+                text.len() <= 32 && text.parse::<f64>().is_ok_and(f64::is_finite)
+            })
+    };
+    let date = &constants["clientInfo"]["numericDate"];
+    let offset = &constants["timeTickOffset"];
+    (scalar(date) && scalar(offset))
+        .then(|| serde_json::json!({"clientInfo":{"numericDate":date},"timeTickOffset":offset}))
+}
+
 fn metadata_preview(context: &Value, notes: &mut Vec<String>) -> Option<Value> {
     let shortened = "Capture information is shortened in the preview.";
     let Some(source) = context.as_object() else {
@@ -4752,6 +4768,9 @@ fn metadata_preview(context: &Value, notes: &mut Vec<String>) -> Option<Value> {
                 let mut allowance = PreviewAllowance(remaining);
                 if serde_json::to_writer_pretty(&mut allowance, &(key, value)).is_err() {
                     omitted = true;
+                    if key == "constants" && state.is_some() {
+                        return netlog_preview_clock(value).map(|clock| (key.clone(), clock));
+                    }
                     return None;
                 }
                 remaining = allowance.0;
@@ -5282,6 +5301,39 @@ mod tests {
         });
         let preview = metadata_preview(&context, &mut Vec::new()).unwrap();
         assert_eq!(preview["polledData"], context["polledData"]);
+        assert!(preview.get("constants").is_none());
+    }
+
+    #[test]
+    fn netlog_preview_keeps_dns_expiry_clock_when_constant_tables_are_paged() {
+        let mut context = serde_json::json!({
+            "constants":{
+                "clientInfo":{"numericDate":1_767_225_620_000_u64,"name":"Chromium"},
+                "timeTickOffset":"1767225600000",
+                "table":"a".repeat(TEXT_PAGE_BYTES)
+            },
+            "netlog":{"eventCount":1,"captureEndMs":100},
+            "polledData":[{"hostResolverInfo":{"cache":{"entries":[{"expiration":"10000"}]}}}]
+        });
+        // Give polledData exactly one page so that even a small constants
+        // table would be paged out.
+        context["polledData"][0]["padding"] = Value::String(String::new());
+        let bytes = serde_json::to_vec_pretty(&("polledData", &context["polledData"]))
+            .unwrap()
+            .len();
+        context["polledData"][0]["padding"] = Value::String("a".repeat(TEXT_PAGE_BYTES - bytes));
+        let preview = metadata_preview(&context, &mut Vec::new()).unwrap();
+        assert_eq!(preview["polledData"], context["polledData"]);
+        assert_eq!(
+            preview["constants"],
+            serde_json::json!({
+                "clientInfo":{"numericDate":1_767_225_620_000_u64},
+                "timeTickOffset":"1767225600000"
+            })
+        );
+        context["constants"]["clientInfo"]["numericDate"] =
+            Value::String("x".repeat(TEXT_PAGE_BYTES));
+        let preview = metadata_preview(&context, &mut Vec::new()).unwrap();
         assert!(preview.get("constants").is_none());
     }
 
