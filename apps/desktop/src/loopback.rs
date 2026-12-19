@@ -4,7 +4,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 use std::{
-    io::{Read as _, Write as _},
+    io::{BufReader, Read, Write as _},
     path::PathBuf,
     process::{Command, Stdio},
 };
@@ -89,6 +89,28 @@ try {
   exit 2
 }";
 
+// The Windows helper allows 50,000 installed entries plus exemptions for
+// missing apps. A full inventory with user names can exceed 16 MiB.
+const INVENTORY_MIB: u64 = 64;
+const INVENTORY_BYTES: u64 = INVENTORY_MIB * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+enum InventoryError {
+    TooLarge,
+    Unreadable,
+}
+
+fn read_inventory(output: impl Read, limit: u64) -> Result<Vec<AppContainer>, InventoryError> {
+    // Decode directly from the pipe. Require EOF after the array and probe
+    // one extra byte so a valid prefix cannot pass as a complete inventory.
+    let mut bounded = output.take(limit + 1);
+    let rows = serde_json::from_reader(BufReader::new(&mut bounded));
+    if bounded.limit() == 0 {
+        return Err(InventoryError::TooLarge);
+    }
+    rows.map_err(|_| InventoryError::Unreadable)
+}
+
 pub(crate) fn enumerate() -> Result<Vec<AppContainer>, String> {
     let mut child = powershell()?
         .arg(script(
@@ -107,13 +129,7 @@ pub(crate) fn enumerate() -> Result<Vec<AppContainer>, String> {
         .stderr
         .take()
         .ok_or("Windows inventory diagnostics are unavailable.")?;
-    let read = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout
-            .take(16 * 1024 * 1024 + 1)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes)
-    });
+    let read = std::thread::spawn(move || read_inventory(stdout, INVENTORY_BYTES));
     let errors = std::thread::spawn(move || {
         let mut bytes = Vec::new();
         stderr.take(65_537).read_to_end(&mut bytes).map(|_| bytes)
@@ -132,12 +148,18 @@ pub(crate) fn enumerate() -> Result<Vec<AppContainer>, String> {
             }
         }
     };
-    let bytes = read.join().ok().and_then(Result::ok).unwrap_or_default();
+    let rows = read.join().unwrap_or(Err(InventoryError::Unreadable));
     let _ = errors.join();
-    if status.is_none_or(|status| !status.success()) || bytes.len() > 16 * 1024 * 1024 {
+    // Reaching the byte limit can also make the writer exit with a broken pipe.
+    if matches!(rows, Err(InventoryError::TooLarge)) {
+        return Err(format!(
+            "The AppContainer inventory exceeds {INVENTORY_MIB} MiB. Remove unused profiles and refresh."
+        ));
+    }
+    if status.is_none_or(|status| !status.success()) {
         return Err("Windows could not enumerate AppContainers and loopback exemptions. Check that the Windows Firewall service is running, then refresh.".into());
     }
-    serde_json::from_slice(&bytes).map_err(|_| {
+    rows.map_err(|_| {
         "Windows returned an unreadable AppContainer inventory. Refresh and try again.".into()
     })
 }
@@ -263,6 +285,58 @@ fn read_change(encoded: &str, digest: &str) -> Result<ExemptionChange, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn large_inventory_preserves_all_rows_and_exemptions() {
+        let mut json = vec![b'['];
+        let mut row = AppContainer {
+            display_name: "Transmog isolated visualizer".into(),
+            description: "Ephemeral zero-capability protocol visualizer".into(),
+            package: String::new(),
+            name: "Transmog.Extension.12345.1797642900000000000".into(),
+            sid: String::new(),
+            users: vec![
+                r"EXAMPLE\Developer (S-1-5-21-1111111111-2222222222-3333333333-1001)".into(),
+            ],
+            exempt: false,
+        };
+        for index in 1..=50_000 {
+            if index > 1 {
+                json.push(b',');
+            }
+            row.sid = format!(
+                "S-1-15-2-1234567890-1234567890-1234567890-1234567890-1234567890-1234567890-{index}"
+            );
+            row.exempt = index == 50_000;
+            serde_json::to_writer(&mut json, &row).unwrap();
+        }
+        json.push(b']');
+        assert!(json.len() > 16 * 1024 * 1024);
+        let rows = read_inventory(json.as_slice(), INVENTORY_BYTES).unwrap();
+        assert_eq!(rows.len(), 50_000);
+        assert!(!rows[0].exempt);
+        let last = rows.last().unwrap();
+        assert_eq!(last.sid, row.sid);
+        assert_eq!(last.users, row.users);
+        assert!(last.exempt);
+    }
+
+    #[test]
+    fn inventory_limit_rejects_partial_and_oversized_results() {
+        assert_eq!(read_inventory(&b"[]"[..], 2).unwrap().len(), 0);
+        for input in [b"[] ", b"[  "] {
+            assert_eq!(
+                read_inventory(input.as_slice(), 2).err(),
+                Some(InventoryError::TooLarge)
+            );
+        }
+        for input in ["[", "[] []", "[{}]"] {
+            assert_eq!(
+                read_inventory(input.as_bytes(), 64).err(),
+                Some(InventoryError::Unreadable)
+            );
+        }
+    }
+
     #[test]
     fn large_selections_are_bound_to_the_prepared_payload_without_native_writes() {
         let mut input = tempfile::Builder::new()

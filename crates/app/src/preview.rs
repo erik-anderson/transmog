@@ -90,8 +90,14 @@ impl PreviewService {
             })?)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
+            .stderr(std::process::Stdio::null());
+        // On Windows cancellation must stop the decoder through the bootstrap
+        // so it can reap the decoder before releasing its identity.
+        #[cfg(windows)]
+        let shutdown = transmog_process_sandbox::Shutdown::configure(command.as_std_mut())
+            .map_err(|_| preview_unavailable("preview worker could not start"))?;
+        #[cfg(not(windows))]
+        command.kill_on_drop(true);
         let mut child = command.spawn().map_err(|_| {
             AppError::new(
                 ErrorCategory::Unavailable,
@@ -117,6 +123,15 @@ impl PreviewService {
         let png = if let Ok(result) = tokio::time::timeout(PREVIEW_DEADLINE, operation).await {
             result?
         } else {
+            #[cfg(windows)]
+            {
+                drop(shutdown);
+                let grace = transmog_process_sandbox::Shutdown::GRACE;
+                if !matches!(tokio::time::timeout(grace, child.wait()).await, Ok(Ok(_))) {
+                    let _ = child.kill().await;
+                }
+            }
+            #[cfg(not(windows))]
             let _ = child.kill().await;
             return Err(AppError::new(
                 ErrorCategory::Limit,

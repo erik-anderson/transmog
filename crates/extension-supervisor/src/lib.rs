@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::BufReader,
     path::PathBuf,
-    process::{Child, ChildStdin, ChildStdout},
+    process::{ChildStdin, ChildStdout},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -18,6 +18,7 @@ use transmog_extensions::{
     VisualizationInput, VisualizationStep, Visualizer, check_body_access, decimal, project_headers,
     read_reply as read_host_reply, valid_id, write_frame,
 };
+use transmog_process_sandbox::SupervisedChild;
 const MAX_HOSTS: u64 = 16;
 mod context;
 mod decoding;
@@ -97,7 +98,7 @@ pub struct Runner {
     log_runs_omitted: AtomicU64,
     sender: SyncSender<Option<Task>>,
     debug: SessionBinding,
-    process: Arc<Mutex<Option<Child>>>,
+    process: Arc<Mutex<Option<SupervisedChild>>>,
     failed: Arc<AtomicBool>,
     validated_document: AtomicBool,
     next_id: AtomicU64,
@@ -200,8 +201,8 @@ impl Runner {
             let mut guard = process.lock().map_err(|_| unavailable())?;
             let child = guard.as_mut().ok_or_else(unavailable)?;
             Ok::<_, Failure>((
-                child.stdin.take().ok_or_else(unavailable)?,
-                child.stdout.take().ok_or_else(unavailable)?,
+                child.take_stdin().ok_or_else(unavailable)?,
+                child.take_stdout().ok_or_else(unavailable)?,
             ))
         })();
         let (stdin, stdout) = match pipes {
@@ -515,7 +516,7 @@ enum Task {
 // isolated worker continues running. The I/O thread releases its slot on exit.
 struct PendingInvocation {
     sender: SyncSender<Option<Task>>,
-    process: Arc<Mutex<Option<Child>>>,
+    process: Arc<Mutex<Option<SupervisedChild>>>,
     failed: Arc<AtomicBool>,
     armed: bool,
 }
@@ -548,7 +549,7 @@ struct Worker {
     visualizer: Visualizer,
     receiver: Receiver<Option<Task>>,
     ready: SyncSender<Result<(), Failure>>,
-    process: Arc<Mutex<Option<Child>>>,
+    process: Arc<Mutex<Option<SupervisedChild>>>,
     failed: Arc<AtomicBool>,
 }
 impl Worker {
@@ -795,7 +796,7 @@ impl Worker {
 fn bind_debug(
     session: &Arc<DebugSession>,
     input: &Arc<Mutex<ChildStdin>>,
-    process: &Arc<Mutex<Option<Child>>>,
+    process: &Arc<Mutex<Option<SupervisedChild>>>,
     failed: &Arc<AtomicBool>,
     token: HostToken,
 ) -> Result<(), Failure> {
@@ -1238,12 +1239,8 @@ fn validate_step(
         }
     }
 }
-fn kill(process: &Mutex<Option<Child>>) {
+fn kill(process: &Mutex<Option<SupervisedChild>>) {
     if let Ok(mut process) = process.lock() {
-        if let Some(child) = process.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
         process.take();
     }
 }
@@ -1262,7 +1259,7 @@ fn unavailable() -> Failure {
         "The visualizer worker is no longer active",
     )
 }
-fn launch(config: &HostConfig, heap: usize) -> Result<Child, Failure> {
+fn launch(config: &HostConfig, heap: usize) -> Result<SupervisedChild, Failure> {
     if !config.executable.is_absolute() || !config.executable.is_file() {
         return Err(fail(
             FailureKind::Unavailable,
@@ -1306,7 +1303,7 @@ fn launch(config: &HostConfig, heap: usize) -> Result<Child, Failure> {
                 command.env(name, value);
             }
         }
-        command.spawn().map_err(|_| {
+        SupervisedChild::spawn(&mut command).map_err(|_| {
             fail(
                 FailureKind::Unavailable,
                 "The isolated visualizer process could not start",

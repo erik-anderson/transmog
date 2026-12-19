@@ -88,6 +88,77 @@ Git Bash and PowerShell against a local fixture. If a restricted sandbox denies
 access to the table or Git Bash reports `NtCreateDirectoryObject` with status
 `0xC0000022`, rerun the affected suite with normal Windows user permissions.
 
+### Stale Transmog AppContainer profiles
+
+Windows sandbox hosts lease `Transmog.Derived.<namespace>.<slot>` SIDs.
+When the pool is busy or excluded, the host uses a one-use
+`Transmog.Ephemeral.<nonce>` SID. Launching a worker should leave no new
+package directory, registry store or network inventory entry. Profiles named
+`Transmog.Isolated.<namespace>.<slot>` may remain from earlier development
+builds. Leave these out of per-launch cleanup.
+
+Run the sandbox tests on a Windows host. Unit tests cover the difference
+between an ordinary lowbox token and LPAC and simulate loopback exemptions
+without editing machine settings. The `LifecycleTest` pool checks the actual
+worker SID, concurrent leases, case-insensitive reuse, absent profiles,
+skipping an occupied slot, cancellation and abrupt termination of the
+supervisor or bootstrap. It queries the worker's effective process, memory,
+UI and kill-on-close job limits and probes file and registry permissions
+one right at a time. The test also reserves
+all 64 slots, starts a worker with a fresh SID, then verifies that the next
+worker returns to the pool once the slots are free.
+
+```text
+python scripts/dev-env.py --run cargo test -p transmog-process-sandbox
+```
+
+Agents may remove old, inactive per-launch Transmog profiles for the current user
+without asking permission. In PowerShell 7, run these checks in order. Each
+command previews its scope. Add `-Apply` to remove eligible entries, optionally
+with `-Limit 100` for a small batch.
+
+```powershell
+./scripts/clean-appcontainers.ps1
+./scripts/clean-appcontainers.ps1 -Scope Storage
+./scripts/clean-appcontainers.ps1 -Scope Inventory
+```
+
+The default cutoff is 24 hours ago. When the user asks to clean up all
+confirmed stale profiles, including more recent runs, use `-CreatedBefore`
+with a fixed timestamp and UTC offset after the last known legacy run.
+Use the same timestamp for the preview and removal. This changes only the
+age cutoff. Ownership, SID, exemption and process checks still apply.
+
+The first command handles current-user registrations, including mappings
+that no longer appear in the network inventory. If a registration has gone
+missing, `Storage` verifies the profile directory owner and the AppContainer
+SID on its AC directory. If AC is missing too, the directory must be empty
+and its creation time must match the profile timestamp within one second.
+`Inventory` handles entries with neither registration nor storage. Windows
+can report success for an absent profile while leaving its network inventory
+row behind. This last pass creates an empty profile with the verified identity,
+immediately deletes it without launching a worker and checks the inventory again.
+
+The cleanup rules apply to manual checks as well.
+
+1. Check for the old per-launch name
+   `Transmog.<namespace>.<pid>.<timestamp>` (case-insensitive), with
+   namespace `Script`, `Extension`, `Preview` or `InspectorProbe`. The final
+   two fields are the bootstrap process ID and Unix time in nanoseconds.
+2. Verify current-user ownership, age and inactivity. Skip profiles at or
+   after the cutoff, saved loopback exemptions and anything whose ownership
+   is unclear. If the PID is in use, compare the process start time with the
+   profile timestamp in UTC. A strictly later start confirms PID reuse.
+   Skip the profile if the process started at or before the profile timestamp
+   or its start time is unavailable.
+3. Use [DeleteAppContainerProfile](https://learn.microsoft.com/en-us/windows/win32/api/userenv/nf-userenv-deleteappcontainerprofile)
+   with each verified profile name. Leave registry keys, profile directories
+   and firewall settings to Windows. Never delete by prefix alone.
+
+Run `./scripts/test-loopback.ps1` to check the inventory without changing
+exemptions. When investigating an inventory size regression, reproduce and
+verify the fix against the large inventory before cleanup.
+
 ## Windows proxy login recovery
 
 The host adapter unit tests cover registration failures, failed restoration and
@@ -199,6 +270,8 @@ to exercise agent access and recording across two running workspaces.
 
 The Windows loopback check lists AppContainer exemptions without changing them.
 It allows 45 seconds for native enumeration plus time to display the result.
+The desktop streams up to 64 MiB of inventory JSON and rejects partial results.
+The Rust loopback tests cover 50,000 rows and the byte limit independently.
 The browser regression exercises a delayed response and checks for errors or
 stalled requests.
 
@@ -418,7 +491,8 @@ WebSockets, edits, automation, retained bodies, preview and capture/export.
 The headless product gate uses release proxy/script/preview helpers and requires
 the production AppContainer/Job Object boundary. Containers use ephemeral
 loopback ports; temporary certificates and fixtures are removed in cleanup.
-It does not mutate OS trust, system proxy or durable user state.
+Workers use profileless AppContainer identities. OS trust, system proxy
+settings and saved Transmog workspaces remain unchanged.
 
 ### Response editing acceptance
 

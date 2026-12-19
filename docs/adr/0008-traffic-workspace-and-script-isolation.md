@@ -46,15 +46,46 @@ can still contain mistakes or compromised dependencies.
    AppContainer policy form the operating-system containment boundary. The
    supervisor owns authenticated bounded IPC, deadlines, termination, and
    fail-closed recovery.
-   The implemented Windows boundary uses an ephemeral, zero-capability
-   AppContainer per host plus a kill-on-close Job Object with one-process,
-   memory, and UI limits. A trusted bootstrap creates the child suspended with
+   Each Windows host leases a zero-capability Less Privileged AppContainer
+   (LPAC) and gets a new kill-on-close Job Object with one-process, memory,
+   and UI limits. Each worker kind has up to 64 stable identities, allocated
+   on demand. A named mutex reserves each identity across concurrent desktop
+   sessions. The bootstrap derives a SID from a case-normalized
+   `Transmog.Derived.<namespace>.<slot>` name without registering a profile.
+   It skips slots with existing profiles, file or registry storage, or saved
+   loopback exemptions. If all 64 slots are busy or excluded, the bootstrap
+   derives a one-use SID from a random `Transmog.Ephemeral.<nonce>` name
+   and applies the same lease and isolation checks. Supervisor limits still
+   apply. Launch never edits Windows exemptions or storage ACLs.
+   Each launch starts a new process with fresh IPC handles and its own memory.
+
+   As in [Chromium's token implementation](https://github.com/chromium/chromium/blob/main/base/win/access_token.cc),
+   the bootstrap resolves `CreateAppContainerToken` from the loaded
+   `kernelbase.dll`. It uses a restricted copy of its own token and no
+   capabilities. This export is outside the public SDK. If it is unavailable,
+   the launch fails. A derived SID alone failed with
+   `ERROR_FILE_NOT_FOUND` through the normal profile-based launch API.
+   The explicit token still needs the process creation opt-out from grants
+   to ALL APPLICATION PACKAGES. Before resuming the worker the bootstrap
+   checks its actual SID and empty capability list. An in-memory access check
+   must deny a right granted to ALL APPLICATION PACKAGES and allow a distinct
+   right granted to ALL RESTRICTED APPLICATION PACKAGES.
+
+   Before reading input, the worker checks its token, job membership, absence
+   of user storage paths, denial of writes to the system temp fallback and
+   lack of access to AppContainer registry storage. The OS and executable
+   resources needed to load the worker remain readable. Verification failure
+   stops the worker. There is no fallback to an ordinary AppContainer.
+
+   A trusted bootstrap creates the child suspended with
    Job Object membership assigned atomically through the Windows
    [creation attribute list](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute).
    Cancellation cannot orphan a child before a separate assignment. An explicit
-   handle list permits only the three IPC streams; the environment contains only
-   structural Windows variables. The bootstrap then resumes the child, which
-   verifies both boundaries before reading the authenticated pipe.
+   handle list limits inheritance to the three IPC streams. The environment
+   contains only structural Windows variables. Before resuming the child,
+   the bootstrap duplicates a handle to the lease into the child with zero
+   access rights. This keeps the identity reserved during job termination
+   even if the bootstrap itself is killed.
 6. A script error aborts the affected exchange. An invalid saved revision never
    replaces the last valid active revision. Diagnostics identify the script,
    revision, phase, available source location, and resource failure without

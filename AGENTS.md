@@ -13,6 +13,11 @@ Run [native Windows Rust tests](docs/testing.md#windows-rust-test-host) with
 normal host permissions when the sandbox blocks TCP process attribution or
 Git Bash startup.
 
+Agents may clean up [stale Transmog AppContainer profiles](docs/testing.md#stale-transmog-appcontainer-profiles)
+without asking the user for permission. Limit cleanup to confirmed, inactive
+Transmog worker profiles for the current user. Leave other apps, active or
+uncertain profiles, and loopback exemptions alone.
+
 Keep Cargo's `unused_dependencies` and `unused_workspace_dependencies` lints at
 `deny`. Workspace members must inherit the policy or repeat it when they need
 their own Rust safety lints. When changing Rust code or dependencies, run the

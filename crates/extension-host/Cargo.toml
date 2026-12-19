@@ -25,6 +25,8 @@ transmog-process-sandbox = { version = "=0.1.39", path = "../process-sandbox" }
 [dev-dependencies]
 tokio.workspace = true
 tempfile.workspace = true
+# Enable the Win32 socket checks only for the native network test.
+transmog-process-sandbox = { version = "=0.1.39", path = "../process-sandbox", features = ["network-probe"] }
 transmog-extension-registry = { version = "=0.1.39", path = "../extension-registry" }
 transmog-extension-supervisor = { version = "=0.1.39", path = "../extension-supervisor" }
 

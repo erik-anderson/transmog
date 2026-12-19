@@ -12,8 +12,10 @@ The starter needs no build tools and demonstrates a read-only response viewer.
 Each visualizer declares the headers and body bytes it needs. The app checks
 those declarations, runs the JavaScript in an isolated worker and renders the
 result. The installed `transmog-script-host.exe` runs both visualizer and
-traffic-script workers. Each worker has its own AppContainer, Job Object and
-IPC session. The standalone extension host is a development fixture.
+traffic-script workers. Each worker has an exclusive AppContainer identity,
+Job Object and IPC session. The host releases the identity when the process
+exits. Workers get no persistent profile, writable temp directory or registry
+store. The standalone extension host is a development fixture.
 
 The [bundled MAPI/HTTP extension](../extensions/mapi/README.md) uses these same
 interfaces. Its header viewer works independently of the body parser. See its

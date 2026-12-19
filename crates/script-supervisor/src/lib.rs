@@ -6,7 +6,7 @@ use std::{
     collections::VecDeque,
     io::BufReader,
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 
+use transmog_process_sandbox::SupervisedChild;
 use transmog_script::debugger::DebugCommand;
 use transmog_script::{
     BoxScriptFuture, CompiledScript, SCRIPT_HOST_PROTOCOL_VERSION, ScriptFailure,
@@ -113,7 +114,7 @@ pub struct SupervisedScriptRunner {
     worker: String,
     sender: SyncSender<Option<Task>>,
     debug: SessionBinding,
-    process: Arc<Mutex<Option<Child>>>,
+    process: Arc<Mutex<Option<SupervisedChild>>>,
     failed: Arc<AtomicBool>,
     next_request_id: AtomicU64,
     deadline: Duration,
@@ -180,12 +181,10 @@ impl SupervisedScriptRunner {
         });
         let mut launched = launch(config, compiled.manifest.limits.max_heap_bytes)?;
         let stdin = launched
-            .stdin
-            .take()
+            .take_stdin()
             .ok_or_else(|| unavailable("script host input pipe is unavailable"))?;
         let stdout = launched
-            .stdout
-            .take()
+            .take_stdout()
             .ok_or_else(|| unavailable("script host output pipe is unavailable"))?;
         let process = Arc::new(Mutex::new(Some(launched)));
         let stdin = Arc::new(Mutex::new(stdin));
@@ -532,7 +531,7 @@ enum Task {
 // executing, terminate the revision rather than leaving hostile code unobserved.
 struct PendingInvocation {
     sender: SyncSender<Option<Task>>,
-    process: Arc<Mutex<Option<Child>>>,
+    process: Arc<Mutex<Option<SupervisedChild>>>,
     failed: Arc<AtomicBool>,
     armed: bool,
 }
@@ -569,7 +568,7 @@ fn worker(
     omitted: &AtomicU64,
     debug: &SessionBinding,
     initial_debug: Option<&Arc<DebugSession>>,
-    process: &Arc<Mutex<Option<Child>>>,
+    process: &Arc<Mutex<Option<SupervisedChild>>>,
 ) {
     let artifact = format!(
         "{}:{}:{}:{}",
@@ -821,7 +820,7 @@ fn read_reply(
 fn bind_debug(
     session: &Arc<DebugSession>,
     input: &Arc<Mutex<ChildStdin>>,
-    process: &Arc<Mutex<Option<Child>>>,
+    process: &Arc<Mutex<Option<SupervisedChild>>>,
     failed: &Arc<AtomicBool>,
     token: ScriptHostToken,
 ) -> Result<(), ScriptFailure> {
@@ -1043,7 +1042,10 @@ fn cache_sources(artifact: &str, compiled: &CompiledScript) {
     sources.publish();
 }
 
-fn launch(config: &ScriptHostConfig, max_heap_bytes: usize) -> Result<Child, ScriptFailure> {
+fn launch(
+    config: &ScriptHostConfig,
+    max_heap_bytes: usize,
+) -> Result<SupervisedChild, ScriptFailure> {
     if !config.executable.is_absolute() || !config.executable.is_file() {
         return Err(unavailable("script host executable is unavailable"));
     }
@@ -1055,7 +1057,7 @@ fn launch(config: &ScriptHostConfig, max_heap_bytes: usize) -> Result<Child, Scr
     }
 }
 
-fn launch_development(executable: &Path) -> Result<Child, ScriptFailure> {
+fn launch_development(executable: &Path) -> Result<SupervisedChild, ScriptFailure> {
     let working_directory = executable
         .parent()
         .ok_or_else(|| unavailable("script host directory is unavailable"))?;
@@ -1068,6 +1070,7 @@ fn launch_development(executable: &Path) -> Result<Child, ScriptFailure> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
+        .map(SupervisedChild::development)
         .map_err(|_| unavailable("script host process could not start"))
 }
 
@@ -1081,15 +1084,10 @@ fn suppress_console_window(command: &mut Command) {
 #[cfg(not(windows))]
 fn suppress_console_window(_command: &mut Command) {}
 
-fn kill(process: &Mutex<Option<Child>>) {
-    let Ok(mut process) = process.lock() else {
-        return;
-    };
-    if let Some(child) = process.as_mut() {
-        let _ = child.kill();
-        let _ = child.wait();
+fn kill(process: &Mutex<Option<SupervisedChild>>) {
+    if let Ok(mut process) = process.lock() {
+        process.take();
     }
-    process.take();
 }
 
 fn unavailable(message: &str) -> ScriptFailure {
@@ -1118,15 +1116,15 @@ fn protocol(message: &str) -> ScriptFailure {
 mod platform {
     use std::{
         path::Path,
-        process::{Child, Command, Stdio},
+        process::{Command, Stdio},
     };
 
-    use super::{ScriptFailure, suppress_console_window, unavailable};
+    use super::{ScriptFailure, SupervisedChild, suppress_console_window, unavailable};
 
     pub(super) fn launch_sandboxed(
         executable: &Path,
         max_heap_bytes: usize,
-    ) -> Result<Child, ScriptFailure> {
+    ) -> Result<SupervisedChild, ScriptFailure> {
         let working_directory = executable
             .parent()
             .ok_or_else(|| unavailable("script host directory is unavailable"))?;
@@ -1140,8 +1138,8 @@ mod platform {
             .envs(required_windows_environment())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
+            .stderr(Stdio::null());
+        SupervisedChild::spawn(&mut command)
             .map_err(|_| unavailable("script sandbox bootstrap could not start"))
     }
 
@@ -1162,14 +1160,14 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
-    use std::{path::Path, process::Child};
+    use std::path::Path;
 
-    use super::{ScriptFailure, unavailable};
+    use super::{ScriptFailure, SupervisedChild, unavailable};
 
     pub(super) fn launch_sandboxed(
         _executable: &Path,
         _max_heap_bytes: usize,
-    ) -> Result<Child, ScriptFailure> {
+    ) -> Result<SupervisedChild, ScriptFailure> {
         Err(unavailable(
             "the script sandbox is currently supported only on Windows",
         ))

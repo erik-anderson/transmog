@@ -6,16 +6,10 @@ use std::{
     os::windows::ffi::OsStrExt,
     path::Path,
     ptr::{null, null_mut},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE},
-    Security::{
-        FreeSid, GetTokenInformation,
-        Isolation::{CreateAppContainerProfile, DeleteAppContainerProfile},
-        SECURITY_CAPABILITIES, TOKEN_QUERY, TokenIsAppContainer,
-    },
+    Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
     System::{
         Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
         JobObjects::{
@@ -31,17 +25,23 @@ use windows_sys::Win32::{
         },
         SystemInformation::GetWindowsDirectoryW,
         Threading::{
-            CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
             DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-            GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, OpenProcessToken,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread,
-            STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+            GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+            PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
+            ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+            WaitForSingleObject,
         },
+        WindowsProgramming::PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT,
     },
 };
 
 use crate::SandboxIdentity;
+
+mod shutdown;
+pub use shutdown::Shutdown;
+use shutdown::Supervisor;
 
 struct Handle(HANDLE);
 
@@ -54,20 +54,44 @@ impl Drop for Handle {
     }
 }
 
-struct Profile {
-    name: Vec<u16>,
-    sid: windows_sys::Win32::Security::PSID,
-}
+mod identity;
+mod token;
+use identity::Identity;
 
-impl Drop for Profile {
-    fn drop(&mut self) {
-        // SAFETY: both values came from CreateAppContainerProfile and remain
-        // valid until this cleanup after the sandboxed child has exited.
+/// Tests whether the native network probe can use Rust's socket APIs.
+///
+/// # Panics
+/// Fails the probe if initialization fails unexpectedly or sockets are
+/// available despite the initialization failure.
+#[cfg(feature = "network-probe")]
+pub fn winsock_available_for_probe() -> bool {
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, INVALID_SOCKET, IPPROTO_TCP, IPPROTO_UDP, SOCK_DGRAM, SOCK_STREAM, WSACleanup,
+        WSADATA, WSAGetLastError, WSANOTINITIALISED, WSASYSCALLFAILURE, WSAStartup, socket,
+    };
+
+    // Rust's std::net panics if WSAStartup fails. An LPAC without registry
+    // capabilities can fail here before Winsock loads its providers.
+    let mut data = std::mem::MaybeUninit::<WSADATA>::uninit();
+    // SAFETY: the output buffer has the required size and alignment.
+    let status = unsafe { WSAStartup(0x0202, data.as_mut_ptr()) };
+    if status == 0 {
+        // SAFETY: balance this probe's successful initialization.
+        assert_eq!(unsafe { WSACleanup() }, 0);
+        return true;
+    }
+    assert_eq!(status, WSASYSCALLFAILURE);
+    for (kind, protocol) in [(SOCK_STREAM, IPPROTO_TCP), (SOCK_DGRAM, IPPROTO_UDP)] {
+        // SAFETY: only scalar socket arguments. Read the thread's error
+        // immediately after the expected failed socket creation.
         unsafe {
-            FreeSid(self.sid);
-            DeleteAppContainerProfile(self.name.as_ptr());
+            let handle = socket(i32::from(AF_INET), kind, protocol);
+            let error = WSAGetLastError();
+            assert_eq!(handle, INVALID_SOCKET);
+            assert_eq!(error, WSANOTINITIALISED);
         }
     }
+    false
 }
 
 struct AttributeList {
@@ -97,40 +121,10 @@ pub(super) fn bootstrap(
     process_memory_bytes: usize,
     mode: super::SandboxMode,
 ) -> Result<i32, String> {
-    // The profile is unique per bootstrap, so scripts cannot share its private
-    // storage even if a future native-engine defect exposes file APIs.
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "sandbox clock is unavailable")?
-        .as_nanos();
-    let profile_name = wide(&format!(
-        "Transmog.{}.{}.{}",
-        identity.profile_namespace,
-        std::process::id(),
-        nonce
-    ));
-    let display_name = wide(identity.display_name);
-    let description = wide(identity.description);
-    let mut sid = null_mut();
-    // SAFETY: all strings are terminated and output storage is valid.
-    let profile_result = unsafe {
-        CreateAppContainerProfile(
-            profile_name.as_ptr(),
-            display_name.as_ptr(),
-            description.as_ptr(),
-            null(),
-            0,
-            &raw mut sid,
-        )
-    };
-    if profile_result < 0 || sid.is_null() {
-        return Err("AppContainer profile creation failed".to_owned());
-    }
-    let _profile = Profile {
-        name: profile_name,
-        sid,
-    };
-
+    const ATTRIBUTE_COUNT: u32 = 3;
+    let supervisor = Supervisor::connect()?;
+    let identity = Identity::acquire(identity)?;
+    let primary = token::create(identity.sid)?;
     let job = create_job(process_memory_bytes)?;
     let job_handles = [job.0];
     // SAFETY: the bootstrap receives these three handles from its trusted launcher.
@@ -153,16 +147,15 @@ pub(super) fn bootstrap(
             inherited.push(handle);
         }
     }
-    let capabilities = SECURITY_CAPABILITIES {
-        AppContainerSid: sid,
-        Capabilities: null_mut(),
-        CapabilityCount: 0,
-        Reserved: 0,
-    };
 
+    // All attribute values, including the LPAC opt-out, must stay live
+    // until DeleteProcThreadAttributeList.
+    let policy = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
     let mut attribute_bytes = 0_usize;
     // SAFETY: the documented sizing call intentionally passes a null buffer.
-    unsafe { InitializeProcThreadAttributeList(null_mut(), 3, 0, &raw mut attribute_bytes) };
+    unsafe {
+        InitializeProcThreadAttributeList(null_mut(), ATTRIBUTE_COUNT, 0, &raw mut attribute_bytes)
+    };
     if attribute_bytes == 0 {
         return Err("AppContainer attribute sizing failed".to_owned());
     }
@@ -173,32 +166,26 @@ pub(super) fn bootstrap(
     };
     // SAFETY: the aligned allocation has the exact requested byte capacity.
     if unsafe {
-        InitializeProcThreadAttributeList(attributes.as_ptr(), 3, 0, &raw mut attribute_bytes)
+        InitializeProcThreadAttributeList(
+            attributes.as_ptr(),
+            ATTRIBUTE_COUNT,
+            0,
+            &raw mut attribute_bytes,
+        )
     } == 0
     {
         return Err("AppContainer attribute initialization failed".to_owned());
     }
     attributes.initialized = true;
-    // SAFETY: the attribute list and capabilities outlive CreateProcessW.
-    if unsafe {
-        UpdateProcThreadAttribute(
-            attributes.as_ptr(),
-            0,
-            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
-            (&raw const capabilities).cast::<c_void>(),
-            size_of::<SECURITY_CAPABILITIES>(),
-            null_mut(),
-            null(),
-        )
-    } == 0
-    {
-        return Err("AppContainer security capability setup failed".to_owned());
-    }
-
     // Assign containment atomically with creation. A bootstrap killed between
-    // CreateProcessW and a later AssignProcessToJobObject could orphan a suspended
+    // CreateProcessAsUserW and a later AssignProcessToJobObject could orphan a suspended
     // child holding IPC handles, making cancellation wait forever.
     for (key, pointer, bytes) in [
+        (
+            PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+            (&raw const policy).cast::<c_void>(),
+            size_of::<u32>(),
+        ),
         (
             PROC_THREAD_ATTRIBUTE_JOB_LIST,
             job_handles.as_ptr().cast::<c_void>(),
@@ -243,10 +230,11 @@ pub(super) fn bootstrap(
         | CREATE_NO_WINDOW
         | CREATE_UNICODE_ENVIRONMENT
         | EXTENDED_STARTUPINFO_PRESENT;
-    // SAFETY: every pointer remains valid for the duration of CreateProcessW;
+    // SAFETY: every pointer remains valid for the duration of CreateProcessAsUserW;
     // the child starts suspended before untrusted bytes can be processed.
     if unsafe {
-        CreateProcessW(
+        CreateProcessAsUserW(
+            primary.0,
             executable_wide.as_ptr(),
             command_line.as_mut_ptr(),
             null(),
@@ -266,12 +254,30 @@ pub(super) fn bootstrap(
     }
     let process_handle = Handle(process.hProcess);
     let thread_handle = Handle(process.hThread);
-    // SAFETY: thread_handle is the primary suspended thread.
-    if unsafe { ResumeThread(thread_handle.0) } == u32::MAX {
-        return Err("sandboxed helper process could not resume".to_owned());
+    // Any setup error after creation must close the job and reap the child,
+    // including failures before the first thread resumes.
+    let cancelled = token::verify(process_handle.0, Some(identity.sid))
+        .and_then(|()| identity.pin_to_worker(&process_handle))
+        .and_then(|()| {
+            // SAFETY: thread_handle is the primary suspended thread.
+            if unsafe { ResumeThread(thread_handle.0) } == u32::MAX {
+                return Err("sandboxed helper process could not resume".into());
+            }
+            match &supervisor {
+                Some(supervisor) => supervisor.wait(&process_handle),
+                None => Ok(false),
+            }
+        });
+    if cancelled != Ok(false) {
+        // Closing the sole job handle kills even a hung worker. Keep the
+        // bootstrap alive to reap it and release the identity on every path.
+        drop(job);
     }
     // SAFETY: process_handle remains valid for the whole wait.
-    unsafe { WaitForSingleObject(process_handle.0, INFINITE) };
+    if unsafe { WaitForSingleObject(process_handle.0, INFINITE) } != WAIT_OBJECT_0 {
+        return Err("sandboxed helper process wait failed".to_owned());
+    }
+    cancelled?;
     let mut exit_code = 70_u32;
     // SAFETY: output storage and process handle are valid.
     unsafe { GetExitCodeProcess(process_handle.0, &raw mut exit_code) };
@@ -331,36 +337,15 @@ fn create_job(process_memory_bytes: usize) -> Result<Handle, String> {
 }
 
 pub(super) fn verify_current_process() -> Result<(), String> {
+    // SAFETY: the current process pseudo-handle is always valid.
+    let process = unsafe { GetCurrentProcess() };
     let mut in_job = 0;
-    // SAFETY: the pseudo-handle is always valid and output storage is valid.
-    if unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &raw mut in_job) } == 0
-        || in_job == 0
-    {
-        return Err("helper process is not in a Job Object".to_owned());
+    // SAFETY: the output is writable. A null job queries membership in any job.
+    if unsafe { IsProcessInJob(process, null_mut(), &raw mut in_job) } == 0 || in_job == 0 {
+        return Err("helper process is not in a Job Object".into());
     }
-    let mut token: HANDLE = null_mut();
-    // SAFETY: output storage is valid; TOKEN_QUERY is read-only.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) } == 0 {
-        return Err("helper process token cannot be inspected".to_owned());
-    }
-    let token = Handle(token);
-    let mut app_container = 0_u32;
-    let mut returned = 0_u32;
-    // SAFETY: the token and fixed-size output storage are valid.
-    if unsafe {
-        GetTokenInformation(
-            token.0,
-            TokenIsAppContainer,
-            (&raw mut app_container).cast(),
-            u32::try_from(size_of::<u32>()).map_err(|_| "token query size is invalid")?,
-            &raw mut returned,
-        )
-    } == 0
-        || app_container == 0
-    {
-        return Err("helper process is not an AppContainer".to_owned());
-    }
-    Ok(())
+    token::verify(process, None)?;
+    identity::verify_storage()
 }
 
 fn wide(value: &str) -> Vec<u16> {
@@ -398,17 +383,10 @@ fn minimal_environment() -> Result<Vec<u16>, String> {
     let directory =
         String::from_utf16(&buffer).map_err(|_| "Windows directory encoding is invalid")?;
     let mut environment = Vec::new();
-    let mut items = vec![
+    for item in [
         format!("SystemRoot={directory}"),
         format!("WINDIR={directory}"),
-    ];
-    for name in ["LOCALAPPDATA", "TEMP", "TMP", "USERPROFILE"] {
-        if let Some(value) = std::env::var_os(name) {
-            items.push(format!("{name}={}", value.to_string_lossy()));
-        }
-    }
-    items.sort_by_key(|value| value.to_ascii_lowercase());
-    for item in items {
+    ] {
         environment.extend(item.encode_utf16());
         environment.push(0);
     }

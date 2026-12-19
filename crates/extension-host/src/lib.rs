@@ -30,9 +30,7 @@ fn bootstrap(heap: usize, mode: transmog_process_sandbox::SandboxMode) -> Result
     }
     transmog_process_sandbox::sandbox_bootstrap_with_mode(
         transmog_process_sandbox::SandboxIdentity {
-            profile_namespace: "Extension",
-            display_name: "Transmog isolated visualizer",
-            description: "Ephemeral zero-capability protocol visualizer",
+            namespace: "Extension",
         },
         heap.saturating_mul(3).saturating_add(128 * 1024 * 1024),
         mode,

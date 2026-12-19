@@ -30,10 +30,11 @@ supported HTTP content codings under the content layer's expansion limits, and
 rejects encoded or decoded sources over 16 MiB. Signature detection, rather
 than the media-type header, selects a raster decoder.
 
-`transmog-preview-worker` is a one-shot helper. A trusted bootstrap creates a
-unique ephemeral, zero-capability AppContainer, assigns its suspended child to
-a kill-on-close Job Object with a 384 MiB process-memory limit and all Job UI
-restrictions, then resumes it. The child verifies both boundaries before
+`transmog-preview-worker` is a one-shot helper. A trusted bootstrap leases a
+profileless, zero-capability AppContainer identity and assigns its suspended
+child to a kill-on-close Job Object with a 384 MiB process-memory limit and all Job UI
+restrictions, then resumes it. The child verifies both boundaries and checks
+that it has no writable temp directory or AppContainer registry storage before
 reading its bounded standard-input frame. It has no network, filesystem,
 registry, clipboard, window, child-process, or certificate capability.
 

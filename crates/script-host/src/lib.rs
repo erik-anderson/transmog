@@ -475,9 +475,7 @@ pub fn sandbox_bootstrap(max_heap_bytes: usize) -> Result<i32, String> {
         .saturating_add(128 * 1024 * 1024);
     transmog_process_sandbox::sandbox_bootstrap(
         transmog_process_sandbox::SandboxIdentity {
-            profile_namespace: "Script",
-            display_name: "Transmog isolated traffic script",
-            description: "Ephemeral zero-capability Transmog script host",
+            namespace: "Script",
         },
         process_memory_bytes,
     )

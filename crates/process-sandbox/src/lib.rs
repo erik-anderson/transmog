@@ -8,15 +8,79 @@
 #[cfg(windows)]
 mod windows;
 
-/// Trusted labels used to create one ephemeral `AppContainer` profile.
+#[cfg(windows)]
+pub use windows::Shutdown;
+
+#[cfg(all(windows, feature = "network-probe"))]
+pub use windows::winsock_available_for_probe;
+
+/// A worker whose supervisor must stop and reap it even on early returns.
+pub struct SupervisedChild {
+    child: std::process::Child,
+    #[cfg(windows)]
+    shutdown: Option<Shutdown>,
+}
+
+impl SupervisedChild {
+    /// Launches a sandbox bootstrap with a private shutdown signal.
+    ///
+    /// # Errors
+    /// Returns the signal setup or process creation error.
+    #[cfg(windows)]
+    pub fn spawn(command: &mut std::process::Command) -> std::io::Result<Self> {
+        let shutdown = Shutdown::configure(command)?;
+        Ok(Self {
+            child: command.spawn()?,
+            shutdown: Some(shutdown),
+        })
+    }
+
+    /// Adopts a development worker that runs directly without a bootstrap.
+    pub fn development(child: std::process::Child) -> Self {
+        Self {
+            child,
+            #[cfg(windows)]
+            shutdown: None,
+        }
+    }
+
+    /// Returns the process ID of the bootstrap or direct development worker.
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Takes the supervisor's end of the worker input pipe.
+    pub fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    /// Takes the supervisor's end of the worker output pipe.
+    pub fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+}
+
+impl Drop for SupervisedChild {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(shutdown) = self.shutdown.take()
+            && shutdown.stop_and_wait(&self.child)
+        {
+            let _ = self.child.wait();
+            return;
+        }
+        // Direct development workers and unresponsive bootstraps still have a
+        // hard termination path. Closing the bootstrap's job kills its worker.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Trusted labels for a pool of reusable `AppContainer` identities.
 #[derive(Clone, Copy, Debug)]
 pub struct SandboxIdentity {
-    /// Short ASCII profile namespace, such as `Script` or `Preview`.
-    pub profile_namespace: &'static str,
-    /// Operator-facing profile display name.
-    pub display_name: &'static str,
-    /// Operator-facing profile description.
-    pub description: &'static str,
+    /// Short ASCII worker namespace, such as `Script` or `Preview`.
+    pub namespace: &'static str,
 }
 
 /// Trusted worker entry point preserved when the sandbox re-executes its binary.
@@ -28,7 +92,7 @@ pub enum SandboxMode {
     Extension,
 }
 
-/// Re-executes the current helper binary inside an ephemeral zero-capability
+/// Re-executes the current helper binary inside an exclusively leased zero-capability
 /// `AppContainer` and a kill-on-close Job Object.
 ///
 /// The child receives only inherited standard handles and the `--sandboxed`
@@ -52,14 +116,12 @@ pub fn sandbox_bootstrap_with_mode(
     process_memory_bytes: usize,
     mode: SandboxMode,
 ) -> Result<i32, String> {
-    if identity.profile_namespace.is_empty()
-        || identity.profile_namespace.len() > 32
+    if identity.namespace.is_empty()
+        || identity.namespace.len() > 32
         || !identity
-            .profile_namespace
+            .namespace
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric())
-        || identity.display_name.is_empty()
-        || identity.description.is_empty()
         || process_memory_bytes < 64 * 1024 * 1024
     {
         return Err("sandbox configuration is invalid".to_owned());

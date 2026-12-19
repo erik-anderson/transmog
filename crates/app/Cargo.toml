@@ -62,6 +62,9 @@ transmog-session = { version = "=0.1.39", path = "../proxy-session" }
 transmog-tls = { version = "=0.1.39", path = "../proxy-tls" }
 transmog-tls-native = { version = "=0.1.39", path = "../tls-native" }
 
+[target.'cfg(windows)'.dependencies]
+transmog-process-sandbox = { version = "=0.1.39", path = "../process-sandbox" }
+
 [build-dependencies]
 hex.workspace = true
 serde_json.workspace = true

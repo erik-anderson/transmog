@@ -5,9 +5,7 @@ fn main() {
     if arguments.next().as_deref() == Some(std::ffi::OsStr::new("--sandbox-bootstrap")) {
         match transmog_process_sandbox::sandbox_bootstrap(
             transmog_process_sandbox::SandboxIdentity {
-                profile_namespace: "Preview",
-                display_name: "Transmog isolated image preview",
-                description: "Ephemeral zero-capability Transmog raster decoder",
+                namespace: "Preview",
             },
             transmog_preview_worker::PROCESS_MEMORY_BYTES,
         ) {

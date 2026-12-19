@@ -3697,6 +3697,7 @@ dependencies = [
  "transmog-network",
  "transmog-portable",
  "transmog-preview-worker",
+ "transmog-process-sandbox",
  "transmog-runtime",
  "transmog-saz",
  "transmog-script",
@@ -3850,6 +3851,7 @@ dependencies = [
  "sourcemap",
  "tokio",
  "transmog-extensions",
+ "transmog-process-sandbox",
  "transmog-script-diagnostics",
  "url",
 ]
@@ -3970,6 +3972,7 @@ dependencies = [
 name = "transmog-process-sandbox"
 version = "0.1.39"
 dependencies = [
+ "getrandom 0.4.4",
  "windows-sys 0.61.2",
 ]
 
@@ -4066,6 +4069,7 @@ dependencies = [
  "getrandom 0.4.4",
  "sourcemap",
  "tokio",
+ "transmog-process-sandbox",
  "transmog-script",
  "transmog-script-diagnostics",
 ]

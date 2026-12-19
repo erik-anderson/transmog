@@ -7,9 +7,7 @@ fn main() {
     } else {
         let code = transmog_process_sandbox::sandbox_bootstrap(
             transmog_process_sandbox::SandboxIdentity {
-                profile_namespace: "InspectorProbe",
-                display_name: "Transmog Inspector proof",
-                description: "Development-only isolated debugger verification",
+                namespace: "InspectorProbe",
             },
             384 * 1024 * 1024,
         )

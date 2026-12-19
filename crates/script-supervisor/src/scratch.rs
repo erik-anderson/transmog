@@ -5,9 +5,9 @@ use super::{
 };
 use std::{
     io::BufReader,
-    process::Child,
     sync::{Arc, Mutex, atomic::AtomicBool, mpsc},
 };
+use transmog_process_sandbox::SupervisedChild;
 use transmog_script::{
     SCRIPT_HOST_PROTOCOL_VERSION, ScriptHostReply, ScriptHostRequest, ScriptHostToken,
     read_host_reply_frame, write_host_frame,
@@ -15,7 +15,7 @@ use transmog_script::{
 
 /// A window-owned Scratch heap, independent of traffic scripts and debugger surfaces.
 pub struct ScratchRunner {
-    process: Arc<Mutex<Option<Child>>>,
+    process: Arc<Mutex<Option<SupervisedChild>>>,
 }
 impl ScratchRunner {
     /// Starts an isolated empty context and waits for its authenticated ready barrier.
@@ -31,12 +31,10 @@ impl ScratchRunner {
         let token = ScriptHostToken(random);
         let mut child = launch(config, 64 * 1024 * 1024)?;
         let input = child
-            .stdin
-            .take()
+            .take_stdin()
             .ok_or_else(|| unavailable("Scratch input unavailable"))?;
         let output = child
-            .stdout
-            .take()
+            .take_stdout()
             .ok_or_else(|| unavailable("Scratch output unavailable"))?;
         let process = Arc::new(Mutex::new(Some(child)));
         let runner = Self {

@@ -30,6 +30,10 @@ fn main() {
             .split_whitespace()
             .map(|s| s.parse().unwrap())
             .collect();
+        if !transmog_process_sandbox::winsock_available_for_probe() {
+            println!("winsock-blocked");
+            return;
+        }
         let result = TcpStream::connect_timeout(&targets[0], Duration::from_millis(500));
         // WFP may drop loopback attempts instead of returning WSAEACCES. The parent
         // also checks its listening peer to distinguish a real connection.
@@ -110,7 +114,7 @@ fn main() {
         status.success(),
         "native network probe failed: {result} {errors}"
     );
-    assert_eq!(result.trim(), "probed");
+    assert!(matches!(result.trim(), "probed" | "winsock-blocked"));
     std::thread::sleep(Duration::from_millis(50));
     assert!(
         listener
@@ -125,5 +129,9 @@ fn main() {
             "{label} crossed the sandbox"
         );
     }
-    println!("Native sandbox blocked loopback TCP/UDP, outbound TCP, DNS packets and LAN UDP");
+    if result.trim() == "winsock-blocked" {
+        println!("Native sandbox blocked Winsock startup and TCP/UDP socket creation");
+    } else {
+        println!("Native sandbox blocked loopback TCP/UDP, outbound TCP, DNS packets and LAN UDP");
+    }
 }

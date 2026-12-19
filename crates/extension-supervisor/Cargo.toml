@@ -14,6 +14,7 @@ serde_json.workspace = true
 sourcemap.workspace = true
 url.workspace = true
 transmog-script-diagnostics = { version = "=0.1.39", path = "../script-diagnostics" }
+transmog-process-sandbox = { version = "=0.1.39", path = "../process-sandbox" }
 tokio.workspace = true
 transmog-extensions = { version = "=0.1.39", path = "../extensions" }
 

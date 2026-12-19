@@ -521,10 +521,11 @@ Chromium. Node.js 24 supplies the fixture generator's built-in zstd support.
 The first run can download container images, npm packages and the pinned browser.
 Docker must be running; on Windows use Docker Desktop's Linux container mode.
 
-The product gate requires permission to create and launch an AppContainer profile.
-It keeps temporary certificates, application state, body caches, captures, exports
-and sandbox identities in its per-run directory and cleans them up. It does not
-install host roots or change system proxy settings. Use the
+The product gate requires Windows support for profileless LPAC workers.
+It cleans up temporary certificates, application state, body caches, captures
+and exports in its per-run directory. Workers register no AppContainer profiles.
+The gate does not install host roots or change
+system proxy settings. Use the
 [interoperability guide](testing.md#protocol-and-product-interoperability) for the
 command, scope and proof requirements.
 
