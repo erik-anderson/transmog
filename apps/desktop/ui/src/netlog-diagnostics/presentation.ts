@@ -125,7 +125,7 @@ export function sourceDisplayId(event: NetlogEvent): string {
     .join(" ");
 }
 
-function sourceIdentity(event: NetlogEvent): string {
+export function sourceIdentity(event: NetlogEvent): string {
   return [event.sourceType, sourceDisplayId(event)].filter(Boolean).join(" ");
 }
 

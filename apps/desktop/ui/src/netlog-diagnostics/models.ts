@@ -177,4 +177,5 @@ export interface NetlogNavigation {
   originalRequestId?: string;
   sourceId?: NetlogSourceId;
   records?: number[];
+  linked?: Array<{ id: NetlogSourceId; label: string }>;
 }

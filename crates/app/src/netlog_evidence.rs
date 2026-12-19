@@ -267,7 +267,7 @@ pub struct NetlogEventPage {
     /// Fetch the previous page before this original record.
     #[serde(rename = "previousCursor")]
     pub previous_cursor: Option<usize>,
-    /// Event rows in original capture order.
+    /// Event rows in the requested order, retaining original record IDs.
     pub events: Vec<NetlogEvent>,
 }
 
@@ -287,6 +287,14 @@ pub struct NetlogEventQuery {
     /// Return the first matching event per source, in source order.
     #[serde(default)]
     pub group_sources: bool,
+    /// Order events by timestamp with original record ID as the tie breaker.
+    #[serde(default)]
+    pub chronological: bool,
+    /// Restrict event searches to these linked internal source identities.
+    #[serde(default, deserialize_with = "deserialize_source_ids")]
+    pub linked_sources: Vec<u64>,
+    /// Open an unfiltered source history at this record, keeping earlier pages reachable.
+    pub focus_record: Option<usize>,
     /// Source order, optionally prefixed with - for descending.
     pub source_sort: Option<String>,
     /// Match only records owned by request steps with this outcome.
@@ -1115,9 +1123,14 @@ fn search(
         .as_deref()
         .and_then(|id| requests.get(id));
     let comparing = !query.compare_sources.is_empty();
+    let chronological = query.chronological && !query.group_sources && !comparing;
+    let linked: HashSet<_> = query.linked_sources.iter().copied().collect();
+    if linked.len() > MAX_EVENT_PAGE {
+        return Err(crate::traces::invalid("Choose up to 50 linked sources"));
+    }
     if text.contains('\0')
         || (query.original_request_id.is_some() && exact.is_none())
-        || ((query.group_sources || comparing)
+        || ((query.group_sources || comparing || chronological)
             && query
                 .after
                 .into_iter()
@@ -1146,18 +1159,26 @@ fn search(
         .max(first);
     let has_interval = query.start_ms.is_some() || query.end_ms.is_some();
     let structured = !query.source_ids.is_empty() || !query.source_types.is_empty();
-    let filtered = structured
+    let event_filters = structured
         || query.request_outcome.is_some()
         || query.earlier_only
         || has_interval
         || !text.is_empty()
         || query.category.is_some()
         || query.failures_only
-        || query.source_id.is_some()
         || exact.is_some()
         || !query.records.is_empty();
-    let explicit = comparing || !query.records.is_empty();
-    let selected = if comparing {
+    let filtered = event_filters || !linked.is_empty() || query.source_id.is_some();
+    let count_matches = query.count_matches && query.after.is_none() && !reverse && !comparing;
+    let history = match query.source_id {
+        Some(id) if linked.is_empty() => vec![id],
+        None => linked.iter().copied().collect(),
+        Some(_) => Vec::new(), // Intersecting source filters use the normal search.
+    };
+    // A focused history or a full match count would otherwise scan the entire
+    // capture, even when the selected sources only contain a handful of rows.
+    let mut anchor = None;
+    let indexed = if comparing {
         if query.compare_sources.len() > MAX_EVENT_PAGE
             || query.group_sources
             || filtered
@@ -1170,7 +1191,48 @@ fn search(
         let mut ids = query.compare_sources.clone();
         ids.sort_unstable();
         ids.dedup();
-        reader.comparison_records(&ids, query.after, query.before, limit + 1)?
+        Some(reader.source_page(&ids, query.after, query.before, None, limit + 1)?)
+    } else if chronological
+        && !event_filters
+        && !history.is_empty()
+        && query.after.is_none()
+        && !reverse
+        && (count_matches || query.focus_record.is_some())
+    {
+        if let Some(record) = query.focus_record
+            && record < reader.len()
+            && reader
+                .meta(record)?
+                .source()
+                .is_some_and(|id| history.contains(&id))
+        {
+            anchor = Some(record);
+        }
+        // A dependency may have finished just before the link was recorded.
+        let context = if linked.is_empty() {
+            0
+        } else {
+            (limit / 4).min(4)
+        };
+        Some(reader.source_page(
+            &history,
+            None,
+            None,
+            anchor.map(|i| (i, context)),
+            limit + 1,
+        )?)
+    } else {
+        None
+    };
+    let mut has_previous = indexed
+        .as_ref()
+        .map_or(query.after.is_some(), |page| page.has_previous);
+    let indexed_count = indexed.as_ref().map(|page| page.total);
+    let explicit = indexed.is_some() || !query.records.is_empty();
+    let selected = if let Some(page) = indexed {
+        page.records
+    } else if chronological && explicit {
+        reader.chronological_selection(&query.records, query.after, query.before)?
     } else {
         let mut records: Vec<_> = query
             .records
@@ -1213,8 +1275,11 @@ fn search(
     let mut order = (grouped && sorted.is_none())
         .then(|| reader.grouped_records(query.after, query.before))
         .transpose()?;
-    let count_matches = query.count_matches && query.after.is_none() && !reverse && !comparing;
-    let count_filtered = count_matches && filtered;
+    let mut timeline = (chronological && !explicit)
+        .then(|| reader.chronological_records(query.after, query.before))
+        .transpose()?;
+    let mut awaiting_anchor = anchor;
+    let count_filtered = count_matches && filtered && indexed_count.is_none();
     let mut matches = 0;
     let ids: HashSet<_> = query
         .source_ids
@@ -1243,6 +1308,14 @@ fn search(
                 break;
             };
             record
+        } else if let Some(timeline) = &mut timeline {
+            let item = if reverse {
+                timeline.next_back()
+            } else {
+                timeline.next()
+            };
+            let Some(record) = item else { break };
+            record?
         } else if let Some(order) = &mut order {
             let item = if reverse {
                 order.next_back()
@@ -1277,7 +1350,10 @@ fn search(
             None => true,
         };
         let meta = reader.meta(record)?;
-        if query.earlier_only && !meta.earlier() {
+        if query.earlier_only && !meta.earlier()
+            || query.source_id.is_some_and(|id| meta.source() != Some(id))
+            || (!linked.is_empty() && meta.source().is_none_or(|id| !linked.contains(&id)))
+        {
             continue;
         }
         // Explicit tick queries can still address out-of-order events before
@@ -1327,11 +1403,10 @@ fn search(
         if !could_match && request_matches.direct.is_empty() {
             continue;
         }
-        if query.source_id.is_some_and(|id| meta.source() != Some(id))
-            || query
-                .category
-                .as_deref()
-                .is_some_and(|category| meta.category() != category)
+        if query
+            .category
+            .as_deref()
+            .is_some_and(|category| meta.category() != category)
             || (query.failures_only && !meta.failed())
             || exact.is_some_and(|request| {
                 requests.read_error_owner(record).map_or_else(
@@ -1348,7 +1423,7 @@ fn search(
         {
             continue;
         }
-        // Count trailing metadata-only matches without rereading the event JSON.
+        // Count metadata-only matches outside the page without reading their JSON.
         if more && text.is_empty() && (!structured || identity.is_some()) && exact.is_none() {
             previous = meta.source();
             matches += 1;
@@ -1433,6 +1508,16 @@ fn search(
             .map_err(|_| crate::traces::invalid("The event page could not be encoded"))?
             .len()
             + 1;
+        // If oversized context would displace the requested event, drop
+        // the prefix. It remains accessible via the previous page.
+        if awaiting_anchor.is_some() && bytes.saturating_add(row_bytes) > MAX_PAGE_BYTES {
+            events.clear();
+            bytes = 128;
+            has_previous |= matches > 1;
+        }
+        if awaiting_anchor == Some(record) {
+            awaiting_anchor = None;
+        }
         if events.len() == limit
             || !events.is_empty() && bytes.saturating_add(row_bytes) > MAX_PAGE_BYTES
         {
@@ -1447,6 +1532,11 @@ fn search(
     }
     if reverse {
         events.reverse();
+        // Single-source pages carry the shared header once, on the first
+        // displayed row. Backward reads assemble the page in reverse order.
+        if !grouped && query.source_id.is_some() && events.len() > 1 {
+            events[0].source_info = events.last_mut().and_then(|row| row.source_info.take());
+        }
     }
     let next_cursor = (if reverse {
         query.before.is_some()
@@ -1455,7 +1545,7 @@ fn search(
     })
     .then(|| events.last().map(|event| event.index))
     .flatten();
-    let previous_cursor = (if reverse { more } else { query.after.is_some() })
+    let previous_cursor = (if reverse { more } else { has_previous })
         .then(|| events.first().map(|event| event.index))
         .flatten();
     Ok(NetlogEventPage {
@@ -1463,7 +1553,7 @@ fn search(
         total: events.len(),
         matched: count_matches.then(|| {
             if filtered {
-                matches
+                indexed_count.unwrap_or(matches)
             } else if grouped {
                 sources.len()
             } else {

@@ -1071,6 +1071,8 @@ impl Sources<'_> {
 
 pub(super) struct EventWriter {
     events: Writer<EVENT_BYTES>,
+    last_time: f64,
+    out_of_order: bool,
     disk_order: Option<Writer<ORDERED_EVENT_BYTES>>,
     ends: Writer<END_BYTES>,
     edges: Writer<EDGE_BYTES>,
@@ -1099,6 +1101,9 @@ impl EventWriter {
             self.ends.push(end)?;
         } else {
             self.events.push(meta.0)?;
+            let time = meta.time().unwrap_or(f64::INFINITY);
+            self.out_of_order |= time < self.last_time;
+            self.last_time = time;
             event.searchable_text(&mut self.search_text);
             self.search_block.add(&self.search_text);
             self.pending_search_rows += 1;
@@ -1185,11 +1190,38 @@ impl SearchBlocks<'_> {
 #[derive(Debug)]
 struct EventData {
     events: Table<EVENT_BYTES>,
+    chronology: Option<Table<16>>,
     ends: Table<END_BYTES>,
     order: SourceOrder,
     order_blocks: Table<ORDER_BLOCK_BYTES>,
     edges: Table<EDGE_BYTES>,
     search: Table<SEARCH_BLOCK_BYTES>,
+}
+
+// Most captures already run forward in time. Only build a second order
+// when needed, using the same bounded external sort as the source index.
+fn time_order(
+    events: &Table<EVENT_BYTES>,
+    directory: Option<&Arc<TempDir>>,
+    canceled: &AtomicBool,
+) -> Result<Table<16>, AppError> {
+    let mut rows = events.reader()?;
+    let mut keys = Writer::new(directory, events.len())?;
+    for record in 0..events.len() {
+        check(canceled)?;
+        let time = Event(rows.get(record)?).time().unwrap_or(f64::INFINITY);
+        let mut key = [0; 16];
+        key[..8].copy_from_slice(&time.to_le_bytes());
+        key[8..].copy_from_slice(&(record as u64).to_le_bytes());
+        keys.push(key)?;
+    }
+    sort(keys.finish()?, directory, canceled, |a, b| {
+        compare_position(time_key(a), time_key(b))
+    })
+}
+
+fn time_key(row: &[u8; 16]) -> Position {
+    (f64_at(row, 0), usize_at(row, 8))
 }
 
 fn source_order(
@@ -1311,6 +1343,7 @@ impl EventData {
 
     fn bytes(&self) -> u64 {
         self.events.bytes()
+            + self.chronology.as_ref().map_or(0, Table::bytes)
             + self.ends.bytes()
             + self.order_blocks.bytes()
             + self.edges.bytes()
@@ -1320,6 +1353,12 @@ impl EventData {
                 SourceOrder::Disk(rows) => rows.bytes(),
             }
     }
+}
+
+pub(crate) struct SourcePage {
+    pub(crate) records: Vec<usize>,
+    pub(crate) total: usize,
+    pub(crate) has_previous: bool,
 }
 
 pub(crate) struct Reader<'a> {
@@ -1344,6 +1383,63 @@ impl<'a> Reader<'a> {
 
     pub(crate) fn meta(&mut self, record: usize) -> Result<Event, AppError> {
         self.events.get(record).map(Event)
+    }
+
+    fn timestamp_key(&mut self, record: usize) -> Result<Position, AppError> {
+        Ok((self.meta(record)?.time().unwrap_or(f64::INFINITY), record))
+    }
+
+    // A finding names a small set of supporting records. Don't scan the
+    // entire capture to put that set on the same clock as the event list.
+    pub(crate) fn chronological_selection(
+        &mut self,
+        records: &[usize],
+        after: Option<usize>,
+        before: Option<usize>,
+    ) -> Result<Vec<usize>, AppError> {
+        let start = after.map(|i| self.timestamp_key(i)).transpose()?;
+        let stop = before.map(|i| self.timestamp_key(i)).transpose()?;
+        let mut keys = Vec::new();
+        for &record in records {
+            self.check()?;
+            if record < self.len() {
+                let key = self.timestamp_key(record)?;
+                if start.is_none_or(|value| key > value) && stop.is_none_or(|value| key < value) {
+                    keys.push(key);
+                }
+            }
+        }
+        keys.sort_unstable_by(|&a, &b| compare_position(a, b));
+        keys.dedup_by_key(|key| key.1);
+        Ok(keys.into_iter().map(|(_, record)| record).collect())
+    }
+
+    // Page cursors are original record IDs, even when two events have the
+    // same timestamp. Map the cursor into the sorted order before paging.
+    pub(crate) fn chronological_records(
+        &mut self,
+        after: Option<usize>,
+        before: Option<usize>,
+    ) -> Result<impl DoubleEndedIterator<Item = Result<usize, AppError>> + 'a, AppError> {
+        let mut order = self
+            .data
+            .chronology
+            .as_ref()
+            .map(Table::reader)
+            .transpose()?;
+        let mut locate = |record| {
+            let Some(rows) = &mut order else {
+                return Ok(record);
+            };
+            let key = self.timestamp_key(record)?;
+            lower_bound(0..self.len(), |i| Ok(time_key(&rows.get(i)?) < key))
+        };
+        let start = after.map(&mut locate).transpose()?.map_or(0, |i| i + 1);
+        let stop = before.map(locate).transpose()?.unwrap_or(self.len());
+        Ok((start..stop).map(move |i| match &mut order {
+            Some(rows) => Ok(usize_at(&rows.get(i)?, 8)),
+            None => Ok(i),
+        }))
     }
 
     // The event cursor identifies a source, not a position within its events.
@@ -1414,32 +1510,36 @@ impl<'a> Reader<'a> {
         })
     }
 
-    // Compare only the selected source ranges, retaining at most a page of
-    // record numbers even when a socket has millions of events. A source can
-    // be in record order if any of its timestamps were missing.
-    pub(crate) fn comparison_records(
+    // Scan only the selected source ranges. A source may be stored in record
+    // order if any timestamps are missing, so retain the nearest rows on
+    // either side of a focused event, bounded by the requested page size.
+    pub(crate) fn source_page(
         &mut self,
         sources: &[u64],
         after: Option<usize>,
         before: Option<usize>,
+        focus: Option<(usize, usize)>,
         limit: usize,
-    ) -> Result<Vec<usize>, AppError> {
+    ) -> Result<SourcePage, AppError> {
         let reverse = before.is_some();
         let cursor = before
             .or(after)
-            .map(|i| {
-                self.meta(i)
-                    .map(|event| (event.time().unwrap_or(f64::INFINITY), i))
-            })
+            .map(|i| self.timestamp_key(i))
             .transpose()?;
+        let anchor = focus.map(|(i, _)| self.timestamp_key(i)).transpose()?;
+        let context = focus.map_or(0, |(_, count)| count);
+        let mut prefix = Vec::with_capacity(context);
         let mut page = Vec::with_capacity(limit);
+        let mut total = 0;
+        let mut preceding = 0;
         for &id in sources {
             self.check()?;
             let mut rows = self.ordered(id, false, None, OrderFilter::All)?;
             while let Some(row) = rows.next()? {
-                if row.synthetic() {
+                if row.synthetic() || row.flags & HAS_SOURCE == 0 {
                     continue;
                 }
+                total += 1;
                 let time = if row.time.is_finite() {
                     row.time
                 } else {
@@ -1449,20 +1549,38 @@ impl<'a> Reader<'a> {
                 if cursor.is_some_and(|c| if reverse { key >= c } else { key <= c }) {
                     continue;
                 }
-                let at =
-                    page.partition_point(|&other| if reverse { other > key } else { other < key });
-                if at < limit {
-                    if page.len() == limit {
-                        page.pop();
+                let (rows, capacity, descending) = if anchor.is_some_and(|start| key < start) {
+                    preceding += 1;
+                    (&mut prefix, context, true)
+                } else {
+                    (&mut page, limit, reverse)
+                };
+                let at = rows.partition_point(
+                    |&other| {
+                        if descending { other > key } else { other < key }
+                    },
+                );
+                if at < capacity {
+                    if rows.len() == capacity {
+                        rows.pop();
                     }
-                    page.insert(at, key);
+                    rows.insert(at, key);
                 }
             }
         }
         if reverse {
             page.reverse();
         }
-        Ok(page.into_iter().map(|(_, record)| record).collect())
+        Ok(SourcePage {
+            records: prefix
+                .into_iter()
+                .rev()
+                .chain(page)
+                .map(|(_, record)| record)
+                .collect(),
+            total,
+            has_previous: after.is_some() || preceding > context,
+        })
     }
 
     pub(crate) fn search_blocks(&self, text: &str) -> Result<Option<SearchBlocks<'a>>, AppError> {
@@ -1738,6 +1856,8 @@ impl Index {
         let directory = self.directory();
         Ok(EventWriter {
             events: Writer::new(directory, self.netlog_records)?,
+            last_time: f64::NEG_INFINITY,
+            out_of_order: false,
             disk_order: directory
                 .map(|directory| Writer::new(Some(directory), 0))
                 .transpose()?,
@@ -1760,6 +1880,10 @@ impl Index {
         writer.flush_search_block()?;
         let search = writer.search.finish()?;
         let events = writer.events.finish()?;
+        let chronology = writer
+            .out_of_order
+            .then(|| time_order(&events, self.directory(), canceled))
+            .transpose()?;
         let ends = writer.ends.finish()?;
         let edges = writer.edges.finish()?;
         let order = source_order(
@@ -1779,6 +1903,7 @@ impl Index {
         })?;
         self.data = Some(EventData {
             events,
+            chronology,
             ends,
             order,
             order_blocks,

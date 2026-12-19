@@ -52,11 +52,22 @@ and closes with its originating window.
   The activity strip counts timed events. **View timeline** compares starts,
   failures and socket bytes. A failure count opens matching records in
   **Events**. Choose **Back to Overview** or press Escape to return.
-  Your previous Events search, draft and selection remain available when
-  you next open that tab.
-- **Events** opens a searchable list of **Sources**. Search by hostname, event
+  Returning to **Events** restores your search, draft, selection and
+  reading position.
+- **Events** opens in **Chronological** order. Times are relative to the
+  first observed timed event. Earlier timestamps can have negative offsets.
+  Ties keep their original record order and untimed events come last.
+  Select an event to inspect its fields. **Source history** opens that
+  event in the history of its source. **Show together** beside a related
+  source interleaves both histories by time and keeps the event expanded.
+  You can add another related source from any expanded event in the list.
+  Use **Back to events** to restore the search, page and expanded records.
+  From a request, **Back to request events** restores that request's scope.
+
+  Search by hostname, event
   name, source ID, request method or path, or original request ID and combine
-  this with **Event type**. A matching redirect step appears with its step ID.
+  this with **Event type**. Choose **Sources** to group the results by
+  source. A matching redirect step appears with its step ID.
   **Sort sources** orders all matching sources by observed duration, start
   time or record count before paging. Try `type:URL_REQUEST sort:duration` to
   find the longest requests first, or `-sort:duration` for shortest first.
@@ -76,12 +87,6 @@ and closes with its originating window.
   After following a link, choose **Back to previous source** to return to
   the page you were reading with the same events expanded. You can also
   return after opening the capture in a separate window.
-  Choose **Chronological** to read events in capture order, with times
-  relative to the first observed timed event. Out-of-order events can have
-  negative offsets. Durations appear
-  when a measured interval is available. If you follow a related source,
-  **Back to events** returns to your search, page and expanded records.
-  From a request, **Back to request events** restores that request's scope.
 - **Timeline** starts at the first observed timed event and ends at the last
   observation, including measured span ends. **View earlier events** shows
   earlier timestamps and requests already active at the start of recording.
@@ -90,14 +95,15 @@ and closes with its originating window.
   the event index to show the same activity series at finer resolution,
   including starts, bytes and failures.
   Saved summaries retain the original intervals. **Full capture** restores
-  the original range. Select a column or use the
-  arrow keys. Hold Shift to extend a selection. **Range** shows the subtotal
-  for each row, whose scale is independent of the other rows. **View events
-  in range** finds sources with a record in the interval, including the start
-  and excluding the end. A complete trace event counts once at its start.
-  Open a source for its full history, or choose
-  **Chronological** for just the events in the interval. Untimed events
-  are excluded from ranges.
+  the original range. Drag across the chart in either direction to select
+  a range. Escape cancels a drag. You can also click a column or use the
+  arrow keys and hold Shift to extend the selection. **Range** shows live
+  subtotals for each row. Each row has its own scale. **View events in range**
+  opens the timed records in chronological order, including the start of
+  the first column and excluding the end of the last. A complete trace
+  event counts once at its start. Choose **Adjust range** to return to
+  the active end of the selection or **Sources** to find the matching
+  sources and open their full histories.
 - **DNS** shows recorded lookups, names, addresses and errors. When the log
   includes a host resolver cache, filter it by name, address, network key or
   status. Select a hostname to find its recorded events. Cache errors can
@@ -126,7 +132,7 @@ the records behind the finding or **Full source history** for the whole source.
 
 ### Compare sources and narrow the event list
 
-In **Events**, check two or more sources and choose **Compare**. If you
+In **Events**, choose **Sources**, check two or more sources and choose **Compare**. If you
 already have a source open, checking another includes both. You can also
 Ctrl-click individual rows, Shift-click a range on the page or press Ctrl+A
 in the source list to select that page. Selections survive searches and

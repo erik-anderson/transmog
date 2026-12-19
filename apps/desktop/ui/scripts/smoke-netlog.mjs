@@ -360,6 +360,8 @@ try {
   await search.press("Escape");
   await page.setViewportSize({ width: 1280, height: 820 });
   await details.getByRole("tab", { name: "Events", exact: true }).click();
+  await details.locator(".record-toggle").first().waitFor();
+  await details.getByRole("button", { name: "Sources", exact: true }).click();
   const sources = details.getByRole("group", { name: "Recorded sources" });
   const last = sources.getByRole("button", { name: /TCP_CONNECT_JOB 131/u });
   await last.waitFor();
@@ -451,6 +453,8 @@ try {
   assert.equal(await details.locator('.bin-strip button[aria-pressed="true"]').count(), 2);
   await button("View events in range").click();
   await details.locator(".range-filter").waitFor();
+  await details.locator(".record-toggle").first().waitFor();
+  await button("Sources").click();
   await details.getByText("2 sources", { exact: true }).waitFor();
   await button("Clear range").click();
   await last.waitFor();
@@ -547,6 +551,21 @@ try {
   await details.getByRole("button", { name: "Request 28:2", exact: true }).first().waitFor();
   assert.equal(await details.getByRole("button", { name: "Request 28:1", exact: true }).count(), 0);
   const socketLink = button("Related source SOCKET 31");
+  const joinSocket = socketLink.locator("..").getByRole("button", { name: "Show together" });
+  await joinSocket.press("Enter");
+  const linked = details.getByRole("group", { name: "Linked sources" });
+  await button("URL_REQUEST 28", linked).waitFor();
+  await button("SOCKET 31", linked).waitFor();
+  await details
+    .locator('.record-toggle[aria-expanded="true"]')
+    .filter({ hasText: "URL_REQUEST 28" })
+    .waitFor();
+  await details
+    .locator(".record-toggle")
+    .filter({ hasText: /SOCKET 31.*-118/u })
+    .waitFor();
+  await button("Back to request events").press("Enter");
+  await joinSocket.and(details.locator("button:focus")).waitFor();
   await socketLink.press("Enter");
   await details.getByText("Source 31", { exact: true }).waitFor();
   await button("Back to request events").press("Enter");
@@ -568,9 +587,12 @@ try {
   await destination.getByRole("button", { name: "Show in Traffic", exact: true }).waitFor();
   const responseName = /Response headers.*HTTP 302/u;
   await details.getByRole("button", { name: responseName }).press("Enter");
+  await button("Show together with SOCKET 31").click();
+  await button("SOCKET 31", linked).waitFor();
+  await button("Back to previous source").click();
   await details
     .locator(".related")
-    .getByRole("button", { name: /SOCKET 31/u })
+    .getByRole("button", { name: /^SOCKET 31/u })
     .click();
   const attemptName = /TCP attempt.*192\.0\.2\.31:443.*-118/u;
   await details.getByRole("button", { name: attemptName }).press("Enter");

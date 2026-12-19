@@ -13,8 +13,8 @@
         <button type="button" class="secondary compact-button" ?disabled="{{comparison.length < 2}}" aria-pressed="{{comparing}}" @click="{compare()}">Compare<if condition="comparison.length"> ({{comparison.length}})</if></button>
         <if condition="comparison.length"><button type="button" class="text-button" aria-label="Clear source selection" @click="{clearSelection()}">Clear</button></if>
       </if>
-      <button type="button" class="secondary compact-button" ?disabled="{{navigation}}" aria-pressed="{{grouped}}" @click="{changeMode(true)}">Sources</button>
       <button type="button" class="secondary compact-button" aria-pressed="{{chronological}}" @click="{changeMode(false)}">Chronological</button>
+      <button type="button" class="secondary compact-button" ?disabled="{{navigation}}" aria-pressed="{{grouped}}" @click="{changeMode(true)}">Sources</button>
     </div>
   </if>
   <if condition="summary.clockOffset"><button type="button" class="text-button clock-mode" aria-pressed="{{utc}}" @click="{toggleClock()}">UTC times</button></if>
@@ -66,11 +66,10 @@
     <section class="time-view" aria-label="Activity timeline">
       <if condition="summary.earlierEventCount"><p>{{summary.earlierEventCount}} earlier or already active events outside the timeline. <if condition="summary.originalEventsAvailable"><button type="button" class="text-button" @click="{showEarlier(e)}">View earlier events</button></if></p></if>
       <if condition="activityGap && !focused"><p>{{activityGap}} · <button type="button" class="text-button" @click="{focusActivity()}">Select busiest period</button></p></if>
-      <if condition="outsideRange"><p>{{outsideRange}}</p></if>
       <if condition="!bins.length"><p>No timed activity was recorded.</p></if>
       <if condition="bins.length">
         <div class="time-actions">
-          <strong>{{range.label}}</strong>
+          <strong role="status">{{range.label}}</strong>
           <if condition="summary.originalEventsAvailable"><button type="button" class="secondary compact-button" @click="{showInterval(e)}">View events in range</button></if>
           <if condition="canZoom"><button type="button" class="text-button" @click="{zoomInterval()}">Zoom to selection</button></if>
           <button type="button" class="text-button" @click="{resetTimeline()}">Full capture</button>
@@ -78,6 +77,7 @@
         <if condition="zoomStatus"><p role="status">{{zoomStatus}}</p></if>
         <if condition="focused"><p class="field-help">Showing activity in the selected range.</p></if>
         <if condition="rangeClock"><p class="field-help">{{rangeClock}}</p></if>
+        <p class="field-help">Drag across the chart to select a range. Shift+click or Shift+arrow keys extend it.</p>
         <div class="time-grid">
           <div class="time-row time-head"><span>Activity</span><span class="time-scale"><span>{{timelineStart}}</span><span>{{intervalLabel}} intervals</span><span>{{axisEnd}}</span></span><span>Range</span><span>Total</span></div>
           <div class="time-plot">
@@ -88,12 +88,12 @@
               </svg>
               <strong>{{row.subtotal}}</strong><span>{{row.total}}</span>
             </div></for>
-            <div class="bin-strip" role="group" aria-label="Timeline intervals" w-ref="{binControls}">
-              <for each="bin in bins"><button type="button" key="{{bin.index}}" tabindex="{{bin.tabIndex}}" aria-label="Select interval at {{bin.description}}" title="{{bin.description}}" aria-pressed="{{bin.selected}}" @click="{chooseInterval(bin.index,e)}" @keydown="{timeKey(bin.index,e)}"></button></for>
+            <div class="bin-strip" role="group" aria-label="Timeline intervals" w-ref="{binControls}" @pointermove="{moveDrag(e)}" @pointerup="{finishDrag(e)}" @pointercancel="{cancelDrag(e)}" @lostpointercapture="{cancelDrag(e)}">
+              <for each="bin in bins"><button type="button" key="{{bin.index}}" tabindex="{{bin.tabIndex}}" aria-label="Select interval at {{bin.description}}" title="{{bin.description}}" aria-pressed="{{bin.selected}}" @pointerdown="{startDrag(bin.index,e)}" @click="{chooseInterval(bin.index,e)}" @keydown="{timeKey(bin.index,e)}"></button></for>
             </div>
           </div>
         </div>
-        <p class="field-help">Times start at the first observed event. Select a column or use the arrow keys. Hold Shift to extend the range. Each row uses its own scale. Selections include the entire last column.</p>
+        <p class="field-help"><if condition="outsideRange">{{outsideRange}} · </if>Times start at the first observed event. Each row uses its own scale. Selections include the entire last column.</p>
       </if>
     </section>
   </if>
@@ -187,11 +187,13 @@
     <if condition="summaryDrillDown"><button type="button" class="secondary compact-button" @click="{backToSummary()}">Back to {{tab}}</button></if>
 
     <if condition="summary.originalEventsAvailable">
-    <if condition="!grouped && sourceTrail.length"><button type="button" class="secondary compact-button" @click="{backToSources()}">{{backLabel}}</button></if>
-    <if condition="navigationLabel"><div class="inline-actions"><p>{{navigationLabel}}</p><button type="button" class="secondary compact-button" @click="{clearNavigation()}">Search all events</button></div></if>
+    <div class="event-navigation">
+      <if condition="!grouped && sourceTrail.length"><button type="button" class="secondary compact-button" @click="{backToSources()}">{{backLabel}}</button></if>
+      <if condition="navigationLabel"><span>{{navigationLabel}}</span><button type="button" class="text-button" @click="{clearNavigation()}">Search all events</button></if>
+    </div>
     <if condition="activeRange"><div class="range-filter">
       <span><if condition="activeRange.startMs != null">Capture time </if>{{activeRange.label}}<if condition="grouped"> · Matching sources open with full histories</if></span>
-      <if condition="!activeRange.requestOutcome"><button type="button" class="text-button" @click="{changeTab('Timeline')}">Adjust range</button></if>
+      <if condition="activeRange.startMs != null"><button type="button" class="text-button" @click="{viewTimeline(true)}">Adjust range</button></if>
       <button type="button" class="text-button" @click="{clearIntervalFilter()}"><if condition="activeRange.requestOutcome">Clear outcome</if><if condition="!activeRange.requestOutcome">Clear range</if></button>
     </div></if>
     <form class="event-search" @submit="{submitSearch(e)}">
@@ -257,7 +259,7 @@
       </div>
     </if>
     <div class="source-history" w-ref="{historyPane}" ?data-utc="{{utc}}" tabindex="-1">
-    <if condition="!grouped && activeTab == 'Events' && !navigation.originalRequestId && events.length">
+    <if condition="!grouped && compactEvents">
       <div class="record-controls">
       <span class="field-help"><if condition="!utc">Time from capture start</if><if condition="utc && pageClock">First timed event on page · {{pageClock}}</if></span>
 
@@ -269,13 +271,19 @@
         <div class="record-controls">
         <button type="button" class="secondary compact-button" @click="{backToSources()}">{{backLabel}}</button>
 
-        <if condition="events.length"><if condition="selected.info || comparing">
+        <if condition="compactEvents">
           <button type="button" class="text-button" @click="{toggleAllRecords()}"><if condition="allRecordsOpen">Collapse events</if><if condition="!allRecordsOpen">Expand events</if></button>
-        </if></if>
+        </if>
         </div>
         <if condition="historyStatus"><p role="status">{{historyStatus}}</p></if>
         <if condition="historyError"><p role="alert">{{historyError}}</p><button type="button" class="secondary" @click="{historyPage(0)}">Retry source</button></if>
       </if>
+    </if>
+    <if condition="linked.length">
+      <div class="comparison-key" aria-label="Linked sources" role="group">
+        <for each="item in linked"><button type="button" key="{{item.id}}" class="text-button" data-source-link="linked-{{item.id}}" @click="{selectSource(item.id,e,true)}">{{item.label}}</button></for>
+      </div>
+      <if condition="grouped && !utc"><p class="field-help">Time from capture start</p></if>
     </if>
     <if condition="comparing">
       <div class="comparison-key" aria-label="Compared sources" role="group">
@@ -298,7 +306,10 @@
       </if>
       <if condition="selected.related.length">
       <details class="relationships" ?open="{{selected.related.length < 3}}"><summary>Related activity ({{selected.related.length}})</summary><div class="related">
-        <for each="peer in selected.related"><button type="button" class="text-button" data-source-link="related-{{peer.sourceId}}" @click="{selectSource(peer.sourceId,e,true)}"><span class="source-icon" data-kind="{{peer.icon}}" aria-hidden="true"></span>{{peer.sourceType}} {{peer.displayId}} · {{peer.description}} {{peer.time}}</button></for>
+        <for each="peer in selected.related"><div class="peer">
+          <button type="button" class="text-button" data-source-link="related-{{peer.sourceId}}" @click="{selectSource(peer.sourceId,e,true)}"><span class="source-icon" data-kind="{{peer.icon}}" aria-hidden="true"></span>{{peer.sourceType}} {{peer.displayId}} · {{peer.description}} {{peer.time}}</button>
+          <button type="button" class="text-button" aria-label="Show together with {{peer.sourceType}} {{peer.displayId}}" data-source-link="join-related-{{peer.sourceId}}" @click="{showTogether(null,peer,e)}">Show together</button>
+        </div></for>
       </div></details>
       </if>
       <if condition="selected.info.limited"><p>Some related sources or names are omitted here. See individual events for recorded details.</p></if>
@@ -310,9 +321,9 @@
     <ul class="evidence-list" aria-busy="{{eventBusy}}">
       <for each="event in events"><li key="{{event.index}}" ?data-compact="{{event.line}}">
         <if condition="event.line">
-          <button type="button" class="record-toggle" ?data-failed="{{event.failed}}" aria-expanded="{{event.open}}" @click="{toggleRecord(event.index)}">
+          <button type="button" class="record-toggle" data-record="{{event.index}}" ?data-failed="{{event.failed}}" aria-expanded="{{event.open}}" @click="{toggleRecord(event.index)}">
             <span class="record-time" title="{{event.clock}}"><if condition="utc && event.clockTime">{{event.clockTime}}</if><if condition="!utc || !event.clockTime">{{event.line.time}}</if></span>
-            <span><if condition="event.line.source"><span class="record-source"><span class="source-icon" aria-hidden="true" data-kind="{{event.line.icon}}"></span>{{event.line.source}} </span></if><if condition="event.line.phase"><span class="phase">{{event.line.phase}} </span></if><strong>{{event.line.name}}</strong><if condition="event.line.facts"><span class="record-facts"> {{event.line.facts}}</span></if></span>
+            <span class="record-description"><if condition="event.line.source"><span class="record-source"><span class="source-icon" aria-hidden="true" data-kind="{{event.line.icon}}"></span>{{event.line.source}} </span></if><span><if condition="event.line.phase"><span class="phase">{{event.line.phase}} </span></if><strong>{{event.line.name}}</strong><if condition="event.line.facts"><span class="record-facts"> {{event.line.facts}}</span></if></span></span>
             <if condition="event.line.duration"><span class="duration">{{event.line.duration}}</span></if>
           </button>
         </if>
@@ -321,8 +332,12 @@
         <div class="event-heading"><strong data-copy-text data-copy-surface>{{event.heading}}</strong><if condition="event.host"><strong data-copy-surface data-copy-text>{{event.host}}</strong></if><if condition="event.timing"><span>{{event.timing}}</span></if><span class="field-help">{{event.sourceType}} <if condition="event.sourceOriginalId">{{event.sourceOriginalId}}</if><if condition="!event.sourceOriginalId">{{event.sourceId}}</if><if condition="event.sourceScope"> ({{event.sourceScope}})</if> · {{event.phase}}<if condition="event.failed"> · Failed</if></span></div>
         <p class="field-help"><if condition="event.alreadyActive">Already active at capture start · </if>Record {{event.index}} · <if condition="event.heading != event.eventType"><code data-copy-text data-copy-surface>{{event.eventType}}</code></if><if condition="event.timestampMs != null"> <span>Recorded time {{event.timestampMs}} ms</span><if condition="event.clock"> · {{event.clock}}</if></if><if condition="event.originalRecordIndex != null"> · Record index {{event.originalRecordIndex}}</if></p>
         <dl data-copy-surface><for each="field in event.fields"><div><dt>{{field.label}}</dt><dd>{{field.value}}</dd></div></for></dl>
-        <for each="dependency in event.dependencies"><button type="button" class="text-button" data-source-link="record-{{event.index}}-{{dependency.sourceId}}" @click="{selectSource(dependency.sourceId,e,true)}">Related source {{dependency.sourceType}} <if condition="dependency.sourceDisplayId">{{dependency.sourceDisplayId}}</if><if condition="!dependency.sourceDisplayId">{{dependency.sourceId}}</if></button></for>
+        <for each="dependency in event.links"><div class="inline-actions">
+          <button type="button" class="text-button" data-source-link="record-{{event.index}}-{{dependency.sourceId}}" @click="{selectSource(dependency.sourceId,e,true)}">Related source {{dependency.sourceType}} <if condition="dependency.sourceDisplayId">{{dependency.sourceDisplayId}}</if><if condition="!dependency.sourceDisplayId">{{dependency.sourceId}}</if></button>
+          <if condition="dependency.canJoin"><button type="button" class="secondary compact-button" title="Interleave both source histories by time" data-source-link="join-{{event.index}}-{{dependency.sourceId}}" @click="{showTogether(event,dependency,e)}">Show together</button></if>
+        </div></for>
         <div class="inline-actions">
+          <if condition="!grouped && event.sourceId != null && navigation.sourceId == null"><button type="button" class="text-button" data-source-link="history-{{event.index}}" @click="{selectSource(event.sourceId,e,true,event.index)}">Source history</button></if>
           <if condition="!eventsOnly && !hideEventLinks"><for each="request in event.requests"><span class="request-actions" key="{{request.originalId}}"><button type="button" class="secondary compact-button" @click="{openRequest(request.originalId,request.id,e)}">Request {{request.originalId}}</button> <button type="button" class="text-button" @click="{openRequest(request.originalId,request.id,e,true)}">Show in Traffic</button></span></for></if>
           <if condition="event.rawAvailable"><button type="button" class="original-json" aria-expanded="{{event.expanded}}" @click="{toggleRaw(event.index)}">Original JSON</button></if>
         </div>

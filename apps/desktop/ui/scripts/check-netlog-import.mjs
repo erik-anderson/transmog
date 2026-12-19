@@ -361,6 +361,41 @@ export async function checkNetlogImport(page, root, view) {
   assert.match(await firstBin.getAttribute("title"), /2026-01-01 00:00:00.000 UTC ·/u);
   await clock.click();
   assert.match(await firstBin.getAttribute("title"), /UTC[+−]\d{2}:\d{2}/u);
+  const intervals = captures.locator(".bin-strip button");
+  const selectedBins = captures.locator('.bin-strip button[aria-pressed="true"]');
+  const point = async (index) => {
+    const box = await intervals.nth(index).boundingBox();
+    return [box.x + box.width / 2, box.y + box.height / 2];
+  };
+  await page.mouse.move(...(await point(1)));
+  await page.mouse.down();
+  await page.mouse.move(...(await point(4)));
+  assert.equal(await selectedBins.count(), 4);
+  await captures.getByText("+16 ms to +80 ms", { exact: true }).waitFor();
+  await captures
+    .locator(".time-row")
+    .filter({ hasText: "Timed events" })
+    .getByText("11", { exact: true })
+    .waitFor();
+  await page.mouse.up();
+  assert.equal(await selectedBins.count(), 4);
+  await page.mouse.move(...(await point(5)));
+  await page.mouse.down();
+  await page.mouse.move(...(await point(0)));
+  assert.equal(await selectedBins.count(), 6);
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  assert.equal(await selectedBins.count(), 4);
+  await page.mouse.move(...(await point(3)));
+  await page.mouse.down();
+  await page.mouse.move(...(await point(1)));
+  await page.mouse.up();
+  assert.equal(await selectedBins.count(), 3);
+  await intervals.nth(1).press("Shift+ArrowLeft");
+  assert.equal(await selectedBins.count(), 4);
+  await intervals.nth(2).click();
+  await intervals.nth(4).click({ modifiers: ["Shift"] });
+  assert.equal(await selectedBins.count(), 3);
   await firstBin.press("Enter");
   const zoom = captures.getByRole("button", { name: "Zoom to selection" });
   const fullCapture = captures.getByRole("button", { name: "Full capture" });
@@ -406,9 +441,49 @@ export async function checkNetlogImport(page, root, view) {
   await captures.locator('input[type="search"]:focus').waitFor();
   await tab("Events").click();
   await captures.getByText(/Capture time .*16 ms/).waitFor();
+  await captures.locator(".record-toggle").first().waitFor();
+  assert.equal(
+    await captures.getByRole("button", { name: "Chronological" }).getAttribute("aria-pressed"),
+    "true",
+  );
+  await captures.getByRole("button", { name: "Adjust range" }).press("Enter");
+  await firstBin.and(captures.locator(":focus")).waitFor();
+  await page.keyboard.press("Shift+ArrowRight");
+  assert.equal(await selectedBins.count(), 2);
+  await inRange.press("Enter");
+  await captures.getByText(/Capture time .*32 ms/).waitFor();
   await captures.getByRole("button", { name: "Back to Timeline" }).click();
   await inRange.and(captures.locator("button:focus")).waitFor();
   await tab("Events").click();
+  await captures.locator(".record-toggle").first().click();
+  const together = captures.getByRole("button", { name: "Show together", exact: true });
+  await together.press("Enter");
+  const linked = captures.getByRole("group", { name: "Linked sources" });
+  await linked.getByRole("button", { name: "HOST_RESOLVER 13 (pid 7)" }).waitFor();
+  await linked.getByRole("button", { name: "URL_REQUEST 14" }).waitFor();
+  await captures.locator('.record-toggle[aria-expanded="true"]:focus').waitFor();
+  assert.equal(await captures.locator(".record-toggle").count(), 2);
+  assert.equal(await together.count(), 0);
+  await captures.getByRole("button", { name: "Back to events", exact: true }).click();
+  await together.and(captures.locator(":focus")).waitFor();
+  await page.evaluate(() => {
+    globalThis.__workspaceFixture.deferNetlogSource = 13;
+  });
+  await captures.getByRole("button", { name: "Source history", exact: true }).click();
+  await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseNetlogSearch);
+  const pendingDraft = captures.getByRole("searchbox", { name: "Search events" });
+  await pendingDraft.fill("keep editing");
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.deferNetlogSource = null;
+    state.releaseNetlogSearch();
+    state.releaseNetlogSearch = null;
+  });
+  await captures.getByText("Source 13 (pid 7)", { exact: true }).waitFor();
+  await pendingDraft.and(captures.locator(":focus")).waitFor();
+  assert.equal(await pendingDraft.inputValue(), "keep editing");
+  await captures.getByRole("button", { name: "Back to events", exact: true }).click();
+  await captures.getByRole("button", { name: "Sources", exact: true }).click();
   const sourceList = captures.getByRole("group", { name: "Recorded sources" });
   await sourceList
     .getByRole("checkbox", { name: "Compare HOST_RESOLVER 13 (pid 7)", exact: true })
@@ -443,6 +518,47 @@ export async function checkNetlogImport(page, root, view) {
   await captures.getByRole("button", { name: "Back to sources" }).click();
   await dnsSource.press("Enter");
   assert.equal(await dnsSource.getAttribute("aria-pressed"), "true");
+  await together.click();
+  // Leaving Events during the first list read must keep the pending linked
+  // history, including the expanded record and its return path.
+  await linked.waitFor();
+  await tab("Timeline").click();
+  await page.evaluate(() => {
+    globalThis.__workspaceFixture.deferNetlogSearch = "";
+  });
+  await tab("Events").click();
+  await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseNetlogSearch);
+  await tab("Overview").click();
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.deferNetlogSearch = null;
+    state.releaseNetlogSearch();
+    state.releaseNetlogSearch = null;
+  });
+  await tab("Events").click();
+  await captures.getByText("Loading recorded events…").waitFor({ state: "hidden" });
+  assert.equal(await linked.count(), 1, "Tab switching lost the pending linked history");
+  await captures.locator('.record-toggle[aria-expanded="true"]').waitFor();
+  // The list and the history load separately. Retry only the failed list.
+  await tab("Timeline").click();
+  await page.evaluate(() => {
+    globalThis.__workspaceFixture.failNetlogSearch = "";
+  });
+  await tab("Events").click();
+  await captures.getByText(/Recorded events unavailable/).waitFor();
+  await captures.locator('.record-toggle[aria-expanded="true"]').waitFor();
+  await captures.getByRole("button", { name: "Retry", exact: true }).press("Enter");
+  await dnsSource.waitFor({ state: "attached" });
+  assert.equal(await linked.count(), 1, "Retrying the source list discarded the history");
+  assert.equal(await captures.locator('.record-toggle[aria-expanded="true"]').count(), 1);
+  await linked.getByRole("button", { name: "URL_REQUEST 14" }).click();
+  await captures.getByRole("button", { name: "Back to linked events" }).click();
+  await linked
+    .getByRole("button", { name: "URL_REQUEST 14" })
+    .and(captures.locator(":focus"))
+    .waitFor();
+  await captures.getByRole("button", { name: "Back to previous source" }).click();
+  await together.and(captures.locator(":focus")).waitFor();
   await captures.getByRole("button", { name: "Related source URL_REQUEST 14" }).click();
   assert.equal(await dnsSource.getAttribute("aria-pressed"), "false");
   await captures.getByText("Request startup finished", { exact: true }).waitFor();
@@ -907,6 +1023,54 @@ export async function checkNetlogImport(page, root, view) {
   await summaryPage.waitFor();
   await captures.getByRole("button", { name: "Previous events", exact: true }).press("Enter");
   await captures.getByText("50 of 74 events", { exact: true }).waitFor();
+  const reading = history.locator(".record-toggle").nth(42);
+  await reading.click();
+  await reading.evaluate((row) => row.scrollIntoView({ block: "center" }));
+  const readingTop = await captureScroll.evaluate((el) => el.scrollTop);
+  assert.ok(readingTop > 0);
+  await tab("Timeline").click();
+  await tab("Events").click();
+  await reading.and(captures.locator('[aria-expanded="true"]')).waitFor();
+  assert.equal(await captureScroll.evaluate((el) => el.scrollTop), readingTop);
+  if (wideViewport) {
+    await tab("Events").press("ArrowRight");
+    await page.setViewportSize({ width: 800, height: 600 });
+    await tab("Timeline").press("ArrowLeft");
+    await reading.and(captures.locator('[aria-expanded="true"]')).waitFor();
+    assert.ok(
+      await reading.evaluate((row) => {
+        const bounds = row.getBoundingClientRect();
+        const header = row.closest("netlog-diagnostics").querySelector(".details-bar");
+        const scroller = row.closest(".capture-details-scroll");
+        return (
+          bounds.top >= header.getBoundingClientRect().bottom &&
+          bounds.bottom <= scroller.getBoundingClientRect().bottom
+        );
+      }),
+      "Returning to Events after resizing should keep the expanded event in view",
+    );
+    await page.setViewportSize(wideViewport);
+  }
+  await reading.click();
+  // A new draft while the page is loading takes precedence over the saved position.
+  await tab("Timeline").click();
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.releaseNetlogSearch = null;
+    state.deferNetlogSearch = "DNS_TRANSACTION_QUERY";
+  });
+  await tab("Events").click();
+  await page.waitForFunction(() => !!globalThis.__workspaceFixture.releaseNetlogSearch);
+  await search.fill("a newer draft");
+  await page.evaluate(() => {
+    const state = globalThis.__workspaceFixture;
+    state.deferNetlogSearch = null;
+    state.releaseNetlogSearch();
+  });
+  await reading.waitFor();
+  await search.and(captures.locator(":focus")).waitFor();
+  assert.equal(await search.inputValue(), "a newer draft");
+  assert.equal(await captureScroll.evaluate((el) => el.scrollTop), 0);
   await page.evaluate(() => {
     const state = globalThis.__workspaceFixture;
     state.netlogEvents = state.netlogEventsBeforeSummaryReturn;
@@ -1065,6 +1229,18 @@ export async function checkNetlogImport(page, root, view) {
   await request.getByText("25 events", { exact: true }).waitFor();
   assert.equal(await supporting.inputValue(), "DNS_TRANSACTION_QUERY");
   assert.equal(await requestEventType.inputValue(), "dns");
+  const requestHistory = request
+    .getByRole("button", { name: "Source history", exact: true })
+    .first();
+  await requestHistory.press("Enter");
+  await request.locator('.record-toggle[aria-expanded="true"]:focus').waitFor();
+  await request.getByText("Time from capture start", { exact: true }).waitFor();
+  await request.getByRole("button", { name: "Collapse events", exact: true }).press("Enter");
+  assert.equal(await request.locator('.record-toggle[aria-expanded="true"]').count(), 0);
+  await request.getByRole("button", { name: "Expand events", exact: true }).press("Enter");
+  assert.equal(await request.locator('.record-toggle[aria-expanded="false"]').count(), 0);
+  await request.getByRole("button", { name: "Back to events", exact: true }).click();
+  await requestHistory.and(request.locator(":focus")).waitFor();
   await page.keyboard.press("Escape");
   await supporting.waitFor({ state: "hidden" });
   assert.equal(await finding.evaluate((node) => node === node.getRootNode().activeElement), true);

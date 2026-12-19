@@ -2621,6 +2621,7 @@ await page.addInitScript(
                 (!query.failuresOnly || event.failed) &&
                 (!query.records?.length || query.records.includes(event.index)) &&
                 (!query.compareSources?.length || query.compareSources.includes(event.sourceId)) &&
+                (!query.linkedSources?.length || query.linkedSources.includes(event.sourceId)) &&
                 (query.sourceId == null || query.sourceId === event.sourceId) &&
                 (!query.originalRequestId ||
                   event.requests.some(
@@ -2638,15 +2639,17 @@ await page.addInitScript(
               state.netlogSearchReturned = true;
             }
             const start =
-              query.before != null
-                ? Math.max(
-                    0,
-                    events.findIndex((event) => event.index >= query.before) - query.limit,
-                  )
-                : Math.max(
-                    0,
-                    events.findIndex((event) => event.index > (query.after ?? -1)),
-                  );
+              query.focusRecord != null
+                ? events.findIndex((event) => event.index === query.focusRecord)
+                : query.before != null
+                  ? Math.max(
+                      0,
+                      events.findIndex((event) => event.index >= query.before) - query.limit,
+                    )
+                  : Math.max(
+                      0,
+                      events.findIndex((event) => event.index > (query.after ?? -1)),
+                    );
             const limit =
               state.netlogShortPageAfter != null && query.after === state.netlogShortPageAfter
                 ? 23

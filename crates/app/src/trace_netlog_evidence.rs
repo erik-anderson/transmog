@@ -2181,35 +2181,126 @@ mod tests {
                 |_| true,
             );
             assert!(grouped.events.iter().map(|row| row.index).eq([0, 5]));
-            let page = |after, before| {
-                let result = evidence.events(
-                    &NetlogEventQuery {
-                        compare_sources: vec![31, 32],
-                        limit: Some(2),
-                        after,
-                        before,
-                        ..Default::default()
-                    },
-                    |_| true,
-                );
-                let indices = result
-                    .events
-                    .iter()
-                    .map(|row| row.index)
-                    .collect::<Vec<_>>();
-                (indices, result.previous_cursor, result.next_cursor)
+            let chronological = NetlogEventQuery {
+                chronological: true,
+                count_matches: true,
+                limit: Some(2),
+                ..Default::default()
             };
-            let first = page(None, None);
-            assert_eq!(first, (vec![5, 3], None, Some(3)));
-            let middle = page(first.2, None);
-            assert_eq!(middle, (vec![4, 0], Some(4), Some(0)));
-            let last = page(middle.2, None);
-            assert_eq!(last, (vec![1, 2], Some(1), None));
-            assert_eq!(page(None, last.1), middle);
-            assert_eq!(page(None, middle.1), first);
-            assert_eq!(page(Some(6), None), (vec![], None, None));
-            assert_eq!(page(None, Some(usize::MAX)), (vec![], None, None));
+            assert_linked_pages(&evidence, &chronological);
+            for scope in [
+                chronological,
+                NetlogEventQuery {
+                    compare_sources: vec![31, 32],
+                    limit: Some(2),
+                    ..Default::default()
+                },
+            ] {
+                let page = |after, before| {
+                    let result = evidence.events(
+                        &NetlogEventQuery {
+                            after,
+                            before,
+                            ..scope.clone()
+                        },
+                        |_| true,
+                    );
+                    let indices = result
+                        .events
+                        .iter()
+                        .map(|row| row.index)
+                        .collect::<Vec<_>>();
+                    (indices, result.previous_cursor, result.next_cursor)
+                };
+                let first = page(None, None);
+                assert_eq!(first, (vec![5, 3], None, Some(3)));
+                let middle = page(first.2, None);
+                assert_eq!(middle, (vec![4, 0], Some(4), Some(0)));
+                let last = page(middle.2, None);
+                assert_eq!(last, (vec![1, 2], Some(1), None));
+                assert_eq!(page(None, last.1), middle);
+                assert_eq!(page(None, middle.1), first);
+                assert_eq!(page(Some(6), None), (vec![], None, None));
+                assert_eq!(page(None, Some(usize::MAX)), (vec![], None, None));
+            }
         }
+    }
+
+    fn assert_linked_pages(evidence: &NetlogEvidence, chronological: &NetlogEventQuery) {
+        let focused = evidence.events(
+            &NetlogEventQuery {
+                source_id: Some(31),
+                focus_record: Some(2),
+                ..chronological.clone()
+            },
+            |_| true,
+        );
+        assert_eq!(focused.matched, Some(3));
+        assert_eq!(focused.previous_cursor, Some(2));
+        assert_eq!(focused.events[0].index, 2);
+        let previous = evidence.events(
+            &NetlogEventQuery {
+                source_id: Some(31),
+                before: focused.previous_cursor,
+                ..chronological.clone()
+            },
+            |_| true,
+        );
+        assert!(previous.events.iter().map(|row| row.index).eq([3, 0]));
+        assert!(previous.events[0].source_info.is_some());
+        assert!(previous.events[1].source_info.is_none());
+        assert_eq!(previous.previous_cursor, None);
+        assert_eq!(previous.next_cursor, Some(0));
+        let linked = evidence.events(
+            &NetlogEventQuery {
+                linked_sources: vec![31, 32, 31],
+                focus_record: Some(4),
+                ..chronological.clone()
+            },
+            |_| true,
+        );
+        assert_eq!(linked.matched, Some(6));
+        assert!(linked.events.iter().map(|row| row.index).eq([4, 0]));
+        assert_eq!(linked.previous_cursor, Some(4));
+        let context = evidence.events(
+            &NetlogEventQuery {
+                linked_sources: vec![31, 32],
+                focus_record: Some(0),
+                limit: Some(8),
+                ..chronological.clone()
+            },
+            |_| true,
+        );
+        assert!(
+            context
+                .events
+                .iter()
+                .map(|row| row.index)
+                .eq([3, 4, 0, 1, 2])
+        );
+        assert_eq!(context.previous_cursor, Some(3));
+        let supporting = evidence.events(
+            &NetlogEventQuery {
+                records: vec![0, 2, 3, 4, 4, 5],
+                after: Some(3),
+                ..chronological.clone()
+            },
+            |_| true,
+        );
+        assert!(supporting.events.iter().map(|row| row.index).eq([4, 0]));
+        assert_eq!(supporting.next_cursor, Some(0));
+        let range = evidence.events(
+            &NetlogEventQuery {
+                start_ms: Some(3.0),
+                end_ms: Some(8.0),
+                linked_sources: vec![31],
+                focus_record: Some(0),
+                ..chronological.clone()
+            },
+            |_| true,
+        );
+        assert_eq!(range.matched, Some(1));
+        assert!(range.events.iter().map(|row| row.index).eq([3]));
     }
 
     #[test]
