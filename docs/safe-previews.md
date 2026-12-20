@@ -33,10 +33,11 @@ than the media-type header, selects a raster decoder.
 `transmog-preview-worker` is a one-shot helper. A trusted bootstrap leases a
 profileless, zero-capability AppContainer identity and assigns its suspended
 child to a kill-on-close Job Object with a 384 MiB process-memory limit and all Job UI
-restrictions, then resumes it. The child verifies both boundaries and checks
-that it has no writable temp directory or AppContainer registry storage before
-reading its bounded standard-input frame. It has no network, filesystem,
-registry, clipboard, window, child-process, or certificate capability.
+restrictions, then resumes it. Before reading its bounded standard-input
+frame, the child verifies both boundaries and its restricted environment.
+It has no network, filesystem, registry, clipboard, window, child-process,
+or certificate capability. Windows integration tests verify storage isolation
+without making temp or registry access checks part of decoding.
 
 The decoder accepts dimensions no larger than 8192 by 8192, at most 40 million
 pixels, and a 256 MiB decoder allocation budget. Only one decoded frame is

@@ -558,8 +558,8 @@ impl Application {
             let snapshot = self
                 .visualizers
                 .registry
-                .snapshot(&extension)
-                .map_err(|_| unavailable())?;
+                .activation_snapshot(&extension)
+                .map_err(worker_failure)?;
             let entry = snapshot
                 .manifest
                 .visualizers

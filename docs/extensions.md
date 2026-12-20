@@ -14,8 +14,8 @@ those declarations, runs the JavaScript in an isolated worker and renders the
 result. The installed `transmog-script-host.exe` runs both visualizer and
 traffic-script workers. Each worker has an exclusive AppContainer identity,
 Job Object and IPC session. The host releases the identity when the process
-exits. Workers get no persistent profile, writable temp directory or registry
-store. The standalone extension host is a development fixture.
+exits. The launcher creates no worker profile and grants no temp or registry
+storage. The standalone extension host is a development fixture.
 
 The [bundled MAPI/HTTP extension](../extensions/mapi/README.md) uses these same
 interfaces. Its header viewer works independently of the body parser. See its
@@ -272,8 +272,9 @@ choice forward without opening code. MAPI migrates `com.transmog.mapi` to
 `net.transmog.mapi`; user-installed entries are never migrated by this path.
 
 Registering an unpacked developer directory reads only its manifest. Activation
-uses pinned local directory handles, rejects reparse points and links, bounds
-every file read and collects an immutable snapshot. Source lengths and digests
+uses pinned local directory handles, rejects reparse points, symbolic links and
+hard links, bounds every file read and collects an immutable snapshot. Use
+regular file copies for shared sources. Source lengths and digests
 are calculated for that snapshot, so unpacked `files` entries can contain just
 `{"path":"main.js"}`: both `bytes` and `sha256` may be omitted. Authors still
 inventory every declared file, but do not maintain lengths or hashes after edits.
@@ -681,6 +682,12 @@ bypass. The helper verifies its AppContainer and Job Object boundary before
 reading code or traffic. Before any extension module initializes, V8 string-code
 generation is disabled and network, filesystem, subprocess, environment, timer,
 WebAssembly and Deno/Node globals are unavailable.
+
+The desktop reads the declared files with the user's permissions and sends
+the verified snapshot over the worker's input pipe. The worker resolves
+modules from those bytes. It needs no access to the source folder, package
+archive or desktop settings. Loading an extension never changes file permissions
+on the helper, extension or AppData folder. The worker receives no MCP access key.
 
 The manifest requires `runtime: "javascript-es2022"`, independently of the package
 and visualizer API versions. Executable entries and dependencies are `.js` or

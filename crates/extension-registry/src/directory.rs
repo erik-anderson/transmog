@@ -111,7 +111,25 @@ impl Directory {
     }
     pub(super) fn bytes(&self, name: &str, max: usize) -> Result<Vec<u8>, Error> {
         let file = self.file(name)?;
-        if file.metadata()?.len() > max as u64 {
+        // A hard link can name private host data without traversing a
+        // reparse point. Check the same handle we are about to read.
+        #[cfg(windows)]
+        let (links, length) = {
+            let info = winapi_util::file::information(&file)?;
+            (info.number_of_links(), info.file_size())
+        };
+        #[cfg(unix)]
+        let (links, length) = {
+            use std::os::unix::fs::MetadataExt as _;
+            let info = file.metadata()?;
+            (info.nlink(), info.len())
+        };
+        if links > 1 {
+            return Err(invalid(
+                "Replace hard links in the extension folder with file copies",
+            ));
+        }
+        if length > max as u64 {
             return Err(Error::Limit);
         }
         let mut bytes = Vec::new();

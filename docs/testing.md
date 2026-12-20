@@ -91,8 +91,8 @@ access to the table or Git Bash reports `NtCreateDirectoryObject` with status
 ### Stale Transmog AppContainer profiles
 
 Windows sandbox hosts lease `Transmog.Derived.<namespace>.<slot>` SIDs.
-When the pool is busy or excluded, the host uses a one-use
-`Transmog.Ephemeral.<nonce>` SID. Launching a worker should leave no new
+If the host cannot find a free slot and verify it has no leftover storage,
+it uses a one-use `Transmog.Ephemeral.<nonce>` SID. A worker should leave no new
 package directory, registry store or network inventory entry. Profiles named
 `Transmog.Isolated.<namespace>.<slot>` may remain from earlier development
 builds. Leave these out of per-launch cleanup.
@@ -101,15 +101,27 @@ Run the sandbox tests on a Windows host. Unit tests cover the difference
 between an ordinary lowbox token and LPAC and simulate loopback exemptions
 without editing machine settings. The `LifecycleTest` pool checks the actual
 worker SID, concurrent leases, case-insensitive reuse, absent profiles,
-skipping an occupied slot, cancellation and abrupt termination of the
-supervisor or bootstrap. It queries the worker's effective process, memory,
-UI and kill-on-close job limits and probes file and registry permissions
-one right at a time. The test also reserves
-all 64 slots, starts a worker with a fresh SID, then verifies that the next
-worker returns to the pool once the slots are free.
+cancellation and abrupt termination of the supervisor or bootstrap.
+It places a temporary file and a volatile registry key at an unregistered
+test identity's storage locations in turn and verifies that each prevents
+reuse. It queries the worker's effective process, memory, UI and
+kill-on-close job limits and checks the exact errors for individual
+temp directory and registry permissions. A synthetic MCP access key must
+stay out of the worker environment. The host verifies its own file access
+before checking that the worker cannot read or modify a temp file, a
+mock MCP configuration or an extension source file in a disposable local
+AppData folder. The test also reserves all 64 slots, starts a worker with a
+fresh SID, then verifies that the next worker returns to the pool once the
+slots are free.
+
+The extension tests run a snapshot after removing its source directory.
+They also check that a hard link to a private file blocks activation and
+packaging, that activation errors omit raw manifest data and that replacing
+the link with a regular file restores access.
 
 ```text
 python scripts/dev-env.py --run cargo test -p transmog-process-sandbox
+python scripts/dev-env.py --run cargo test -p transmog-extension-registry -p transmog-extension-host -p transmog-script-host
 ```
 
 Agents may remove old, inactive per-launch Transmog profiles for the current user

@@ -219,8 +219,8 @@ impl Application {
         let snapshot = self
             .visualizers
             .registry
-            .snapshot(&request.activation.extension_id)
-            .map_err(|_| unavailable())?;
+            .activation_snapshot(&request.activation.extension_id)
+            .map_err(worker_failure)?;
         let declaration = snapshot
             .manifest
             .visualizers

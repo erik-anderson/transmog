@@ -41,8 +41,8 @@ mod probe {
     use transmog_process_sandbox::SupervisedChild;
     use windows_sys::Win32::{
         Foundation::{
-            ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, LocalFree, WAIT_ABANDONED,
-            WAIT_OBJECT_0,
+            E_ACCESSDENIED, E_INVALIDARG, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+            ERROR_SUCCESS, LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0,
         },
         Security::{
             Authorization::ConvertSidToStringSidW,
@@ -54,8 +54,9 @@ mod probe {
             TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY, TokenAppContainerSid,
         },
         Storage::FileSystem::{
-            FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_DELETE_ON_CLOSE, FILE_READ_DATA, FILE_WRITE_DATA,
+            DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA, FILE_DELETE_CHILD,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE, FILE_READ_DATA,
+            FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
         },
         System::{
             Com::CoTaskMemFree,
@@ -70,9 +71,11 @@ mod probe {
                 JobObjectExtendedLimitInformation, QueryInformationJobObject,
             },
             Registry::{
-                HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_CREATED_NEW_KEY,
-                REG_OPTION_VOLATILE, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegOpenKeyExW,
+                HKEY_CURRENT_USER, KEY_CREATE_SUB_KEY, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE,
+                KEY_SET_VALUE, REG_CREATED_NEW_KEY, REG_OPTION_OPEN_LINK, REG_OPTION_VOLATILE,
+                RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegOpenKeyExW,
             },
+            SystemServices::MAXIMUM_ALLOWED,
             Threading::{
                 CREATE_NO_WINDOW, CreateMutexW, OpenProcess, OpenProcessToken,
                 PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
@@ -161,27 +164,42 @@ mod probe {
         }
     }
 
-    fn assert_profileless(slot: u32) {
-        let name = moniker(slot);
+    fn assert_slot_unregistered(slot: u32) {
         let sid = sid_for_slot(slot);
         assert_unregistered(sid);
         // SAFETY: sid_for_slot returned an owned SID.
         unsafe { FreeSid(sid) };
-        let folder = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+    }
+
+    fn package_path(slot: u32) -> PathBuf {
+        dirs::data_local_dir()
+            .expect("the lifecycle fixture needs the current user's local app data folder")
             .join("Packages")
-            .join(&name);
-        assert!(!folder.try_exists().unwrap());
+            .join(moniker(slot))
+    }
+
+    fn assert_profileless(slot: u32) {
+        assert_slot_unregistered(slot);
+        assert_eq!(
+            fs::symlink_metadata(package_path(slot)).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        let name = moniker(slot);
         let mut key = std::ptr::null_mut();
         // SAFETY: open only. The key must not exist in the supervising user account.
         let result = unsafe {
             RegOpenKeyExW(
                 HKEY_CURRENT_USER,
                 wide(&format!(r"{STORAGE}\{name}")).as_ptr(),
-                0,
+                REG_OPTION_OPEN_LINK,
                 KEY_QUERY_VALUE,
                 &raw mut key,
             )
         };
+        if result == ERROR_SUCCESS {
+            // SAFETY: close the unexpected key before reporting the failed assertion.
+            unsafe { RegCloseKey(key) };
+        }
         assert!(matches!(
             result,
             ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND
@@ -232,11 +250,10 @@ mod probe {
         assert_eq!(ui.UIRestrictionsClass & restrictions, restrictions);
     }
 
-    pub(super) fn worker() {
-        transmog_process_sandbox::verify_current_process().unwrap();
-        assert_worker_job();
+    fn assert_worker_storage() {
         for name in [
             "TRANSMOG_SANDBOX_SUPERVISOR",
+            "TRANSMOG_ACCESS_KEY",
             "LOCALAPPDATA",
             "APPDATA",
             "USERPROFILE",
@@ -245,21 +262,69 @@ mod probe {
         ] {
             assert!(std::env::var_os(name).is_none());
         }
-        for right in [KEY_QUERY_VALUE, KEY_SET_VALUE] {
+        // With no temp environment Windows can return a system directory.
+        // Test each right independently so a single denied bit cannot mask a grant.
+        let temp = std::env::temp_dir();
+        for right in [
+            FILE_ADD_FILE,
+            FILE_ADD_SUBDIRECTORY,
+            FILE_WRITE_EA,
+            FILE_WRITE_ATTRIBUTES,
+            FILE_DELETE_CHILD,
+            DELETE,
+            WRITE_DAC,
+            WRITE_OWNER,
+        ] {
+            let error = OpenOptions::new()
+                .access_mode(right)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&temp)
+                .expect_err("worker acquired write access to its temp directory");
+            assert!(
+                matches!(
+                    error.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::NotFound
+                ),
+                "temp directory access {right:#x}: {error}"
+            );
+        }
+        for right in [
+            MAXIMUM_ALLOWED,
+            KEY_QUERY_VALUE,
+            KEY_ENUMERATE_SUB_KEYS,
+            KEY_SET_VALUE,
+            KEY_CREATE_SUB_KEY,
+            DELETE,
+            WRITE_DAC,
+            WRITE_OWNER,
+        ] {
             let mut key = std::ptr::null_mut();
             // SAFETY: the output is writable and no keys are created.
             let code = unsafe { GetAppContainerRegistryLocation(right, &raw mut key) };
-            assert!(matches!(
-                code.cast_unsigned(),
-                0x8007_0005 | 0x8007_0002 | 0x8007_0003
-            ));
+            if !key.is_null() {
+                // SAFETY: close any unexpected registry handle before failing the test.
+                unsafe { RegCloseKey(key) };
+            }
             assert!(key.is_null());
+            assert!(
+                matches!(code, E_ACCESSDENIED | E_INVALIDARG)
+                    || matches!(code.cast_unsigned(), 0x8007_0002 | 0x8007_0003),
+                "AppContainer registry access {right:#x}: {code:#x}"
+            );
         }
+    }
+
+    pub(super) fn worker() {
+        transmog_process_sandbox::verify_current_process().unwrap();
+        assert_worker_job();
+        assert_worker_storage();
         println!("{}", std::process::id());
-        let mut filename = String::new();
-        std::io::stdin().read_line(&mut filename).unwrap();
-        check_canary_access(Path::new(filename.trim()), false);
-        println!("denied");
+        let mut checked = 0;
+        for path in std::io::stdin().lines() {
+            check_canary_access(Path::new(&path.unwrap()), false);
+            checked += 1;
+        }
+        println!("denied {checked}");
         std::io::stdout().flush().unwrap();
         std::thread::sleep(Duration::from_secs(30));
     }
@@ -302,6 +367,7 @@ mod probe {
                 .arg(mode)
                 // Supervisor settings never reach the worker.
                 .env("LOCALAPPDATA", std::env::temp_dir())
+                .env("TRANSMOG_ACCESS_KEY", "sandbox-test-only")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit()),
@@ -315,18 +381,37 @@ mod probe {
         if slot != FRESH {
             assert_profileless(slot);
         }
-        let path = std::env::temp_dir().join(format!("transmog-sandbox-probe-{}.tmp", child.id()));
-        let mut canary = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-            .open(&path)
+        // Use ordinary inherited permissions in a private fixture. Never open
+        // the real desktop profile or give its location to the test process.
+        let app = tempfile::Builder::new()
+            .prefix("Transmog.SandboxTest-")
+            .tempdir_in(dirs::data_local_dir().unwrap())
             .unwrap();
-        canary.write_all(b"private").unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"private");
-        check_canary_access(&path, true);
-        writeln!(child.take_stdin().unwrap(), "{}", path.display()).unwrap();
-        assert_eq!(output.next().unwrap().unwrap(), "denied");
+        let extensions = app.path().join("extensions");
+        fs::create_dir(&extensions).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let paths = [
+            temp.path().join("private.tmp"),
+            app.path().join("mcp-workspace-access.json"),
+            extensions.join("main.js"),
+        ];
+        let mut input = child.take_stdin().unwrap();
+        for path in &paths {
+            fs::File::create_new(path)
+                .unwrap()
+                .write_all(b"private")
+                .unwrap();
+            assert_eq!(fs::read(path).unwrap(), b"private");
+            check_canary_access(path, true);
+            writeln!(input, "{}", path.display()).unwrap();
+        }
+        drop(input);
+        assert_eq!(
+            output.next().unwrap().unwrap(),
+            format!("denied {}", paths.len())
+        );
+        temp.close().unwrap();
+        app.close().unwrap();
         Worker { child, slot, pid }
     }
 
@@ -414,7 +499,23 @@ mod probe {
         assert_profileless(first.slot);
         // A pre-existing store must cause the slot to be skipped even if
         // there is no registered profile for its SID.
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(package_path(first.slot))
+            .unwrap();
+        assert_slot_unregistered(first.slot);
+        let alternate = start("--bootstrap");
+        assert_ne!(
+            first.slot, alternate.slot,
+            "reused existing package storage"
+        );
+        drop(alternate);
+        drop(file);
+        assert_profileless(first.slot);
         let marker = RegistryMarker::create(first.slot);
+        assert_slot_unregistered(first.slot);
         let second = start("--bootstrap");
         assert_ne!(first.slot, second.slot, "reused existing registry storage");
         drop(marker);
@@ -455,6 +556,8 @@ mod probe {
 
         let mut owner = Command::new(std::env::current_exe().unwrap())
             .arg("--owner")
+            // The fixture and bootstrap must both use the Windows known folder.
+            .env("LOCALAPPDATA", std::env::temp_dir())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

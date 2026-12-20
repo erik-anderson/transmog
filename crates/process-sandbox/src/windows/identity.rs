@@ -2,43 +2,32 @@
 
 use super::{Handle, SandboxIdentity, wide};
 use std::{
-    ffi::OsString,
-    fs::{self, OpenOptions},
+    fs,
     io::ErrorKind,
-    os::windows::{ffi::OsStringExt, fs::OpenOptionsExt},
-    path::{Path, PathBuf},
+    path::Path,
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
     Foundation::{
-        DuplicateHandle, E_ACCESSDENIED, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
-        ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
-        GetLastError, LocalFree, SetLastError,
+        DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
+        ERROR_INVALID_HANDLE, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GetLastError, LocalFree,
+        SetLastError,
     },
     NetworkManagement::WindowsFirewall::NetworkIsolationGetAppContainerConfig,
     Security::{
         Authorization::ConvertSidToStringSidW,
         EqualSid, FreeSid,
-        Isolation::{
-            DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
-            GetAppContainerRegistryLocation,
-        },
+        Isolation::{DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath},
         PSID, SID_AND_ATTRIBUTES,
-    },
-    Storage::FileSystem::{
-        DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_DELETE_CHILD,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES, FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
     },
     System::{
         Com::CoTaskMemFree,
         Memory::{GetProcessHeap, HeapFree},
         Registry::{
-            HKEY_CURRENT_USER, KEY_CREATE_SUB_KEY, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE,
-            KEY_SET_VALUE, REG_OPTION_OPEN_LINK, RegCloseKey, RegOpenKeyExW,
+            HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_OPTION_OPEN_LINK, RegCloseKey, RegOpenKeyExW,
         },
         Threading::{CreateMutexW, GetCurrentProcess},
     },
-    UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath},
 };
 
 // Match the largest single supervisor's process limit. Use a separate
@@ -57,30 +46,8 @@ fn fresh_name() -> Result<String, String> {
     ))
 }
 
-fn local_app_data() -> Result<PathBuf, String> {
-    let mut path = null_mut();
-    // SAFETY: request the current user's folder and consume the owned output.
-    let result =
-        unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, null_mut(), &raw mut path) };
-    if result < 0 || path.is_null() {
-        // SAFETY: CoTaskMemFree also accepts a null pointer.
-        unsafe { CoTaskMemFree(path.cast()) };
-        return Err("sandbox profile folder is unavailable".into());
-    }
-    // SAFETY: the successful call supplied a terminated string.
-    unsafe {
-        let mut len = 0;
-        while *path.add(len) != 0 {
-            len += 1;
-        }
-        let folder = OsString::from_wide(std::slice::from_raw_parts(path, len));
-        CoTaskMemFree(path.cast());
-        Ok(folder.into())
-    }
-}
-
-// A missing file or key is safe. An inaccessible or inconsistent entry
-// disqualifies only that SID, so continue looking for a clean one.
+// An unregistered SID can still have orphaned storage. Treat these known
+// locations as a veto on reuse, never a prerequisite for a one-use SID.
 fn storage_absent(packages: &Path, name: &str) -> bool {
     if !matches!(fs::symlink_metadata(packages.join(name)), Err(e) if e.kind() == ErrorKind::NotFound)
     {
@@ -176,21 +143,25 @@ pub(super) struct Identity {
 impl Identity {
     pub(super) fn acquire(identity: SandboxIdentity) -> Result<Self, String> {
         let policy = LoopbackPolicy::read()?;
-        Self::select(identity.namespace, |candidate, _| policy.exempts(candidate))
+        let packages = dirs::data_local_dir().map(|root| root.join("Packages"));
+        Self::select(identity.namespace, packages.as_deref(), |candidate, _| {
+            policy.exempts(candidate)
+        })
     }
 
     fn select(
         namespace: &str,
+        packages: Option<&Path>,
         mut exempt: impl FnMut(&Self, &str) -> bool,
     ) -> Result<Self, String> {
         // AppContainer names are case-insensitive, kernel object names are
         // case-sensitive. Every spelling of a SID must take the same lease.
         let namespace = namespace.to_ascii_lowercase();
-        let packages = local_app_data()?.join("Packages");
-        for slot in 0..SLOTS + FRESH_ATTEMPTS {
+        let pool_size = if packages.is_some() { SLOTS } else { 0 };
+        for slot in 0..pool_size + FRESH_ATTEMPTS {
             // The pool limits the number of stable names, not concurrency.
             // Supervisors still enforce their own worker limits.
-            let name = if slot < SLOTS {
+            let name = if slot < pool_size {
                 format!("Transmog.Derived.{namespace}.{slot}")
             } else {
                 fresh_name()?
@@ -229,7 +200,7 @@ impl Identity {
             // elevation or overwrite a user's loopback settings on launch.
             if !exempt(&identity, &name)
                 && identity.unregistered()?
-                && storage_absent(&packages, &name)
+                && (slot >= pool_size || packages.is_some_and(|root| storage_absent(root, &name)))
             {
                 return Ok(identity);
             }
@@ -288,27 +259,25 @@ impl Drop for Identity {
 }
 
 #[test]
-fn existing_package_path_disqualifies_the_identity() {
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
-
-    let root = std::env::temp_dir();
-    let name = fresh_name().unwrap();
-    assert!(storage_absent(&root, &name));
-    let marker = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-        .open(root.join(&name))
+fn unavailable_storage_root_skips_reuse() {
+    // Cover both a failed known-folder lookup and a root whose contents
+    // cannot be inspected. Neither should prevent a fresh launch.
+    for root in [None, Some(Path::new("invalid\0root"))] {
+        let mut fresh = false;
+        let _identity = Identity::select("MissingRootTest", root, |_, name| {
+            fresh = name.starts_with("Transmog.Ephemeral.");
+            assert!(root.is_some() || fresh);
+            false
+        })
         .unwrap();
-    assert!(!storage_absent(&root, &name));
-    drop(marker);
-    assert!(storage_absent(&root, &name));
+        assert!(fresh);
+    }
 }
 
 #[test]
 fn a_loopback_exception_skips_only_the_affected_identity() {
     let mut lookups = 0;
-    let _selected = Identity::select("ExemptionTest", |_, _| {
+    let _selected = Identity::select("ExemptionTest", Some(Path::new(".")), |_, _| {
         lookups += 1;
         lookups == 1
     })
@@ -320,7 +289,7 @@ fn a_loopback_exception_skips_only_the_affected_identity() {
 fn exempt_pool_uses_distinct_profileless_identities_and_checks_them_too() {
     let select = || {
         let mut checked_fresh = false;
-        let identity = Identity::select("OverflowTest", |_, name| {
+        let identity = Identity::select("OverflowTest", Some(Path::new(".")), |_, name| {
             if name.starts_with("Transmog.Derived.") {
                 return true;
             }
@@ -337,62 +306,5 @@ fn exempt_pool_uses_distinct_profileless_identities_and_checks_them_too() {
     let second = select();
     // SAFETY: both identities own their SIDs throughout the comparison.
     assert_eq!(unsafe { EqualSid(first.sid, second.sid) }, 0);
-    assert!(Identity::select("OverflowTest", |_, _| true).is_err());
-}
-
-pub(super) fn verify_storage() -> Result<(), String> {
-    // The worker receives no user or application storage locations. On
-    // Windows the temp API can still return the system directory. Check
-    // individual write rights there without trying to create anything.
-    for key in ["LOCALAPPDATA", "APPDATA", "USERPROFILE", "TEMP", "TMP"] {
-        if std::env::var_os(key).is_some() {
-            return Err("unexpected sandbox storage environment".into());
-        }
-    }
-    let temp = std::env::temp_dir();
-    for access in [
-        FILE_ADD_FILE,
-        FILE_ADD_SUBDIRECTORY,
-        FILE_WRITE_EA,
-        FILE_WRITE_ATTRIBUTES,
-        FILE_DELETE_CHILD,
-        DELETE,
-        WRITE_DAC,
-        WRITE_OWNER,
-    ] {
-        match OpenOptions::new()
-            .access_mode(access)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(&temp)
-        {
-            Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::NotFound) => (),
-            _ => {
-                return Err(format!(
-                    "sandbox temp directory access check failed ({access})"
-                ));
-            }
-        }
-    }
-    for access in [
-        KEY_QUERY_VALUE,
-        KEY_ENUMERATE_SUB_KEYS,
-        KEY_SET_VALUE,
-        KEY_CREATE_SUB_KEY,
-        DELETE,
-        WRITE_DAC,
-        WRITE_OWNER,
-    ] {
-        let mut key = null_mut();
-        // SAFETY: key is writable, and any returned registry handle is closed.
-        let result = unsafe { GetAppContainerRegistryLocation(access, &raw mut key) };
-        if !key.is_null() {
-            // SAFETY: this key was returned by GetAppContainerRegistryLocation.
-            unsafe { RegCloseKey(key) };
-        }
-        if result != E_ACCESSDENIED && !matches!(result.cast_unsigned(), 0x8007_0002 | 0x8007_0003)
-        {
-            return Err(format!("sandbox registry access check failed ({access})"));
-        }
-    }
-    Ok(())
+    assert!(Identity::select("OverflowTest", Some(Path::new(".")), |_, _| true).is_err());
 }

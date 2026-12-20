@@ -609,6 +609,18 @@ impl Registry {
         let entry = self.enabled_entry(id)?;
         self.entry_snapshot(&entry)
     }
+    /// Loads an enabled revision for a visualizer or its debugger.
+    /// # Errors
+    /// Preserves host-authored validation advice without exposing raw file,
+    /// archive or parser errors in activation diagnostics.
+    pub fn activation_snapshot(&self, id: &str) -> Result<Snapshot, Failure> {
+        self.snapshot(id).map_err(|error| match error {
+            Error::Invalid(reason) => {
+                Failure::new(transmog_extensions::FailureKind::Validation, &reason)
+            }
+            other => management_failure(other),
+        })
+    }
     /// Reads verified installed sources without activating or enabling an extension.
     /// # Errors
     /// Rejects missing packages and unsafe or unavailable developer files.
@@ -697,7 +709,7 @@ impl Registry {
             return Err(management_failure(invalid("Activation was canceled")));
         }
         let watch = watch::prepare(&entry);
-        let snapshot = self.snapshot(id).map_err(management_failure)?;
+        let snapshot = self.activation_snapshot(id)?;
         let digest = snapshot.digest.clone();
         if debug
             .as_ref()

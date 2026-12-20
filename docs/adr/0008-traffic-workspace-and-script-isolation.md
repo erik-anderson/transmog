@@ -52,11 +52,14 @@ can still contain mistakes or compromised dependencies.
    on demand. A named mutex reserves each identity across concurrent desktop
    sessions. The bootstrap derives a SID from a case-normalized
    `Transmog.Derived.<namespace>.<slot>` name without registering a profile.
-   It skips slots with existing profiles, file or registry storage, or saved
-   loopback exemptions. If all 64 slots are busy or excluded, the bootstrap
-   derives a one-use SID from a random `Transmog.Ephemeral.<nonce>` name
-   and applies the same lease and isolation checks. Supervisor limits still
-   apply. Launch never edits Windows exemptions or storage ACLs.
+   It skips slots with existing profiles or saved loopback exemptions.
+   Before reuse, it also checks for leftover package files and registry
+   storage because either can survive without a registered profile. If the
+   bootstrap cannot verify any slot is safe to reuse, it derives
+   a one-use SID from a random `Transmog.Ephemeral.<nonce>` name. Both paths
+   require an exclusive lease, an unregistered SID and no loopback exemption.
+   Supervisor limits still apply. Launch never edits Windows exemptions or
+   storage ACLs.
    Each launch starts a new process with fresh IPC handles and its own memory.
 
    As in [Chromium's token implementation](https://github.com/chromium/chromium/blob/main/base/win/access_token.cc),
@@ -71,11 +74,19 @@ can still contain mistakes or compromised dependencies.
    must deny a right granted to ALL APPLICATION PACKAGES and allow a distinct
    right granted to ALL RESTRICTED APPLICATION PACKAGES.
 
-   Before reading input, the worker checks its token, job membership, absence
-   of user storage paths, denial of writes to the system temp fallback and
-   lack of access to AppContainer registry storage. The OS and executable
-   resources needed to load the worker remain readable. Verification failure
-   stops the worker. There is no fallback to an ordinary AppContainer.
+   Before reading input, the worker requires a verified LPAC token, job
+   membership and an environment free of user storage paths and the MCP
+   access key. Workers have no storage operations to initialize. The Windows
+   lifecycle test probes temp and registry permissions individually and
+   verifies that the worker cannot read private application files. These
+   probes do not run at startup.
+
+   The extension registry reads the declared files. The supervisor sends a
+   bounded, immutable snapshot over the worker pipe. The worker validates the
+   inventory, lengths and digests before executing the code. It receives no
+   source file handles or directory grants. The trusted bootstrap launches
+   the installed helper without changing permissions on its executable or
+   the desktop data directory.
 
    A trusted bootstrap creates the child suspended with
    Job Object membership assigned atomically through the Windows

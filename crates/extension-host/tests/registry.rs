@@ -55,6 +55,34 @@ fn invocation(instance: &str) -> Invocation {
 }
 
 #[tokio::test]
+async fn worker_runs_the_snapshot_after_the_source_directory_is_gone() {
+    let case = WorkerTest::acquire(1).await;
+    let (root, registry, sources) = setup(case.package());
+    std::fs::write(sources.join("undeclared.js"), "throw new Error()").unwrap();
+    let snapshot = registry.snapshot(case.package()).unwrap();
+    assert_eq!(snapshot.files.len(), 1);
+    drop(registry);
+    root.close().unwrap();
+
+    // No source path, file handle or permission changes can be needed at launch.
+    let runner = transmog_extension_supervisor::Runner::start(
+        &HostConfig {
+            executable: support::host_executable().into(),
+        },
+        snapshot,
+        "view",
+    )
+    .unwrap();
+    let VisualizationStep::Document { document } =
+        runner.invoke(invocation("snapshot")).await.unwrap()
+    else {
+        panic!("Expected snapshot document")
+    };
+    assert_eq!(document.title, "View");
+    runner.stop();
+}
+
+#[tokio::test]
 async fn packaged_current_sources_run_in_a_new_sandbox_without_replacing_active_development() {
     let case = WorkerTest::acquire(1).await;
     let package = case.package().to_owned();

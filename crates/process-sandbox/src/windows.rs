@@ -345,7 +345,22 @@ pub(super) fn verify_current_process() -> Result<(), String> {
         return Err("helper process is not in a Job Object".into());
     }
     token::verify(process, None)?;
-    identity::verify_storage()
+    // The bootstrap supplies only Windows system paths. A leaked user path
+    // or credential violates that contract. Probe storage rights in the
+    // lifecycle test so Windows' temp and registry APIs cannot block startup.
+    for key in [
+        "TRANSMOG_ACCESS_KEY",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "USERPROFILE",
+        "TEMP",
+        "TMP",
+    ] {
+        if std::env::var_os(key).is_some() {
+            return Err("unexpected sandbox environment".into());
+        }
+    }
+    Ok(())
 }
 
 fn wide(value: &str) -> Vec<u16> {

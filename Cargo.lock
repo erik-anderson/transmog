@@ -7023,6 +7023,7 @@ dependencies = [
  "transmog-directory-watch",
  "transmog-extension-supervisor",
  "transmog-extensions",
+ "winapi-util",
 ]
 
 [[package]]
@@ -7234,7 +7235,9 @@ dependencies = [
 name = "transmog-process-sandbox"
 version = "0.1.40"
 dependencies = [
+ "dirs",
  "getrandom 0.4.4",
+ "tempfile",
  "windows-sys 0.61.2",
 ]
 

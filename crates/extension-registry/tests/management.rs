@@ -137,6 +137,64 @@ fn install_persists_inert_metadata_and_enable_never_requires_a_runtime() {
     );
     assert!(source.is_file());
 }
+
+#[test]
+fn developer_snapshots_reject_hard_links_to_private_configuration() {
+    let root = tempfile::tempdir().unwrap();
+    let sources = root.path().join("developer");
+    std::fs::create_dir_all(sources.join("src")).unwrap();
+    std::fs::write(
+        sources.join("manifest.json"),
+        serde_json::to_vec(&manifest()).unwrap(),
+    )
+    .unwrap();
+    let registry = Registry::load(root.path().join("installed"), None);
+    registry.register_directory(&sources, false).unwrap();
+    let private = root.path().join("mcp-workspace-access.json");
+    std::fs::write(&private, br#"{"private":"test only"}"#).unwrap();
+    let source = sources.join("src/main.js");
+    std::fs::hard_link(&private, &source).unwrap();
+    assert!(registry.snapshot("example.headers").is_err());
+    assert!(registry.debugger_snapshot("example.headers").is_err());
+    let failure = registry
+        .activate("window", "example.headers", "headers")
+        .unwrap_err();
+    assert_eq!(failure.kind, transmog_extensions::FailureKind::Validation);
+    assert_eq!(
+        failure.message,
+        "Replace hard links in the extension folder with file copies"
+    );
+    let output = root.path().join("blocked.tmext");
+    assert!(
+        registry
+            .package_directory("example.headers", &output)
+            .is_err()
+    );
+    assert!(!output.exists());
+    std::fs::remove_file(&source).unwrap();
+    std::fs::write(&source, "export function visualize() {}").unwrap();
+    assert!(registry.snapshot("example.headers").is_ok());
+}
+
+#[test]
+fn activation_keeps_untrusted_manifest_details_out_of_failures() {
+    let root = tempfile::tempdir().unwrap();
+    let sources = root.path().join("developer");
+    std::fs::create_dir(&sources).unwrap();
+    let path = sources.join("manifest.json");
+    std::fs::write(&path, serde_json::to_vec(&manifest()).unwrap()).unwrap();
+    let registry = Registry::load(root.path().join("installed"), None);
+    registry.register_directory(&sources, false).unwrap();
+    std::fs::write(&path, br#"{"private-field":"private-value"}"#).unwrap();
+    let failure = registry
+        .activate("window", "example.headers", "headers")
+        .unwrap_err();
+    assert_eq!(
+        failure.message,
+        "Extension metadata or source could not be validated"
+    );
+}
+
 #[test]
 fn developer_registration_and_listing_do_not_read_code_and_uninstall_keeps_sources() {
     let root = tempfile::tempdir().unwrap();
