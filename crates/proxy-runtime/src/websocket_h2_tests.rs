@@ -21,6 +21,7 @@ mod websocket_h2_tests {
         origin_task: tokio::task::JoinHandle<()>,
         connections: Arc<std::sync::atomic::AtomicUsize>,
         events: tokio::sync::mpsc::UnboundedReceiver<ObserverEvent>,
+        evidence: broadcast::Receiver<ExchangeEvidence>,
     }
     impl Fixture {
         async fn start(route_policy: RoutePolicy, support: bool) -> Self {
@@ -130,6 +131,7 @@ mod websocket_h2_tests {
                 .unwrap();
             let address = proxy.local_addr().unwrap();
             let control = proxy.control();
+            let evidence = proxy.subscribe_evidence();
             let (stop, stopped) = oneshot::channel();
             let proxy_task = tokio::spawn(proxy.serve(async {
                 let _ = stopped.await;
@@ -144,6 +146,7 @@ mod websocket_h2_tests {
                 origin_task,
                 connections,
                 events,
+                evidence,
             }
         }
         async fn client(&self, h2: bool) -> Client {
@@ -654,6 +657,183 @@ mod websocket_h2_tests {
             }
             fixture.finish().await;
         }
+    }
+
+    #[tokio::test]
+    async fn streaming_observers_only_see_an_upstream_body_for_origin_responses() {
+        use ExchangeBoundary::{ClientResponse, UpstreamResponse};
+
+        for local in [false, true] {
+            let hooks = if local {
+                vec![InterceptorRegistration::new(
+                    "local",
+                    Arc::new(StreamingLocalResponseHandler),
+                    InterceptorRequirement::Required,
+                )]
+            } else {
+                Vec::new()
+            };
+            let mut fixture = Fixture::with_hooks(RoutePolicy::Http2Only, true, hooks).await;
+            let mut client = fixture.client(true).await;
+            let response = client.request("/ordinary", false).await;
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, if local { "stream-asset" } else { "ordinary" });
+            if !local {
+                let proof = timeout(Duration::from_secs(3), fixture.evidence.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(proof.target_path, "/ordinary");
+            }
+            assert!(matches!(
+                fixture.evidence.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
+            let events = fixture.finish().await;
+            let mut upstream_bytes = 0;
+            let mut client_bytes = 0;
+            let mut completed = Vec::new();
+            let mut terminal = 0;
+            for event in events {
+                match event.kind {
+                    ObserverEventKind::BodyChunk(chunk) => match chunk.boundary {
+                        ClientResponse => client_bytes += chunk.byte_count,
+                        UpstreamResponse => upstream_bytes += chunk.byte_count,
+                        _ => {}
+                    },
+                    ObserverEventKind::BodyCompleted {
+                        boundary: boundary @ (ClientResponse | UpstreamResponse),
+                    } => completed.push(boundary),
+                    ObserverEventKind::Completed(_) => terminal += 1,
+                    ObserverEventKind::Failed(failure) => panic!("unexpected failure: {failure:?}"),
+                    _ => {}
+                }
+            }
+            assert_eq!(terminal, 1);
+            assert_eq!(client_bytes, body.len());
+            if local {
+                assert_eq!(upstream_bytes, 0);
+                assert_eq!(completed, [ClientResponse]);
+            } else {
+                assert_eq!(upstream_bytes, body.len());
+                assert_eq!(completed, [UpstreamResponse, ClientResponse]);
+            }
+        }
+    }
+
+    struct EditOriginResponse;
+
+    impl InterceptorFactory for EditOriginResponse {
+        fn create(
+            &self,
+            _: &ExchangeMetadata,
+        ) -> Result<Arc<dyn ExchangeInterceptor>, HookInitError> {
+            Ok(Arc::new(Self))
+        }
+    }
+
+    impl ExchangeInterceptor for EditOriginResponse {
+        fn on_response_head(
+            &self,
+            event: ResponseHeadEvent,
+        ) -> BoxHookFuture<'_, ResponseHeadAction> {
+            Box::pin(async move {
+                let mut head = event.head;
+                match event.request_head.target.path.as_str() {
+                    "/reject" => {
+                        // A hook cannot turn a rejected extended CONNECT into an open tunnel.
+                        head.status = 200;
+                        ResponseHeadAction::Replace(head)
+                    }
+                    "/ordinary" => {
+                        head.status = 201;
+                        head.headers = HeaderBlock::new();
+                        ResponseHeadAction::Respond {
+                            response: CanonicalResponse {
+                                head,
+                                body: vec![BodyFrame::Data(Bytes::from_static(b"replacement"))],
+                            },
+                            body_edit: None,
+                            preserve_origin: false,
+                        }
+                    }
+                    _ => ResponseHeadAction::Abort(HookAbort::Rejected),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn response_hooks_preserve_rejections_and_publish_only_completed_routes() {
+        let mut fixture = Fixture::with_hooks(
+            RoutePolicy::Http2Only,
+            true,
+            vec![InterceptorRegistration::new(
+                "edit-origin",
+                Arc::new(EditOriginResponse),
+                InterceptorRequirement::Required,
+            )],
+        )
+        .await;
+        let mut client = fixture.client(true).await;
+        for (path, websocket, status, body, outcome) in [
+            ("/reject", true, 502, "declined", "websocket-rejected"),
+            ("/ordinary", false, 201, "replacement", "success"),
+        ] {
+            let response = client.request(path, websocket).await;
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response.into_body().collect().await.unwrap().to_bytes(),
+                body
+            );
+            let proof = timeout(Duration::from_secs(3), fixture.evidence.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(proof.target_path, path);
+            assert_eq!(proof.trust_generation, 101);
+            assert_eq!(proof.route_attempts.len(), 1);
+            assert_eq!(proof.route_attempts[0].outcome, outcome);
+        }
+        assert_eq!(fixture.control.activity().websockets, 0);
+        let response = client.request("/events", false).await;
+        assert_eq!(response.status(), 403);
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            FAILED_EXCHANGE_BODY
+        );
+        assert!(matches!(
+            fixture.evidence.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        let events = fixture.finish().await;
+        // Both the declined upgrade and the replacement have one client response.
+        let completions: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                ObserverEventKind::BodyCompleted {
+                    boundary: ExchangeBoundary::ClientResponse,
+                } => Some(event.exchange_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completions.len(), 2);
+        assert_ne!(completions[0], completions[1]);
+        let failures: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                ObserverEventKind::Failed(failure) => Some(failure),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].stage, ExchangeStage::ResponseHead);
+        assert_eq!(
+            failures[0].kind,
+            ExchangeFailureKind::HookAborted(HookAbort::Rejected)
+        );
+        assert!(failures[0].request_committed);
+        assert!(!failures[0].response_committed);
     }
 
     #[tokio::test]

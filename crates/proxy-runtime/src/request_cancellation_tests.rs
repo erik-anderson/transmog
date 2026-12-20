@@ -463,6 +463,7 @@ async fn manual_cancel_stops_an_idle_download_after_headers_and_retains_terminal
         .await
         .unwrap();
     let control = proxy.control();
+    let mut evidence = proxy.subscribe_evidence();
     let address = proxy.local_addr().unwrap();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let server = tokio::spawn(proxy.serve(async {
@@ -529,6 +530,19 @@ async fn manual_cancel_stops_an_idle_download_after_headers_and_retains_terminal
         .await
         .expect("canceled download kept its origin connection open")
         .unwrap();
+    assert!(matches!(
+        evidence.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
+    let events = events.0.lock().unwrap();
+    let terminal = events.iter().filter(|event| {
+        event.exchange_id == id
+            && matches!(
+                event.kind,
+                ObserverEventKind::Failed(_) | ObserverEventKind::Completed(_)
+            )
+    });
+    assert_eq!(terminal.count(), 1);
 }
 
 #[tokio::test]

@@ -326,10 +326,44 @@ pub struct RouteAttemptEvidence {
     pub outcome: String,
 }
 
+enum StreamingRoute {
+    Application,
+    Hyper,
+    Http3(H3Telemetry),
+    RejectedWebSocket,
+}
+
 struct CompletedUpstream {
     attempts: Vec<RouteAttemptEvidence>,
     h3: Option<H3Telemetry>,
     trust_generation: u64,
+}
+
+/// Only an upstream stream has route evidence to publish after delivery.
+struct PendingUpstream {
+    session: SessionMetadata,
+    route: CompletedUpstream,
+    publisher: broadcast::Sender<ExchangeEvidence>,
+}
+
+impl CompletedUpstream {
+    fn into_evidence(self, session: &SessionMetadata, request: &RequestHead) -> ExchangeEvidence {
+        ExchangeEvidence {
+            session_id: session.session_id,
+            downstream_connection_id: session.downstream_connection_id,
+            stream_id: session.stream_id,
+            target_host: request.target.host.clone(),
+            target_scheme: request.target.scheme.clone(),
+            target_path: request.target.path.clone(),
+            ingress_version: session.ingress_version,
+            egress_version: session.egress_version.expect("egress was assigned"),
+            request_breakpoint_fired: true,
+            response_breakpoint_fired: true,
+            route_attempts: self.attempts,
+            h3: self.h3,
+            trust_generation: self.trust_generation,
+        }
+    }
 }
 
 /// Metadata-only proof emitted for a completed intercepted exchange.
@@ -987,7 +1021,7 @@ struct RuntimeExchangeObserver(Arc<ExchangeObserver>);
 
 struct ClientRequestMethod(Method);
 
-struct RuntimeExtendedConnect;
+struct RuntimeWebSocket;
 
 #[derive(Clone)]
 struct UpstreamGeneration {
@@ -1827,8 +1861,11 @@ impl ProxyState {
             chain.context().metadata().exchange_id,
             cancellation.manual.clone(),
         ));
-        if extended_websocket {
-            chain.context().extensions().insert(RuntimeExtendedConnect);
+        if extended_websocket
+            || (ingress_version == HttpLegVersion::Http1
+                && chain.context().metadata().websocket_requested)
+        {
+            chain.context().extensions().insert(RuntimeWebSocket);
         }
         chain
             .context()
@@ -1852,7 +1889,7 @@ impl ProxyState {
         let request_outcome = match request_outcome {
             Ok(outcome) => outcome,
             Err(error) => {
-                self.fail_chain(
+                fail_chain(
                     chain,
                     ExchangeStage::RequestHead,
                     hook_failure_kind(&error),
@@ -1894,11 +1931,11 @@ impl ProxyState {
                     .await;
                 let chain = cancellation.share_chain();
                 return self
-                    .finish_local_streaming_response(response, &session, &effective_request, chain)
+                    .finish_local_streaming_response(response, &session, effective_request, chain)
                     .await;
             }
             RequestHeadOutcome::Abort(reason) => {
-                self.fail_chain(
+                fail_chain(
                     chain,
                     ExchangeStage::RequestHead,
                     ExchangeFailureKind::HookAborted(reason.clone()),
@@ -1974,7 +2011,7 @@ impl ProxyState {
         {
             Ok(plan) => plan,
             Err(error) => {
-                self.fail_chain(
+                fail_chain(
                     &chain,
                     ExchangeStage::Upstream,
                     ExchangeFailureKind::Route,
@@ -2013,7 +2050,7 @@ impl ProxyState {
             let error = ProxyRuntimeError::UnsupportedNetworkPlan(
                 "route plan selected an inactive trust, TLS, or connector policy".to_owned(),
             );
-            self.fail_chain(
+            fail_chain(
                 &chain,
                 ExchangeStage::Upstream,
                 ExchangeFailureKind::Route,
@@ -2079,7 +2116,6 @@ impl ProxyState {
                     request,
                     session,
                     request_head,
-                    ingress_version,
                     plan,
                     Arc::clone(service),
                     chain,
@@ -2089,14 +2125,7 @@ impl ProxyState {
 
         if plan.pool_key.version_policy == RoutePolicy::Http3Only {
             return self
-                .handle_streaming_h3(
-                    request,
-                    session,
-                    request_head,
-                    ingress_version,
-                    upstream,
-                    chain,
-                )
+                .handle_streaming_h3(request, session, request_head, upstream, chain)
                 .await;
         }
 
@@ -2112,15 +2141,7 @@ impl ProxyState {
             .await
         {
             return self
-                .handle_streaming_hyper(
-                    request,
-                    session,
-                    request_head,
-                    ingress_version,
-                    mode,
-                    upstream,
-                    chain,
-                )
+                .handle_streaming_hyper(request, session, request_head, mode, upstream, chain)
                 .await;
         }
 
@@ -2265,7 +2286,7 @@ impl ProxyState {
                 body_replaced,
             ),
             Ok(ResponseHeadOutcome::Abort(reason)) => {
-                self.fail_chain(
+                fail_chain(
                     &chain,
                     ExchangeStage::ResponseHead,
                     ExchangeFailureKind::HookAborted(reason.clone()),
@@ -2277,7 +2298,7 @@ impl ProxyState {
                 return Err(reason.into());
             }
             Err(error) => {
-                self.fail_chain(
+                fail_chain(
                     &chain,
                     ExchangeStage::ResponseHead,
                     hook_failure_kind(&error),
@@ -2338,7 +2359,7 @@ impl ProxyState {
         } = outcome;
         response.body = body;
         if let Some(status) = status {
-            response.head.status = status;
+            response.head.status = non_tunnel_status(&chain, status);
         }
         if suppress_response_body(&chain, method, response.head.status) {
             response.body.clear();
@@ -2362,26 +2383,18 @@ impl ProxyState {
         };
 
         let test_body = prepare_test_response_headers(&chain, &mut response.head);
-        observe_response_head(&chain, ExchangeBoundary::ClientResponse, &response.head).await;
-
-        self.complete_chain(&chain, &request_head, &response.head)
-            .await;
-        let _ = self.evidence.send(ExchangeEvidence {
-            session_id: session.session_id,
-            downstream_connection_id: session.downstream_connection_id,
-            stream_id: session.stream_id,
-            target_host: request_head.target.host.clone(),
-            target_scheme: request_head.target.scheme.clone(),
-            target_path: request_head.target.path.clone(),
-            ingress_version,
-            egress_version: routed.protocol,
-            request_breakpoint_fired: true,
-            response_breakpoint_fired: true,
-            route_attempts: routed.attempts,
+        let downstream = self
+            .finish_buffered_response(&chain, &request_head, response, true)
+            .await?;
+        let completed = CompletedUpstream {
+            attempts: routed.attempts,
             h3: routed.h3,
             trust_generation: upstream.trust_generation,
-        });
-        deliver_test_body(response_to_hyper(response), test_body, ingress_version)
+        };
+        let _ = self
+            .evidence
+            .send(completed.into_evidence(&session, &request_head));
+        Ok(deliver_test_body(downstream, test_body, ingress_version))
     }
 
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -2407,6 +2420,10 @@ impl ProxyState {
             ));
         }
         let client_handshake = websocket_handshake_request(&request_head, extended)?;
+        // A request hook can introduce a WebSocket upgrade after admission.
+        if !chain.context().metadata().websocket_requested {
+            chain.context().extensions().insert(RuntimeWebSocket);
+        }
         // The H1 representation supplies a fresh nonce for a possible H2 -> H1
         // bridge. The origin adapter removes it for extended CONNECT.
         let mut origin_request = request_head.clone();
@@ -2460,12 +2477,13 @@ impl ProxyState {
                 unreachable!("upgrade response variants are exhaustive")
             };
             return self
-                .finish_rejected_websocket_upgrade(
+                .finish_streaming_upstream(
                     response,
                     session,
                     request_head,
-                    upstream_generation.trust_generation,
                     chain,
+                    StreamingRoute::RejectedWebSocket,
+                    upstream_generation.trust_generation,
                 )
                 .await;
         };
@@ -2490,7 +2508,7 @@ impl ProxyState {
                 ..
             }) => (head, replacement_body, local_response),
             Ok(ResponseHeadOutcome::Abort(reason)) => {
-                self.fail_chain(
+                fail_chain(
                     &chain,
                     ExchangeStage::ResponseHead,
                     ExchangeFailureKind::HookAborted(reason.clone()),
@@ -2502,7 +2520,7 @@ impl ProxyState {
                 return Err(reason.into());
             }
             Err(error) => {
-                self.fail_chain(
+                fail_chain(
                     &chain,
                     ExchangeStage::ResponseHead,
                     hook_failure_kind(&error),
@@ -2574,11 +2592,9 @@ impl ProxyState {
                 cancellation.clone(),
             )?))
         };
-        let downstream_response = response_to_hyper(CanonicalResponse {
-            head: response_head.clone(),
-            body: Vec::new(),
-        })?;
-        observe_response_head(&chain, ExchangeBoundary::ClientResponse, &response_head).await;
+        let downstream_response = self
+            .prepare_downstream_response(&chain, &response_head, Ok(DownstreamBody::empty()), true)
+            .await?;
         let stream_observer = (!self.observers.is_empty())
             .then(|| runtime_observer(&chain))
             .flatten();
@@ -2594,28 +2610,20 @@ impl ProxyState {
                 )))
                 .await;
         }
-        self.complete_chain(&chain, &request_head, &response_head)
-            .await;
+        complete_response(&chain, request_head.clone(), response_head.clone(), &[]).await;
         let attempts = vec![RouteAttemptEvidence {
             protocol: upstream_version,
             outcome: "websocket-upgrade".to_owned(),
         }];
         observe_route_attempts(&chain, &attempts).await;
-        let _ = self.evidence.send(ExchangeEvidence {
-            session_id: session.session_id,
-            downstream_connection_id: session.downstream_connection_id,
-            stream_id: session.stream_id,
-            target_host: request_head.target.host.clone(),
-            target_scheme: request_head.target.scheme.clone(),
-            target_path: request_head.target.path.clone(),
-            ingress_version: session.ingress_version,
-            egress_version: upstream_version,
-            request_breakpoint_fired: true,
-            response_breakpoint_fired: true,
-            route_attempts: attempts,
+        let completed = CompletedUpstream {
+            attempts,
             h3: None,
             trust_generation: upstream_generation.trust_generation,
-        });
+        };
+        let _ = self
+            .evidence
+            .send(completed.into_evidence(&session, &request_head));
 
         let upgrade_timeout = self.config.limits.header_read_timeout;
         let relay_limits = self.config.websocket;
@@ -2716,145 +2724,6 @@ impl ProxyState {
         Ok(downstream_response)
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    async fn finish_rejected_websocket_upgrade(
-        &self,
-        mut upstream: StreamingResponse,
-        session: SessionMetadata,
-        request_head: RequestHead,
-        trust_generation: u64,
-        chain: Arc<ExchangeChain>,
-    ) -> Result<Response<DownstreamBody>, ProxyRuntimeError> {
-        observe_response_head(&chain, ExchangeBoundary::UpstreamResponse, &upstream.head).await;
-        let attempts = vec![RouteAttemptEvidence {
-            protocol: upstream.head.source_version,
-            outcome: "websocket-rejected".to_owned(),
-        }];
-        observe_route_attempts(&chain, &attempts).await;
-        let upstream_status = upstream.head.status;
-        // A 2xx decline from H1 would otherwise open an H2 CONNECT tunnel.
-        if session.ingress_version == HttpLegVersion::Http2
-            && (200..300).contains(&upstream.head.status)
-        {
-            upstream.head.status = 502;
-        }
-        let response_outcome = chain
-            .response_head(&request_head, upstream.head, None, false)
-            .await;
-        observe_hook_effects(&chain).await;
-        let (mut head, replacement_body, local_response) = match response_outcome {
-            Ok(ResponseHeadOutcome::Continue {
-                head,
-                replacement_body,
-                local_response,
-                ..
-            }) => (head, replacement_body, local_response),
-            Ok(ResponseHeadOutcome::Abort(reason)) => {
-                self.fail_chain(
-                    &chain,
-                    ExchangeStage::ResponseHead,
-                    ExchangeFailureKind::HookAborted(reason.clone()),
-                    format!("hook aborted WebSocket rejection: {reason:?}"),
-                    true,
-                    false,
-                )
-                .await;
-                return Err(reason.into());
-            }
-            Err(error) => {
-                self.fail_chain(
-                    &chain,
-                    ExchangeStage::ResponseHead,
-                    hook_failure_kind(&error),
-                    error.to_string(),
-                    true,
-                    false,
-                )
-                .await;
-                return Err(error.into());
-            }
-        };
-        // Hooks may author a rejection, but cannot synthesize an accepted
-        // tunnel after the origin has declined it.
-        if websocket_success(
-            head.status,
-            session.ingress_version == HttpLegVersion::Http2,
-        ) {
-            head.status = 502;
-        }
-        upstream.head = head;
-        if let Some(body) = replacement_body {
-            drop(upstream.body);
-            return self
-                .finish_replaced_upstream_response(
-                    CanonicalResponse {
-                        head: upstream.head,
-                        body,
-                    },
-                    &session,
-                    &request_head,
-                    chain,
-                    local_response,
-                    CompletedUpstream {
-                        attempts,
-                        h3: None,
-                        trust_generation,
-                    },
-                )
-                .await;
-        }
-        if response_is_bodyless(&chain, &request_head, upstream_status, upstream.head.status) {
-            drop(upstream.body);
-            return self
-                .finish_streaming_bodyless(
-                    upstream.head,
-                    &session,
-                    &request_head,
-                    attempts,
-                    None,
-                    trust_generation,
-                    chain,
-                )
-                .await;
-        }
-        let mut response_head = upstream.head;
-        let response_pipeline = self
-            .prepare_streaming_response_pipeline(
-                &chain,
-                &request_head,
-                &mut response_head,
-                local_response,
-                session.ingress_version,
-                &mut upstream.body,
-            )
-            .await?;
-        let capacity = NonZeroUsize::new(self.config.limits.body_channel_capacity)
-            .ok_or(ProxyRuntimeError::InvalidConfiguration)?;
-        let (downstream_sender, downstream_body) = BodyStream::channel(capacity);
-        let ingress_version = session.ingress_version;
-        let test_body = is_test_response_body(&chain, response_head.status);
-        tokio::spawn(stream_response_through_hooks(
-            upstream.body,
-            downstream_sender,
-            response_pipeline,
-            Arc::clone(&chain),
-            session,
-            request_head,
-            response_head.clone(),
-            self.config.limits.max_response_body_bytes,
-            self.config.limits.body_idle_timeout,
-            self.evidence.clone(),
-            attempts,
-            None,
-            trust_generation,
-        ));
-        deliver_test_body(
-            response_stream_to_hyper(&response_head, downstream_body),
-            test_body,
-            ingress_version,
-        )
-    }
-
     async fn select_route(
         &self,
         chain: &ExchangeChain,
@@ -2919,13 +2788,11 @@ impl ProxyState {
         }
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn handle_application_upstream(
         &self,
         mut request: Request<Incoming>,
         mut session: SessionMetadata,
         mut request_head: RequestHead,
-        ingress_version: HttpLegVersion,
         plan: UpstreamPlan,
         service: Arc<dyn UpstreamService>,
         chain: Arc<ExchangeChain>,
@@ -2983,10 +2850,10 @@ impl ProxyState {
                     &chain.debug_pause_clocks(),
                 )
                 .await;
-        let mut upstream = match upstream {
+        let upstream = match upstream {
             Ok(response) => response,
             Err(error) => {
-                self.fail_chain(
+                fail_chain(
                     &chain,
                     ExchangeStage::Upstream,
                     ExchangeFailureKind::Upstream,
@@ -3000,133 +2867,23 @@ impl ProxyState {
         };
         session.egress_version = Some(upstream.head.source_version);
 
-        observe_response_head(&chain, ExchangeBoundary::UpstreamResponse, &upstream.head).await;
-        let attempts = vec![RouteAttemptEvidence {
-            protocol: upstream.head.source_version,
-            outcome: "application-success".to_owned(),
-        }];
-        observe_route_attempts(&chain, &attempts).await;
-        let upstream_status = upstream.head.status;
-        let response_outcome = chain
-            .response_head(&request_head, upstream.head, None, false)
-            .await;
-        observe_hook_effects(&chain).await;
-        let (response_head, replacement_body, local_response) = match response_outcome {
-            Ok(ResponseHeadOutcome::Continue {
-                head,
-                replacement_body,
-                local_response,
-                ..
-            }) => (head, replacement_body, local_response),
-            Ok(ResponseHeadOutcome::Abort(reason)) => {
-                self.fail_chain(
-                    &chain,
-                    ExchangeStage::ResponseHead,
-                    ExchangeFailureKind::HookAborted(reason.clone()),
-                    format!("hook aborted exchange: {reason:?}"),
-                    true,
-                    false,
-                )
-                .await;
-                return Err(reason.into());
-            }
-            Err(error) => {
-                self.fail_chain(
-                    &chain,
-                    ExchangeStage::ResponseHead,
-                    hook_failure_kind(&error),
-                    error.to_string(),
-                    true,
-                    false,
-                )
-                .await;
-                return Err(error.into());
-            }
-        };
-        upstream.head = response_head;
-        if let Some(body) = replacement_body {
-            drop(upstream.body);
-            return self
-                .finish_replaced_upstream_response(
-                    CanonicalResponse {
-                        head: upstream.head,
-                        body,
-                    },
-                    &session,
-                    &request_head,
-                    chain,
-                    local_response,
-                    CompletedUpstream {
-                        attempts,
-                        h3: None,
-                        trust_generation,
-                    },
-                )
-                .await;
-        }
-        let mut response_head = upstream.head;
-        if response_is_bodyless(&chain, &request_head, upstream_status, response_head.status) {
-            drop(upstream.body);
-            return self
-                .finish_streaming_bodyless(
-                    response_head,
-                    &session,
-                    &request_head,
-                    attempts,
-                    None,
-                    trust_generation,
-                    chain,
-                )
-                .await;
-        }
-        let response_pipeline = self
-            .prepare_streaming_response_pipeline(
-                &chain,
-                &request_head,
-                &mut response_head,
-                local_response,
-                ingress_version,
-                &mut upstream.body,
-            )
-            .await?;
-        let (downstream_sender, downstream_body) = BodyStream::channel(capacity);
-        let evidence = self.evidence.clone();
-        let response_head_for_body = response_head.clone();
-        let response_limit = self.config.limits.max_response_body_bytes;
-        let response_chain = Arc::clone(&chain);
-        tokio::spawn(async move {
-            stream_response_through_hooks(
-                upstream.body,
-                downstream_sender,
-                response_pipeline,
-                response_chain,
-                session,
-                request_head,
-                response_head_for_body,
-                response_limit,
-                body_idle_timeout,
-                evidence,
-                attempts,
-                None,
-                trust_generation,
-            )
-            .await;
-        });
-
-        deliver_test_body(
-            response_stream_to_hyper(&response_head, downstream_body),
-            is_test_response_body(&chain, response_head.status),
-            ingress_version,
+        self.finish_streaming_upstream(
+            upstream,
+            session,
+            request_head,
+            chain,
+            StreamingRoute::Application,
+            trust_generation,
         )
+        .await
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines)]
     async fn handle_streaming_hyper(
         &self,
         mut request: Request<Incoming>,
         mut session: SessionMetadata,
         mut request_head: RequestHead,
-        ingress_version: HttpLegVersion,
         mode: HyperEgressMode,
         upstream_generation: Arc<UpstreamGeneration>,
         chain: Arc<ExchangeChain>,
@@ -3198,7 +2955,7 @@ impl ProxyState {
                 self.config.limits.body_idle_timeout,
             )
             .await;
-        let mut upstream = match upstream {
+        let upstream = match upstream {
             Ok(response) => response,
             Err(error) => {
                 self.fail_exchange(
@@ -3216,133 +2973,15 @@ impl ProxyState {
         self.learn_alt_svc_head(&upstream_generation, &origin, &upstream.head)
             .await;
 
-        if upstream.body.ended_at_headers() {
-            chain
-                .context()
-                .extensions()
-                .insert(crate::UpstreamResponseEndedAtHeaders);
-        }
-        observe_response_head(&chain, ExchangeBoundary::UpstreamResponse, &upstream.head).await;
-        let attempts = vec![RouteAttemptEvidence {
-            protocol: upstream.head.source_version,
-            outcome: "success".to_owned(),
-        }];
-        observe_route_attempts(&chain, &attempts).await;
-        let upstream_status = upstream.head.status;
-        let response_outcome = chain
-            .response_head(&request_head, upstream.head, None, false)
-            .await;
-        observe_hook_effects(&chain).await;
-        let (response_head, replacement_body, local_response) = match response_outcome {
-            Ok(ResponseHeadOutcome::Continue {
-                head,
-                replacement_body,
-                local_response,
-                ..
-            }) => (head, replacement_body, local_response),
-            Ok(ResponseHeadOutcome::Abort(reason)) => {
-                self.fail_chain(
-                    &chain,
-                    ExchangeStage::ResponseHead,
-                    ExchangeFailureKind::HookAborted(reason.clone()),
-                    format!("hook aborted exchange: {reason:?}"),
-                    true,
-                    false,
-                )
-                .await;
-                return Err(reason.into());
-            }
-            Err(error) => {
-                self.fail_chain(
-                    &chain,
-                    ExchangeStage::ResponseHead,
-                    hook_failure_kind(&error),
-                    error.to_string(),
-                    true,
-                    false,
-                )
-                .await;
-                return Err(error.into());
-            }
-        };
-        upstream.head = response_head;
-        let trust_generation = upstream_generation.trust_generation;
-        if let Some(body) = replacement_body {
-            drop(upstream.body);
-            return self
-                .finish_replaced_upstream_response(
-                    CanonicalResponse {
-                        head: upstream.head,
-                        body,
-                    },
-                    &session,
-                    &request_head,
-                    chain,
-                    local_response,
-                    CompletedUpstream {
-                        attempts,
-                        h3: None,
-                        trust_generation,
-                    },
-                )
-                .await;
-        }
-        let mut response_head = upstream.head;
-        if response_is_bodyless(&chain, &request_head, upstream_status, response_head.status) {
-            drop(upstream.body);
-            return self
-                .finish_streaming_bodyless(
-                    response_head,
-                    &session,
-                    &request_head,
-                    attempts,
-                    None,
-                    trust_generation,
-                    chain,
-                )
-                .await;
-        }
-        let response_pipeline = self
-            .prepare_streaming_response_pipeline(
-                &chain,
-                &request_head,
-                &mut response_head,
-                local_response,
-                ingress_version,
-                &mut upstream.body,
-            )
-            .await?;
-        let (downstream_sender, downstream_body) = BodyStream::channel(capacity);
-        let evidence = self.evidence.clone();
-        let response_session = session.clone();
-        let response_request_head = request_head.clone();
-        let response_head_for_body = response_head.clone();
-        let response_limit = self.config.limits.max_response_body_bytes;
-        let response_chain = Arc::clone(&chain);
-        tokio::spawn(async move {
-            stream_response_through_hooks(
-                upstream.body,
-                downstream_sender,
-                response_pipeline,
-                response_chain,
-                response_session,
-                response_request_head,
-                response_head_for_body,
-                response_limit,
-                body_idle_timeout,
-                evidence,
-                attempts,
-                None,
-                trust_generation,
-            )
-            .await;
-        });
-
-        deliver_test_body(
-            response_stream_to_hyper(&response_head, downstream_body),
-            is_test_response_body(&chain, response_head.status),
-            ingress_version,
+        self.finish_streaming_upstream(
+            upstream,
+            session,
+            request_head,
+            chain,
+            StreamingRoute::Hyper,
+            upstream_generation.trust_generation,
         )
+        .await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -3351,7 +2990,6 @@ impl ProxyState {
         mut request: Request<Incoming>,
         mut session: SessionMetadata,
         mut request_head: RequestHead,
-        ingress_version: HttpLegVersion,
         upstream_generation: Arc<UpstreamGeneration>,
         chain: Arc<ExchangeChain>,
     ) -> Result<Response<DownstreamBody>, ProxyRuntimeError> {
@@ -3420,7 +3058,7 @@ impl ProxyState {
                 capacity,
             )
             .await;
-        let mut upstream = match upstream {
+        let upstream = match upstream {
             Ok(response) => response,
             Err(error) => {
                 self.fail_exchange(
@@ -3438,29 +3076,117 @@ impl ProxyState {
         self.learn_alt_svc_head(&upstream_generation, &origin, &upstream.response.head)
             .await;
 
-        if upstream.response.body.ended_at_headers() {
+        self.finish_streaming_upstream(
+            upstream.response,
+            session,
+            request_head,
+            chain,
+            StreamingRoute::Http3(upstream.telemetry),
+            upstream_generation.trust_generation,
+        )
+        .await
+    }
+
+    async fn finish_streaming_upstream(
+        &self,
+        response: StreamingResponse,
+        session: SessionMetadata,
+        request_head: RequestHead,
+        chain: Arc<ExchangeChain>,
+        route: StreamingRoute,
+        trust_generation: u64,
+    ) -> Result<Response<DownstreamBody>, ProxyRuntimeError> {
+        let StreamingResponse { head, body } = response;
+        if matches!(route, StreamingRoute::Hyper | StreamingRoute::Http3(_))
+            && body.ended_at_headers()
+        {
             chain
                 .context()
                 .extensions()
                 .insert(crate::UpstreamResponseEndedAtHeaders);
         }
-        observe_response_head(
-            &chain,
-            ExchangeBoundary::UpstreamResponse,
-            &upstream.response.head,
+        observe_response_head(&chain, ExchangeBoundary::UpstreamResponse, &head).await;
+        let rejected_websocket = matches!(route, StreamingRoute::RejectedWebSocket);
+        let (protocol, outcome, h3) = match route {
+            StreamingRoute::Application => (head.source_version, "application-success", None),
+            StreamingRoute::Hyper => (head.source_version, "success", None),
+            StreamingRoute::Http3(telemetry) => (HttpLegVersion::Http3, "success", Some(telemetry)),
+            StreamingRoute::RejectedWebSocket => (head.source_version, "websocket-rejected", None),
+        };
+        let upstream = CompletedUpstream {
+            attempts: vec![RouteAttemptEvidence {
+                protocol,
+                outcome: outcome.to_owned(),
+            }],
+            h3,
+            trust_generation,
+        };
+        observe_route_attempts(&chain, &upstream.attempts).await;
+
+        let upstream_status = head.status;
+        let ingress_version = session.ingress_version;
+        let (head, replacement_body, local_response) = self
+            .intercept_streaming_response_head(
+                &chain,
+                &request_head,
+                head,
+                ingress_version,
+                rejected_websocket,
+            )
+            .await?;
+        if let Some(replacement) = replacement_body {
+            drop(body);
+            return self
+                .finish_replaced_upstream_response(
+                    CanonicalResponse {
+                        head,
+                        body: replacement,
+                    },
+                    &session,
+                    &request_head,
+                    chain,
+                    local_response,
+                    upstream,
+                )
+                .await;
+        }
+        if response_is_bodyless(&chain, &request_head, upstream_status, head.status) {
+            drop(body);
+            return self
+                .finish_streaming_bodyless(head, &session, &request_head, upstream, chain)
+                .await;
+        }
+        self.deliver_streaming_response(
+            StreamingResponse { head, body },
+            ingress_version,
+            request_head,
+            chain,
+            local_response,
+            Some(PendingUpstream {
+                session,
+                route: upstream,
+                publisher: self.evidence.clone(),
+            }),
         )
-        .await;
-        let attempts = vec![RouteAttemptEvidence {
-            protocol: HttpLegVersion::Http3,
-            outcome: "success".to_owned(),
-        }];
-        observe_route_attempts(&chain, &attempts).await;
-        let upstream_status = upstream.response.head.status;
-        let response_outcome = chain
-            .response_head(&request_head, upstream.response.head, None, false)
-            .await;
-        observe_hook_effects(&chain).await;
-        let (response_head, replacement_body, local_response) = match response_outcome {
+        .await
+    }
+
+    async fn intercept_streaming_response_head(
+        &self,
+        chain: &ExchangeChain,
+        request_head: &RequestHead,
+        mut head: ResponseHead,
+        ingress: HttpLegVersion,
+        rejected_websocket: bool,
+    ) -> Result<(ResponseHead, Option<Vec<BodyFrame>>, bool), ProxyRuntimeError> {
+        let extended = ingress == HttpLegVersion::Http2;
+        // A 2xx decline from H1 would otherwise open an H2 CONNECT tunnel.
+        if rejected_websocket && extended && (200..300).contains(&head.status) {
+            head.status = 502;
+        }
+        let response_outcome = chain.response_head(request_head, head, None, false).await;
+        observe_hook_effects(chain).await;
+        let (mut head, replacement_body, local_response) = match response_outcome {
             Ok(ResponseHeadOutcome::Continue {
                 head,
                 replacement_body,
@@ -3468,11 +3194,15 @@ impl ProxyState {
                 ..
             }) => (head, replacement_body, local_response),
             Ok(ResponseHeadOutcome::Abort(reason)) => {
-                self.fail_chain(
-                    &chain,
+                fail_chain(
+                    chain,
                     ExchangeStage::ResponseHead,
                     ExchangeFailureKind::HookAborted(reason.clone()),
-                    format!("hook aborted exchange: {reason:?}"),
+                    if rejected_websocket {
+                        format!("hook aborted WebSocket rejection: {reason:?}")
+                    } else {
+                        format!("hook aborted exchange: {reason:?}")
+                    },
                     true,
                     false,
                 )
@@ -3480,8 +3210,8 @@ impl ProxyState {
                 return Err(reason.into());
             }
             Err(error) => {
-                self.fail_chain(
-                    &chain,
+                fail_chain(
+                    chain,
                     ExchangeStage::ResponseHead,
                     hook_failure_kind(&error),
                     error.to_string(),
@@ -3492,85 +3222,11 @@ impl ProxyState {
                 return Err(error.into());
             }
         };
-        upstream.response.head = response_head;
-        let h3 = upstream.telemetry;
-        let trust_generation = upstream_generation.trust_generation;
-        if let Some(body) = replacement_body {
-            drop(upstream.response.body);
-            return self
-                .finish_replaced_upstream_response(
-                    CanonicalResponse {
-                        head: upstream.response.head,
-                        body,
-                    },
-                    &session,
-                    &request_head,
-                    chain,
-                    local_response,
-                    CompletedUpstream {
-                        attempts,
-                        h3: Some(h3),
-                        trust_generation,
-                    },
-                )
-                .await;
+        // A hook must not turn a declined upgrade into an accepted tunnel.
+        if rejected_websocket && websocket_success(head.status, extended) {
+            head.status = 502;
         }
-        let mut response_head = upstream.response.head;
-        if response_is_bodyless(&chain, &request_head, upstream_status, response_head.status) {
-            drop(upstream.response.body);
-            return self
-                .finish_streaming_bodyless(
-                    response_head,
-                    &session,
-                    &request_head,
-                    attempts,
-                    Some(h3),
-                    trust_generation,
-                    chain,
-                )
-                .await;
-        }
-        let response_pipeline = self
-            .prepare_streaming_response_pipeline(
-                &chain,
-                &request_head,
-                &mut response_head,
-                local_response,
-                ingress_version,
-                &mut upstream.response.body,
-            )
-            .await?;
-        let (downstream_sender, downstream_body) = BodyStream::channel(capacity);
-        let evidence = self.evidence.clone();
-        let response_session = session.clone();
-        let response_request_head = request_head;
-        let response_head_for_body = response_head.clone();
-        let response_limit = self.config.limits.max_response_body_bytes;
-        let response_chain = Arc::clone(&chain);
-        tokio::spawn(async move {
-            stream_response_through_hooks(
-                upstream.response.body,
-                downstream_sender,
-                response_pipeline,
-                response_chain,
-                response_session,
-                response_request_head,
-                response_head_for_body,
-                response_limit,
-                body_idle_timeout,
-                evidence,
-                attempts,
-                Some(h3),
-                trust_generation,
-            )
-            .await;
-        });
-
-        deliver_test_body(
-            response_stream_to_hyper(&response_head, downstream_body),
-            is_test_response_body(&chain, response_head.status),
-            ingress_version,
-        )
+        Ok((head, replacement_body, local_response))
     }
 
     async fn finish_local_response(
@@ -3621,7 +3277,7 @@ impl ProxyState {
                 .await
             }
             Ok(ResponseHeadOutcome::Abort(reason)) => {
-                self.fail_chain(
+                fail_chain(
                     &chain,
                     ExchangeStage::ResponseHead,
                     ExchangeFailureKind::HookAborted(reason.clone()),
@@ -3633,7 +3289,7 @@ impl ProxyState {
                 Err(reason.into())
             }
             Err(error) => {
-                self.fail_chain(
+                fail_chain(
                     &chain,
                     ExchangeStage::ResponseHead,
                     hook_failure_kind(&error),
@@ -3647,20 +3303,19 @@ impl ProxyState {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn finish_local_streaming_response(
         &self,
         response: transmog_core::LocalStreamingResponse,
         session: &SessionMetadata,
-        request: &RequestHead,
+        request: RequestHead,
         chain: Arc<ExchangeChain>,
     ) -> Result<Response<DownstreamBody>, ProxyRuntimeError> {
         let transmog_core::LocalStreamingResponse {
             head,
-            mut body,
+            body,
             body_length: _,
         } = response;
-        let outcome = chain.response_head(request, head, None, true).await;
+        let outcome = chain.response_head(&request, head, None, true).await;
         observe_hook_effects(&chain).await;
         match outcome {
             Ok(ResponseHeadOutcome::Continue {
@@ -3676,7 +3331,7 @@ impl ProxyState {
                         body: replacement_body,
                     },
                     session,
-                    request,
+                    &request,
                     chain,
                     local_response,
                     false,
@@ -3689,7 +3344,7 @@ impl ProxyState {
                 local_response,
                 ..
             }) => {
-                reject_unbacked_extended_connect(&chain, &mut head);
+                head.status = non_tunnel_status(&chain, head.status);
                 if body_semantics(client_request_method(&chain).0.as_str(), head.status)
                     == BodySemantics::Forbidden
                 {
@@ -3701,53 +3356,26 @@ impl ProxyState {
                                 body: Vec::new(),
                             },
                             session,
-                            request,
+                            &request,
                             chain,
                             local_response,
                             false,
                         )
                         .await;
                 }
-                let pipeline = self
-                    .prepare_streaming_response_pipeline(
-                        &chain,
-                        request,
-                        &mut head,
-                        local_response,
-                        session.ingress_version,
-                        &mut body,
-                    )
-                    .await?;
-                let capacity = NonZeroUsize::new(self.config.limits.body_channel_capacity)
-                    .expect("validated body channel capacity is nonzero");
-                let (sender, downstream_body) = BodyStream::channel(capacity);
-                let response_head = head.clone();
-                let test_body = is_test_response_body(&chain, head.status);
-                let request_head = request.clone();
-                let body_limit = self.config.limits.max_local_response_body_bytes;
-                let body_idle_timeout = self.config.limits.body_idle_timeout;
-                tokio::spawn(async move {
-                    stream_local_response_through_hooks(
-                        body,
-                        sender,
-                        pipeline,
-                        chain,
-                        request_head,
-                        response_head,
-                        body_limit,
-                        body_idle_timeout,
-                    )
-                    .await;
-                });
-                deliver_test_body(
-                    response_stream_to_hyper(&head, downstream_body),
-                    test_body,
+                self.deliver_streaming_response(
+                    StreamingResponse { head, body },
                     session.ingress_version,
+                    request,
+                    chain,
+                    local_response,
+                    None,
                 )
+                .await
             }
             Ok(ResponseHeadOutcome::Abort(reason)) => {
                 drop(body);
-                self.fail_chain(
+                fail_chain(
                     &chain,
                     ExchangeStage::ResponseHead,
                     ExchangeFailureKind::HookAborted(reason.clone()),
@@ -3760,7 +3388,7 @@ impl ProxyState {
             }
             Err(error) => {
                 drop(body);
-                self.fail_chain(
+                fail_chain(
                     &chain,
                     ExchangeStage::ResponseHead,
                     hook_failure_kind(&error),
@@ -3774,7 +3402,60 @@ impl ProxyState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    async fn deliver_streaming_response(
+        &self,
+        response: StreamingResponse,
+        ingress_version: HttpLegVersion,
+        request_head: RequestHead,
+        chain: Arc<ExchangeChain>,
+        local_response: bool,
+        upstream: Option<PendingUpstream>,
+    ) -> Result<Response<DownstreamBody>, ProxyRuntimeError> {
+        let StreamingResponse { mut head, mut body } = response;
+        let pipeline = self
+            .prepare_streaming_response_pipeline(
+                &chain,
+                &request_head,
+                &mut head,
+                local_response,
+                ingress_version,
+                &mut body,
+            )
+            .await?;
+        let limits = &self.config.limits;
+        let capacity = NonZeroUsize::new(limits.body_channel_capacity)
+            .ok_or(ProxyRuntimeError::InvalidConfiguration)?;
+        let (sender, downstream_body) = BodyStream::channel(capacity);
+        let downstream = self
+            .prepare_downstream_response(
+                &chain,
+                &head,
+                Ok(DownstreamBody::streaming(downstream_body)),
+                upstream.is_some(),
+            )
+            .await?;
+        let test_body = is_test_response_body(&chain, head.status);
+        // Hook filtering uses the effective response origin. Limits and observations
+        // follow the stream supplying the bytes, even after a head edit.
+        let limit = if upstream.is_some() {
+            limits.max_response_body_bytes
+        } else {
+            limits.max_local_response_body_bytes
+        };
+        tokio::spawn(stream_response_through_hooks(
+            body,
+            sender,
+            pipeline,
+            chain,
+            request_head,
+            head,
+            limit,
+            limits.body_idle_timeout,
+            upstream,
+        ));
+        Ok(deliver_test_body(downstream, test_body, ingress_version))
+    }
+
     async fn finish_replaced_upstream_response(
         &self,
         response: CanonicalResponse,
@@ -3787,7 +3468,7 @@ impl ProxyState {
         let response = self
             .finish_prepared_local_response(response, session, request, chain, local_response, true)
             .await?;
-        self.publish_completed_upstream(session, request, upstream);
+        let _ = self.evidence.send(upstream.into_evidence(session, request));
         Ok(response)
     }
 
@@ -3800,7 +3481,7 @@ impl ProxyState {
         local_response: bool,
         request_committed: bool,
     ) -> Result<Response<DownstreamBody>, ProxyRuntimeError> {
-        reject_unbacked_extended_connect(&chain, &mut response.head);
+        response.head.status = non_tunnel_status(&chain, response.head.status);
         let client_method = client_request_method(&chain);
         let method = client_method.0.as_str();
         if suppress_response_body(&chain, method, response.head.status) {
@@ -3838,7 +3519,7 @@ impl ProxyState {
             response.body = body;
             response.head.headers = headers;
             if let Some(status) = status {
-                response.head.status = status;
+                response.head.status = non_tunnel_status(&chain, status);
             }
             if suppress_response_body(&chain, method, response.head.status) {
                 response.body.clear();
@@ -3864,13 +3545,14 @@ impl ProxyState {
                 }
             };
             let test_body = prepare_test_response_headers(&chain, &mut response.head);
-            observe_response_head(&chain, ExchangeBoundary::ClientResponse, &response.head).await;
-            self.complete_chain(&chain, request, &response.head).await;
-            return deliver_test_body(
-                response_to_hyper(response),
+            let downstream = self
+                .finish_buffered_response(&chain, request, response, request_committed)
+                .await?;
+            return Ok(deliver_test_body(
+                downstream,
                 test_body,
                 session.ingress_version,
-            );
+            ));
         }
         let prepared_headers = prepare_headers(
             &response.head.headers,
@@ -3895,20 +3577,16 @@ impl ProxyState {
                 return Err(error.into());
             }
         };
-        observe_response_head(&chain, ExchangeBoundary::ClientResponse, &response.head).await;
-        self.complete_chain(&chain, request, &response.head).await;
-        response_to_hyper(response)
+        self.finish_buffered_response(&chain, request, response, request_committed)
+            .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn finish_streaming_bodyless(
         &self,
         response_head: ResponseHead,
         session: &SessionMetadata,
         request_head: &RequestHead,
-        route_attempts: Vec<RouteAttemptEvidence>,
-        h3: Option<H3Telemetry>,
-        trust_generation: u64,
+        upstream: CompletedUpstream,
         chain: Arc<ExchangeChain>,
     ) -> Result<Response<DownstreamBody>, ProxyRuntimeError> {
         let client_method = client_request_method(&chain);
@@ -3937,66 +3615,59 @@ impl ProxyState {
                 return Err(error.into());
             }
         };
-        observe_response_head(&chain, ExchangeBoundary::ClientResponse, &response.head).await;
-        self.complete_chain(&chain, request_head, &response.head)
-            .await;
-        self.publish_completed_upstream(
-            session,
-            request_head,
-            CompletedUpstream {
-                attempts: route_attempts,
-                h3,
-                trust_generation,
-            },
-        );
-        response_to_hyper(response)
+        let downstream = self
+            .finish_buffered_response(&chain, request_head, response, true)
+            .await?;
+        let _ = self
+            .evidence
+            .send(upstream.into_evidence(session, request_head));
+        Ok(downstream)
     }
 
-    fn publish_completed_upstream(
-        &self,
-        session: &SessionMetadata,
-        request: &RequestHead,
-        upstream: CompletedUpstream,
-    ) {
-        let _ = self.evidence.send(ExchangeEvidence {
-            session_id: session.session_id,
-            downstream_connection_id: session.downstream_connection_id,
-            stream_id: session.stream_id,
-            target_host: request.target.host.clone(),
-            target_scheme: request.target.scheme.clone(),
-            target_path: request.target.path.clone(),
-            ingress_version: session.ingress_version,
-            egress_version: session.egress_version.expect("egress was assigned"),
-            request_breakpoint_fired: true,
-            response_breakpoint_fired: true,
-            route_attempts: upstream.attempts,
-            h3: upstream.h3,
-            trust_generation: upstream.trust_generation,
-        });
-    }
-
-    async fn complete_chain(
+    async fn finish_buffered_response(
         &self,
         chain: &ExchangeChain,
         request: &RequestHead,
-        response: &ResponseHead,
-    ) {
-        observe_complete_body(chain, ExchangeBoundary::ClientResponse, &[]).await;
-        observe_hook_effects(chain).await;
-        let outcome = CompletedExchange {
-            metadata: Arc::clone(chain.context().metadata()),
-            request_head: request.clone(),
-            response_head: response.clone(),
-        };
-        publish_performance(chain, Some(Milestone::ClientResponseQueued)).await;
-        publish_performance(chain, Some(Milestone::ExchangeDone)).await;
-        let report = chain.completed(outcome.clone()).await;
-        observe_hook_effects(chain).await;
-        for error in report.errors() {
-            warn!(%error, "terminal hook cleanup failed");
-        }
-        if let Some(observer) = runtime_observer(chain) {
-            observer.completed(outcome).await;
+        response: CanonicalResponse,
+        request_committed: bool,
+    ) -> Result<Response<DownstreamBody>, ProxyRuntimeError> {
+        let downstream = self
+            .prepare_downstream_response(
+                chain,
+                &response.head,
+                DownstreamBody::new(&response.body),
+                request_committed,
+            )
+            .await?;
+        complete_response(chain, request.clone(), response.head, &response.body).await;
+        Ok(downstream)
+    }
+
+    async fn prepare_downstream_response(
+        &self,
+        chain: &ExchangeChain,
+        head: &ResponseHead,
+        body: Result<DownstreamBody, ProxyRuntimeError>,
+        request_committed: bool,
+    ) -> Result<Response<DownstreamBody>, ProxyRuntimeError> {
+        // Translation can still fail on status, headers or trailers. Validate
+        // before observing the client head or starting a response producer.
+        match body.and_then(|body| response_to_hyper(head, body)) {
+            Ok(response) => {
+                observe_response_head(chain, ExchangeBoundary::ClientResponse, head).await;
+                Ok(response)
+            }
+            Err(error) => {
+                self.fail_exchange(
+                    chain,
+                    ExchangeStage::ResponseHead,
+                    error.to_string(),
+                    request_committed,
+                    false,
+                )
+                .await;
+                Err(error)
+            }
         }
     }
 
@@ -4016,7 +3687,7 @@ impl ProxyState {
             ExchangeStage::Initialize => ExchangeFailureKind::HookInitialization,
             ExchangeStage::Terminal => ExchangeFailureKind::Shutdown,
         };
-        self.fail_chain(
+        fail_chain(
             chain,
             stage,
             kind,
@@ -4035,7 +3706,7 @@ impl ProxyState {
         request_committed: bool,
         response_committed: bool,
     ) {
-        self.fail_chain(
+        fail_chain(
             chain,
             stage,
             runtime_failure_kind(error, stage),
@@ -4044,35 +3715,6 @@ impl ProxyState {
             response_committed,
         )
         .await;
-    }
-
-    async fn fail_chain(
-        &self,
-        chain: &ExchangeChain,
-        stage: ExchangeStage,
-        kind: ExchangeFailureKind,
-        message: String,
-        request_committed: bool,
-        response_committed: bool,
-    ) {
-        observe_hook_effects(chain).await;
-        let failure = ExchangeFailure {
-            metadata: Arc::clone(chain.context().metadata()),
-            stage,
-            kind,
-            request_committed,
-            response_committed,
-            message,
-        };
-        publish_performance(chain, Some(Milestone::ExchangeDone)).await;
-        let report = chain.failed(failure.clone()).await;
-        observe_hook_effects(chain).await;
-        for error in report.errors() {
-            warn!(%error, "terminal hook cleanup failed");
-        }
-        if let Some(observer) = runtime_observer(chain) {
-            observer.failed(failure).await;
-        }
     }
 
     async fn buffer_request_pipeline(
@@ -4254,19 +3896,23 @@ impl ProxyState {
             .request_body_pipeline(request_head, self.body_pipeline_limits())
             .await?;
         observe_hook_effects(chain).await;
-        self.process_body_pipeline(
-            chain,
-            ExchangeBoundary::UpstreamRequest,
-            pipeline,
-            &request_head.headers,
-            frames,
-            self.config
-                .limits
-                .max_request_body_bytes
-                .min(self.config.limits.max_buffered_request_body_bytes),
-            None,
-        )
-        .await
+        let body = self
+            .process_body_pipeline(
+                chain,
+                pipeline,
+                &request_head.headers,
+                frames,
+                self.config
+                    .limits
+                    .max_request_body_bytes
+                    .min(self.config.limits.max_buffered_request_body_bytes),
+                None,
+            )
+            .await?;
+        if !chain.context().has_buffered_local_response() {
+            observe_complete_body(chain, ExchangeBoundary::UpstreamRequest, &body.frames).await;
+        }
+        Ok(body)
     }
 
     async fn request_content_pipeline(
@@ -4384,14 +4030,23 @@ impl ProxyState {
         destination: HttpLegVersion,
         source: &mut BodyStream,
     ) -> Result<ContentBodyPipeline, ProxyRuntimeError> {
+        // Replacements take the buffered path. A local stream here has
+        // never sent a request upstream.
+        let request_committed = !local_response;
         let mut pipeline = match self
             .response_content_pipeline(chain, request_head, response_head, local_response)
             .await
         {
             Ok(pipeline) => pipeline,
             Err(error) => {
-                self.fail_runtime_exchange(chain, ExchangeStage::ResponseBody, &error, true, false)
-                    .await;
+                self.fail_runtime_exchange(
+                    chain,
+                    ExchangeStage::ResponseBody,
+                    &error,
+                    request_committed,
+                    false,
+                )
+                .await;
                 return Err(error);
             }
         };
@@ -4400,12 +4055,19 @@ impl ProxyState {
                 .buffer_response_pipeline(chain, source, &mut pipeline, local_response)
                 .await
         {
-            self.fail_runtime_exchange(chain, ExchangeStage::ResponseBody, &error, true, false)
-                .await;
+            self.fail_runtime_exchange(
+                chain,
+                ExchangeStage::ResponseBody,
+                &error,
+                request_committed,
+                false,
+            )
+            .await;
             return Err(error);
         }
         if let Some(transmog_core::intercept::BufferedHead::Response(head)) = pipeline.head() {
             *response_head = head.clone();
+            response_head.status = non_tunnel_status(chain, response_head.status);
         }
         let client_method = client_request_method(chain);
         let method = client_method.0.as_str();
@@ -4430,7 +4092,7 @@ impl ProxyState {
                     chain,
                     ExchangeStage::ResponseHead,
                     error.to_string(),
-                    true,
+                    request_committed,
                     false,
                 )
                 .await;
@@ -4450,7 +4112,6 @@ impl ProxyState {
             finalize_response_length(response_head, frames, method, destination);
         }
         prepare_test_response_headers(chain, response_head);
-        observe_response_head(chain, ExchangeBoundary::ClientResponse, response_head).await;
         Ok(pipeline)
     }
 
@@ -4474,7 +4135,6 @@ impl ProxyState {
         let client_method = client_request_method(chain);
         self.process_body_pipeline(
             chain,
-            ExchangeBoundary::ClientResponse,
             pipeline,
             &response_head.headers,
             frames,
@@ -4484,11 +4144,9 @@ impl ProxyState {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn process_body_pipeline(
         &self,
         chain: &ExchangeChain,
-        output_boundary: ExchangeBoundary,
         pipeline: BodyPipeline,
         source_headers: &HeaderBlock,
         frames: Vec<BodyFrame>,
@@ -4510,9 +4168,6 @@ impl ProxyState {
             output.clear();
         }
         validate_frames(&output, limit)?;
-        if !chain.context().has_buffered_local_response() {
-            observe_complete_body(chain, output_boundary, &output).await;
-        }
         let headers = pipeline.output_headers().clone();
         let status = match pipeline.head() {
             Some(transmog_core::intercept::BufferedHead::Response(head)) => Some(head.status),
@@ -4811,6 +4466,7 @@ fn test_response_for_status(
 }
 
 fn suppress_response_body(chain: &ExchangeChain, method: &str, status: u16) -> bool {
+    let status = non_tunnel_status(chain, status);
     body_semantics(method, status) == BodySemantics::Forbidden
         && !is_test_response_body(chain, status)
 }
@@ -5380,17 +5036,19 @@ fn request_replayability(request: &RequestHead) -> Replayability {
     }
 }
 
+fn declared_body_length(headers: &HeaderBlock) -> Option<u64> {
+    std::str::from_utf8(headers.values("content-length").next()?)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 fn validate_declared_body_limit(
     headers: &HeaderBlock,
     limit: usize,
 ) -> Result<(), ProxyRuntimeError> {
-    let Some(value) = headers.values("content-length").next() else {
-        return Ok(());
-    };
-    let Ok(value) = std::str::from_utf8(value) else {
-        return Ok(());
-    };
-    let Ok(declared) = value.trim().parse::<u64>() else {
+    let Some(declared) = declared_body_length(headers) else {
         return Ok(());
     };
     if declared > u64::try_from(limit).unwrap_or(u64::MAX) {
@@ -5461,9 +5119,8 @@ async fn stream_incoming_through_hooks(
             .await
             .is_err()
             {
-                emit_hook_failure(
+                fail_request_body(
                     &chain,
-                    ExchangeStage::RequestBody,
                     ExchangeFailureKind::Body,
                     "upstream request-body consumer closed".to_owned(),
                 )
@@ -5479,13 +5136,7 @@ async fn stream_incoming_through_hooks(
                 Ok(Some(frame)) => frame,
                 Ok(None) => break,
                 Err(_) => {
-                    fail_hook_stream(
-                        &sender,
-                        &chain,
-                        ExchangeStage::RequestBody,
-                        BodyStreamError::IdleTimeout,
-                    )
-                    .await;
+                    fail_hook_stream(&sender, &chain, BodyStreamError::IdleTimeout).await;
                     return;
                 }
             };
@@ -5493,12 +5144,12 @@ async fn stream_incoming_through_hooks(
                 Ok(Some(frame)) => frame,
                 Ok(None) => continue,
                 Err(error) => {
-                    fail_hook_stream(&sender, &chain, ExchangeStage::RequestBody, error).await;
+                    fail_hook_stream(&sender, &chain, error).await;
                     return;
                 }
             };
             if let Err(error) = input.accept(&canonical) {
-                fail_hook_stream(&sender, &chain, ExchangeStage::RequestBody, error).await;
+                fail_hook_stream(&sender, &chain, error).await;
                 return;
             }
             // A final ingress frame completes capture even if forwarding that frame fails.
@@ -5519,7 +5170,7 @@ async fn stream_incoming_through_hooks(
             let frames = match pipeline.process(canonical).await {
                 Ok(frames) => frames,
                 Err(error) => {
-                    fail_hook_pipeline(&sender, &chain, ExchangeStage::RequestBody, error).await;
+                    fail_hook_pipeline(&sender, &chain, error).await;
                     return;
                 }
             };
@@ -5534,9 +5185,8 @@ async fn stream_incoming_through_hooks(
             .await
             .is_err()
             {
-                emit_hook_failure(
+                fail_request_body(
                     &chain,
-                    ExchangeStage::RequestBody,
                     ExchangeFailureKind::Body,
                     "upstream request-body consumer closed".to_owned(),
                 )
@@ -5561,9 +5211,8 @@ async fn stream_incoming_through_hooks(
                 .await
                 .is_err()
                 {
-                    emit_hook_failure(
+                    fail_request_body(
                         &chain,
-                        ExchangeStage::RequestBody,
                         ExchangeFailureKind::Body,
                         "upstream request-body consumer closed".to_owned(),
                     )
@@ -5571,7 +5220,7 @@ async fn stream_incoming_through_hooks(
                 }
             }
             Err(error) => {
-                fail_hook_pipeline(&sender, &chain, ExchangeStage::RequestBody, error).await;
+                fail_hook_pipeline(&sender, &chain, error).await;
             }
         }
     };
@@ -5587,89 +5236,81 @@ async fn stream_response_through_hooks(
     sender: BodyStreamSender,
     mut pipeline: ContentBodyPipeline,
     chain: Arc<ExchangeChain>,
-    session: SessionMetadata,
     request_head: RequestHead,
     response_head: ResponseHead,
     limit: usize,
     body_idle_timeout: Duration,
-    evidence: broadcast::Sender<ExchangeEvidence>,
-    attempts: Vec<RouteAttemptEvidence>,
-    h3: Option<H3Telemetry>,
-    trust_generation: u64,
+    upstream: Option<PendingUpstream>,
 ) {
     let manual = chain
         .context()
         .extensions()
         .get::<ManualCancellation>()
         .map_or_else(ExchangeCancellation::new, |signal| signal.0.clone());
-    let canceled_chain = chain.clone();
-    let canceled_sender = sender.clone();
-    let transfer = async move {
+    let transfer = async {
+        let closed = if upstream.is_some() {
+            "downstream response-body consumer closed"
+        } else {
+            "downstream local response-body consumer closed"
+        };
+        let output_error = |error| {
+            let message = match error {
+                BodyStreamError::Failed(_) => closed.to_owned(),
+                other => other.to_string(),
+            };
+            (ExchangeFailureKind::Body, message)
+        };
         let event_stream = transmog_core::stream::is_event_stream(&response_head.headers);
+        let declared = declared_body_length(&response_head.headers);
         let limit = if event_stream { usize::MAX } else { limit };
         let mut input = StreamingBodyTracker::new(limit);
         let mut output = StreamingBodyTracker::new(limit);
-        if let Err(error) =
-            send_initial_response_output(&mut pipeline, &sender, &mut input, &mut output, &chain)
-                .await
-        {
-            emit_hook_failure(
-                &chain,
-                ExchangeStage::ResponseBody,
-                ExchangeFailureKind::Body,
-                error.to_string(),
-            )
-            .await;
-            return;
-        }
+        send_initial_response_output(&mut pipeline, &sender, &mut input, &mut output, &chain)
+            .await
+            .map_err(output_error)?;
         loop {
-            let frame = match if event_stream {
-                Ok(body.recv().await)
-            } else {
-                chain
-                    .wait_debug_budget(body_idle_timeout, body.recv())
-                    .await
-            } {
-                Ok(Some(frame)) => frame,
-                Ok(None) => break,
-                Err(_) => {
-                    fail_hook_stream(
-                        &sender,
-                        &chain,
-                        ExchangeStage::ResponseBody,
-                        BodyStreamError::IdleTimeout,
-                    )
-                    .await;
-                    return;
+            // Hyper can release a complete body after its declared bytes or trailers.
+            // Otherwise a disconnected consumer must also wake an idle event stream.
+            let next = tokio::select! {
+                biased;
+                frame = async {
+                    if event_stream {
+                        body.recv().await
+                    } else {
+                        chain.wait_debug_budget(body_idle_timeout, body.recv()).await
+                            .unwrap_or(Some(Err(BodyStreamError::IdleTimeout)))
+                    }
+                } => frame,
+                () = sender.closed() => {
+                    if output.trailers_seen || declared == Some(output.bytes as u64) {
+                        break;
+                    }
+                    return Err((ExchangeFailureKind::Body, closed.to_owned()));
                 }
             };
+            let Some(frame) = next else { break };
             let canonical = match frame {
                 Ok(frame) => frame,
-                Err(error) => {
-                    fail_hook_stream(&sender, &chain, ExchangeStage::ResponseBody, error).await;
-                    return;
-                }
+                Err(error) => return Err(send_stream_error(&sender, error).await),
             };
             if let Err(error) = input.accept(&canonical) {
-                fail_hook_stream(&sender, &chain, ExchangeStage::ResponseBody, error).await;
-                return;
+                return Err(send_stream_error(&sender, error).await);
             }
-            observe_body_frames(
-                &chain,
-                ExchangeBoundary::UpstreamResponse,
-                std::slice::from_ref(&canonical),
-            )
-            .await;
+            if upstream.is_some() {
+                observe_body_frames(
+                    &chain,
+                    ExchangeBoundary::UpstreamResponse,
+                    std::slice::from_ref(&canonical),
+                )
+                .await;
+            }
             let frames = match pipeline.process(canonical).await {
                 Ok(frames) => frames,
-                Err(error) => {
-                    fail_hook_pipeline(&sender, &chain, ExchangeStage::ResponseBody, error).await;
-                    return;
-                }
+                Err(error) => return Err(send_pipeline_error(&sender, error).await),
             };
             observe_hook_effects(&chain).await;
             observe_body_frames(&chain, ExchangeBoundary::ClientResponse, &frames).await;
-            if send_streaming_frames(
+            send_streaming_frames(
                 &sender,
                 &mut output,
                 frames,
@@ -5677,31 +5318,18 @@ async fn stream_response_through_hooks(
                 "Client response queue",
             )
             .await
-            .is_err()
-            {
-                emit_hook_failure(
-                    &chain,
-                    ExchangeStage::ResponseBody,
-                    ExchangeFailureKind::Body,
-                    "downstream response-body consumer closed".to_owned(),
-                )
-                .await;
-                return;
-            }
+            .map_err(output_error)?;
         }
-        if !pipeline.has_buffered_output() {
+        if upstream.is_some() && !pipeline.has_buffered_output() {
             observe_complete_body(&chain, ExchangeBoundary::UpstreamResponse, &[]).await;
             publish_performance(&chain, Some(Milestone::UpstreamResponseDone)).await;
         }
         let frames = match pipeline.finish().await {
             Ok(frames) => frames,
-            Err(error) => {
-                fail_hook_pipeline(&sender, &chain, ExchangeStage::ResponseBody, error).await;
-                return;
-            }
+            Err(error) => return Err(send_pipeline_error(&sender, error).await),
         };
-        observe_complete_body(&chain, ExchangeBoundary::ClientResponse, &frames).await;
-        if send_streaming_frames(
+        observe_body_frames(&chain, ExchangeBoundary::ClientResponse, &frames).await;
+        send_streaming_frames(
             &sender,
             &mut output,
             frames,
@@ -5709,208 +5337,61 @@ async fn stream_response_through_hooks(
             "Client response queue",
         )
         .await
-        .is_err()
-        {
-            emit_hook_failure(
-                &chain,
-                ExchangeStage::ResponseBody,
-                ExchangeFailureKind::Body,
-                "downstream response-body consumer closed".to_owned(),
-            )
-            .await;
-            return;
+        .map_err(output_error)
+    };
+    // Once transfer has a result, cancellation must not interrupt terminal
+    // callbacks or change the outcome reported to observers and route evidence.
+    let result = tokio::select! {
+        biased;
+        () = manual.cancelled() => {
+            chain.context().cancellation().cancel();
+            let message = "Request canceled in Transmog.";
+            let _ = sender.try_send(Err(BodyStreamError::Failed(message.into())));
+            Err((ExchangeFailureKind::Cancelled, message.into()))
         }
-        complete_hook_streaming_exchange(
+        result = transfer => result,
+    };
+    drop(body);
+    if let Err((kind, message)) = result {
+        fail_chain(
             &chain,
-            &session,
-            &request_head,
-            &response_head,
-            evidence,
-            attempts,
-            h3,
-            trust_generation,
+            ExchangeStage::ResponseBody,
+            kind,
+            message,
+            upstream.is_some(),
+            true,
         )
         .await;
-    };
-    tokio::select! {
-        () = transfer => {},
-        () = manual.cancelled() => {
-            canceled_chain.context().cancellation().cancel();
-            let _ = canceled_sender.try_send(Err(BodyStreamError::Failed("Request canceled in Transmog.".into())));
-            emit_hook_failure(&canceled_chain, ExchangeStage::ResponseBody,
-                ExchangeFailureKind::Cancelled, "Request canceled in Transmog.".into()).await;
-        }
+        return;
+    }
+    let evidence = upstream.map(|pending| {
+        let proof = pending.route.into_evidence(&pending.session, &request_head);
+        (pending.publisher, proof)
+    });
+    complete_response(&chain, request_head, response_head, &[]).await;
+    if let Some((publisher, proof)) = evidence {
+        let _ = publisher.send(proof);
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-async fn stream_local_response_through_hooks(
-    mut body: BodyStream,
-    sender: BodyStreamSender,
-    mut pipeline: ContentBodyPipeline,
-    chain: Arc<ExchangeChain>,
+async fn complete_response(
+    chain: &ExchangeChain,
     request_head: RequestHead,
     response_head: ResponseHead,
-    limit: usize,
-    body_idle_timeout: Duration,
+    final_frames: &[BodyFrame],
 ) {
-    let manual = chain
+    // The client response is queued. A retained exchange context must not
+    // keep accepting manual cancellation during terminal callbacks.
+    chain
         .context()
         .extensions()
-        .get::<ManualCancellation>()
-        .map_or_else(ExchangeCancellation::new, |signal| signal.0.clone());
-    let canceled_chain = chain.clone();
-    let canceled_sender = sender.clone();
-    let transfer = async move {
-        let event_stream = transmog_core::stream::is_event_stream(&response_head.headers);
-        let limit = if event_stream { usize::MAX } else { limit };
-        let mut input = StreamingBodyTracker::new(limit);
-        let mut output = StreamingBodyTracker::new(limit);
-        if let Err(error) =
-            send_initial_response_output(&mut pipeline, &sender, &mut input, &mut output, &chain)
-                .await
-        {
-            emit_hook_failure(
-                &chain,
-                ExchangeStage::ResponseBody,
-                ExchangeFailureKind::Body,
-                error.to_string(),
-            )
-            .await;
-            return;
-        }
-        loop {
-            let frame = match if event_stream {
-                Ok(body.recv().await)
-            } else {
-                chain
-                    .wait_debug_budget(body_idle_timeout, body.recv())
-                    .await
-            } {
-                Ok(Some(frame)) => frame,
-                Ok(None) => break,
-                Err(_) => {
-                    fail_hook_stream(
-                        &sender,
-                        &chain,
-                        ExchangeStage::ResponseBody,
-                        BodyStreamError::IdleTimeout,
-                    )
-                    .await;
-                    return;
-                }
-            };
-            let canonical = match frame {
-                Ok(frame) => frame,
-                Err(error) => {
-                    fail_hook_stream(&sender, &chain, ExchangeStage::ResponseBody, error).await;
-                    return;
-                }
-            };
-            if let Err(error) = input.accept(&canonical) {
-                fail_hook_stream(&sender, &chain, ExchangeStage::ResponseBody, error).await;
-                return;
-            }
-            let frames = match pipeline.process(canonical).await {
-                Ok(frames) => frames,
-                Err(error) => {
-                    fail_hook_pipeline(&sender, &chain, ExchangeStage::ResponseBody, error).await;
-                    return;
-                }
-            };
-            observe_hook_effects(&chain).await;
-            observe_body_frames(&chain, ExchangeBoundary::ClientResponse, &frames).await;
-            if send_streaming_frames(
-                &sender,
-                &mut output,
-                frames,
-                &chain,
-                "Client response queue",
-            )
-            .await
-            .is_err()
-            {
-                emit_hook_failure(
-                    &chain,
-                    ExchangeStage::ResponseBody,
-                    ExchangeFailureKind::Body,
-                    "downstream local response-body consumer closed".to_owned(),
-                )
-                .await;
-                return;
-            }
-        }
-        let frames = match pipeline.finish().await {
-            Ok(frames) => frames,
-            Err(error) => {
-                fail_hook_pipeline(&sender, &chain, ExchangeStage::ResponseBody, error).await;
-                return;
-            }
-        };
-        observe_complete_body(&chain, ExchangeBoundary::ClientResponse, &frames).await;
-        if send_streaming_frames(
-            &sender,
-            &mut output,
-            frames,
-            &chain,
-            "Client response queue",
-        )
-        .await
-        .is_err()
-        {
-            emit_hook_failure(
-                &chain,
-                ExchangeStage::ResponseBody,
-                ExchangeFailureKind::Body,
-                "downstream local response-body consumer closed".to_owned(),
-            )
-            .await;
-            return;
-        }
-        observe_hook_effects(&chain).await;
-        let outcome = CompletedExchange {
-            metadata: Arc::clone(chain.context().metadata()),
-            request_head,
-            response_head,
-        };
-        publish_performance(&chain, Some(Milestone::ClientResponseQueued)).await;
-        publish_performance(&chain, Some(Milestone::ExchangeDone)).await;
-        let report = chain.completed(outcome.clone()).await;
-        observe_hook_effects(&chain).await;
-        for error in report.errors() {
-            warn!(%error, "terminal hook cleanup failed");
-        }
-        if let Some(observer) = runtime_observer(&chain) {
-            observer.completed(outcome).await;
-        }
-    };
-    tokio::select! {
-        () = transfer => {},
-        () = manual.cancelled() => {
-            canceled_chain.context().cancellation().cancel();
-            let _ = canceled_sender.try_send(Err(BodyStreamError::Failed("Request canceled in Transmog.".into())));
-            emit_hook_failure(&canceled_chain, ExchangeStage::ResponseBody,
-                ExchangeFailureKind::Cancelled, "Request canceled in Transmog.".into()).await;
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn complete_hook_streaming_exchange(
-    chain: &ExchangeChain,
-    session: &SessionMetadata,
-    request_head: &RequestHead,
-    response_head: &ResponseHead,
-    evidence: broadcast::Sender<ExchangeEvidence>,
-    attempts: Vec<RouteAttemptEvidence>,
-    h3: Option<H3Telemetry>,
-    trust_generation: u64,
-) {
+        .remove::<request_cancellation::RequestLease>();
+    observe_complete_body(chain, ExchangeBoundary::ClientResponse, final_frames).await;
     observe_hook_effects(chain).await;
     let outcome = CompletedExchange {
         metadata: Arc::clone(chain.context().metadata()),
-        request_head: request_head.clone(),
-        response_head: response_head.clone(),
+        request_head,
+        response_head,
     };
     publish_performance(chain, Some(Milestone::ClientResponseQueued)).await;
     publish_performance(chain, Some(Milestone::ExchangeDone)).await;
@@ -5922,61 +5403,74 @@ async fn complete_hook_streaming_exchange(
     if let Some(observer) = runtime_observer(chain) {
         observer.completed(outcome).await;
     }
-    let _ = evidence.send(ExchangeEvidence {
-        session_id: session.session_id,
-        downstream_connection_id: session.downstream_connection_id,
-        stream_id: session.stream_id,
-        target_host: request_head.target.host.clone(),
-        target_scheme: request_head.target.scheme.clone(),
-        target_path: request_head.target.path.clone(),
-        ingress_version: session.ingress_version,
-        egress_version: session.egress_version.expect("egress was assigned"),
-        request_breakpoint_fired: true,
-        response_breakpoint_fired: true,
-        route_attempts: attempts,
-        h3,
-        trust_generation,
-    });
 }
 
 async fn fail_hook_stream(
     sender: &BodyStreamSender,
     chain: &ExchangeChain,
-    stage: ExchangeStage,
     error: BodyStreamError,
 ) {
+    let (kind, message) = send_stream_error(sender, error).await;
+    fail_request_body(chain, kind, message).await;
+}
+
+async fn send_stream_error(
+    sender: &BodyStreamSender,
+    error: BodyStreamError,
+) -> (ExchangeFailureKind, String) {
     let message = error.to_string();
     let _ = sender.send(Err(error)).await;
-    emit_hook_failure(chain, stage, ExchangeFailureKind::Body, message).await;
+    (ExchangeFailureKind::Body, message)
 }
 
 async fn fail_hook_pipeline(
     sender: &BodyStreamSender,
     chain: &ExchangeChain,
-    stage: ExchangeStage,
     error: ContentPipelineError,
 ) {
+    let (kind, message) = send_pipeline_error(sender, error).await;
+    fail_request_body(chain, kind, message).await;
+}
+
+async fn send_pipeline_error(
+    sender: &BodyStreamSender,
+    error: ContentPipelineError,
+) -> (ExchangeFailureKind, String) {
     let kind = content_pipeline_failure_kind(&error);
     let message = error.to_string();
     let _ = sender
         .send(Err(BodyStreamError::Failed(message.clone())))
         .await;
-    emit_hook_failure(chain, stage, kind, message).await;
+    (kind, message)
 }
 
-async fn emit_hook_failure(
+async fn fail_request_body(chain: &ExchangeChain, kind: ExchangeFailureKind, message: String) {
+    fail_chain(
+        chain,
+        ExchangeStage::RequestBody,
+        kind,
+        message,
+        false,
+        false,
+    )
+    .await;
+}
+
+async fn fail_chain(
     chain: &ExchangeChain,
     stage: ExchangeStage,
     kind: ExchangeFailureKind,
     message: String,
+    request_committed: bool,
+    response_committed: bool,
 ) {
     observe_hook_effects(chain).await;
     let failure = ExchangeFailure {
         metadata: Arc::clone(chain.context().metadata()),
         stage,
         kind,
-        request_committed: stage == ExchangeStage::ResponseBody,
-        response_committed: stage == ExchangeStage::ResponseBody,
+        request_committed,
+        response_committed,
         message,
     };
     publish_performance(chain, Some(Milestone::ExchangeDone)).await;
@@ -6141,17 +5635,20 @@ fn websocket_success(status: u16, extended: bool) -> bool {
     }
 }
 
-fn reject_unbacked_extended_connect(chain: &ExchangeChain, response: &mut ResponseHead) {
-    if chain
-        .context()
-        .extensions()
-        .get::<RuntimeExtendedConnect>()
-        .is_some()
-        && websocket_success(response.status, true)
+// Only the relay path can acknowledge a WebSocket upgrade. Body hooks can
+// revise the status after the head hooks, even during initial prefix inspection.
+fn non_tunnel_status(chain: &ExchangeChain, status: u16) -> u16 {
+    let extended = chain.context().metadata().ingress_version == HttpLegVersion::Http2;
+    if websocket_success(status, extended)
+        && chain
+            .context()
+            .extensions()
+            .get::<RuntimeWebSocket>()
+            .is_some()
     {
-        // Only the relay path can establish a tunnel. Synthetic HTTP responses
-        // must not acknowledge an upgrade with no owner for its stream.
-        response.status = 502;
+        502
+    } else {
+        status
     }
 }
 
@@ -6521,32 +6018,19 @@ fn set_body_length(headers: &mut HeaderBlock, frames: &[BodyFrame]) {
 }
 
 fn response_to_hyper(
-    response: CanonicalResponse,
-) -> Result<Response<DownstreamBody>, ProxyRuntimeError> {
-    let mut outgoing = Response::builder()
-        .status(response.head.status)
-        .body(DownstreamBody::new(response.body)?)?;
-    append_headers(outgoing.headers_mut(), &response.head.headers)?;
-    Ok(outgoing)
-}
-
-fn response_stream_to_hyper(
     head: &ResponseHead,
-    body: BodyStream,
+    body: DownstreamBody,
 ) -> Result<Response<DownstreamBody>, ProxyRuntimeError> {
-    let mut outgoing = Response::builder()
-        .status(head.status)
-        .body(DownstreamBody::streaming(body))?;
+    let mut outgoing = Response::builder().status(head.status).body(body)?;
     append_headers(outgoing.headers_mut(), &head.headers)?;
     Ok(outgoing)
 }
 
 fn deliver_test_body(
-    response: Result<Response<DownstreamBody>, ProxyRuntimeError>,
+    mut response: Response<DownstreamBody>,
     test_body: bool,
     ingress: HttpLegVersion,
-) -> Result<Response<DownstreamBody>, ProxyRuntimeError> {
-    let mut response = response?;
+) -> Response<DownstreamBody> {
     if test_body && ingress == HttpLegVersion::Http1 {
         response
             .headers_mut()
@@ -6555,7 +6039,7 @@ fn deliver_test_body(
             .extensions_mut()
             .insert(hyper::ext::TerminalResponseTestBody);
     }
-    Ok(response)
+    response
 }
 
 fn draining_response() -> Response<DownstreamBody> {
@@ -6663,12 +6147,12 @@ impl DownstreamBody {
         }
     }
 
-    fn new(frames: Vec<BodyFrame>) -> Result<Self, ProxyRuntimeError> {
+    fn new(frames: &[BodyFrame]) -> Result<Self, ProxyRuntimeError> {
         let mut output = VecDeque::with_capacity(frames.len());
         for frame in frames {
             output.push_back(match frame {
-                BodyFrame::Data(data) => Frame::data(data),
-                BodyFrame::Trailers(trailers) => Frame::trailers(map_from_block(&trailers)?),
+                BodyFrame::Data(data) => Frame::data(data.clone()),
+                BodyFrame::Trailers(trailers) => Frame::trailers(map_from_block(trailers)?),
             });
         }
         Ok(Self {
@@ -7613,6 +7097,11 @@ mod tests {
         assert_eq!(proof.target_host, "application.internal");
         assert_eq!(proof.target_path, "/sample");
         assert_eq!(proof.trust_generation, 999);
+        assert_eq!(proof.egress_version, HttpLegVersion::Http1);
+        assert_eq!(proof.route_attempts.len(), 1);
+        assert_eq!(proof.route_attempts[0].protocol, proof.egress_version);
+        assert_eq!(proof.route_attempts[0].outcome, "application-success");
+        assert!(proof.h3.is_none());
         assert_eq!(
             observed.lock().unwrap().as_slice(),
             &[("application.internal".to_owned(), "/sample".to_owned())]
@@ -9243,6 +8732,10 @@ mod tests {
         assert!(response.windows(6).any(|window| window == b"second"));
         let proof = evidence.recv().await.unwrap();
         assert_eq!(proof.egress_version, HttpLegVersion::Http1);
+        assert_eq!(proof.route_attempts.len(), 1);
+        assert_eq!(proof.route_attempts[0].outcome, "success");
+        assert_eq!(proof.trust_generation, 16);
+        assert!(proof.h3.is_none());
 
         shutdown_tx.send(()).unwrap();
         proxy_task.await.unwrap().unwrap();
@@ -9665,7 +9158,13 @@ mod tests {
                 HeaderBlock::new(),
                 Bytes::from_static(text.as_bytes()),
             );
-            deliver_test_body(response_to_hyper(response), testing, HttpLegVersion::Http2)
+            let downstream =
+                response_to_hyper(&response.head, DownstreamBody::new(&response.body)?)?;
+            Ok::<_, ProxyRuntimeError>(deliver_test_body(
+                downstream,
+                testing,
+                HttpLegVersion::Http2,
+            ))
         });
         let server = tokio::spawn(async move {
             hyper::server::conn::http2::Builder::new(TokioExecutor::new())
@@ -9944,6 +9443,12 @@ mod tests {
         let proxy = ProxyServer::bind(
             ProxyConfig {
                 route_policy: RoutePolicy::Http1Only,
+                limits: RuntimeLimits {
+                    max_response_body_bytes: 4,
+                    max_local_response_body_bytes: 12,
+                    body_channel_capacity: 1,
+                    ..RuntimeLimits::default()
+                },
                 ..ProxyConfig::default()
             },
             ca,
@@ -11051,6 +10556,7 @@ mod tests {
         assert_eq!(proof.trust_generation, 43);
         assert_eq!(proof.h3.as_ref().unwrap().alpn, "h3");
         assert_eq!(proof.route_attempts.len(), 1);
+        assert_eq!(proof.route_attempts[0].protocol, HttpLegVersion::Http3);
         assert_eq!(proof.route_attempts[0].outcome, "success");
 
         shutdown_tx.send(()).unwrap();

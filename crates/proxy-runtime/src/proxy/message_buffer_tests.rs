@@ -704,6 +704,320 @@ async fn cancellation_interrupts_deferred_header_inspection() {
     assert!(head.headers.values("x-prefix").next().is_none());
 }
 
+async fn response_fixture(
+    hook: Arc<dyn InterceptorFactory>,
+    ingress: HttpLegVersion,
+    websocket: bool,
+) -> (
+    ProxyServer,
+    Arc<ExchangeChain>,
+    SessionMetadata,
+    RequestHead,
+) {
+    let proxy = ProxyServer::bind(
+        ProxyConfig::default(),
+        ProxyCa::generate("Response delivery test", 1).unwrap(),
+        Arc::new(TrustSnapshot::load(&SystemTrustSource, 1).unwrap()),
+        hook,
+    )
+    .await
+    .unwrap();
+    let mut session = fixture_session(&proxy);
+    session.ingress_version = ingress;
+    session.egress_version = Some(HttpLegVersion::Http1);
+    let mut request = fixture_request();
+    request.source_version = ingress;
+    let mut metadata = ExchangeMetadata::from_session(&session, request.target.clone());
+    metadata.websocket_requested = websocket;
+    let mut chain = proxy.state.hooks.create_exchange(metadata).unwrap();
+    if websocket {
+        chain.context().extensions().insert(RuntimeWebSocket);
+    }
+    let method = if websocket && ingress == HttpLegVersion::Http2 {
+        request.method = "CONNECT".into();
+        Method::CONNECT
+    } else {
+        Method::GET
+    };
+    chain
+        .context()
+        .extensions()
+        .insert(ClientRequestMethod(method));
+    chain.request_head(request.clone()).await.unwrap();
+    (proxy, Arc::new(chain), session, request)
+}
+
+#[tokio::test]
+async fn buffered_body_edits_cannot_accept_a_rejected_websocket() {
+    for (ingress, status) in [(HttpLegVersion::Http2, 200), (HttpLegVersion::Http1, 101)] {
+        let (proxy, chain, session, request) = response_fixture(
+            Arc::new(MessageHook {
+                status,
+                fail: false,
+                pass: false,
+            }),
+            ingress,
+            true,
+        )
+        .await;
+        let (source, body) = BodyStream::channel(NonZeroUsize::MIN);
+        source
+            .send(Ok(BodyFrame::Data(Bytes::from_static(b"complete"))))
+            .await
+            .unwrap();
+        drop(source);
+        let head = ResponseHead {
+            status: 403,
+            headers: HeaderBlock::new(),
+            source_version: HttpLegVersion::Http1,
+        };
+        let response = proxy
+            .state
+            .finish_streaming_upstream(
+                StreamingResponse { head, body },
+                session,
+                request,
+                chain,
+                StreamingRoute::RejectedWebSocket,
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            "edited"
+        );
+    }
+}
+
+#[tokio::test]
+async fn dropping_an_idle_event_stream_releases_its_source() {
+    // A client can finish at the advertised byte count or trailers,
+    // even when the application still holds its sending half.
+    for (declared, trailers) in [(false, false), (true, false), (false, true)] {
+        let (proxy, chain, session, request) = response_fixture(
+            Arc::new(transmog_core::intercept::NoopInterceptorFactory),
+            HttpLegVersion::Http2,
+            false,
+        )
+        .await;
+        let (source, body) = BodyStream::channel(NonZeroUsize::MIN);
+        let mut head = ResponseHead {
+            status: 200,
+            headers: HeaderBlock::from_fields(vec![
+                HeaderField::try_new("content-type", "text/event-stream").unwrap(),
+            ]),
+            source_version: HttpLegVersion::Http1,
+        };
+        if declared {
+            head.headers
+                .push(HeaderField::try_new("content-length", "13").unwrap());
+        }
+        let mut evidence = proxy.subscribe_evidence();
+        let response = proxy
+            .state
+            .finish_streaming_upstream(
+                StreamingResponse { head, body },
+                session,
+                request,
+                chain,
+                StreamingRoute::Application,
+                1,
+            )
+            .await
+            .unwrap();
+        let mut downstream = response.into_body();
+        source
+            .send(Ok(BodyFrame::Data(Bytes::from_static(b"data: hello\n\n"))))
+            .await
+            .unwrap();
+        assert!(downstream.frame().await.unwrap().unwrap().is_data());
+        if trailers {
+            source
+                .send(Ok(BodyFrame::Trailers(HeaderBlock::new())))
+                .await
+                .unwrap();
+            assert!(downstream.frame().await.unwrap().unwrap().is_trailers());
+        }
+        drop(downstream);
+        timeout(Duration::from_secs(1), source.closed())
+            .await
+            .expect("idle stream outlived its client");
+        if declared || trailers {
+            timeout(Duration::from_secs(1), evidence.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        } else {
+            assert!(matches!(
+                evidence.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct TerminalProbe {
+    cancel_on_completion: ExchangeCancellation,
+    failures: Arc<StdMutex<Vec<ExchangeFailure>>>,
+}
+
+impl InterceptorFactory for TerminalProbe {
+    fn create(&self, _: &ExchangeMetadata) -> Result<Arc<dyn ExchangeInterceptor>, HookInitError> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+impl ExchangeInterceptor for TerminalProbe {
+    fn on_completed(&self, _: CompletedExchange) -> BoxHookFuture<'_, ()> {
+        Box::pin(async move {
+            self.cancel_on_completion.cancel();
+            tokio::task::yield_now().await;
+        })
+    }
+
+    fn on_failed(&self, failure: ExchangeFailure) -> BoxHookFuture<'_, ()> {
+        self.failures.lock().unwrap().push(failure);
+        Box::pin(async {})
+    }
+}
+
+#[tokio::test]
+async fn cancellation_during_terminal_cleanup_cannot_reverse_completion() {
+    let hook = Arc::new(TerminalProbe::default());
+    let (proxy, chain, session, request) =
+        response_fixture(hook.clone(), HttpLegVersion::Http1, false).await;
+    chain
+        .context()
+        .extensions()
+        .insert(ManualCancellation(hook.cancel_on_completion.clone()));
+    let id = chain.context().metadata().exchange_id;
+    chain.context().extensions().insert(
+        proxy
+            .state
+            .requests
+            .register(id, hook.cancel_on_completion.clone()),
+    );
+    let mut evidence = proxy.subscribe_evidence();
+    let head = ResponseHead {
+        status: 200,
+        headers: HeaderBlock::new(),
+        source_version: HttpLegVersion::Http1,
+    };
+    let (source, body) = BodyStream::channel(NonZeroUsize::MIN);
+    drop(source);
+    let response = proxy
+        .state
+        .finish_streaming_upstream(
+            StreamingResponse { head, body },
+            session,
+            request,
+            chain.clone(),
+            StreamingRoute::Application,
+            1,
+        )
+        .await
+        .unwrap();
+    timeout(
+        Duration::from_secs(1),
+        hook.cancel_on_completion.cancelled(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        proxy.control().cancel_requests(&[id]).await,
+        [] as [transmog_core::intercept::ExchangeId; 0]
+    );
+    response.into_body().collect().await.unwrap();
+    assert!(hook.cancel_on_completion.is_cancelled());
+    assert!(evidence.try_recv().is_ok());
+}
+
+#[tokio::test]
+async fn failing_local_stream_commits_only_the_response() {
+    let hook = Arc::new(TerminalProbe::default());
+    let (proxy, chain, session, request) =
+        response_fixture(hook.clone(), HttpLegVersion::Http1, false).await;
+    let (source, body) = BodyStream::channel(NonZeroUsize::MIN);
+    let response = proxy
+        .state
+        .finish_local_streaming_response(
+            transmog_core::LocalStreamingResponse {
+                head: ResponseHead {
+                    status: 200,
+                    headers: HeaderBlock::new(),
+                    source_version: HttpLegVersion::Http1,
+                },
+                body,
+                body_length: None,
+            },
+            &session,
+            request,
+            chain,
+        )
+        .await
+        .unwrap();
+    source
+        .send(Err(BodyStreamError::IdleTimeout))
+        .await
+        .unwrap();
+    let mut downstream = response.into_body();
+    assert_eq!(
+        downstream.frame().await.unwrap().unwrap_err(),
+        BodyStreamError::IdleTimeout
+    );
+    assert!(downstream.frame().await.is_none());
+    let failures = hook.failures.lock().unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].stage, ExchangeStage::ResponseBody);
+    assert!(!failures[0].request_committed);
+    assert!(failures[0].response_committed);
+}
+
+#[tokio::test]
+async fn invalid_downstream_status_fails_before_success_is_published() {
+    for method in ["HEAD", "GET"] {
+        let hook = Arc::new(TerminalProbe::default());
+        let (proxy, chain, session, mut request) =
+            response_fixture(hook.clone(), HttpLegVersion::Http1, false).await;
+        request.method = method.into();
+        chain.context().extensions().insert(ClientRequestMethod(
+            Method::from_bytes(method.as_bytes()).unwrap(),
+        ));
+        let mut evidence = proxy.subscribe_evidence();
+        let head = ResponseHead {
+            status: 42,
+            headers: HeaderBlock::new(),
+            source_version: HttpLegVersion::Http1,
+        };
+        let (source, body) = BodyStream::channel(NonZeroUsize::MIN);
+        drop(source);
+        let result = proxy
+            .state
+            .finish_streaming_upstream(
+                StreamingResponse { head, body },
+                session,
+                request,
+                chain,
+                StreamingRoute::Application,
+                1,
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(!hook.cancel_on_completion.is_cancelled());
+        assert!(matches!(
+            evidence.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        let failures = hook.failures.lock().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].kind, ExchangeFailureKind::ResponseTranslation);
+        assert!(!failures[0].response_committed);
+    }
+}
+
 fn fixture_request() -> RequestHead {
     RequestHead {
         method: "GET".into(),
