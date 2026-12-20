@@ -194,10 +194,9 @@ impl RequestFile {
             if self.length_known && copied != self.bytes || copied > self.bytes {
                 return Err(unavailable("Retained request body is incomplete"));
             }
-            file.flush()
-                .and_then(|()| file.as_file().sync_all())
-                .map_err(|_| unavailable("Request body file could not be flushed"))?;
-            file.persist(destination)
+            crate::staged_file::StagedFile::finish(file)
+                .map_err(|_| unavailable("Request body file could not be flushed"))?
+                .replace(&destination)
                 .map_err(|_| unavailable("Request body file could not be saved"))?;
             Ok(())
         })

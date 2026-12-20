@@ -593,6 +593,16 @@ export class ScriptEditor extends WorkspaceElement {
     draft = authoringDraft(draft);
     this.sourceEdited = draft.sourceEdited ?? false;
     this.loadedDraft = structuredClone(draft);
+    this.populateScriptForm(draft);
+    this.reviewingTypeScript = false;
+    this.language = draft.language ?? "typescript";
+    this.retainedSource = draft.retainedSource ?? null;
+    this.setJavaScriptHistory(draft.javascriptHistory ?? []);
+    this.replaceSource(draft.source, this.language);
+    this.closeComparison();
+    this.markScriptChanged();
+  }
+  private populateScriptForm(draft: ScriptDraft): void {
     const set = (name: string, value: string | boolean) => {
       const input = this.scriptForm.elements.namedItem(name) as HTMLInputElement;
       if (typeof value === "boolean") {
@@ -619,13 +629,6 @@ export class ScriptEditor extends WorkspaceElement {
     set("respond", draft.capabilities.respond);
     set("abort", draft.capabilities.abort);
     set("sensitive", draft.capabilities.readSensitiveHeaders);
-    this.reviewingTypeScript = false;
-    this.language = draft.language ?? "typescript";
-    this.retainedSource = draft.retainedSource ?? null;
-    this.setJavaScriptHistory(draft.javascriptHistory ?? []);
-    this.replaceSource(draft.source, this.language);
-    this.closeComparison();
-    this.markScriptChanged();
   }
   async validateScript(event?: Event): Promise<void> {
     event?.preventDefault();
@@ -969,32 +972,7 @@ export class ScriptEditor extends WorkspaceElement {
     });
     if (draft) {
       this.scriptRevision = draft.revision;
-      const set = (name: string, value: string | boolean) => {
-        const input = this.scriptForm.elements.namedItem(name) as HTMLInputElement;
-        if (typeof value === "boolean") {
-          input.checked = value;
-        } else {
-          input.value = value;
-        }
-      };
-      set("scriptHost", draft.prefilter.host ?? "");
-      set("scriptMethod", draft.prefilter.method ?? "");
-      set("scriptPath", draft.prefilter.pathPrefix ?? "");
-      set("scriptHeaders", draft.capabilities.writeHeaders.join(", "));
-      set("readBodies", draft.capabilities.readBodies);
-      set("rewriteRequest", draft.capabilities.rewriteRequest);
-      set("reroute", draft.capabilities.reroute);
-      set("writeStatus", draft.capabilities.writeStatus);
-      set("annotate", draft.capabilities.annotate);
-      set("requestTypes", draft.requestBodyFilter.contentTypes.join(", "));
-      set("responseTypes", draft.responseBodyFilter.contentTypes.join(", "));
-      set("responseStatuses", draft.responseBodyFilter.statuses.join(", "));
-      set("includeLocal", draft.responseBodyFilter.includeLocal);
-      this.loadParameters(draft.parameters);
-      set("writeBody", draft.capabilities.writeBody);
-      set("respond", draft.capabilities.respond);
-      set("abort", draft.capabilities.abort);
-      set("sensitive", draft.capabilities.readSensitiveHeaders);
+      this.populateScriptForm(draft);
       this.savedFingerprint = scriptFingerprint(draft);
     }
     this.sourceEditor.onDidChangeModelContent(() => this.markScriptChanged());

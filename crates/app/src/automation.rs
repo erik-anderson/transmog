@@ -1,6 +1,5 @@
 use std::{
     collections::VecDeque,
-    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
 };
@@ -804,7 +803,7 @@ fn persist_checked(
         )
     })?;
     let destination = slot_path(path, document.generation % 2);
-    let mut file = tempfile::Builder::new()
+    let file = tempfile::Builder::new()
         .prefix(".automation-")
         .tempfile_in(parent)
         .map_err(|_| {
@@ -814,18 +813,15 @@ fn persist_checked(
                 true,
             )
         })?;
-    file.write_all(&bytes)
-        .and_then(|()| file.as_file().sync_all())
-        .map_err(|_| {
-            AppError::new(
-                ErrorCategory::Unavailable,
-                "automation workspace could not be persisted",
-                true,
-            )
-        })?;
+    let staged = crate::staged_file::StagedFile::write(file, &bytes).map_err(|_| {
+        AppError::new(
+            ErrorCategory::Unavailable,
+            "automation workspace could not be persisted",
+            true,
+        )
+    })?;
     check()?;
-    // Only a complete flushed document can replace an older recovery slot.
-    file.persist(destination).map(|_| ()).map_err(|_| {
+    staged.replace(&destination).map_err(|_| {
         AppError::new(
             ErrorCategory::Unavailable,
             "automation workspace could not be persisted",

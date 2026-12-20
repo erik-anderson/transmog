@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{ErrorKind, Read as _, Write as _},
+    io::{ErrorKind, Read as _},
     net::IpAddr,
     num::NonZeroUsize,
     path::{Path, PathBuf},
@@ -173,12 +173,10 @@ impl BreakpointRuleBook {
                 std::fs::TryLockError::Error(_) => unavailable(),
             })?;
             Self::read(path)?.check_revision(expected_revision)?;
-            let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|_| unavailable())?;
-            staged
-                .write_all(&bytes)
-                .and_then(|()| staged.as_file().sync_all())
+            crate::staged_file::StagedFile::write_in(parent, &bytes)
+                .map_err(|_| unavailable())?
+                .replace(path)
                 .map_err(|_| unavailable())?;
-            staged.persist(path).map_err(|_| unavailable())?;
         }
         Ok(())
     }

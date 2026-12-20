@@ -142,13 +142,12 @@ impl ResponseFile {
         let mut output = tempfile::NamedTempFile::new_in(parent)
             .map_err(|_| unavailable("Response file could not be created"))?;
         let decoded_bytes = self.decode(&mut output, limit, canceled).await?;
-        output
-            .as_file()
-            .sync_all()
-            .map_err(|_| unavailable("Response file could not be flushed"))?;
-        output.persist(destination).map_err(|_| {
-            unavailable("Response file could not be saved at the selected destination")
-        })?;
+        crate::staged_file::StagedFile::finish(output)
+            .map_err(|_| unavailable("Response file could not be flushed"))?
+            .replace(destination)
+            .map_err(|_| {
+                unavailable("Response file could not be saved at the selected destination")
+            })?;
         Ok(ResponseFileResult {
             file_name: destination
                 .file_name()

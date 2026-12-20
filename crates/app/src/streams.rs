@@ -301,22 +301,14 @@ impl Application {
 /// # Errors
 /// Returns a destination or filesystem error, preserving an existing file on failure.
 pub fn save_stream_content(destination: &std::path::Path, bytes: &[u8]) -> Result<(), AppError> {
-    use std::io::Write;
     if !destination.is_absolute() {
         return Err(unavailable("Choose an absolute message destination"));
     }
-    let mut output = tempfile::NamedTempFile::new_in(
-        destination
-            .parent()
-            .ok_or_else(|| unavailable("Message destination is unavailable"))?,
-    )
-    .map_err(|e| unavailable(&e.to_string()))?;
-    output
-        .write_all(bytes)
-        .and_then(|()| output.as_file().sync_all())
-        .map_err(|e| unavailable(&e.to_string()))?;
-    output
-        .persist(destination)
-        .map_err(|e| unavailable(&e.to_string()))?;
-    Ok(())
+    let parent = destination
+        .parent()
+        .ok_or_else(|| unavailable("Message destination is unavailable"))?;
+    crate::staged_file::StagedFile::write_in(parent, bytes)
+        .map_err(|e| unavailable(&e.to_string()))?
+        .replace(destination)
+        .map_err(|e| unavailable(&e.to_string()))
 }

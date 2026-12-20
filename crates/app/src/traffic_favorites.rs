@@ -7,7 +7,6 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
-    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -334,10 +333,7 @@ fn persist(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
     let write = || -> Result<(), Box<dyn std::error::Error>> {
         let parent = path.parent().ok_or("Favorites folder unavailable")?;
         std::fs::create_dir_all(parent)?;
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        file.write_all(bytes)?;
-        file.as_file().sync_all()?;
-        file.persist(path)?;
+        crate::staged_file::StagedFile::write_in(parent, bytes)?.replace(path)?;
         Ok(())
     };
     write().map_err(|_| {

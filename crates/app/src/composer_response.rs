@@ -712,6 +712,25 @@ mod tests {
         assert!(headers.contains("X-Duplicate: one\r\nX-Duplicate: two"));
         assert!(headers.contains("Set-Cookie: [redacted]"));
         assert!(!headers.contains("private=value"));
+        let page = app
+            .inspect_headers(id, "client-response", 0, false)
+            .unwrap();
+        assert_eq!(page.headers[2].name, "X-Duplicate");
+        assert_eq!(
+            app.converter_header_value(id, "client-response", 2)
+                .unwrap(),
+            "two"
+        );
+        assert!(
+            app.copy_header_field(id, "client-response", 3)
+                .unwrap()
+                .value
+                .is_none()
+        );
+        assert!(
+            app.converter_header_input(id, "client-response", 3)
+                .is_err()
+        );
         let page = app.read_body_range(request(id, 300_010, 9)).await.unwrap();
         assert_eq!(page.total_bytes, bytes.len() as u64);
         assert_eq!(page.bytes, bytes[300_010..]);

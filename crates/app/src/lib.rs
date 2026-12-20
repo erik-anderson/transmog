@@ -71,6 +71,7 @@ pub use debugger_workspace::{
 };
 mod search;
 mod sessions;
+mod staged_file;
 mod streams;
 pub use streams::save_stream_content;
 pub use streams::{StreamLifetime, StreamPage, StreamQuery, StreamRow, StreamSummary};
@@ -225,7 +226,7 @@ pub use transmog_script::{
 };
 use transmog_session::{
     ApplicationSessionService, HostIntegration, ReplayExecutor, ServiceConfig, ServiceError,
-    ServiceStatus,
+    ServiceStatus, SessionSnapshot,
 };
 pub use version::application_version;
 pub use workspace::{
@@ -2352,22 +2353,18 @@ impl Application {
         boundary: &str,
         include_captured_body: bool,
     ) -> Result<(ComposerRequest, Vec<String>), AppError> {
-        let snapshot = if let Some(response) = self.composer.response(id) {
-            response.snapshot.clone()
-        } else {
-            self.service
-                .catalog()
-                .get(transmog_core::intercept::ExchangeId(
-                    inspector::parse_session_id(id)?,
-                ))
-                .ok_or_else(|| {
-                    AppError::new(
-                        ErrorCategory::Unavailable,
-                        "Request is no longer retained",
-                        false,
-                    )
-                })?
-        };
+        self.with_session_snapshot(id, |snapshot| {
+            self.captured_request_from_snapshot(snapshot, id, boundary, include_captured_body)
+        })
+    }
+
+    fn captured_request_from_snapshot(
+        &self,
+        snapshot: &SessionSnapshot,
+        id: &str,
+        boundary: &str,
+        include_captured_body: bool,
+    ) -> Result<(ComposerRequest, Vec<String>), AppError> {
         let head = snapshot
             .request_heads
             .iter()
@@ -2379,7 +2376,7 @@ impl Application {
                     false,
                 )
             })?;
-        request_actions::validate_http_replay(&snapshot, &head.head)?;
+        request_actions::validate_http_replay(snapshot, &head.head)?;
         request_actions::validate_replay_target(&head.head)?;
         let mut projected = None;
         if include_captured_body
@@ -2849,6 +2846,32 @@ impl Application {
         Ok(command)
     }
 
+    fn catalog_request(&self, id: &str) -> Result<SessionSnapshot, AppError> {
+        self.service
+            .catalog()
+            .get(transmog_core::intercept::ExchangeId(
+                inspector::parse_session_id(id)?,
+            ))
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCategory::Unavailable,
+                    "Request is no longer retained",
+                    false,
+                )
+            })
+    }
+
+    fn with_session_snapshot<T>(
+        &self,
+        id: &str,
+        read: impl FnOnce(&SessionSnapshot) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        if let Some(response) = self.composer.response(id) {
+            return read(&response.snapshot);
+        }
+        read(&self.catalog_request(id)?)
+    }
+
     /// Reads a bounded page with measurements from the complete header block.
     ///
     /// # Errors
@@ -2860,15 +2883,9 @@ impl Application {
         offset: usize,
         largest_first: bool,
     ) -> Result<inspector::HeaderPage, AppError> {
-        if let Some(response) = self.composer.response(id) {
-            return inspector::header_page_from_snapshot(
-                &response.snapshot,
-                boundary,
-                offset,
-                largest_first,
-            );
-        }
-        inspector::header_page(&self.service, id, boundary, offset, largest_first)
+        self.with_session_snapshot(id, |snapshot| {
+            inspector::header_page_from_snapshot(snapshot, boundary, offset, largest_first)
+        })
     }
 
     /// Reads one complete original header value for a converter context action.
@@ -2881,23 +2898,8 @@ impl Application {
         boundary: &str,
         index: usize,
     ) -> Result<String, AppError> {
-        if let Some(response) = self.composer.response(id) {
-            return inspector::converter_header_from_snapshot(&response.snapshot, boundary, index);
-        }
-        let snapshot = self
-            .service
-            .catalog()
-            .get(transmog_core::intercept::ExchangeId(
-                inspector::parse_session_id(id)?,
-            ))
-            .ok_or_else(|| {
-                AppError::new(
-                    ErrorCategory::Unavailable,
-                    "Request is no longer retained",
-                    false,
-                )
-            })?;
-        inspector::converter_header_from_snapshot(&snapshot, boundary, index)
+        self.converter_header_input(id, boundary, index)
+            .map(|input| input.text)
     }
 
     /// Read one original header occurrence with native authentication operation hints.
@@ -2909,27 +2911,9 @@ impl Application {
         boundary: &str,
         index: usize,
     ) -> Result<format_converter::ConverterText, AppError> {
-        if let Some(response) = self.composer.response(id) {
-            return inspector::converter_header_input_from_snapshot(
-                &response.snapshot,
-                boundary,
-                index,
-            );
-        }
-        let snapshot = self
-            .service
-            .catalog()
-            .get(transmog_core::intercept::ExchangeId(
-                inspector::parse_session_id(id)?,
-            ))
-            .ok_or_else(|| {
-                AppError::new(
-                    ErrorCategory::Unavailable,
-                    "Request is no longer retained",
-                    false,
-                )
-            })?;
-        inspector::converter_header_input_from_snapshot(&snapshot, boundary, index)
+        self.with_session_snapshot(id, |snapshot| {
+            inspector::converter_header_input_from_snapshot(snapshot, boundary, index)
+        })
     }
 
     /// Read a complete original header occurrence for explicit clipboard actions.
@@ -2941,23 +2925,9 @@ impl Application {
         boundary: &str,
         index: usize,
     ) -> Result<HeaderCopy, AppError> {
-        if let Some(response) = self.composer.response(id) {
-            return inspector::copy_header_from_snapshot(&response.snapshot, boundary, index);
-        }
-        let snapshot = self
-            .service
-            .catalog()
-            .get(transmog_core::intercept::ExchangeId(
-                inspector::parse_session_id(id)?,
-            ))
-            .ok_or_else(|| {
-                AppError::new(
-                    ErrorCategory::Unavailable,
-                    "Request is no longer retained",
-                    false,
-                )
-            })?;
-        inspector::copy_header_from_snapshot(&snapshot, boundary, index)
+        self.with_session_snapshot(id, |snapshot| {
+            inspector::copy_header_from_snapshot(snapshot, boundary, index)
+        })
     }
 
     /// Copies the complete corresponding request URL without display truncation.
@@ -2979,7 +2949,7 @@ impl Application {
                 false,
             ));
         }
-        inspector::copy_message_url(&self.service, id, boundary)
+        inspector::copy_message_url_from_snapshot(&self.catalog_request(id)?, boundary)
     }
 
     /// Copies complete original headers for the selected message stage.
@@ -2988,10 +2958,9 @@ impl Application {
     /// # Errors
     /// Returns unavailable evidence or non-text header values.
     pub fn copy_message_headers(&self, id: &str, boundary: &str) -> Result<String, AppError> {
-        if let Some(response) = self.composer.response(id) {
-            return inspector::copy_message_headers_from_snapshot(&response.snapshot, boundary);
-        }
-        inspector::copy_message_headers(&self.service, id, boundary)
+        self.with_session_snapshot(id, |snapshot| {
+            inspector::copy_message_headers_from_snapshot(snapshot, boundary)
+        })
     }
 
     /// Copies full request and response heads separated by two blank lines.

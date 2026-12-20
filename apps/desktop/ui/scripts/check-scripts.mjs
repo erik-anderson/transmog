@@ -1211,16 +1211,26 @@ export function onFailed() { return { decision: { action: "continue" as const } 
     includeLocal: false,
   });
   assert.equal(settings.capabilities.writeStatus, true);
-  await parameter.getByLabel("Override", { exact: true }).fill("9");
+  const statuses = scripts.getByLabel("Response body statuses", { exact: true });
+  const writeStatus = scripts.getByLabel("Change response status", { exact: true });
+  const override = parameter.getByLabel("Override", { exact: true });
+  const editSettings = async () => {
+    await statuses.fill("404");
+    await writeStatus.uncheck();
+    await override.fill("9");
+  };
+  const assertSavedSettings = async () => {
+    assert.equal(await statuses.inputValue(), "200, 202");
+    assert.equal(await writeStatus.isChecked(), true);
+    assert.equal(await override.inputValue(), "7");
+    assert.equal(await scripts.evaluate((editor) => editor.scriptDirty), false);
+  };
+  await editSettings();
   await scripts.getByRole("button", { name: "Discard changes", exact: true }).click();
-  assert.equal(
-    await scripts
-      .locator(".script-parameter")
-      .last()
-      .getByLabel("Override", { exact: true })
-      .inputValue(),
-    "7",
-  );
+  await assertSavedSettings();
+  await editSettings();
+  await reopen();
+  await assertSavedSettings();
   await page.setViewportSize({ width: 800, height: 600 });
   await scripts.locator(".script-parameter").last().scrollIntoViewIfNeeded();
   assert.equal(

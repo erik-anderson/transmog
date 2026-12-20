@@ -179,24 +179,35 @@ pub struct HeaderPage {
     pub next_offset: Option<usize>,
 }
 
-pub(crate) fn header_page(
-    service: &ApplicationSessionService,
-    id: &str,
+pub(crate) fn headers_at_boundary<'a>(
+    snapshot: &'a SessionSnapshot,
     stage: &str,
-    offset: usize,
-    largest_first: bool,
-) -> Result<HeaderPage, AppError> {
-    let snapshot = service
-        .catalog()
-        .get(transmog_core::intercept::ExchangeId(parse_session_id(id)?))
-        .ok_or_else(|| {
-            AppError::new(
-                ErrorCategory::Unavailable,
-                "Request is no longer retained",
-                false,
-            )
-        })?;
-    header_page_from_snapshot(&snapshot, stage, offset, largest_first)
+) -> Option<&'a HeaderBlock> {
+    snapshot
+        .request_heads
+        .iter()
+        .find(|head| boundary_name(head.boundary) == stage)
+        .map(|head| &head.head.headers)
+        .or_else(|| {
+            snapshot
+                .response_heads
+                .iter()
+                .find(|head| boundary_name(head.boundary) == stage)
+                .map(|head| &head.head.headers)
+        })
+}
+
+fn message_headers<'a>(
+    snapshot: &'a SessionSnapshot,
+    stage: &str,
+) -> Result<&'a HeaderBlock, AppError> {
+    headers_at_boundary(snapshot, stage).ok_or_else(|| {
+        AppError::new(
+            ErrorCategory::Unavailable,
+            "Headers are not available for this message stage",
+            false,
+        )
+    })
 }
 
 pub(crate) fn header_page_from_snapshot(
@@ -205,25 +216,7 @@ pub(crate) fn header_page_from_snapshot(
     offset: usize,
     largest_first: bool,
 ) -> Result<HeaderPage, AppError> {
-    let block = snapshot
-        .request_heads
-        .iter()
-        .find(|head| boundary(head.boundary) == stage)
-        .map(|head| &head.head.headers)
-        .or_else(|| {
-            snapshot
-                .response_heads
-                .iter()
-                .find(|head| boundary(head.boundary) == stage)
-                .map(|head| &head.head.headers)
-        })
-        .ok_or_else(|| {
-            AppError::new(
-                ErrorCategory::Unavailable,
-                "Headers are not available for this message stage",
-                false,
-            )
-        })?;
+    let block = message_headers(snapshot, stage)?;
     let mut fields = block.iter().enumerate().collect::<Vec<_>>();
     if largest_first {
         fields.sort_by_key(|(index, field)| {
@@ -250,14 +243,6 @@ pub(crate) fn header_page_from_snapshot(
         headers,
         offset,
     })
-}
-
-pub(crate) fn converter_header_from_snapshot(
-    snapshot: &SessionSnapshot,
-    stage: &str,
-    index: usize,
-) -> Result<String, AppError> {
-    converter_header_input_from_snapshot(snapshot, stage, index).map(|input| input.text)
 }
 
 pub(crate) fn converter_header_input_from_snapshot(
@@ -309,19 +294,7 @@ fn retained_field<'a>(
             false,
         )
     };
-    let block = snapshot
-        .request_heads
-        .iter()
-        .find(|head| boundary(head.boundary) == stage)
-        .map(|head| &head.head.headers)
-        .or_else(|| {
-            snapshot
-                .response_heads
-                .iter()
-                .find(|head| boundary(head.boundary) == stage)
-                .map(|head| &head.head.headers)
-        })
-        .ok_or_else(unavailable)?;
+    let block = headers_at_boundary(snapshot, stage).ok_or_else(unavailable)?;
     block.iter().nth(index).ok_or_else(unavailable)
 }
 
@@ -394,24 +367,6 @@ pub(crate) fn copy_header_from_snapshot(
     })
 }
 
-pub(crate) fn copy_message_url(
-    service: &ApplicationSessionService,
-    id: &str,
-    stage: &str,
-) -> Result<String, AppError> {
-    let snapshot = service
-        .catalog()
-        .get(transmog_core::intercept::ExchangeId(parse_session_id(id)?))
-        .ok_or_else(|| {
-            AppError::new(
-                ErrorCategory::Unavailable,
-                "Request is no longer retained",
-                false,
-            )
-        })?;
-    copy_message_url_from_snapshot(&snapshot, stage)
-}
-
 pub(crate) fn copy_message_url_from_snapshot(
     snapshot: &SessionSnapshot,
     stage: &str,
@@ -443,47 +398,11 @@ pub(crate) fn copy_message_url_from_snapshot(
     Ok(crate::request_actions::url(&request.head))
 }
 
-pub(crate) fn copy_message_headers(
-    service: &ApplicationSessionService,
-    id: &str,
-    stage: &str,
-) -> Result<String, AppError> {
-    let snapshot = service
-        .catalog()
-        .get(transmog_core::intercept::ExchangeId(parse_session_id(id)?))
-        .ok_or_else(|| {
-            AppError::new(
-                ErrorCategory::Unavailable,
-                "Request is no longer retained",
-                false,
-            )
-        })?;
-    copy_message_headers_from_snapshot(&snapshot, stage)
-}
-
 pub(crate) fn copy_message_headers_from_snapshot(
     snapshot: &SessionSnapshot,
     stage: &str,
 ) -> Result<String, AppError> {
-    let block = snapshot
-        .request_heads
-        .iter()
-        .find(|head| boundary(head.boundary) == stage)
-        .map(|head| &head.head.headers)
-        .or_else(|| {
-            snapshot
-                .response_heads
-                .iter()
-                .find(|head| boundary(head.boundary) == stage)
-                .map(|head| &head.head.headers)
-        })
-        .ok_or_else(|| {
-            AppError::new(
-                ErrorCategory::Unavailable,
-                "Headers are not available for this message stage",
-                false,
-            )
-        })?;
+    let block = message_headers(snapshot, stage)?;
     block
         .iter()
         .map(|field| {
@@ -1885,13 +1804,7 @@ fn bounded_debug(value: &impl std::fmt::Debug) -> String {
 }
 
 pub(crate) fn boundary(value: ExchangeBoundary) -> String {
-    match value {
-        ExchangeBoundary::ClientRequest => "client-request",
-        ExchangeBoundary::UpstreamRequest => "upstream-request",
-        ExchangeBoundary::UpstreamResponse => "upstream-response",
-        ExchangeBoundary::ClientResponse => "client-response",
-    }
-    .to_owned()
+    boundary_name(value).to_owned()
 }
 
 pub(crate) fn message_protocol(
@@ -1958,17 +1871,24 @@ mod tests {
         assert_eq!(view[0].field_bytes, Some(13 + 13 + 4));
     }
 
-    fn assert_converter_headers(snapshot: &SessionSnapshot) {
-        let copied = copy_header_from_snapshot(snapshot, "client-request", 700).unwrap();
+    fn assert_converter_headers(app: &crate::Application, id: &str) {
+        let copied = app.copy_header_field(id, "client-request", 700).unwrap();
         assert_eq!(copied.name, "Cookie");
         assert_eq!(copied.value.unwrap(), "a".repeat(5000));
         assert_eq!(
-            converter_header_from_snapshot(snapshot, "client-request", 700).unwrap(),
+            app.converter_header_value(id, "client-request", 700)
+                .unwrap(),
             "a".repeat(5000)
         );
-        assert!(converter_header_from_snapshot(snapshot, "client-response", 700).is_err());
-        assert!(converter_header_from_snapshot(snapshot, "client-request", 999).is_err());
-        let mut changed = snapshot.clone();
+        assert!(
+            app.converter_header_value(id, "client-response", 700)
+                .is_err()
+        );
+        assert!(
+            app.converter_header_value(id, "client-request", 999)
+                .is_err()
+        );
+        let mut changed = app.catalog_request(id).unwrap();
         changed.request_heads[0].head.headers = HeaderBlock::from_fields(vec![
             HeaderField::try_new("X-Binary", [0x80, 0xff]).unwrap(),
         ]);
@@ -1985,6 +1905,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn header_lookup_distinguishes_invalid_ids_from_evicted_requests() {
+        let app = crate::Application::new(crate::AppConfig::default()).unwrap();
+        let missing = "00000000000000000000000000000001";
+        for (id, category, message) in [
+            (
+                "invalid",
+                ErrorCategory::InvalidInput,
+                "session identifier is invalid",
+            ),
+            (
+                missing,
+                ErrorCategory::Unavailable,
+                "Request is no longer retained",
+            ),
+        ] {
+            for error in [
+                app.inspect_headers(id, "client-request", 0, false)
+                    .unwrap_err(),
+                app.copy_message_headers(id, "client-request").unwrap_err(),
+                app.converter_header_value(id, "client-request", 0)
+                    .unwrap_err(),
+            ] {
+                assert_eq!(error.category, category);
+                assert_eq!(error.message, message);
+                assert!(!error.retryable);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn full_header_measurements_paging_sort_and_copy_cover_fields_after_the_preview() {
         use std::sync::Arc;
         use transmog_core::{
@@ -1993,8 +1943,8 @@ mod tests {
             intercept::{ExchangeId, ExchangeMetadata},
             observe::{ObserverEvent, ObserverEventKind},
         };
-        let service =
-            ApplicationSessionService::new(transmog_session::ServiceConfig::default()).unwrap();
+        let app = crate::Application::new(crate::AppConfig::default()).unwrap();
+        let service = app.session_service();
         let mut fields = (0..700)
             .map(|index| HeaderField::try_new(format!("X-{index}"), "v").unwrap())
             .collect::<Vec<_>>();
@@ -2047,36 +1997,31 @@ mod tests {
             },
         });
         let id = "00000000000000000000000000000001";
-        assert_converter_headers(&service.catalog().get(ExchangeId(1)).unwrap());
-        let full_url = copy_message_url(&service, id, "client-request").unwrap();
+        assert_converter_headers(&app, id);
+        let full_url = app.copy_message_url(id, "client-request").unwrap();
         assert_eq!(
             full_url,
             format!("http://example.invalid/?value={}", "x".repeat(20_000))
         );
         assert_eq!(
-            copy_message_url(&service, id, "client-response").unwrap(),
+            app.copy_message_url(id, "client-response").unwrap(),
             full_url
         );
-        assert!(copy_message_url(&service, id, "upstream-response").is_err());
-        let page = header_page(&service, id, "client-request", 0, false).unwrap();
+        assert!(app.copy_message_url(id, "upstream-response").is_err());
+        let page = app.inspect_headers(id, "client-request", 0, false).unwrap();
         assert_eq!(page.headers.len(), 512);
         assert_eq!(page.summary.total_fields, 703);
         assert_eq!(page.summary.serialized_bytes, Some(expected));
         assert_eq!(page.summary.authorization, "present");
         assert_eq!(page.summary.proxy_authorization, "present");
-        let next = header_page(
-            &service,
-            id,
-            "client-request",
-            page.next_offset.unwrap(),
-            false,
-        )
-        .unwrap();
+        let next = app
+            .inspect_headers(id, "client-request", page.next_offset.unwrap(), false)
+            .unwrap();
         assert_eq!(next.headers.last().unwrap().name, "Proxy-Authorization");
         assert!(next.next_offset.is_none());
-        let sorted = header_page(&service, id, "client-request", 0, true).unwrap();
+        let sorted = app.inspect_headers(id, "client-request", 0, true).unwrap();
         assert_eq!(sorted.headers[0].name, "Cookie");
-        let copied = copy_message_headers(&service, id, "client-request").unwrap();
+        let copied = app.copy_message_headers(id, "client-request").unwrap();
         assert!(copied.contains(&"a".repeat(5000)));
         assert!(copied.ends_with("Proxy-Authorization: Basic proxy-secret"));
         let mut redacted = block;

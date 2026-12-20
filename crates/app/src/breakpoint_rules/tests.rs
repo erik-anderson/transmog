@@ -1,4 +1,4 @@
-use std::{convert::Infallible, net::SocketAddr, time::Duration};
+use std::{convert::Infallible, io::Write as _, net::SocketAddr, time::Duration};
 
 use bytes::Bytes;
 use http::{Request, Response};

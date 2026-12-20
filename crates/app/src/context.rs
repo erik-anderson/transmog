@@ -108,18 +108,8 @@ impl Application {
     /// Returns unavailable or invalid boundary/reference errors.
     pub fn message_headers(&self, id: &str, boundary: &str) -> Result<HeaderBlock, AppError> {
         let snapshot = self.context_snapshot(id)?;
-        if let Some(head) = snapshot
-            .request_heads
-            .iter()
-            .find(|head| inspector::boundary(head.boundary) == boundary)
-        {
-            return Ok(head.head.headers.clone());
-        }
-        snapshot
-            .response_heads
-            .iter()
-            .find(|head| inspector::boundary(head.boundary) == boundary)
-            .map(|head| head.head.headers.clone())
+        inspector::headers_at_boundary(&snapshot, boundary)
+            .cloned()
             .ok_or_else(|| unavailable("The message boundary is unavailable"))
     }
 
