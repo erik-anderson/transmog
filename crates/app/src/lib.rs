@@ -2430,7 +2430,7 @@ impl Application {
         Ok((
             ComposerRequest {
                 method: head.head.method.clone(),
-                url: self.copy_message_url(id, boundary)?,
+                url: self.message_url_from_snapshot(snapshot, boundary)?,
                 headers,
                 body: String::new(),
                 body_source: None,
@@ -2935,21 +2935,24 @@ impl Application {
     /// # Errors
     /// Returns invalid selection or unavailable original target evidence.
     pub fn copy_message_url(&self, id: &str, boundary: &str) -> Result<String, AppError> {
-        if let Some(response) = self.composer.response(id) {
-            return inspector::copy_message_url_from_snapshot(&response.snapshot, boundary);
-        }
-        if self
-            .traces
-            .entry(id)
-            .is_some_and(|entry| !entry.target_known)
-        {
+        self.with_session_snapshot(id, |snapshot| {
+            self.message_url_from_snapshot(snapshot, boundary)
+        })
+    }
+
+    fn message_url_from_snapshot(
+        &self,
+        snapshot: &SessionSnapshot,
+        boundary: &str,
+    ) -> Result<String, AppError> {
+        if snapshot.imported && self.traces.target_missing(snapshot.exchange_id) {
             return Err(AppError::new(
                 ErrorCategory::Unavailable,
                 "The original URL was not captured",
                 false,
             ));
         }
-        inspector::copy_message_url_from_snapshot(&self.catalog_request(id)?, boundary)
+        inspector::copy_message_url_from_snapshot(snapshot, boundary)
     }
 
     /// Copies complete original headers for the selected message stage.

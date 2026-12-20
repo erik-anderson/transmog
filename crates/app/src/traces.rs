@@ -922,6 +922,12 @@ impl TraceRegistry {
     pub(crate) fn entry(&self, id: &str) -> Option<TraceEntry> {
         self.lock().entries.get(id).cloned()
     }
+    pub(crate) fn target_missing(&self, id: ExchangeId) -> bool {
+        self.lock()
+            .entries
+            .get(&format!("{:032x}", id.0))
+            .is_some_and(|entry| !entry.target_known)
+    }
     pub(crate) fn saz_pipe_reuse(&self, id: ExchangeId) -> Option<SazSource> {
         self.lock()
             .entries
@@ -5861,9 +5867,23 @@ mod tests {
 
     #[test]
     fn related_context_requires_known_original_target_provenance() {
-        let registry = TraceRegistry::default();
+        let app = Application::new(AppConfig::default()).unwrap();
+        let registry = &app.traces;
+        let id = "000000000000000000000000000000ab";
+        let metadata = metadata(
+            ExchangeId(0xab),
+            unknown_target(),
+            "127.0.0.1:0".parse().unwrap(),
+            ClientIdentity::default(),
+            HttpLegVersion::Http1,
+            SystemTime::now(),
+        );
+        app.session_service()
+            .catalog()
+            .import_sessions(vec![empty_snapshot(metadata, None, None, None)])
+            .unwrap();
         registry.lock().entries.insert(
-            "entry".into(),
+            id.into(),
             TraceEntry {
                 marker_anchor: None,
                 started_authority: None,
@@ -5885,20 +5905,16 @@ mod tests {
                 diagnostics: Vec::new(),
             },
         );
-        assert_eq!(registry.source_id("entry").as_deref(), Some("capture-a"));
-        assert!(registry.context_source_id("entry").is_none());
-        registry
-            .lock()
-            .entries
-            .get_mut("entry")
-            .unwrap()
-            .target_known = true;
-        assert_eq!(
-            registry.context_source_id("entry").as_deref(),
-            Some("capture-a")
-        );
-        registry.lock().entries.get_mut("entry").unwrap().trace_id = "live".into();
-        assert!(registry.context_source_id("entry").is_none());
+        assert_eq!(registry.source_id(id).as_deref(), Some("capture-a"));
+        assert!(registry.context_source_id(id).is_none());
+        for key in [id.to_owned(), id.to_ascii_uppercase()] {
+            let error = app.copy_message_url(&key, "original").unwrap_err();
+            assert_eq!(error.message, "The original URL was not captured");
+        }
+        registry.lock().entries.get_mut(id).unwrap().target_known = true;
+        assert_eq!(registry.context_source_id(id).as_deref(), Some("capture-a"));
+        registry.lock().entries.get_mut(id).unwrap().trace_id = "live".into();
+        assert!(registry.context_source_id(id).is_none());
         assert!(registry.context_source_id("absent").is_none());
     }
 

@@ -744,6 +744,16 @@ mod tests {
             app.read_body_range(request(id, 0, 1)).await.unwrap().bytes,
             bytes[..1]
         );
+        // Memory pressure can remove the history entry while a reader still
+        // owns the selected response. The URL must come from that same selection.
+        let (captured, _) = app
+            .with_session_snapshot(id, |snapshot| {
+                assert!(app.composer.sample_history(u64::MAX, 1));
+                assert!(app.composer.response(id).is_none());
+                app.captured_request_from_snapshot(snapshot, id, "client-request", false)
+            })
+            .unwrap();
+        assert_eq!(captured.url, input().url);
         drop(app);
         let root = tempfile::tempdir().unwrap();
         let saved = leased.save_to(root.path().join("saved.bin")).await.unwrap();

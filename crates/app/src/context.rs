@@ -44,7 +44,7 @@ impl Application {
             .ok_or_else(|| unavailable("The request boundary is unavailable"))?;
         Ok((
             head.head.method.clone(),
-            inspector::copy_message_url_from_snapshot(&snapshot, boundary)?,
+            self.message_url_from_snapshot(&snapshot, boundary)?,
         ))
     }
     /// Reads retained exchange metadata without inspector display limits; body bytes are read separately.

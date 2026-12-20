@@ -1241,6 +1241,44 @@ export function onFailed() { return { decision: { action: "continue" as const } 
   );
   await page.screenshot({ path: resolve(root, "../../../target/ui-check/script-parameters.png") });
   await page.setViewportSize({ width: 1280, height: 800 });
+  // Saved choices can contain commas, whitespace or an explicit empty value.
+  // An unrelated form edit must not reinterpret those strings.
+  const region = {
+    type: "string",
+    label: "Region",
+    default: "Washington, DC",
+    value: "",
+    choices: ["Washington, DC", " remote ", ""],
+  };
+  await page.evaluate((region) => {
+    const draft = globalThis.__workspaceFixture.savedScript;
+    draft.parameters.region = region;
+    draft.requestBodyFilter.includeLocal = true;
+  }, region);
+  await reopen();
+  const loaded = await scripts.evaluate((editor) => editor.scriptDraft());
+  assert.deepEqual(loaded.parameters.region, region);
+  assert.equal(loaded.requestBodyFilter.includeLocal, true);
+  assert.equal(await scripts.evaluate((editor) => editor.scriptDirty), false);
+  await statuses.fill("404");
+  await scripts.getByRole("button", { name: "Save draft", exact: true }).click();
+  await waitIdle();
+  assert.deepEqual(
+    await page.evaluate(() => globalThis.__workspaceFixture.savedScript.parameters.region),
+    region,
+  );
+  const choices = scripts.getByLabel("Choices (optional, comma-separated)", { exact: true });
+  await choices.fill("North, South");
+  assert.deepEqual(
+    await scripts.evaluate((editor) => editor.scriptDraft().parameters.region.choices),
+    ["North", "South"],
+  );
+  await scripts.getByRole("button", { name: "Discard changes", exact: true }).click();
+  assert.deepEqual(
+    await scripts.evaluate((editor) => editor.scriptDraft().parameters.region),
+    region,
+  );
+  assert.equal(await scripts.evaluate((editor) => editor.scriptDirty), false);
   await scripts.locator(".script-settings > summary").click();
 
   // The source menu remains anchored inside an expanded editor and Escape restores focus.

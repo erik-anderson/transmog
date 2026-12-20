@@ -94,6 +94,7 @@ interface ParameterRow {
   override: string;
   useDefault: boolean;
   choices: string;
+  loadedChoices?: string[];
   min: string;
   max: string;
 }
@@ -1639,6 +1640,7 @@ export class ScriptEditor extends WorkspaceElement {
       override: p.value === null ? "" : String(p.value),
       useDefault: p.value === null,
       choices: p.type === "string" ? p.choices.join(", ") : "",
+      ...(p.type === "string" ? { loadedChoices: p.choices } : {}),
       min: p.type === "integer" ? String(p.min) : "0",
       max: p.type === "integer" ? String(p.max) : "100",
     }));
@@ -1672,7 +1674,12 @@ export class ScriptEditor extends WorkspaceElement {
                 label,
                 default: p.defaultValue,
                 value: p.useDefault ? null : p.override,
-                choices: this.csv(p.choices),
+                // Saved choices can contain commas, spaces and empty strings.
+                // Parse the comma-separated input only when it has changed.
+                choices:
+                  p.loadedChoices && p.choices === p.loadedChoices.join(", ")
+                    ? p.loadedChoices
+                    : this.csv(p.choices),
               };
       entries.set(p.name, item);
     }
@@ -1725,7 +1732,7 @@ export class ScriptEditor extends WorkspaceElement {
       requestBodyFilter: {
         contentTypes: this.csv(data.get("requestTypes")),
         statuses: [],
-        includeLocal: false,
+        includeLocal: this.loadedDraft?.requestBodyFilter.includeLocal ?? false,
       },
       responseBodyFilter: {
         contentTypes: this.csv(data.get("responseTypes")),
