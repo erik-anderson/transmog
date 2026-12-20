@@ -3655,7 +3655,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-app"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "base64 0.22.1",
  "boring",
@@ -3716,7 +3716,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-auth"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -3729,7 +3729,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-automation"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "bytes",
  "hex",
@@ -3743,7 +3743,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-capture"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3765,7 +3765,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-client-certificates"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "sha2 0.11.3",
  "windows-sys 0.61.2",
@@ -3773,7 +3773,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-client-identity"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "transmog-core",
  "windows-sys 0.61.2",
@@ -3781,7 +3781,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-content"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "async-compression",
  "bytes",
@@ -3792,7 +3792,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-control-model"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "serde",
  "thiserror",
@@ -3800,7 +3800,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-control-transport"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "thiserror",
  "tokio",
@@ -3809,7 +3809,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-core"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "bytes",
  "http",
@@ -3821,14 +3821,14 @@ dependencies = [
 
 [[package]]
 name = "transmog-directory-watch"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "transmog-extension-registry"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "getrandom 0.4.4",
  "rustix",
@@ -3843,7 +3843,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-extension-supervisor"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.4",
@@ -3858,7 +3858,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-extensions"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "base64 0.22.1",
  "crc32fast",
@@ -3873,7 +3873,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-h3"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "boring",
  "bytes",
@@ -3887,7 +3887,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-http"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "boring",
  "bytes",
@@ -3908,7 +3908,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-key-protection"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "aes-gcm",
  "dbus",
@@ -3921,7 +3921,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-network"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "futures-util",
  "serde",
@@ -3933,7 +3933,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-package-zip"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "crc32fast",
  "thiserror",
@@ -3942,7 +3942,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-portable"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "base64 0.22.1",
  "crc32fast",
@@ -3962,7 +3962,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-preview-worker"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "image",
  "transmog-process-sandbox",
@@ -3970,7 +3970,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-process-sandbox"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "getrandom 0.4.4",
  "windows-sys 0.61.2",
@@ -3978,7 +3978,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-runtime"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "boring",
  "bytes",
@@ -4004,7 +4004,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-saz"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "boring",
  "http",
@@ -4022,7 +4022,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-script"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "bytes",
  "serde",
@@ -4038,7 +4038,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-script-compiler"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "stacker",
  "swc_common",
@@ -4054,7 +4054,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-script-diagnostics"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "futures-util",
  "serde",
@@ -4064,7 +4064,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-script-supervisor"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "getrandom 0.4.4",
  "sourcemap",
@@ -4076,14 +4076,14 @@ dependencies = [
 
 [[package]]
 name = "transmog-sdk-bindings"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "transmog-sdk-facade",
 ]
 
 [[package]]
 name = "transmog-sdk-engine"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "serde",
  "serde_json",
@@ -4096,7 +4096,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-sdk-facade"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "transmog-app",
  "transmog-sdk-engine",
@@ -4104,7 +4104,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-sdk-model-codegen"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "quote",
  "serde_json",
@@ -4113,7 +4113,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-session"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "bytes",
  "http",
@@ -4135,7 +4135,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-socket-info"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "libc",
  "transmog-core",
@@ -4144,7 +4144,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-tls"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "async-compression",
  "boring",
@@ -4170,7 +4170,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-tls-native"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "boring",
  "boring-sys",
@@ -4184,7 +4184,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-websocket"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4198,7 +4198,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-windows-trust"
-version = "0.1.39"
+version = "0.1.40"
 dependencies = [
  "hex",
  "sha2 0.11.3",
