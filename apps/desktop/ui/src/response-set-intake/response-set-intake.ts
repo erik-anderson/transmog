@@ -79,7 +79,7 @@ export class ResponseSetIntake extends WebUIElement {
   @observable intakeMode = "copy";
   @observable intakeLoading = false;
   @observable intakeBodyLoading = false;
-  @observable intakeBodyFailed = false;
+  @observable intakeBodyFailure: "" | "retryable" | "unavailable" = "";
   @observable intakeDataFailed = false;
   @observable intakeReviewBusy = false;
   @observable intakeSaving = false;
@@ -116,9 +116,10 @@ export class ResponseSetIntake extends WebUIElement {
   constructor() {
     super();
     this.addEventListener("lazyerror", (event) => {
-      // The picker shows an error and retry for its own template pack.
       if (event.target === this) {
         event.preventDefault();
+        // WebUI remembers a permanent pack failure for the life of the document.
+        this.intakeBodyFailure = event.detail.transient ? "retryable" : "unavailable";
       }
     });
   }
@@ -164,6 +165,10 @@ export class ResponseSetIntake extends WebUIElement {
     this.intakeOpen = true;
     this.intakeDialog.showModal();
     this.closeButton.focus({ preventScroll: true });
+    if (this.intakeBodyFailure === "unavailable") {
+      this.showBodyFailure();
+      return;
+    }
     this.beginOpening(request);
     await this.loadIntakeBody(epoch);
   }
@@ -178,7 +183,8 @@ export class ResponseSetIntake extends WebUIElement {
       return;
     }
     const epoch = this.epoch;
-    if (this.intakeBodyFailed) {
+    if (this.intakeBodyFailure === "retryable") {
+      this.closeButton.focus({ preventScroll: true });
       await this.loadIntakeBody(epoch);
     } else if (this.intakeDataFailed) {
       this.beginOpening({ ...this.opening.request, ids: [...this.selection.ids] });
@@ -186,20 +192,29 @@ export class ResponseSetIntake extends WebUIElement {
       await this.loadOpeningData(epoch);
     }
   }
+  private showBodyFailure(): void {
+    this.intakeBodyLoading = false;
+    this.intakeLoading = false;
+    if (this.intakeBodyFailure === "unavailable") {
+      this.opening = null;
+      this.intakeError =
+        "The response picker is unavailable in this window. Save your work and restart Transmog.";
+    } else {
+      this.intakeBodyFailure = "retryable";
+      this.intakeError = "The response picker could not be loaded. Try again.";
+    }
+  }
   private async loadIntakeBody(epoch: number): Promise<void> {
     const focus = captureFocus(this);
     this.intakeError = "";
-    this.intakeBodyFailed = false;
+    this.intakeBodyFailure = "";
     this.intakeBodyLoading = true;
     this.intakeLoading = true;
     try {
       await this.$whenRendered();
     } catch {
       if (this.current(epoch)) {
-        this.intakeBodyLoading = false;
-        this.intakeBodyFailed = true;
-        this.intakeLoading = false;
-        this.intakeError = "The response picker could not be loaded. Try again.";
+        this.showBodyFailure();
       }
       return;
     }
@@ -699,7 +714,9 @@ export class ResponseSetIntake extends WebUIElement {
     this.intakeOpen = false;
     this.opening = null;
     this.intakeBodyLoading = false;
-    this.intakeBodyFailed = false;
+    if (this.intakeBodyFailure === "retryable") {
+      this.intakeBodyFailure = "";
+    }
     this.intakeDataFailed = false;
     this.intakeDialog?.close();
     this.intakeLoading = false;

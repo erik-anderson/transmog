@@ -90,6 +90,15 @@ export async function checkTrafficList(page, outputDirectory) {
     stats.push(measured);
   }
   await page.locator("#session-virtual-0").click();
+  await page.locator('#session-virtual-0[data-current][aria-selected="true"]').waitFor();
+  await page.locator("#session-virtual-1").click({ modifiers: ["Control"] });
+  await page.locator('#session-virtual-1[data-current][aria-selected="true"]').waitFor();
+  assert.equal(
+    await page.locator('#session-virtual-0[aria-selected="true"]:not([data-current])').count(),
+    1,
+  );
+  await page.locator("#session-virtual-0").click();
+  await page.locator('#session-virtual-1[aria-selected="false"]:not([data-current])').waitFor();
   await page.evaluate(async () => {
     const t = document.querySelector("app-shell").traffic;
     await t.revealCurrent("virtual-5000");

@@ -141,8 +141,8 @@ const templateStats = JSON.parse(await readFile(resolve(templateOutput, "stats.j
 const protocol = new Protocol(await readFile(resolve(templateOutput, "protocol.bin")), {
   plugin: "webui",
 });
-const renderHtml = (viewerMode = false) =>
-  protocol
+const renderHtml = (viewerMode = false) => {
+  const html = protocol
     .render(
       {
         ...initial,
@@ -157,9 +157,12 @@ const renderHtml = (viewerMode = false) =>
       },
       { nonce: "workspace-check" },
     )
-    .toString()
-    // The Node buffered renderer does not forward nonce options to its native binding.
-    .replace(/<script(?![^>]*\bnonce=)(?=[\s>])/g, '<script nonce="workspace-check"');
+    .toString();
+  for (const [tag] of html.matchAll(/<script(?=[\s>])[^>]*>/gi)) {
+    assert.match(tag, /\snonce="workspace-check"/, "Missing renderer nonce");
+  }
+  return html;
+};
 // Keep one build's bytes for the whole run, even if another workspace rebuilds dist.
 const resources = new Map(
   await Promise.all(

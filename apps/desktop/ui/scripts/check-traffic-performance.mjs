@@ -137,7 +137,8 @@ async function measureWarmScrolling(page) {
     const root = table.getRootNode();
     const top = scroller.scrollTop;
     const stats = [];
-    let publishes = 0;
+    let publishes = 0,
+      reusedRows = 0;
     for (let pass = 0; pass < 4; pass++) {
       for (let step = 1; step <= 40; step++) {
         const previous = traffic.sessions;
@@ -149,7 +150,10 @@ async function measureWarmScrolling(page) {
         scroller.getBoundingClientRect();
         if (pass > 0) {
           stats.push(performance.now() - start);
-          publishes += Number(traffic.sessions !== previous);
+          if (traffic.sessions !== previous) {
+            publishes++;
+            reusedRows += traffic.sessions.filter((row) => previous.includes(row)).length;
+          }
         }
         const height = scroller.clientHeight - table.tHead.getBoundingClientRect().height;
         const visible = traffic.virtualList.range(scroller.scrollTop, height, 0);
@@ -168,6 +172,7 @@ async function measureWarmScrolling(page) {
     return {
       steps: stats.length,
       publishes,
+      reusedRows,
       ms: {
         mean: stats.reduce((sum, ms) => sum + ms, 0) / stats.length,
         p50: stats[stats.length / 2],
@@ -455,6 +460,7 @@ export async function checkTrafficPerformance(page, output) {
     report.warmScrolling.publishes <= report.warmScrolling.steps / 3,
     "Warm scrolling rebuilt traffic rows too often",
   );
+  assert.ok(report.warmScrolling.reusedRows > 0, "Warm scrolling rebuilt every overlapping row");
   await checkWarmScrollInput(page);
   await checkTrafficReturn(page, output);
   if (output) await writeFile(output, JSON.stringify(report, null, 2) + "\n");

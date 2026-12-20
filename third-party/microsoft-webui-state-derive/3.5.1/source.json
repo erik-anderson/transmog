@@ -1,8 +1,0 @@
-{
-  "package": "microsoft-webui-state-derive",
-  "version": "3.5.1",
-  "commit": "6c1b3bcf840d436dd23ff7c74c1be97cdeed4128",
-  "sources": [
-    "https://raw.githubusercontent.com/microsoft/webui/6c1b3bcf840d436dd23ff7c74c1be97cdeed4128/LICENSE"
-  ]
-}

@@ -3077,9 +3077,9 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui"
-version = "3.5.1"
+version = "3.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b85472bc8fd0157221a35e1f1d4acd7654899540f284a9369831e8c9dda5698f"
+checksum = "d7571a5aae8d8b1490a677aa7b9f62c603bcc92bb3ad0207747d28a3241cafa2"
 dependencies = [
  "brotli",
  "bytes",
@@ -3087,6 +3087,7 @@ dependencies = [
  "crossbeam-queue",
  "log",
  "memchr",
+ "microsoft-webui-codegen-js",
  "microsoft-webui-discovery",
  "microsoft-webui-handler",
  "microsoft-webui-parser",
@@ -3102,19 +3103,31 @@ dependencies = [
 ]
 
 [[package]]
-name = "microsoft-webui-css"
-version = "3.5.1"
+name = "microsoft-webui-codegen-js"
+version = "3.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bd6a5ab74878df078befedbc5660f1b12997fe2f72dc061baaa03c4e6e91cee"
+checksum = "463067cf3d20f068af7709b771b690540af3a0c5d4276712d97f768e73af8854"
+dependencies = [
+ "microsoft-webui-protocol",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "microsoft-webui-css"
+version = "3.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4f207ef396bbb7421d83732341b97a2bba36527e20b2af86a7fb3ae87e3731b"
 
 [[package]]
 name = "microsoft-webui-discovery"
-version = "3.5.1"
+version = "3.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "143e7b857ed4cac47a683a1e0971de6adbcf4c5175d5ebfeb60bde75bd63552c"
+checksum = "fb357100019d8e16c9c143a23e21a592fabcaddd2cba63112ebcf6a03fb0260b"
 dependencies = [
  "anyhow",
  "expand-tilde",
+ "microsoft-webui-protocol",
  "serde",
  "serde_json",
  "walkdir",
@@ -3122,9 +3135,9 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-expressions"
-version = "3.5.1"
+version = "3.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "090e8332232b371aeedf7c80b8148780fba256f7f06c2c6f75c73596f3cac803"
+checksum = "bed325b8cd0f08dd1624a3e877f11fee89bff2f552ad0b8872e9aae915c295fd"
 dependencies = [
  "microsoft-webui-protocol",
  "microsoft-webui-state",
@@ -3134,9 +3147,9 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-handler"
-version = "3.5.1"
+version = "3.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7fdfa28ebc78f1a41ae54a1fded2c9c6b07eae6366623470f7c10ddb2b7f072"
+checksum = "88664dc36b95e7c44a332a1893b703a8f24a5410e1ce0d1d276875109a6f5ab7"
 dependencies = [
  "memchr",
  "microsoft-webui-expressions",
@@ -3150,9 +3163,9 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-parser"
-version = "3.5.1"
+version = "3.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "171f0ae24b0659e2ac8a1f51ff7c8d5d27c8004e8af55d7104c1ab24f7055c58"
+checksum = "64f800bbc8df172515a889aae8224cbf2953337631e6141302a9330ca48ba9da"
 dependencies = [
  "html-escape",
  "microsoft-webui-css",
@@ -3165,9 +3178,9 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-projection"
-version = "3.5.1"
+version = "3.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79bb25e548d78fb1db3d75125d3153ddc3af85d4443ce948d2f6af6f1756a222"
+checksum = "e42ded769a94acc335ede289b28be8759136a21575ed4d648445f1a2b9aba5d9"
 dependencies = [
  "oxc",
  "serde",
@@ -3176,10 +3189,11 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-protocol"
-version = "3.5.1"
+version = "3.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e778112a5a6d721b56aca2331f32c03311474e5f90b909e2484d3e656efcc1af"
+checksum = "1841de5fe8a2ed6a7dc4d85ea89d6f344531d1c82c90092b25f2729aadb2a268"
 dependencies = [
+ "memchr",
  "prost",
  "serde",
  "serde_json",
@@ -3189,9 +3203,9 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-state"
-version = "3.5.1"
+version = "3.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a28cdd14da810484d3e05ef689bbf8007201e86b3d310f5fc70678a43ddea06"
+checksum = "22523b2d81724a7444f031ace0997ffdb1ca1a74846609a32136eea9a45d1885"
 dependencies = [
  "microsoft-webui-state-derive",
  "serde",
@@ -3201,9 +3215,9 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-state-derive"
-version = "3.5.1"
+version = "3.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa4cdd7a40fd500ad213c90c35e7d6edd25cbe19f291d27b2d903cd93dcdbc18"
+checksum = "1fdee6f343e6892190007940876eb6d17da2ba76875c4ce17582cfab1ad5da95"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3212,9 +3226,9 @@ dependencies = [
 
 [[package]]
 name = "microsoft-webui-tokens"
-version = "3.5.1"
+version = "3.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9a2624c10ade1057bba6a62e7d90345b6476630d99133ea88d01f675297c8e6"
+checksum = "2006a6707920395760fe76b9a4e50375314da63a3434dfaf7bd18c25ed1c00c8"
 dependencies = [
  "serde_json",
  "thiserror 2.0.21",

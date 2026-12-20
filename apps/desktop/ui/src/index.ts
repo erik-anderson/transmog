@@ -1,5 +1,7 @@
 import { startRuntime } from "@microsoft/webui-framework/runtime.js";
-import "@microsoft/webui-framework/lazy-hydration.js";
+import { linkStyles } from "@microsoft/webui-framework/styles/link.js";
+import { staticHosts } from "@microsoft/webui-framework/static-hosts.js";
+import { renderCompletion } from "@microsoft/webui-framework/render-completion.js";
 import "../dist/webui/modules/lazy.webui.js";
 import "./stream-inspector/stream-inspector.js";
 import "./inspection-copy-menu/inspection-copy-menu.js";
@@ -35,4 +37,4 @@ window.addEventListener("unhandledrejection", (event) =>
   report("unhandled-rejection", event.reason),
 );
 
-startRuntime();
+startRuntime({ styles: linkStyles, staticHosts, renderCompletion });

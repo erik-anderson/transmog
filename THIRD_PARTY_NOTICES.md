@@ -308,17 +308,18 @@ Transmog includes the following third-party software.
 | matchers | 0.2.0 | MIT | https://github.com/hawkw/matchers |
 | memchr | 2.8.4 | Unlicense OR MIT | https://github.com/BurntSushi/memchr |
 | memoffset | 0.9.1 | MIT | https://github.com/Gilnaa/memoffset |
-| microsoft-webui | 3.5.1 | MIT | https://github.com/microsoft/webui |
-| microsoft-webui-css | 3.5.1 | MIT | https://github.com/microsoft/webui |
-| microsoft-webui-discovery | 3.5.1 | MIT | https://github.com/microsoft/webui |
-| microsoft-webui-expressions | 3.5.1 | MIT | https://github.com/microsoft/webui |
-| microsoft-webui-handler | 3.5.1 | MIT | https://github.com/microsoft/webui |
-| microsoft-webui-parser | 3.5.1 | MIT | https://github.com/microsoft/webui |
-| microsoft-webui-projection | 3.5.1 | MIT | https://github.com/microsoft/webui |
-| microsoft-webui-protocol | 3.5.1 | MIT | https://github.com/microsoft/webui |
-| microsoft-webui-state | 3.5.1 | MIT | https://github.com/microsoft/webui |
-| microsoft-webui-state-derive | 3.5.1 | MIT | https://github.com/microsoft/webui |
-| microsoft-webui-tokens | 3.5.1 | MIT | https://github.com/microsoft/webui |
+| microsoft-webui | 3.6.1 | MIT | https://github.com/microsoft/webui |
+| microsoft-webui-codegen-js | 3.6.1 | MIT | https://github.com/microsoft/webui |
+| microsoft-webui-css | 3.6.1 | MIT | https://github.com/microsoft/webui |
+| microsoft-webui-discovery | 3.6.1 | MIT | https://github.com/microsoft/webui |
+| microsoft-webui-expressions | 3.6.1 | MIT | https://github.com/microsoft/webui |
+| microsoft-webui-handler | 3.6.1 | MIT | https://github.com/microsoft/webui |
+| microsoft-webui-parser | 3.6.1 | MIT | https://github.com/microsoft/webui |
+| microsoft-webui-projection | 3.6.1 | MIT | https://github.com/microsoft/webui |
+| microsoft-webui-protocol | 3.6.1 | MIT | https://github.com/microsoft/webui |
+| microsoft-webui-state | 3.6.1 | MIT | https://github.com/microsoft/webui |
+| microsoft-webui-state-derive | 3.6.1 | MIT | https://github.com/microsoft/webui |
+| microsoft-webui-tokens | 3.6.1 | MIT | https://github.com/microsoft/webui |
 | mime | 0.3.18 | MIT OR Apache-2.0 | https://github.com/hyperium/mime |
 | minimal-lexical | 0.2.1 | MIT/Apache-2.0 | https://github.com/Alexhuszagh/minimal-lexical |
 | minisign-verify | 0.3.2 | MIT | https://github.com/jedisct1/rust-minisign-verify |
@@ -769,7 +770,7 @@ The registry archives below are vendored with local patches. Original license an
 
 | Package | Version | License expression | Source |
 |---|---:|---|---|
-| @microsoft/webui-framework | 3.5.1 | MIT | https://registry.npmjs.org/@microsoft/webui-framework/-/webui-framework-3.5.1.tgz |
+| @microsoft/webui-framework | 3.6.1 | MIT | https://registry.npmjs.org/@microsoft/webui-framework/-/webui-framework-3.6.1.tgz |
 | @tauri-apps/api | 2.13.0 | Apache-2.0 OR MIT | https://registry.npmjs.org/@tauri-apps/api/-/api-2.13.0.tgz |
 | @types/trusted-types | 2.0.7 | MIT | https://registry.npmjs.org/@types/trusted-types/-/trusted-types-2.0.7.tgz |
 | @vscode/diff | 0.0.2-145 | MIT | https://registry.npmjs.org/@vscode/diff/-/diff-0.0.2-145.tgz |

@@ -3,7 +3,12 @@ import { dirname, join, relative, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
-import { compileProjection, prepareBuild } from "@microsoft/webui/build.js";
+import {
+  assertClientCapabilities,
+  compileProjection,
+  createRuntimeDefines,
+  prepareBuild,
+} from "@microsoft/webui/build.js";
 import { buildCredits } from "./scripts/build-credits.mjs";
 import { monacoCompletionLifecycle } from "./scripts/monaco-completion-lifecycle.mjs";
 
@@ -45,6 +50,7 @@ const templates = prepareBuild({
   appDir: join(workingDirectory, "src"),
   plugin: "webui",
   css: "link",
+  minify: true,
   assetBase: "/",
   cssFileNameTemplate: "[name]-[hash].[ext]",
   modulesOut: join(templateOutput, "modules"),
@@ -73,7 +79,7 @@ const client = await esbuild.build({
   external: ["/monaco.js"],
   minify: true,
   target: "es2022",
-  define: { __WEBUI_DEV__: "false" },
+  define: createRuntimeDefines(templates),
   plugins: [
     {
       name: "webui-projection",
@@ -121,6 +127,7 @@ const projection = await compileProjection({
 });
 await writeFile(projection.manifestPath, JSON.stringify(projection.manifest) + "\n");
 const compiled = templates.finish({ projectionManifests: [projection.manifestPath] });
+assertClientCapabilities(compiled, { metafile: client.metafile });
 if (compiled.warnings.length) throw new Error(compiled.warnings.join("\n"));
 // The browser fixtures use the same preparation whose generated modules entered the bundle.
 await writeFile(join(templateOutput, "protocol.bin"), compiled.protocol);

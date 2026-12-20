@@ -2304,7 +2304,7 @@
   "intakeMode": "copy",
   "intakeLoading": false,
   "intakeBodyLoading": false,
-  "intakeBodyFailed": false,
+  "intakeBodyFailure": "",
   "intakeDataFailed": false,
   "intakeReviewBusy": false,
   "intakeSaving": false,

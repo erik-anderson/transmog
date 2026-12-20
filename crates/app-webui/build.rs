@@ -58,6 +58,7 @@ fn compile_webui(ui_dir: &Path) {
         app_dir: ui_dir.join("src"),
         entry: "index.html".to_owned(),
         css: CssStrategy::Link,
+        minify: true,
         plugin: Some(Plugin::WebUI),
         css_file_name_template: "[name]-[hash].[ext]".to_owned(),
         asset_base: Some("/".to_owned()),

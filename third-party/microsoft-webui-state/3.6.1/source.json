@@ -1,0 +1,8 @@
+{
+  "package": "microsoft-webui-state",
+  "version": "3.6.1",
+  "commit": "11d9527d83ad3d6ca4d510c88b13992ff9137c99",
+  "sources": [
+    "https://raw.githubusercontent.com/microsoft/webui/11d9527d83ad3d6ca4d510c88b13992ff9137c99/LICENSE"
+  ]
+}

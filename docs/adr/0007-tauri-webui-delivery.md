@@ -13,9 +13,10 @@ open an unauthenticated loopback HTTP listener.
 
 Tauri maps a registered custom scheme to an HTTP localhost origin on Windows.
 WebUI can render its compiled protocol into a fully buffered document and can
-hydrate authored components from an external ESM bundle. WebUI also supports
-JSON partial navigation, but its documentation currently identifies a conflict
-between enforced Trusted Types and that client-side routing path.
+hydrate authored components from an external ESM bundle. When we chose this
+architecture, WebUI documented a Trusted Types conflict with partial navigation.
+WebUI now supports native JSON and NDJSON navigation under enforcement.
+Transmog has yet to qualify that path on its embedded origin.
 
 Tauri's configured CSP injection applies to Tauri-managed frontend assets. It
 does not rewrite a response produced by an application-registered custom

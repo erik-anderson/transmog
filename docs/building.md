@@ -415,13 +415,18 @@ npm --prefix apps/desktop/ui run check
 
 `ui/dist` is generated and ignored by Git. `npm run check` type-checks the UI
 and builds the client bundle, styles, local Monaco workers, icon, and WebUI
-projection manifest, including on a clean checkout. It generates the lazy template
-loader before bundling and publishes matching compiler output for browser checks.
-Run it before invoking Cargo directly. Each UI build clears stale generated chunks.
-`transmog-app-webui` compiles `protocol.bin`, hashed CSS and content-addressed
-template packs into Cargo's output directory. Packs are fetched on demand from the
-embedded origin. The protocol
-and allowlisted resources are embedded with lossless Brotli compression. Renderer
+projection manifest, including on a clean checkout. The same WebUI compilation
+generates the lazy template loader, selects the runtime features for esbuild and
+produces the browser test fixtures. The build checks the bundled modules against
+the templates' required capabilities. Keep the style installers in `src/index.ts`
+aligned with the CSS settings in both `build-client.mjs` and the Rust build script.
+Run the UI check before invoking Cargo directly. Each UI build clears stale
+generated chunks.
+
+`transmog-app-webui` compiles `protocol.bin`, minified stylesheets with hashed
+filenames and content-addressed template packs into Cargo's output directory.
+Packs are fetched on demand from the embedded origin. The protocol and
+allowlisted resources are embedded with lossless Brotli compression. Renderer
 construction decodes and parses the protocol, then releases the temporary decoded
 bytes. Other resources are decoded and cached on first use; Tauri does not embed
 another copy of the UI build directory. The repository build

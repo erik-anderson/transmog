@@ -68,34 +68,66 @@ export async function checkResponseSetIntake(page, root, errors) {
   assert.equal(await dialog.isVisible(), false, "Prefetch opened the picker");
   assert.equal(await queries(), undefined, "Prefetch queried captured responses");
   await page.goto("https://workspace.test/");
+  // A mismatched template pack is cached as a permanent failure for this page.
+  const wrongPack = (route) =>
+    route.fulfill({ json: { type: "webui-pack", version: 1, fragment: "other" } });
+  await page.route(pack, wrongPack);
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await (await trafficOpener()).evaluate((button) => button.click());
+      await dialog.getByRole("alert").waitFor();
+      assert.equal(await dialog.getByRole("button", { name: "Try again" }).isVisible(), false);
+      assert.equal(
+        await dialog.getByRole("button", { name: "Review responses" }).isVisible(),
+        false,
+      );
+      assert.match(await dialog.getByRole("alert").textContent(), /restart Transmog/i);
+      if (!attempt) await page.screenshot({ path: resolve(evidence, "picker-unavailable.png") });
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "hidden" });
+    }
+    assert.equal((await queries()).length, 1, "Reopening an unavailable picker queried traffic");
+  } finally {
+    await page.unroute(pack, wrongPack);
+  }
+  await page.goto("https://workspace.test/");
   const releasePack = Promise.withResolvers();
   const errorsBeforeFailure = errors.length;
-  let packRequests = 0,
-    queriesAtPack;
+  let queriesAtPack;
+  const failNextPack = () =>
+    page.route(
+      pack,
+      async (route) => {
+        queriesAtPack = await queries();
+        await route.fulfill({ status: 503 });
+      },
+      { times: 1 },
+    );
   const delayPack = async (route) => {
-    if (++packRequests === 1) {
-      queriesAtPack = await queries();
-      await route.fulfill({ status: 503 });
-      return;
-    }
-    if (packRequests === 2) {
-      await releasePack.promise;
-    }
+    await releasePack.promise;
     await route.fallback();
   };
-  await page.route(pack, delayPack);
   try {
     // Activate without focusing or hovering the opener so the injected failure is on demand.
+    await failNextPack();
     await (await trafficOpener()).evaluate((button) => button.click());
     await dialog.waitFor({ state: "visible" });
     const retry = dialog.getByRole("button", { name: "Try again", exact: true });
     await retry.waitFor({ state: "visible" });
     assert.deepEqual(queriesAtPack, [{ offset: 0, search: "", selectedIds: ["first"] }]);
     assert.match(await dialog.getByRole("alert").textContent(), /could not be loaded/);
+    await page.route(pack, delayPack, { times: 1 });
     await Promise.all([page.waitForRequest(pack), retry.press("Enter")]);
     await dialog
       .getByText("Loading response picker…", { exact: true })
       .waitFor({ state: "visible" });
+    assert.equal(
+      await dialog
+        .getByRole("button", { name: "Cancel" })
+        .evaluate((button) => button.getRootNode().activeElement === button),
+      true,
+      "Retry hid the focused control while the picker was loading",
+    );
     const response = page.waitForResponse((response) => response.url().includes("/_webui/packs/"));
     await page.keyboard.press("Escape");
     await dialog.waitFor({ state: "hidden" });
@@ -117,9 +149,23 @@ export async function checkResponseSetIntake(page, root, errors) {
       0,
       "A canceled pack mounted the picker",
     );
+
+    // Retry in place on a fresh page, without the previous successful pack in memory.
+    await page.goto("https://workspace.test/");
+    await failNextPack();
+    await (await trafficOpener()).evaluate((button) => button.click());
+    await retry.click();
+    await dialog.getByRole("searchbox").waitFor();
+    await idle();
+    assert.deepEqual(await queries(), queriesAtPack, "Successful retry repeated the source query");
+    assert.equal(
+      await dialog.locator("#intake-source-first").getByRole("checkbox").isChecked(),
+      true,
+    );
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
   } finally {
     releasePack.resolve();
-    await page.unroute(pack, delayPack);
     // Chromium logs the deliberate network failure even when the picker handles it.
     for (let index = errors.length - 1; index >= errorsBeforeFailure; index--) {
       if (

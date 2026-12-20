@@ -6332,7 +6332,6 @@ export class TrafficWorkspace extends WorkspaceElement {
     if (!this.selectedSessionId && this.inspectorExpanded) {
       await this.toggleInspector();
     }
-    this.rebuildRows(this.sessions);
   }
   private requestNumberDigits = 1;
   private rebuildColumns(): void {
@@ -6367,8 +6366,14 @@ export class TrafficWorkspace extends WorkspaceElement {
       this.headerTableColumns.length * 180 +
       "px";
   }
-  private rebuildRows(rows: SessionSummary[]): void {
-    this.sessions = rows.map((row) => {
+  private rebuildRows(rows: SessionSummary[], reuseFrom?: number): void {
+    this.sessions = rows.map((row, index) => {
+      if (reuseFrom !== undefined) {
+        const mounted = this.sessions[reuseFrom + index];
+        if (mounted?.id === row.id) {
+          return mounted;
+        }
+      }
       const loading = !this.rowCache.has(row.id),
         paused = this.pausedTraffic.has(row.id),
         extensionCells = this.extensionTableColumns.length
@@ -6655,6 +6660,9 @@ export class TrafficWorkspace extends WorkspaceElement {
       this.viewportStart !== range.start ||
       this.viewportEnd !== range.end
     ) {
+      // Only a scroll or resize can reuse the overlap. Fresh data, ordering
+      // and row height changes invalidate even rows with the same ID.
+      const reuseFrom = this.viewportRowsDirty ? undefined : range.start - this.viewportStart;
       this.viewportRowsDirty = false;
       this.viewportStart = range.start;
       this.viewportEnd = range.end;
@@ -6684,6 +6692,7 @@ export class TrafficWorkspace extends WorkspaceElement {
               autoResponse: null,
             } as SessionSummary),
         ),
+        reuseFrom,
       );
     }
     // The same mounted rows can move within a compressed scroll track.
@@ -8378,7 +8387,19 @@ export class TrafficWorkspace extends WorkspaceElement {
       return !row || (row.terminal === "active" && !row.traceId);
     });
     this.syncTimelineSelection();
-    this.rebuildRows(this.sessions);
+    // WebUI skips unchanged rows, including their nested cell loops.
+    let rows: Row[] | undefined;
+    for (const [index, row] of this.sessions.entries()) {
+      const selectionState = this.trafficSelection.ids.has(row.id) ? "true" : "false";
+      if (row.selectionState !== selectionState) {
+        rows ??= this.sessions.slice();
+        rows[index] = { ...row, selectionState };
+      }
+    }
+    if (rows) {
+      this.sessions = rows;
+    }
+    this.updateSelectionLabels();
   }
   clearTrafficSelection(): void {
     this.trafficSelection.clear();
