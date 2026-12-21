@@ -36,6 +36,99 @@ const BODY_STORE_BYTES: u64 = 3 * 1024 * 1024;
 static CURL_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 static WORKSPACE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
+#[tokio::test]
+#[ignore = "requires the packaged TRANSMOG_SCRIPT_HOST from the interoperability driver"]
+async fn script_registry_transitions_keep_the_applied_build_separate_from_newer_edits() {
+    let host = required_path("TRANSMOG_SCRIPT_HOST");
+    let workspace = TestWorkspace::new();
+    let open = || {
+        Application::new(AppConfig {
+            script_workspace_path: Some(workspace.root.join("scripts")),
+            script_host_executable: Some(host.clone()),
+            ..AppConfig::default()
+        })
+        .unwrap()
+    };
+    let app = open();
+    activate_script(&app, &host);
+    let applied = app.script_status();
+    assert_eq!(applied.generation, 2);
+    assert_eq!((applied.history_count, applied.candidate_count), (1, 0));
+    assert!(applied.runtimes[0].available);
+
+    let debug = app
+        .debug_next_script_exchange(
+            "registry-test",
+            &transmog_app::DebugLiveRequest {
+                expected_generation: applied.generation,
+                script_id: applied.active[0].manifest.id.clone(),
+                revision: applied.active[0].manifest.revision,
+                javascript_hash: applied.active[0].javascript_hash.clone(),
+                filter: ScriptPrefilter::default(),
+                configuration: transmog_app::DebugConfiguration {
+                    skip_pauses: false,
+                    pause_on_start: false,
+                    persistent: false,
+                    exceptions: transmog_script_diagnostics::debugger::ExceptionPolicy::None,
+                    breakpoints: Vec::new(),
+                },
+            },
+        )
+        .unwrap();
+    let debugger_closed = || {
+        app.debug_session("registry-test", &debug.session, 0)
+            .unwrap()
+            .stream
+            .closed
+    };
+    let mut edit = applied.saved[0].clone();
+    edit.revision += 1;
+    edit.source.push_str("\n// newer draft");
+    assert!(app.save_script(edit.clone()).unwrap().runtimes[0].debugging);
+    let candidate = app.validate_script(edit.clone()).unwrap();
+    assert!(!debugger_closed());
+    let paused = app.disable_script(&edit.id).unwrap();
+    assert!(debugger_closed());
+    assert_eq!(paused.generation, applied.generation + 3);
+    assert_eq!((paused.history_count, paused.candidate_count), (2, 1));
+    assert!(paused.active.is_empty() && paused.runtimes.is_empty());
+    assert_eq!(
+        paused.paused[0].javascript_hash,
+        applied.active[0].javascript_hash
+    );
+    assert!(
+        app.activate_script(&candidate.candidate_id)
+            .unwrap_err()
+            .message
+            .contains("workspace changed")
+    );
+
+    let resumed = app.resume_script(&edit.id, paused.generation).unwrap();
+    assert_eq!(resumed.generation, paused.generation + 1);
+    assert_eq!((resumed.history_count, resumed.candidate_count), (2, 0));
+    assert!(resumed.paused.is_empty());
+    assert!(resumed.runtimes[0].available);
+    assert!(
+        app.activate_script(&candidate.candidate_id)
+            .unwrap_err()
+            .message
+            .contains("unknown or expired")
+    );
+    drop(app);
+
+    let reopened = open().script_status();
+    for status in [&resumed, &reopened] {
+        assert_eq!(status.generation, resumed.generation);
+        assert_eq!(status.active[0].manifest.revision, 1);
+        assert_eq!(
+            status.active[0].javascript_hash,
+            applied.active[0].javascript_hash
+        );
+        assert_eq!(status.saved[0].source, edit.source);
+        assert_eq!(status.built[0].manifest.revision, edit.revision);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "run through the interoperability driver with packaged helpers"]
 #[allow(clippy::too_many_lines)] // Exercise all body selections through the product and real proxy.

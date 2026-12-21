@@ -228,6 +228,44 @@ struct ScriptWorkspace {
     paused: Vec<ScriptRevision>,
 }
 
+impl ScriptWorkspace {
+    fn advance_generation(&mut self) -> Result<(), AppError> {
+        self.generation = self.generation.checked_add(1).ok_or_else(|| {
+            AppError::new(
+                ErrorCategory::Limit,
+                "script generation is exhausted",
+                false,
+            )
+        })?;
+        Ok(())
+    }
+
+    fn add_active(&mut self, revision: ScriptRevision) -> Result<(), AppError> {
+        if self.active.len() >= MAX_ACTIVE_SCRIPT_HOSTS {
+            return Err(AppError::new(
+                ErrorCategory::Limit,
+                "active script process limit exceeded",
+                false,
+            ));
+        }
+        self.active.push(revision);
+        self.active.sort_by(|left, right| {
+            left.manifest
+                .priority
+                .cmp(&right.manifest.priority)
+                .then_with(|| left.manifest.id.cmp(&right.manifest.id))
+        });
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ScriptTransition {
+    Activate,
+    Disable,
+    Resume,
+}
+
 #[derive(Clone)]
 struct ActiveScript {
     startup_logs: Vec<transmog_script::LogRun>,
@@ -237,6 +275,7 @@ struct ActiveScript {
     startup_exception: Option<Box<transmog_script::ExceptionDiagnostic>>,
 }
 
+#[derive(Clone)]
 struct ActiveSnapshot {
     workspace: ScriptWorkspace,
     scripts: Vec<ActiveScript>,
@@ -344,11 +383,7 @@ impl ScriptRegistry {
             .mutation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = self
-            .active
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let current = self.snapshot();
         check_generation(&current.workspace, Some(request.expected_generation))?;
         let index = current
             .workspace
@@ -475,24 +510,12 @@ impl ScriptRegistry {
             .mutation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let generation = {
-            let active = self
-                .active
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            check_generation(&active.workspace, expected_generation)?;
-            active.workspace.generation
-        };
+        let mut snapshot = self.snapshot();
+        check_generation(&snapshot.workspace, expected_generation)?;
         validate_draft_shape(&draft)?;
         let revision = build_revision(draft)?;
         // Authoring builds are durable, but never alter live registrations or drafts.
-        let active = self
-            .active
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut workspace = active.workspace.clone();
-        let scripts = active.scripts.clone();
-        drop(active);
+        let workspace = &mut Arc::make_mut(&mut snapshot).workspace;
         workspace
             .built
             .retain(|item| item.manifest.id != revision.manifest.id);
@@ -504,22 +527,9 @@ impl ScriptRegistry {
                 false,
             ));
         }
-        workspace.generation = generation.checked_add(1).ok_or_else(|| {
-            AppError::new(
-                ErrorCategory::Limit,
-                "script generation is exhausted",
-                false,
-            )
-        })?;
-        if let Some(path) = self.path.as_deref() {
-            persist(path, &workspace)?;
-        }
+        workspace.advance_generation()?;
         let generation = workspace.generation;
-        *self
-            .active
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Arc::new(ActiveSnapshot { workspace, scripts });
+        self.commit_snapshot(snapshot)?;
         let encoded = serde_json::to_vec(&revision).map_err(|_| {
             AppError::new(
                 ErrorCategory::Internal,
@@ -565,14 +575,9 @@ impl ScriptRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         validate_draft_shape(&draft)?;
-        let active = self
-            .active
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut workspace = active.workspace.clone();
-        let scripts = active.scripts.clone();
-        drop(active);
-        check_generation(&workspace, expected_generation)?;
+        let mut snapshot = self.snapshot();
+        check_generation(&snapshot.workspace, expected_generation)?;
+        let workspace = &mut Arc::make_mut(&mut snapshot).workspace;
         if workspace
             .active
             .iter()
@@ -601,21 +606,8 @@ impl ScriptRegistry {
                 false,
             ));
         }
-        workspace.generation = workspace.generation.checked_add(1).ok_or_else(|| {
-            AppError::new(
-                ErrorCategory::Limit,
-                "script generation is exhausted",
-                false,
-            )
-        })?;
-        if let Some(path) = self.path.as_deref() {
-            persist(path, &workspace)?;
-        }
-        *self
-            .active
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Arc::new(ActiveSnapshot { workspace, scripts });
+        workspace.advance_generation()?;
+        self.commit_snapshot(snapshot)?;
         Ok(self.status())
     }
 
@@ -715,10 +707,7 @@ impl ScriptRegistry {
                     )
                 })?
         };
-        let current = self
-            .active
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = self.snapshot();
         if current
             .workspace
             .active
@@ -735,16 +724,9 @@ impl ScriptRegistry {
                 false,
             ));
         }
+        check_generation(&current.workspace, Some(candidate.generation))?;
         let mut workspace = current.workspace.clone();
-        drop(current);
-        check_generation(&workspace, Some(candidate.generation))?;
-        workspace.generation = workspace.generation.checked_add(1).ok_or_else(|| {
-            AppError::new(
-                ErrorCategory::Limit,
-                "script generation is exhausted",
-                false,
-            )
-        })?;
+        workspace.advance_generation()?;
         workspace
             .active
             .retain(|revision| revision.manifest.id != candidate.revision.manifest.id);
@@ -752,49 +734,8 @@ impl ScriptRegistry {
         workspace
             .paused
             .retain(|item| item.manifest.id != candidate.revision.manifest.id);
-        workspace.active.push(candidate.revision);
-        workspace.active.sort_by(|left, right| {
-            left.manifest
-                .priority
-                .cmp(&right.manifest.priority)
-                .then_with(|| left.manifest.id.cmp(&right.manifest.id))
-        });
-        if workspace.active.len() > MAX_ACTIVE_SCRIPT_HOSTS {
-            return Err(AppError::new(
-                ErrorCategory::Limit,
-                "active script process limit exceeded",
-                false,
-            ));
-        }
-        // Start and authenticate every requested revision before persistence or
-        // atomic replacement, so a failed edit leaves the old snapshot intact.
-        let snapshot = self.build_snapshot(workspace, true)?;
-        if let Some(path) = self.path.as_deref() {
-            persist(path, &snapshot.workspace)?;
-        }
-        let replacement = Arc::new(snapshot);
-        let previous = {
-            let mut active = self
-                .active
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::replace(&mut *active, replacement)
-        };
-        retire_debuggers(&previous);
-        let mut history = self
-            .history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        history.push_back(previous);
-        while history.len() > MAX_HISTORY {
-            history.pop_front();
-        }
-        drop(history);
-        self.candidates
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        Ok(self.status())
+        workspace.add_active(candidate.revision)?;
+        self.commit_transition(workspace, ScriptTransition::Activate)
     }
 
     pub(crate) fn disable(&self, id: &str) -> Result<ScriptStatus, AppError> {
@@ -802,79 +743,35 @@ impl ScriptRegistry {
             .mutation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = self
-            .active
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut workspace = current.workspace.clone();
-        if !workspace
-            .active
-            .iter()
-            .any(|revision| revision.manifest.id == id)
-        {
-            return Err(AppError::new(
-                ErrorCategory::InvalidInput,
-                "active script was not found",
-                false,
-            ));
-        }
-        // Older workspaces could contain an active revision without a saved
-        // editing baseline. Pausing must not make that source disappear.
-        if let Some(revision) = workspace
-            .active
-            .iter()
-            .find(|revision| revision.manifest.id == id)
-            .cloned()
-            && !workspace
-                .saved
-                .iter()
-                .any(|draft| draft.id == id && draft.revision > revision.manifest.revision)
-        {
-            save_activated_draft(&mut workspace, &revision)?;
-        }
-        if let Some(revision) = workspace
+        let mut workspace = self.snapshot().workspace.clone();
+        let revision = workspace
             .active
             .iter()
             .find(|item| item.manifest.id == id)
             .cloned()
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCategory::InvalidInput,
+                    "active script was not found",
+                    false,
+                )
+            })?;
+        // Older workspaces could contain an active revision without a saved
+        // editing baseline. Pausing must not make that source disappear.
+        if !workspace
+            .saved
+            .iter()
+            .any(|draft| draft.id == id && draft.revision > revision.manifest.revision)
         {
-            workspace.paused.retain(|item| item.manifest.id != id);
-            workspace.paused.push(revision);
+            save_activated_draft(&mut workspace, &revision)?;
         }
+        workspace.paused.retain(|item| item.manifest.id != id);
+        workspace.paused.push(revision);
         workspace
             .active
             .retain(|revision| revision.manifest.id != id);
-        workspace.generation = workspace.generation.checked_add(1).ok_or_else(|| {
-            AppError::new(
-                ErrorCategory::Limit,
-                "script generation is exhausted",
-                false,
-            )
-        })?;
-        drop(current);
-        let snapshot = self.build_snapshot(workspace, true)?;
-        if let Some(path) = self.path.as_deref() {
-            persist(path, &snapshot.workspace)?;
-        }
-        let replacement = Arc::new(snapshot);
-        let previous = {
-            let mut active = self
-                .active
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::replace(&mut *active, replacement)
-        };
-        retire_debuggers(&previous);
-        let mut history = self
-            .history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        history.push_back(previous);
-        while history.len() > MAX_HISTORY {
-            history.pop_front();
-        }
-        drop(history);
-        Ok(self.status())
+        workspace.advance_generation()?;
+        self.commit_transition(workspace, ScriptTransition::Disable)
     }
 
     pub(crate) fn resume(
@@ -886,12 +783,7 @@ impl ScriptRegistry {
             .mutation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = self
-            .active
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut workspace = current.workspace.clone();
-        drop(current);
+        let mut workspace = self.snapshot().workspace.clone();
         check_generation(&workspace, Some(expected_generation))?;
         let index = workspace
             .paused
@@ -905,40 +797,65 @@ impl ScriptRegistry {
                 )
             })?;
         let revision = workspace.paused.remove(index);
-        workspace.active.push(revision);
-        workspace
-            .active
-            .sort_by_key(|item| (item.manifest.priority, item.manifest.id.clone()));
-        if workspace.active.len() > MAX_ACTIVE_SCRIPT_HOSTS {
-            return Err(AppError::new(
-                ErrorCategory::Limit,
-                "active script process limit exceeded",
-                false,
-            ));
-        }
-        workspace.generation = workspace.generation.checked_add(1).ok_or_else(|| {
-            AppError::new(
-                ErrorCategory::Limit,
-                "script generation is exhausted",
-                false,
-            )
-        })?;
-        let snapshot = self.build_snapshot(workspace, true)?;
+        workspace.add_active(revision)?;
+        workspace.advance_generation()?;
+        self.commit_transition(workspace, ScriptTransition::Resume)
+    }
+
+    fn snapshot(&self) -> Arc<ActiveSnapshot> {
+        self.active
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    // Writers hold the mutation lock from reading the workspace through publication.
+    // Keep the active write lock out of disk I/O and debugger shutdown.
+    fn commit_snapshot(
+        &self,
+        snapshot: Arc<ActiveSnapshot>,
+    ) -> Result<Arc<ActiveSnapshot>, AppError> {
         if let Some(path) = self.path.as_deref() {
             persist(path, &snapshot.workspace)?;
         }
-        let previous = std::mem::replace(
-            &mut *self
-                .active
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            Arc::new(snapshot),
-        );
+        let mut active = self
+            .active
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(std::mem::replace(&mut *active, snapshot))
+    }
+
+    fn commit_transition(
+        &self,
+        workspace: ScriptWorkspace,
+        transition: ScriptTransition,
+    ) -> Result<ScriptStatus, AppError> {
+        // Start every requested host before persisting or retiring the old snapshot.
+        let snapshot = self.build_snapshot(workspace, true)?;
+        let previous = self.commit_snapshot(Arc::new(snapshot))?;
         retire_debuggers(&previous);
-        self.candidates
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        if matches!(
+            transition,
+            ScriptTransition::Activate | ScriptTransition::Disable
+        ) {
+            let mut history = self
+                .history
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            history.push_back(previous);
+            while history.len() > MAX_HISTORY {
+                history.pop_front();
+            }
+        }
+        if matches!(
+            transition,
+            ScriptTransition::Activate | ScriptTransition::Resume
+        ) {
+            self.candidates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
         Ok(self.status())
     }
 
@@ -1106,11 +1023,7 @@ impl ScriptRegistry {
             .mutation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = self
-            .active
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let current = self.snapshot();
         check_generation(&current.workspace, Some(expected_generation))?;
         let index = current
             .workspace
@@ -2278,6 +2191,88 @@ mod tests {
             1,
             "a failed start should remain retryable"
         );
+    }
+
+    #[test]
+    fn script_registry_orders_active_revisions_by_priority_then_id_and_limits_hosts() {
+        let mut workspace = ScriptWorkspace::default();
+        let mut revision = build_revision(draft(1)).unwrap();
+        for (id, priority) in [("b", 1), ("a", 1), ("c", 0)] {
+            revision.manifest.id = id.to_owned();
+            revision.manifest.priority = priority;
+            workspace.add_active(revision.clone()).unwrap();
+        }
+        let ids: Vec<_> = workspace
+            .active
+            .iter()
+            .map(|r| r.manifest.id.as_str())
+            .collect();
+        assert_eq!(ids, ["c", "a", "b"]);
+
+        workspace
+            .active
+            .resize(MAX_ACTIVE_SCRIPT_HOSTS, revision.clone());
+        assert_eq!(
+            workspace.add_active(revision).unwrap_err().category,
+            ErrorCategory::Limit
+        );
+        assert_eq!(workspace.active.len(), MAX_ACTIVE_SCRIPT_HOSTS);
+    }
+
+    #[test]
+    fn script_registry_failed_pause_and_resume_leave_the_snapshot_and_candidates_intact() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("scripts");
+        persist(
+            &path,
+            &ScriptWorkspace {
+                schema_version: SCRIPT_WORKSPACE_SCHEMA_VERSION,
+                active: vec![build_revision(draft(1)).unwrap()],
+                ..ScriptWorkspace::default()
+            },
+        )
+        .unwrap();
+        let registry = registry(Some(path.clone()));
+        let candidate = registry.validate(draft(2)).unwrap();
+        let before = registry.snapshot();
+        let lease = workspace_lease(&path).unwrap();
+        assert_eq!(
+            registry.disable("user-script").unwrap_err().category,
+            ErrorCategory::Conflict
+        );
+        assert!(Arc::ptr_eq(&registry.snapshot(), &before));
+        let unchanged = registry.status();
+        assert_eq!((unchanged.history_count, unchanged.candidate_count), (0, 1));
+        drop(lease);
+
+        let paused = registry.disable("user-script").unwrap();
+        assert_eq!((paused.history_count, paused.candidate_count), (1, 1));
+        assert!(Arc::ptr_eq(
+            registry.history.lock().unwrap().back().unwrap(),
+            &before
+        ));
+        let current = registry.snapshot();
+        for (generation, expected) in [
+            (unchanged.generation, ErrorCategory::Conflict),
+            (paused.generation, ErrorCategory::Unavailable),
+        ] {
+            assert_eq!(
+                registry
+                    .resume("user-script", generation)
+                    .unwrap_err()
+                    .category,
+                expected
+            );
+            assert!(Arc::ptr_eq(&registry.snapshot(), &current));
+            assert_eq!(registry.status().history_count, 1);
+            assert_eq!(
+                registry.candidates.lock().unwrap()[0].id,
+                candidate.candidate_id
+            );
+        }
+        let stored = load_latest(&path).unwrap().unwrap();
+        assert_eq!(stored.generation, paused.generation);
+        assert_eq!(stored.paused[0].manifest.revision, 1);
     }
 
     #[test]
