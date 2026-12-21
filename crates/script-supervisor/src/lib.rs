@@ -16,13 +16,14 @@ use std::{
 };
 
 use transmog_process_sandbox::SupervisedChild;
-use transmog_script::debugger::DebugCommand;
 use transmog_script::{
     BoxScriptFuture, CompiledScript, SCRIPT_HOST_PROTOCOL_VERSION, ScriptFailure,
     ScriptFailureCategory, ScriptHostReply, ScriptHostRequest, ScriptHostToken, ScriptInvocation,
     ScriptResult, ScriptRunner, read_host_reply_frame, write_host_frame,
 };
-use transmog_script_diagnostics::supervision::{ReplyReader, SessionBinding, wait_budget};
+use transmog_script_diagnostics::supervision::{
+    AttachError, ReplyReader, WorkerDebugger, WorkerReply, wait_budget,
+};
 pub use transmog_script_diagnostics::supervision::{
     Session as DebugSession, SessionPage as DebugSessionPage,
 };
@@ -63,7 +64,43 @@ impl Drop for Slot {
 }
 
 #[cfg(test)]
-mod quota_tests {
+mod tests {
+    #[test]
+    fn debugger_frames_require_the_script_protocol_and_worker_token() {
+        use super::{
+            SCRIPT_HOST_PROTOCOL_VERSION, ScriptHostReply, ScriptHostToken, WorkerReply,
+            classify_debug_reply,
+        };
+        use transmog_script::debugger::{DebugEvent, DebugEventKind};
+        let expected = ScriptHostToken([1; 32]);
+        let frame = |protocol_version, token| ScriptHostReply::Debugger {
+            protocol_version,
+            token,
+            event: DebugEvent {
+                value_generation: None,
+                session: "a".repeat(32),
+                invocation: 0,
+                request: 0,
+                event: DebugEventKind::Attached,
+            },
+        };
+        assert!(matches!(
+            classify_debug_reply(frame(SCRIPT_HOST_PROTOCOL_VERSION, expected), expected),
+            WorkerReply::Event(_)
+        ));
+        assert!(matches!(
+            classify_debug_reply(frame(SCRIPT_HOST_PROTOCOL_VERSION ^ 1, expected), expected),
+            WorkerReply::Invalid
+        ));
+        assert!(matches!(
+            classify_debug_reply(
+                frame(SCRIPT_HOST_PROTOCOL_VERSION, ScriptHostToken([2; 32])),
+                expected
+            ),
+            WorkerReply::Invalid
+        ));
+    }
+
     #[test]
     fn source_mapping_never_borrows_a_token_from_another_generated_line() {
         let map = sourcemap::decode_slice(
@@ -113,7 +150,7 @@ pub struct SupervisedScriptRunner {
     admission: Mutex<debugging::Admission>,
     worker: String,
     sender: SyncSender<Option<Task>>,
-    debug: SessionBinding,
+    debug: WorkerDebugger,
     process: Arc<Mutex<Option<SupervisedChild>>>,
     failed: Arc<AtomicBool>,
     next_request_id: AtomicU64,
@@ -157,6 +194,12 @@ impl SupervisedScriptRunner {
         compiled: CompiledScript,
         initial_debug: Option<Arc<DebugSession>>,
     ) -> Result<Arc<Self>, ScriptFailure> {
+        if initial_debug
+            .as_ref()
+            .is_some_and(|session| session.is_closed())
+        {
+            return Err(unavailable("Debugger attachment ended"));
+        }
         let slot = Slot::acquire()?;
         let mut token = [0_u8; 32];
         getrandom::fill(&mut token).map_err(|_| unavailable("channel token generation failed"))?;
@@ -188,31 +231,26 @@ impl SupervisedScriptRunner {
             .ok_or_else(|| unavailable("script host output pipe is unavailable"))?;
         let process = Arc::new(Mutex::new(Some(launched)));
         let stdin = Arc::new(Mutex::new(stdin));
-        let debug: SessionBinding = Arc::new(Mutex::new(
-            initial_debug
-                .as_ref()
-                .map_or_else(std::sync::Weak::new, Arc::downgrade),
-        ));
+        let failed = Arc::new(AtomicBool::new(false));
+        let debug = WorkerDebugger::new(initial_debug.as_ref(), &failed, &process, kill);
         let mut stdout = Output::new(BufReader::new(stdout), |output| {
             read_host_reply_frame(output).map_err(|_| "Worker output transport failed".into())
         });
-        let failed = Arc::new(AtomicBool::new(false));
         if let Some(session) = &initial_debug {
             session.track_logs(Arc::clone(&startup_logs));
-            bind_debug(session, &stdin, &process, &failed, token)?;
+            bind_debug(session, &stdin, &debug, token)?;
             session.begin(0);
             enable_debug_reader(&mut stdout, &debug, token)?;
         }
         let (sender, receiver) = mpsc::sync_channel(HOST_QUEUE_DEPTH);
         let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
-        let process_for_worker = Arc::clone(&process);
         let failed_for_worker = Arc::clone(&failed);
         let logs_for_worker = Arc::clone(&startup_logs);
         let recent_logs = Arc::new(Mutex::new(VecDeque::new()));
         let log_runs_omitted = Arc::new(AtomicU64::new(0));
         let history_for_worker = Arc::clone(&recent_logs);
         let omitted_for_worker = Arc::clone(&log_runs_omitted);
-        let debug_for_worker = Arc::clone(&debug);
+        let debug_for_worker = debug.clone();
         let initial_for_worker = initial_debug.clone();
         std::thread::Builder::new()
             .name(format!(
@@ -234,10 +272,8 @@ impl SupervisedScriptRunner {
                     &omitted_for_worker,
                     &debug_for_worker,
                     initial_for_worker.as_ref(),
-                    &process_for_worker,
                 );
-                failed_for_worker.store(true, Ordering::Release);
-                kill(&process_for_worker);
+                debug_for_worker.shutdown();
             })
             .map_err(|_| {
                 kill(&process);
@@ -249,7 +285,7 @@ impl SupervisedScriptRunner {
             loop {
                 match ready_receiver.recv_timeout(Duration::from_millis(10)) {
                     Err(mpsc::RecvTimeoutError::Timeout)
-                        if !session.is_closed()
+                        if !session.stopped()
                             && start.elapsed().saturating_sub(clock.elapsed())
                                 < STARTUP_TIMEOUT => {}
                     value => break value,
@@ -302,32 +338,15 @@ impl SupervisedScriptRunner {
     /// # Errors
     /// Rejects an owned/unavailable worker or a bounded full operation queue.
     pub fn attach_debugger(&self, session: Arc<DebugSession>) -> Result<(), ScriptFailure> {
-        let mut debug = self
-            .debug
-            .lock()
-            .map_err(|_| unavailable("Debugger ownership unavailable"))?;
-        if session.is_closed()
-            || self.has_failed()
-            || debug.upgrade().is_some_and(|session| !session.is_closed())
-        {
-            return Err(unavailable("Worker already has a debugger owner"));
-        }
-        *debug = Arc::downgrade(&session);
-        let binding = Arc::clone(&session);
-        self.sender
-            .try_send(Some(Task::Attach(session)))
-            .map_err(|_| unavailable("Worker is busy"))?;
-        let process = Arc::downgrade(&self.process);
-        let failed = Arc::downgrade(&self.failed);
-        binding.bind_stop(move || {
-            if let Some(failed) = failed.upgrade() {
-                failed.store(true, Ordering::Release);
-            }
-            if let Some(process) = process.upgrade() {
-                kill(&process);
-            }
-        });
-        Ok(())
+        self.debug
+            .attach(session, |session| {
+                self.sender.try_send(Some(Task::Attach(session))).is_ok()
+            })
+            .map_err(|error| match error {
+                AttachError::Unavailable => unavailable("Debugger ownership unavailable"),
+                AttachError::Rejected => unavailable("Worker already has a debugger owner"),
+                AttachError::Busy => unavailable("Worker is busy"),
+            })
     }
     /// Independent native stop, including running code which never reaches another breakpoint.
     pub fn stop(&self) {
@@ -460,11 +479,7 @@ impl ScriptRunner for SupervisedScriptRunner {
         let deadline = self.deadline;
         let process = Arc::clone(&self.process);
         let failed = Arc::clone(&self.failed);
-        let debug = self.debug.lock().ok().and_then(|session| session.upgrade());
-        let clock = debug
-            .as_ref()
-            .filter(|session| !session.is_closed())
-            .map(|session| session.clock());
+        let clock = self.debug.live().map(|session| session.clock());
         // Submission is eager, so the guard must be captured before the future
         // is first polled. Dropping an unpolled future still cancels its work.
         let mut pending = PendingInvocation {
@@ -566,9 +581,8 @@ fn worker(
     startup_logs: &Arc<transmog_script::LogCapture>,
     recent_logs: &Mutex<VecDeque<Arc<transmog_script::LogCapture>>>,
     omitted: &AtomicU64,
-    debug: &SessionBinding,
+    debug: &WorkerDebugger,
     initial_debug: Option<&Arc<DebugSession>>,
-    process: &Arc<Mutex<Option<SupervisedChild>>>,
 ) {
     let artifact = format!(
         "{}:{}:{}:{}",
@@ -627,28 +641,12 @@ fn worker(
             return;
         }
     }
-    loop {
-        let work = if stdout.debugging() {
-            if failed.load(Ordering::Acquire) {
-                break;
-            }
-            match receiver.recv_timeout(Duration::from_millis(25)) {
-                Ok(work) => work,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        } else {
-            match receiver.recv() {
-                Ok(work) => work,
-                Err(_) => break,
-            }
-        };
-        let Some(task) = work else { break };
+    while let Some(task) = stdout.next_task(receiver, failed) {
         let work = match task {
             Task::Invoke(work) => work,
             Task::Attach(session) => {
                 if enable_debug_reader(&mut stdout, debug, token).is_err()
-                    || bind_debug(&session, stdin, process, failed, token).is_err()
+                    || bind_debug(&session, stdin, debug, token).is_err()
                     || transmog_script::write_host_request_frame(
                         &mut *stdin
                             .lock()
@@ -687,11 +685,7 @@ fn worker(
             }
             history.push_back(Arc::clone(&work.logs));
         }
-        let session = debug
-            .lock()
-            .ok()
-            .and_then(|binding| binding.upgrade())
-            .filter(|session| !session.is_closed());
+        let session = debug.live();
         if let Some(session) = &session {
             match session.begin_ready(work.request_id) {
                 Ok(true) => session.track_logs(Arc::clone(&work.logs)),
@@ -820,93 +814,52 @@ fn read_reply(
 fn bind_debug(
     session: &Arc<DebugSession>,
     input: &Arc<Mutex<ChildStdin>>,
-    process: &Arc<Mutex<Option<SupervisedChild>>>,
-    failed: &Arc<AtomicBool>,
+    debug: &WorkerDebugger,
     token: ScriptHostToken,
 ) -> Result<(), ScriptFailure> {
-    let (sender, receiver) =
-        mpsc::sync_channel::<DebugCommand>(transmog_script::debugger::MAX_DEBUG_COMMANDS);
     let input = Arc::clone(input);
-    let owner = Arc::downgrade(session);
-    std::thread::Builder::new()
-        .name("script-debug-control".into())
-        .spawn(move || {
-            for command in receiver {
-                if transmog_script::write_host_request_frame(
-                    &mut *input
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                    &ScriptHostRequest::ControlDebugger {
-                        protocol_version: SCRIPT_HOST_PROTOCOL_VERSION,
-                        token,
-                        command,
-                    },
-                )
-                .is_err()
-                {
-                    if let Some(session) = owner.upgrade() {
-                        session.stop("Debugger control transport closed");
-                    }
-                    break;
-                }
-            }
+    debug
+        .bind_control(session, "script-debug-control", move |command| {
+            transmog_script::write_host_request_frame(
+                &mut *input
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                &ScriptHostRequest::ControlDebugger {
+                    protocol_version: SCRIPT_HOST_PROTOCOL_VERSION,
+                    token,
+                    command,
+                },
+            )
+            .is_ok()
         })
-        .map_err(|_| unavailable("Debugger control unavailable"))?;
-    let process = Arc::downgrade(process);
-    let failed = Arc::downgrade(failed);
-    session.bind(
-        move |command| sender.try_send(command).is_ok(),
-        move || {
-            if let Some(failed) = failed.upgrade() {
-                failed.store(true, Ordering::Release);
-            }
-            if let Some(process) = process.upgrade() {
-                kill(&process);
-            }
-        },
-    );
-    Ok(())
+        .map_err(|_| unavailable("Debugger control unavailable"))
 }
+
 fn enable_debug_reader(
     output: &mut Output,
-    debug: &SessionBinding,
+    debug: &WorkerDebugger,
     token: ScriptHostToken,
 ) -> Result<(), ScriptFailure> {
-    let debug = Arc::clone(debug);
-    let closing = Arc::clone(&debug);
     output
-        .enable(
-            move |reply| {
-                if let ScriptHostReply::Debugger {
-                    protocol_version,
-                    token: echoed,
-                    event,
-                } = reply
-                {
-                    let session = debug
-                        .lock()
-                        .ok()
-                        .and_then(|binding| binding.upgrade())
-                        .ok_or("Debugger owner unavailable")?;
-                    if protocol_version != SCRIPT_HOST_PROTOCOL_VERSION
-                        || echoed != token
-                        || session.accept(event).is_err()
-                    {
-                        session.stop("Debugger worker protocol failed");
-                        return Err("Invalid debugger worker output".into());
-                    }
-                    Ok(None)
-                } else {
-                    Ok(Some(reply))
-                }
-            },
-            move || {
-                if let Some(session) = closing.lock().ok().and_then(|binding| binding.upgrade()) {
-                    session.stop("Debugger worker exited");
-                }
-            },
-        )
+        .enable_debug(debug, move |reply| classify_debug_reply(reply, token))
         .map_err(|_| unavailable("Debugger output reader unavailable"))
+}
+
+fn classify_debug_reply(
+    reply: ScriptHostReply,
+    token: ScriptHostToken,
+) -> WorkerReply<ScriptHostReply> {
+    match reply {
+        ScriptHostReply::Debugger {
+            protocol_version,
+            token: echoed,
+            event,
+        } if protocol_version == SCRIPT_HOST_PROTOCOL_VERSION && echoed == token => {
+            WorkerReply::Event(event)
+        }
+        ScriptHostReply::Debugger { .. } => WorkerReply::Invalid,
+        other => WorkerReply::Ordinary(other),
+    }
 }
 
 fn same_line_token(
@@ -917,19 +870,15 @@ fn same_line_token(
     let sourcemap::DecodedMap::Regular(map) = map else {
         return None;
     };
-    let mut low = 0;
-    let mut high = usize::try_from(map.get_token_count()).ok()?;
-    while low < high {
-        let middle = low + (high - low) / 2;
-        let token = map.get_token(middle)?;
-        if (token.get_dst_line(), token.get_dst_col()) <= (line, column) {
-            low = middle + 1;
-        } else {
-            high = middle;
-        }
-    }
-    let token = map.get_token(low.checked_sub(1)?)?;
-    (token.get_dst_line() == line).then_some(token)
+    transmog_script_diagnostics::sources::same_line_token(
+        map.get_token_count(),
+        line,
+        column,
+        |i| {
+            let token = map.get_token(i)?;
+            Some((token.get_dst_line(), token.get_dst_col(), token))
+        },
+    )
 }
 
 fn map_failure(

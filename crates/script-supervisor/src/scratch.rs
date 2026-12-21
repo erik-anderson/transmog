@@ -1,7 +1,7 @@
 //! An empty, supervised Console process with the same authenticated debugger transport.
 use super::{
-    DebugSession, Output, STARTUP_TIMEOUT, ScriptFailure, ScriptHostConfig, Slot, bind_debug,
-    enable_debug_reader, kill, launch, unavailable,
+    DebugSession, Output, STARTUP_TIMEOUT, ScriptFailure, ScriptHostConfig, Slot, WorkerDebugger,
+    bind_debug, enable_debug_reader, kill, launch, unavailable,
 };
 use std::{
     io::BufReader,
@@ -42,8 +42,8 @@ impl ScratchRunner {
         };
         let input = Arc::new(Mutex::new(input));
         let failed = Arc::new(AtomicBool::new(false));
-        bind_debug(session, &input, &process, &failed, token)?;
-        let binding = Arc::new(Mutex::new(Arc::downgrade(session)));
+        let binding = WorkerDebugger::new(Some(session), &failed, &process, kill);
+        bind_debug(session, &input, &binding, token)?;
         let mut output = Output::new(BufReader::new(output), |reader| {
             read_host_reply_frame(reader).map_err(|_| "Scratch output closed".into())
         });

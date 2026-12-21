@@ -14,6 +14,8 @@ use std::{
 };
 #[cfg(test)]
 mod tests;
+mod transport;
+pub use transport::{AttachError, WorkerDebugger, WorkerReply};
 
 const HISTORY_BYTES: usize = 128 * 1024;
 type Writer = Arc<dyn Fn(DebugCommand) -> bool + Send + Sync>;
@@ -449,14 +451,18 @@ impl Session {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A queued attachment may have been stopped before the control thread
+        // started. Never pin its sender (and hence its input pipe) after closure.
+        if state.connection.closed() {
+            let stopped = state.connection == Connection::Stopped;
+            drop(state);
+            if stopped {
+                stop();
+            }
+            return;
+        }
         state.writer = Some(Arc::new(writer));
         state.stop = Some(Arc::new(stop));
-        let closed = state.connection == Connection::Stopped;
-        let stop = state.stop.clone();
-        drop(state);
-        if closed && let Some(stop) = stop {
-            stop();
-        }
     }
     /// Installs independent termination immediately after accepting an attachment,
     /// before the worker's I/O thread has created its command transport.
@@ -466,14 +472,11 @@ impl Session {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.connection == Connection::Detached {
-            return;
-        }
-        state.stop = Some(Arc::clone(&stop));
-        let stopped = state.connection == Connection::Stopped;
-        drop(state);
-        if stopped {
+        if state.connection == Connection::Stopped {
+            drop(state);
             stop();
+        } else if state.connection != Connection::Detached {
+            state.stop = Some(stop);
         }
     }
     /// Attributes the single admitted operation before sending its frame to the worker.
@@ -514,6 +517,14 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .connection
             .closed()
+    }
+    /// Whether the worker must stop. A healthy detach can finish during startup.
+    pub fn stopped(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .connection
+            == Connection::Stopped
     }
     /// Whether ordinary debugger commands can be sent at this attachment boundary.
     pub fn ready_for_commands(&self) -> bool {
@@ -583,41 +594,46 @@ impl Session {
         true
     }
     /// Starts an operation after any in-flight idle detach has finished.
-    /// False means a healthy detached worker can execute normally without Inspector.
+    /// False means the operation precedes attachment or follows a healthy detach.
     /// # Errors
     /// Rejects ended ownership and independently stops an unresponsive detach.
     pub fn begin_ready(&self, invocation: u64) -> Result<bool, &'static str> {
-        if invocation != 0 {
-            let gate = self
-                .callback
+        let mut gate = if invocation == 0 {
+            None
+        } else {
+            self.callback
                 .lock()
                 .map_err(|_| "Debugger unavailable")?
-                .clone();
-            if let Some(gate) = gate {
-                gate(self)?;
-            }
-        }
-        let started = Instant::now();
+                .clone()
+        };
+        let mut started = Instant::now();
         loop {
             {
                 let mut state = self
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.connection.closed() {
-                    return if state.connection == Connection::Detached {
-                        Ok(false)
-                    } else {
-                        Err("Debugger worker stopped")
-                    };
-                }
-                if !state.connection.detaching() {
-                    if state.active {
-                        return Err("Debugger operation is already active");
+                // The binding is reserved at enqueue time. Older tasks on this
+                // same thread must run before it can send the attachment frame.
+                match state.connection {
+                    Connection::Attaching | Connection::Detached => return Ok(false),
+                    Connection::Stopped => return Err("Debugger worker stopped"),
+                    Connection::Detaching(_) => {}
+                    Connection::Attached => {
+                        if state.active {
+                            return Err("Debugger operation is already active");
+                        }
+                        if let Some(gate) = gate.take() {
+                            drop(state);
+                            gate(self)?;
+                            // The workspace may have closed while arming a pause.
+                            started = Instant::now();
+                            continue;
+                        }
+                        state.active = true;
+                        state.invocation = invocation;
+                        return Ok(true);
                     }
-                    state.active = true;
-                    state.invocation = invocation;
-                    return Ok(true);
                 }
             }
             if started.elapsed() >= Duration::from_secs(1) {
@@ -628,6 +644,7 @@ impl Session {
         }
     }
     /// Waits for the native attachment-complete barrier before admitting a callback.
+    /// A confirmed detach after that barrier also permits ordinary work to resume.
     /// # Errors
     /// Stops an unresponsive worker after a finite attachment deadline.
     pub fn wait_attached(&self) -> Result<(), &'static str> {
@@ -638,11 +655,12 @@ impl Session {
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.connection.closed() {
-                    return Err("Debugger attachment ended");
-                }
-                if state.connection.attached() {
-                    return Ok(());
+                match state.connection {
+                    Connection::Attaching => {}
+                    Connection::Stopped => return Err("Debugger attachment ended"),
+                    Connection::Attached | Connection::Detaching(_) | Connection::Detached => {
+                        return Ok(());
+                    }
                 }
             }
             if started.elapsed() >= Duration::from_secs(1) {
@@ -1101,6 +1119,9 @@ impl Session {
                 }
             }
             DebugEventKind::Detached => {
+                if !state.connection.attached() {
+                    return Err("Detach before debugger attachment");
+                }
                 if !self.options.persistent && (state.active || state.paused_at.is_some()) {
                     return Err("Detach during an operation");
                 }

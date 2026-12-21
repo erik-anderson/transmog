@@ -7,10 +7,16 @@ use transmog_extensions::debugger::{
     DebugAction, DebugEventKind, DebugOptions, ExceptionPolicy, ResumeAction,
 };
 pub fn session(id: char) -> Arc<DebugSession> {
+    new_session(id, false)
+}
+pub fn workspace_session(id: char) -> Arc<DebugSession> {
+    new_session(id, true)
+}
+fn new_session(id: char, persistent: bool) -> Arc<DebugSession> {
     DebugSession::new(DebugOptions {
         skip_pauses: false,
         pause_on_start: false,
-        persistent: false,
+        persistent,
         session: id.to_string().repeat(32),
         exceptions: ExceptionPolicy::None,
         breakpoints: vec![],

@@ -36,8 +36,9 @@ pub fn map_debug_breakpoints(
 ) -> Vec<transmog_extensions::debugger::SourceBreakpoint> {
     source_maps::debug_breakpoints(snapshot, values, entry_source)
 }
-use transmog_extensions::debugger::DebugCommand;
-use transmog_script_diagnostics::supervision::{ReplyReader, SessionBinding, wait_budget};
+use transmog_script_diagnostics::supervision::{
+    AttachError, ReplyReader, WorkerDebugger, WorkerReply, wait_budget,
+};
 pub use transmog_script_diagnostics::supervision::{
     Session as DebugSession, SessionPage as DebugSessionPage,
 };
@@ -97,7 +98,7 @@ pub struct Runner {
     logs: Mutex<VecDeque<Arc<transmog_extensions::LogCapture>>>,
     log_runs_omitted: AtomicU64,
     sender: SyncSender<Option<Task>>,
-    debug: SessionBinding,
+    debug: WorkerDebugger,
     process: Arc<Mutex<Option<SupervisedChild>>>,
     failed: Arc<AtomicBool>,
     validated_document: AtomicBool,
@@ -141,7 +142,7 @@ impl Runner {
             config,
             snapshot,
             visualizer_id,
-            || session.is_closed(),
+            || session.stopped(),
             Some(Arc::clone(session)),
         )
     }
@@ -156,7 +157,11 @@ impl Runner {
         canceled: impl Fn() -> bool,
         initial_debug: Option<Arc<DebugSession>>,
     ) -> Result<Arc<Self>, Failure> {
-        if canceled() {
+        if canceled()
+            || initial_debug
+                .as_ref()
+                .is_some_and(|session| session.is_closed())
+        {
             return Err(unavailable());
         }
         let expected = snapshot.digest.clone();
@@ -214,17 +219,13 @@ impl Runner {
         };
         let failed = Arc::new(AtomicBool::new(false));
         let stdin = Arc::new(Mutex::new(stdin));
-        let debug: SessionBinding = Arc::new(Mutex::new(
-            initial_debug
-                .as_ref()
-                .map_or_else(std::sync::Weak::new, Arc::downgrade),
-        ));
+        let debug = WorkerDebugger::new(initial_debug.as_ref(), &failed, &process, kill);
         let mut output = Output::new(BufReader::new(stdout), |output| {
             read_host_reply(output).map_err(|_| "Worker output transport failed".into())
         });
         if let Some(session) = &initial_debug {
             session.track_logs(Arc::clone(&startup_logs));
-            bind_debug(session, &stdin, &process, &failed, token)?;
+            bind_debug(session, &stdin, &debug, token)?;
             session.begin(0);
             enable_debug_reader(&mut output, &debug, token)?;
         }
@@ -235,14 +236,13 @@ impl Runner {
             _slot: slot,
             input: stdin,
             output,
-            debug: Arc::clone(&debug),
+            debug: debug.clone(),
             initial_debug: initial_debug.clone(),
             token,
             snapshot: snapshot.clone(),
             visualizer: visualizer.clone(),
             receiver,
             ready: ready_tx,
-            process: Arc::clone(&process),
             failed: Arc::clone(&failed),
         };
         let thread = std::thread::Builder::new()
@@ -331,13 +331,7 @@ impl Runner {
             failed: Arc::clone(&self.failed),
             armed: true,
         };
-        let clock = self
-            .debug
-            .lock()
-            .ok()
-            .and_then(|binding| binding.upgrade())
-            .filter(|session| !session.is_closed())
-            .map(|session| session.clock());
+        let clock = self.debug.live().map(|session| session.clock());
         let mut result = match wait_budget(
             Duration::from_millis(self.visualizer.limits.duration_ms),
             clock.as_ref(),
@@ -434,32 +428,18 @@ impl Runner {
     /// # Errors
     /// Rejects an existing controller, stopped worker or a full native queue.
     pub fn attach_debugger(&self, session: Arc<DebugSession>) -> Result<(), Failure> {
-        let mut debug = self.debug.lock().map_err(|_| unavailable())?;
-        if session.is_closed()
-            || self.is_stopped()
-            || debug.upgrade().is_some_and(|session| !session.is_closed())
-        {
-            return Err(fail(
-                FailureKind::Limit,
-                "Visualizer already has a debugger owner",
-            ));
-        }
-        *debug = Arc::downgrade(&session);
-        let binding = Arc::clone(&session);
-        self.sender
-            .try_send(Some(Task::Attach(session)))
-            .map_err(|_| fail(FailureKind::Limit, "Visualizer is busy"))?;
-        let process = Arc::downgrade(&self.process);
-        let failed = Arc::downgrade(&self.failed);
-        binding.bind_stop(move || {
-            if let Some(failed) = failed.upgrade() {
-                failed.store(true, Ordering::Release);
-            }
-            if let Some(process) = process.upgrade() {
-                kill(&process);
-            }
-        });
-        Ok(())
+        self.debug
+            .attach(session, |session| {
+                self.sender.try_send(Some(Task::Attach(session))).is_ok()
+            })
+            .map_err(|error| match error {
+                AttachError::Unavailable => unavailable(),
+                AttachError::Rejected => fail(
+                    FailureKind::Limit,
+                    "Visualizer already has a debugger owner",
+                ),
+                AttachError::Busy => fail(FailureKind::Limit, "Visualizer is busy"),
+            })
     }
 }
 fn wait_ready(
@@ -542,14 +522,13 @@ struct Worker {
     _slot: Slot,
     input: Arc<Mutex<ChildStdin>>,
     output: Output,
-    debug: SessionBinding,
+    debug: WorkerDebugger,
     initial_debug: Option<Arc<DebugSession>>,
     token: HostToken,
     snapshot: Snapshot,
     visualizer: Visualizer,
     receiver: Receiver<Option<Task>>,
     ready: SyncSender<Result<(), Failure>>,
-    process: Arc<Mutex<Option<SupervisedChild>>>,
     failed: Arc<AtomicBool>,
 }
 impl Worker {
@@ -563,35 +542,12 @@ impl Worker {
             let mut pending = Pending::default();
             let mut remaining = self.visualizer.limits.input_bytes;
             let mut continuations = 0;
-            loop {
-                let task = if self.output.debugging() {
-                    if self.failed.load(Ordering::Acquire) {
-                        break;
-                    }
-                    match self.receiver.recv_timeout(Duration::from_millis(25)) {
-                        Ok(task) => task,
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                } else {
-                    match self.receiver.recv() {
-                        Ok(task) => task,
-                        Err(_) => break,
-                    }
-                };
-                let Some(task) = task else { break };
+            while let Some(task) = self.output.next_task(&self.receiver, &self.failed) {
                 let work = match task {
                     Task::Invoke(work) => work,
                     Task::Attach(session) => {
                         if enable_debug_reader(&mut self.output, &self.debug, self.token).is_err()
-                            || bind_debug(
-                                &session,
-                                &self.input,
-                                &self.process,
-                                &self.failed,
-                                self.token,
-                            )
-                            .is_err()
+                            || bind_debug(&session, &self.input, &self.debug, self.token).is_err()
                             || transmog_extensions::write_request(
                                 &mut *self
                                     .input
@@ -634,12 +590,7 @@ impl Worker {
                             |_| {},
                         );
                     })?;
-                    if let Some(session) = self
-                        .debug
-                        .lock()
-                        .ok()
-                        .and_then(|binding| binding.upgrade())
-                        .filter(|session| !session.is_closed())
+                    if let Some(session) = self.debug.live()
                         && session.begin_ready(work.id).map_err(|_| unavailable())?
                     {
                         session.track_logs(Arc::clone(&work.logs));
@@ -674,8 +625,7 @@ impl Worker {
                     validate_step(&result, &self.visualizer, &grants, &mut pending, remaining)?;
                     Ok(result)
                 })();
-                if let Some(session) = self.debug.lock().ok().and_then(|binding| binding.upgrade())
-                {
+                if let Some(session) = self.debug.owner() {
                     session.completed();
                 }
                 let fatal = result
@@ -690,8 +640,7 @@ impl Worker {
                 }
             }
         }
-        self.failed.store(true, Ordering::Release);
-        kill(&self.process);
+        self.debug.shutdown();
     }
     fn initialize(&mut self) -> Result<(), Failure> {
         write_frame(
@@ -796,88 +745,45 @@ impl Worker {
 fn bind_debug(
     session: &Arc<DebugSession>,
     input: &Arc<Mutex<ChildStdin>>,
-    process: &Arc<Mutex<Option<SupervisedChild>>>,
-    failed: &Arc<AtomicBool>,
+    debug: &WorkerDebugger,
     token: HostToken,
 ) -> Result<(), Failure> {
-    let (sender, receiver) =
-        mpsc::sync_channel::<DebugCommand>(transmog_extensions::debugger::MAX_DEBUG_COMMANDS);
     let input = Arc::clone(input);
-    let owner = Arc::downgrade(session);
-    std::thread::Builder::new()
-        .name("visualizer-debug-control".into())
-        .spawn(move || {
-            for command in receiver {
-                if transmog_extensions::write_request(
-                    &mut *input
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                    &HostRequest::ControlDebugger {
-                        protocol_version: HOST_PROTOCOL_VERSION,
-                        token,
-                        command,
-                    },
-                )
-                .is_err()
-                {
-                    if let Some(session) = owner.upgrade() {
-                        session.stop("Debugger control transport closed");
-                    }
-                    break;
-                }
-            }
+    debug
+        .bind_control(session, "visualizer-debug-control", move |command| {
+            transmog_extensions::write_request(
+                &mut *input
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                &HostRequest::ControlDebugger {
+                    protocol_version: HOST_PROTOCOL_VERSION,
+                    token,
+                    command,
+                },
+            )
+            .is_ok()
         })
-        .map_err(|_| unavailable())?;
-    let process = Arc::downgrade(process);
-    let failed = Arc::downgrade(failed);
-    session.bind(
-        move |command| sender.try_send(command).is_ok(),
-        move || {
-            if let Some(failed) = failed.upgrade() {
-                failed.store(true, Ordering::Release);
-            }
-            if let Some(process) = process.upgrade() {
-                kill(&process);
-            }
-        },
-    );
-    Ok(())
+        .map_err(|_| unavailable())
 }
+
+fn classify_debug_reply(reply: HostReply, token: HostToken) -> WorkerReply<HostReply> {
+    match reply {
+        HostReply::Debugger {
+            token: echoed,
+            event,
+        } if echoed == token => WorkerReply::Event(event),
+        HostReply::Debugger { .. } => WorkerReply::Invalid,
+        other => WorkerReply::Ordinary(other),
+    }
+}
+
 fn enable_debug_reader(
     output: &mut Output,
-    debug: &SessionBinding,
+    debug: &WorkerDebugger,
     token: HostToken,
 ) -> Result<(), Failure> {
-    let debug = Arc::clone(debug);
-    let closing = Arc::clone(&debug);
     output
-        .enable(
-            move |reply| {
-                if let HostReply::Debugger {
-                    token: echoed,
-                    event,
-                } = reply
-                {
-                    let session = debug
-                        .lock()
-                        .ok()
-                        .and_then(|binding| binding.upgrade())
-                        .ok_or("Debugger owner unavailable")?;
-                    if echoed != token || session.accept(event).is_err() {
-                        session.stop("Debugger worker protocol failed");
-                        return Err("Invalid debugger worker output".into());
-                    }
-                    Ok(None)
-                } else {
-                    Ok(Some(reply))
-                }
-            },
-            move || {
-                if let Some(session) = closing.lock().ok().and_then(|binding| binding.upgrade()) {
-                    session.stop("Debugger worker exited");
-                }
-            },
-        )
+        .enable_debug(debug, move |reply| classify_debug_reply(reply, token))
         .map_err(|_| unavailable())
 }
 

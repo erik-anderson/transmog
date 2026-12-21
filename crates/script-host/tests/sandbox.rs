@@ -232,6 +232,47 @@ async fn debugger_preserves_initializer_heap_locals_and_idle_detach_in_the_real_
 }
 
 #[tokio::test]
+async fn closing_the_workspace_during_initialization_preserves_the_script_worker() {
+    let session = debugger::workspace_session('2');
+    let owner = std::sync::Arc::clone(&session);
+    // Keep initialization in progress across the native readiness poll.
+    let compiled = compile(
+        "debugger; const until = Date.now() + 100; while (Date.now() < until) {}
+         export function onRequestHead() { return {decision:{action:'continue'}} }",
+        1000,
+    );
+    let startup = tokio::task::spawn_blocking(move || {
+        SupervisedScriptRunner::start_debug(&config(), compiled, Some(owner))
+    });
+    debugger::pause(&session, 0).await;
+    session.request_detach().unwrap();
+    let runner = startup.await.unwrap().unwrap();
+    assert!(session.detached());
+    runner.invoke(invocation()).await.unwrap();
+}
+
+#[tokio::test]
+async fn canceling_work_ahead_of_an_attachment_closes_the_queued_debugger() {
+    use transmog_script::debugger::DebugEventKind;
+    let compiled = compile("export function onRequestHead():never{while(true){}}", 5000);
+    let runner = SupervisedScriptRunner::start(&config(), compiled).unwrap();
+    // Invocation submission is eager. This attachment cannot reach the host
+    // before the preceding work is canceled, so no output pump exists yet.
+    let work = runner.invoke(invocation());
+    let session = debugger::session('d');
+    runner
+        .attach_debugger(std::sync::Arc::clone(&session))
+        .unwrap();
+    drop(work);
+    debugger::wait(&session, |event| {
+        matches!(event, DebugEventKind::Stopped { .. })
+    })
+    .await;
+    assert!(session.is_closed());
+    assert!(runner.has_failed());
+}
+
+#[tokio::test]
 async fn native_stop_terminates_a_debugged_infinite_loop_without_an_engine_reply() {
     let session = debugger::session('c');
     let owner = std::sync::Arc::clone(&session);

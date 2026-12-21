@@ -111,6 +111,38 @@ async fn debugger_logpoints_complete_visualizers_through_the_authenticated_host_
 }
 
 #[tokio::test]
+async fn closing_the_workspace_during_initialization_preserves_the_visualizer_worker() {
+    let test = WorkerTest::acquire(1).await;
+    let snapshot = test.snapshot(
+        "debugger; export function visualize() {
+            return {kind:'document',document:{title:'Ready',status:'complete',presentation:'tree',roots:[]}}
+        }",
+    );
+    let session = debugger::workspace_session('2');
+    let owner = Arc::clone(&session);
+    let startup = tokio::task::spawn_blocking(move || {
+        Runner::start_debug(
+            &HostConfig {
+                executable: support::host_executable().into(),
+            },
+            snapshot,
+            "view",
+            &owner,
+        )
+    });
+    debugger::pause(&session, 0).await;
+    session.request_detach().unwrap();
+    let runner = startup.await.unwrap().unwrap();
+    assert!(session.detached());
+    runner
+        .invoke(Invocation::Visualize {
+            input: Box::new(input()),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn debugger_preserves_initializer_heap_locals_and_idle_detach_in_the_real_sandbox() {
     use transmog_extensions::debugger::{DebugAction, DebugEventKind};
     // This case deliberately outlasts the callback budget while paused and then

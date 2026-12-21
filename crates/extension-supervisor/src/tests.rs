@@ -15,6 +15,30 @@ fn declaration() -> Visualizer {
 
 mod decoding;
 
+#[test]
+fn debugger_frames_require_the_visualizer_worker_token() {
+    use transmog_extensions::debugger::{DebugEvent, DebugEventKind};
+    let token = HostToken([1; 32]);
+    let frame = HostReply::Debugger {
+        token,
+        event: DebugEvent {
+            value_generation: None,
+            session: "a".repeat(32),
+            invocation: 0,
+            request: 0,
+            event: DebugEventKind::Attached,
+        },
+    };
+    assert!(matches!(
+        classify_debug_reply(frame.clone(), token),
+        WorkerReply::Event(_)
+    ));
+    assert!(matches!(
+        classify_debug_reply(frame, HostToken([2; 32])),
+        WorkerReply::Invalid
+    ));
+}
+
 fn step() -> VisualizationStep {
     VisualizationStep::NeedContext {
         token: "context".into(),

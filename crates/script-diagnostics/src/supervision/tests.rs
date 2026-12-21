@@ -344,6 +344,41 @@ fn workspace_detaches_after_a_queued_attachment_and_keeps_pause_snapshot() {
     detached.request = command.request;
     session.accept(detached).unwrap();
     assert!(session.detached());
+    // The output reader can process both events before the worker thread
+    // observes either. The attachment barrier still completed successfully.
+    assert_eq!(session.wait_attached(), Ok(()));
+    assert!(!session.ready_for_commands());
+}
+#[test]
+fn a_queued_attachment_does_not_claim_earlier_work_or_consume_a_pause() {
+    let session = session();
+    let called = Arc::new(AtomicBool::new(false));
+    let marker = Arc::clone(&called);
+    session.on_callback(Arc::new(move |_| {
+        marker.store(true, Ordering::Release);
+        Ok(())
+    }));
+    // The attachment task is still behind this invocation in the same queue.
+    assert_eq!(session.begin_ready(7), Ok(false));
+    assert!(!called.load(Ordering::Acquire));
+    assert!(!session.page(0).active);
+    session
+        .accept(event(&session, DebugEventKind::Attached))
+        .unwrap();
+    assert_eq!(session.begin_ready(8), Ok(true));
+    assert!(called.load(Ordering::Acquire));
+    session.completed();
+}
+#[test]
+fn a_premature_detach_cannot_bypass_the_attachment_barrier() {
+    let session = session();
+    assert!(
+        session
+            .accept(event(&session, DebugEventKind::Detached))
+            .is_err()
+    );
+    session.stop("Attachment failed");
+    assert!(session.wait_attached().is_err());
 }
 #[test]
 fn workspace_pause_survives_legacy_lease_and_history_eviction() {
@@ -551,6 +586,168 @@ fn a_stopped_attachment_binds_termination_before_its_control_transport_exists() 
     session.bind_stop(move || marker.store(true, Ordering::Release));
     assert!(killed.load(Ordering::Acquire));
 }
+
+fn worker_debugger() -> (WorkerDebugger, Arc<AtomicBool>, Arc<AtomicBool>) {
+    let failed = Arc::new(AtomicBool::new(false));
+    let killed = Arc::new(AtomicBool::new(false));
+    let worker = WorkerDebugger::new(None, &failed, &killed, |flag| {
+        flag.store(true, Ordering::Release);
+    });
+    (worker, failed, killed)
+}
+
+#[test]
+fn a_fatal_reply_does_not_skip_termination_or_leave_a_queued_owner_open() {
+    let failed = Arc::new(AtomicBool::new(false));
+    let kills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let worker = WorkerDebugger::new(None, &failed, &kills, |count| {
+        count.fetch_add(1, Ordering::AcqRel);
+    });
+    let owner = session();
+    worker.attach(Arc::clone(&owner), |_| true).unwrap();
+    failed.store(true, Ordering::Release);
+    worker.shutdown();
+    worker.shutdown();
+    assert!(owner.is_closed());
+    assert_eq!(kills.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn rejected_attachment_does_not_claim_a_worker_or_its_termination_hook() {
+    let (worker, failed, killed) = worker_debugger();
+    let rejected = session();
+    assert_eq!(
+        worker.attach(Arc::clone(&rejected), |_| false),
+        Err(AttachError::Busy)
+    );
+    assert!(worker.owner().is_none());
+    let owner = session();
+    worker.attach(Arc::clone(&owner), |_| true).unwrap();
+    assert_eq!(
+        worker.attach(session(), |_| panic!("already owned")),
+        Err(AttachError::Rejected)
+    );
+    rejected.stop("Rejected owner closed");
+    assert!(!killed.load(Ordering::Acquire));
+    assert!(Arc::ptr_eq(&worker.live().unwrap(), &owner));
+    owner.stop("Owner closed while attachment was queued");
+    assert!(failed.load(Ordering::Acquire));
+    assert!(killed.load(Ordering::Acquire));
+    assert_eq!(
+        worker.attach(session(), |_| panic!("worker stopped")),
+        Err(AttachError::Rejected)
+    );
+}
+
+#[test]
+fn closed_session_releases_a_late_control_writer_even_when_the_ui_retains_it() {
+    let (worker, _, killed) = worker_debugger();
+    let owner = session();
+    owner.stop("Stopped before the I/O thread processed the attachment");
+    let (sent, received) = std::sync::mpsc::channel();
+    worker
+        .bind_control(&owner, "late-control", move |command| {
+            sent.send(command).is_ok()
+        })
+        .unwrap();
+    assert!(killed.load(Ordering::Acquire));
+    assert!(matches!(
+        received.recv_timeout(Duration::from_secs(2)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    ));
+}
+
+#[test]
+fn failed_control_write_stops_the_owner_and_worker() {
+    let (worker, failed, killed) = worker_debugger();
+    let owner = session();
+    let (closed, received) = std::sync::mpsc::channel();
+    owner.on_closed(move || closed.send(()).unwrap());
+    worker
+        .bind_control(&owner, "failed-control", |_| false)
+        .unwrap();
+    owner
+        .accept(event(&owner, DebugEventKind::Attached))
+        .unwrap();
+    owner
+        .command(DebugAction::SkipPauses { skip: true })
+        .unwrap();
+    received.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(owner.is_closed());
+    assert!(failed.load(Ordering::Acquire));
+    assert!(killed.load(Ordering::Acquire));
+}
+
+#[test]
+fn transport_loss_after_detach_retires_the_worker_without_reopening_the_session() {
+    let (worker, failed, killed) = worker_debugger();
+    let owner = session();
+    worker.attach(Arc::clone(&owner), |_| true).unwrap();
+    owner
+        .accept(event(&owner, DebugEventKind::Attached))
+        .unwrap();
+    owner
+        .accept(event(&owner, DebugEventKind::Detached))
+        .unwrap();
+    assert!(owner.detached());
+    assert!(!failed.load(Ordering::Acquire));
+    assert!(!killed.load(Ordering::Acquire));
+
+    let mut reader = ReplyReader::new(std::io::empty(), |_| Err::<(), _>("EOF".to_owned()));
+    reader.enable_debug(&worker, WorkerReply::Ordinary).unwrap();
+    assert_eq!(reader.read().unwrap_err(), "EOF");
+    assert!(owner.detached());
+    assert!(failed.load(Ordering::Acquire));
+    assert!(killed.load(Ordering::Acquire));
+    assert_eq!(
+        worker.attach(session(), |_| panic!("reader already closed")),
+        Err(AttachError::Rejected)
+    );
+}
+
+#[test]
+fn debug_reader_keeps_ordinary_replies_and_rejects_invalid_frames_and_stale_sessions() {
+    for last in [None, Some(2), Some(3)] {
+        let (worker, failed, killed) = worker_debugger();
+        let owner = session();
+        worker.attach(Arc::clone(&owner), |_| true).unwrap();
+        let attached = event(&owner, DebugEventKind::Attached);
+        let bytes = [0, 1].into_iter().chain(last).collect::<Vec<u8>>();
+        let mut reader = ReplyReader::new(std::io::Cursor::new(bytes), |input| {
+            let mut byte = [0];
+            std::io::Read::read_exact(input, &mut byte).map_err(|_| "EOF".to_owned())?;
+            Ok(byte[0])
+        });
+        reader
+            .enable_debug(&worker, move |byte| match byte {
+                0 => WorkerReply::Event(attached.clone()),
+                2 => WorkerReply::Invalid,
+                3 => WorkerReply::Event(DebugEvent {
+                    session: "b".repeat(32),
+                    ..attached.clone()
+                }),
+                other => WorkerReply::Ordinary(other),
+            })
+            .unwrap();
+        assert_eq!(reader.read(), Ok(1));
+        let error = reader.read().unwrap_err();
+        assert_eq!(
+            error,
+            if last.is_none() {
+                "EOF"
+            } else {
+                "Invalid debugger worker output"
+            }
+        );
+        assert!(matches!(
+            owner.page(0).events[0].event,
+            DebugEventKind::Attached
+        ));
+        assert!(failed.load(Ordering::Acquire));
+        assert!(killed.load(Ordering::Acquire));
+    }
+}
+
 #[test]
 fn native_arming_expiry_requests_idle_detach_and_pause_expiry_kills_without_polling() {
     let session = session();

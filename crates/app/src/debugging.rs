@@ -811,17 +811,13 @@ fn same_line_token(
     line: u32,
     column: u32,
 ) -> Option<sourcemap::Token<'_>> {
-    let mut low = 0;
-    let mut high = usize::try_from(map.get_token_count()).ok()?;
-    while low < high {
-        let middle = low + (high - low) / 2;
-        let token = map.get_token(middle)?;
-        if (token.get_dst_line(), token.get_dst_col()) <= (line, column) {
-            low = middle + 1;
-        } else {
-            high = middle;
-        }
-    }
-    let token = map.get_token(low.checked_sub(1)?)?;
-    (token.get_dst_line() == line).then_some(token)
+    transmog_script_diagnostics::sources::same_line_token(
+        map.get_token_count(),
+        line,
+        column,
+        |i| {
+            let token = map.get_token(i)?;
+            Some((token.get_dst_line(), token.get_dst_col(), token))
+        },
+    )
 }

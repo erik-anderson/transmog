@@ -16,16 +16,11 @@ struct Reservation {
 impl SupervisedScriptRunner {
     /// Whether an explicit controller currently owns this worker.
     pub fn debugger_attached(&self) -> bool {
-        self.debug
-            .lock()
-            .ok()
-            .and_then(|value| value.upgrade())
-            .is_some_and(|session| !session.is_closed())
+        self.debug.live().is_some()
     }
     /// Ends ownership when the applied worker is replaced; never restores activation.
     pub fn end_debugger(&self) {
-        let session = self.debug.lock().ok().and_then(|value| value.upgrade());
-        if let Some(session) = session {
+        if let Some(session) = self.debug.live() {
             session.stop("Applied script worker was replaced or paused");
         }
     }
@@ -198,12 +193,7 @@ impl SupervisedScriptRunner {
         {
             return None;
         }
-        self.debug
-            .lock()
-            .ok()
-            .and_then(|binding| binding.upgrade())
-            .filter(|session| !session.is_closed())
-            .map(|session| session.clock())
+        self.debug.live().map(|session| session.clock())
     }
 }
 fn busy() -> ScriptFailure {

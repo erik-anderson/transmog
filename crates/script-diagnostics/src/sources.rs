@@ -13,6 +13,34 @@ const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ARTIFACTS: usize = 32;
 const MAX_FILES: usize = 256;
 static SOURCES: Mutex<VecDeque<Artifact>> = Mutex::new(VecDeque::new());
+
+/// Finds the last token at or before a generated column on the same line.
+/// Positions are zero-based. The caller supplies sorted tokens from its verified
+/// map so hosts that only collect diagnostics need no source-map parser.
+pub fn same_line_token<T>(
+    count: u32,
+    line: u32,
+    column: u32,
+    token_at: impl Fn(usize) -> Option<(u32, u32, T)>,
+) -> Option<T> {
+    let mut low = 0;
+    let mut high = usize::try_from(count).ok()?;
+    let mut found = None;
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let (row, col, token) = token_at(middle)?;
+        if (row, col) <= (line, column) {
+            if row == line {
+                found = Some(token);
+            }
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    found
+}
+
 struct Artifact {
     key: String,
     files: BTreeMap<String, Arc<str>>,
@@ -205,6 +233,28 @@ mod tests {
         assert!(super::read("immutable-source-test", "file:///C:/secret", 1, 1).is_none());
         assert!(super::read("immutable-source-test", "file:///module.js", 4, 1).is_none());
         assert!(super::read("immutable-source-test", "file:///module.js", 1, 0).is_none());
+    }
+
+    #[test]
+    fn token_lookup_stays_on_the_requested_line_and_uses_the_last_matching_column() {
+        let tokens = [(0, 0), (2, 3), (2, 5), (2, 5), (2, 9), (3, 0)];
+        let lookup = |line, column| {
+            super::same_line_token(u32::try_from(tokens.len()).unwrap(), line, column, |i| {
+                let (row, col) = tokens[i];
+                Some((row, col, i))
+            })
+        };
+        assert_eq!(lookup(0, 0), Some(0));
+        assert_eq!(lookup(1, u32::MAX), None);
+        assert_eq!(lookup(2, 2), None);
+        assert_eq!(lookup(2, 4), Some(1));
+        assert_eq!(lookup(2, 5), Some(3));
+        assert_eq!(lookup(2, u32::MAX), Some(4));
+        assert_eq!(lookup(4, 0), None);
+        assert_eq!(
+            super::same_line_token::<()>(0, 0, 0, |_| unreachable!()),
+            None
+        );
     }
 
     #[test]
