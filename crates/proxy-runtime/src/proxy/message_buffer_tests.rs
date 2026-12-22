@@ -5,13 +5,24 @@ use transmog_core::{
     intercept::{
         BodyHookError, BodyPlan, BoxBodyFuture, BoxHookFuture, BufferedBody, BufferedBodyHandler,
         BufferedHead, ExchangeInterceptor, HookInitError, RequestBodyAction, RequestBodyEvent,
-        RequestHeadAction, RequestHeadEvent,
+        RequestHeadAction, RequestHeadEvent, ResponseHeadAction, ResponseHeadEvent,
     },
     route::BoxRouteFuture,
 };
 use transmog_tls::SystemTrustSource;
 
 use super::*;
+
+async fn message_proxy(config: ProxyConfig, hook: Arc<dyn InterceptorFactory>) -> ProxyServer {
+    ProxyServer::bind(
+        config,
+        ProxyCa::generate("Message test", 1).unwrap(),
+        Arc::new(TrustSnapshot::load(&SystemTrustSource, 1).unwrap()),
+        hook,
+    )
+    .await
+    .unwrap()
+}
 
 #[derive(Clone, Copy)]
 struct MessageHook {
@@ -87,14 +98,11 @@ async fn complete_message_hooks_finish_before_headers_are_committed() {
         (201, true, false),
         (200, false, true),
     ] {
-        let proxy = ProxyServer::bind(
+        let proxy = message_proxy(
             ProxyConfig::default(),
-            ProxyCa::generate("Message test", 1).unwrap(),
-            Arc::new(TrustSnapshot::load(&SystemTrustSource, 1).unwrap()),
             Arc::new(MessageHook { status, fail, pass }),
         )
-        .await
-        .unwrap();
+        .await;
         let request = fixture_request();
         let session = fixture_session(&proxy);
         let mut chain = proxy
@@ -190,6 +198,10 @@ impl ExchangeInterceptor for AuthorRequestBody {
     fn on_request_head(&self, event: RequestHeadEvent) -> BoxHookFuture<'_, RequestHeadAction> {
         Box::pin(async move {
             self.phases.lock().unwrap().push("request-head");
+            event
+                .context
+                .extensions()
+                .insert(crate::BreakpointSentRequest::new(Arc::default()));
             let mut head = event.head;
             head.target.path = "/head-edited".into();
             RequestHeadAction::Replace(head)
@@ -203,6 +215,29 @@ impl ExchangeInterceptor for AuthorRequestBody {
                 limit: NonZeroUsize::new(64).unwrap(),
                 handler: Box::new(self.clone()),
             })
+        })
+    }
+
+    fn on_response_head(&self, event: ResponseHeadEvent) -> BoxHookFuture<'_, ResponseHeadAction> {
+        Box::pin(async move {
+            let sent = event
+                .context
+                .extensions()
+                .get::<crate::BreakpointSentRequest>()
+                .unwrap();
+            if event.local_response {
+                assert!(
+                    sent.head().is_none(),
+                    "a local reply never reached the upstream"
+                );
+                self.phases.lock().unwrap().push("local-response");
+            } else {
+                let head = sent.head().unwrap();
+                assert_eq!(head.target.path, "/message-edited");
+                assert_eq!(head.headers.values("content-length").next().unwrap(), b"6");
+                self.phases.lock().unwrap().push("upstream-response");
+            }
+            ResponseHeadAction::Continue
         })
     }
 }
@@ -226,6 +261,16 @@ impl BufferedBodyHandler for AuthorRequestBody {
     ) -> BoxBodyFuture<'_, Result<BufferedBody, BodyHookError>> {
         Box::pin(async move {
             self.phases.lock().unwrap().push("body-edit");
+            if body.data() == b"local".as_slice() {
+                return Ok(body.with_local_response(CanonicalResponse {
+                    head: ResponseHead {
+                        status: 202,
+                        headers: HeaderBlock::new(),
+                        source_version: HttpLegVersion::Http1,
+                    },
+                    body: vec![BodyFrame::Data(Bytes::from_static(b"handled locally"))],
+                }));
+            }
             assert!(body.data().is_empty());
             let Some(BufferedHead::Request(mut head)) = body.head().cloned() else {
                 panic!("missing buffered request head");
@@ -234,6 +279,124 @@ impl BufferedBodyHandler for AuthorRequestBody {
             let edited = BufferedBody::try_new(64, Bytes::from_static(b"edited"), None)?;
             Ok(edited.with_head(BufferedHead::Request(head)))
         })
+    }
+}
+
+async fn send_http1_until_close(proxy_addr: SocketAddr, request: &[u8]) -> Vec<u8> {
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    client.write_all(request).await.unwrap();
+    let mut response = Vec::new();
+    timeout(Duration::from_secs(3), client.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    response
+}
+
+#[tokio::test]
+async fn auto_buffers_only_bounded_requests_with_a_usable_http3_alternative() {
+    let proxy = message_proxy(
+        ProxyConfig::default(),
+        Arc::new(transmog_core::intercept::NoopInterceptorFactory),
+    )
+    .await;
+    let mut head = fixture_request();
+    head.target.scheme = "https".into();
+    head.target.port = 443;
+    let upstream = proxy.state.upstream.read().await.clone();
+    let limit = proxy.state.config.limits.max_buffered_request_body_bytes as u64;
+    let select = |upper| {
+        proxy
+            .state
+            .streaming_network_target(&upstream, &head, RoutePolicy::Auto, upper)
+    };
+    assert!(matches!(
+        select(Some(0)).await,
+        Some(StreamingTarget::Hyper(HyperEgressMode::Auto))
+    ));
+
+    let origin = Origin {
+        host: head.target.host.clone(),
+        port: 443,
+    };
+    let now = proxy.state.clock.instant();
+    let cache = &upstream.partitions.alt_svc;
+    cache
+        .lock()
+        .await
+        .observe(origin.clone(), r#"h3=":8443"; ma=60"#, now)
+        .unwrap();
+    assert!(select(Some(limit)).await.is_none());
+    for upper in [None, Some(limit + 1)] {
+        assert!(matches!(
+            select(upper).await,
+            Some(StreamingTarget::Hyper(HyperEgressMode::Auto))
+        ));
+    }
+    assert_eq!(
+        proxy.state.h3_alternative(&upstream, &head).await,
+        Some((origin.clone(), 8443))
+    );
+    let control = proxy.control();
+    control.set_outbound_protocols(AllowedHttpProtocols {
+        http3: false,
+        ..AllowedHttpProtocols::default()
+    });
+    assert!(matches!(
+        select(Some(0)).await,
+        Some(StreamingTarget::Hyper(HyperEgressMode::Auto))
+    ));
+    control.set_outbound_protocols(AllowedHttpProtocols::default());
+    assert!(select(Some(0)).await.is_none());
+    cache
+        .lock()
+        .await
+        .observe(origin, r#"h3=":8443"; ma=0"#, now)
+        .unwrap();
+    assert!(matches!(
+        select(Some(0)).await,
+        Some(StreamingTarget::Hyper(HyperEgressMode::Auto))
+    ));
+}
+
+#[tokio::test]
+async fn buffered_local_reply_preempts_dispatch_but_not_the_http3_scheme_check() {
+    for policy in [RoutePolicy::Http1Only, RoutePolicy::Http3Only] {
+        let phases = Arc::new(StdMutex::new(Vec::new()));
+        let proxy = message_proxy(
+            ProxyConfig {
+                route_policy: policy,
+                ..ProxyConfig::default()
+            },
+            Arc::new(AuthorRequestBody {
+                phases: phases.clone(),
+            }),
+        )
+        .await;
+        let addr = proxy.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let task = tokio::spawn(proxy.serve(async move {
+            let _ = shutdown_rx.await;
+        }));
+        let response = send_http1_until_close(
+            addr,
+            b"POST http://example.invalid/edit HTTP/1.1\r\nHost: example.invalid\r\n\
+              Content-Length: 5\r\nConnection: close\r\n\r\nlocal",
+        )
+        .await;
+        shutdown_tx.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        if policy == RoutePolicy::Http3Only {
+            assert!(response.starts_with(b"HTTP/1.1 502"));
+            assert_eq!(*phases.lock().unwrap(), ["request-head"]);
+        } else {
+            assert!(response.starts_with(b"HTTP/1.1 202"));
+            assert!(response.ends_with(b"handled locally"));
+            assert_eq!(
+                *phases.lock().unwrap(),
+                ["request-head", "body-plan", "body-edit", "local-response"]
+            );
+        }
     }
 }
 
@@ -328,21 +491,10 @@ async fn http1_get_and_head_forward_complete_message_edits_after_route_selection
     }));
 
     for method in ["GET", "HEAD"] {
-        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
-        client
-            .write_all(
-                format!(
-                    "{method} http://{origin_addr}/edit HTTP/1.1\r\nHost: {origin_addr}\r\nConnection: close\r\n\r\n"
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-        let mut response = Vec::new();
-        timeout(Duration::from_secs(3), client.read_to_end(&mut response))
-            .await
-            .unwrap()
-            .unwrap();
+        let request = format!(
+            "{method} http://{origin_addr}/edit HTTP/1.1\r\nHost: {origin_addr}\r\nConnection: close\r\n\r\n"
+        );
+        let response = send_http1_until_close(proxy_addr, request.as_bytes()).await;
         assert!(response.starts_with(b"HTTP/1.1 204"));
     }
 
@@ -351,7 +503,14 @@ async fn http1_get_and_head_forward_complete_message_edits_after_route_selection
     origin_task.await.unwrap();
     assert_eq!(
         phases.lock().unwrap().as_slice(),
-        ["request-head", "route", "body-plan", "body-edit"].repeat(2)
+        [
+            "request-head",
+            "route",
+            "body-plan",
+            "body-edit",
+            "upstream-response"
+        ]
+        .repeat(2)
     );
 }
 
@@ -508,14 +667,7 @@ async fn prefix_fixture(
 ) -> (ProxyServer, ExchangeChain, RequestHead, ResponseHead) {
     let mut config = ProxyConfig::default();
     config.limits.body_idle_timeout = wait;
-    let proxy = ProxyServer::bind(
-        config,
-        ProxyCa::generate("Prefix test", 1).unwrap(),
-        Arc::new(TrustSnapshot::load(&SystemTrustSource, 1).unwrap()),
-        Arc::new(PrefixHook { deferred, status }),
-    )
-    .await
-    .unwrap();
+    let proxy = message_proxy(config, Arc::new(PrefixHook { deferred, status })).await;
     let request = fixture_request();
     let session = fixture_session(&proxy);
     let mut chain = proxy
@@ -714,14 +866,7 @@ async fn response_fixture(
     SessionMetadata,
     RequestHead,
 ) {
-    let proxy = ProxyServer::bind(
-        ProxyConfig::default(),
-        ProxyCa::generate("Response delivery test", 1).unwrap(),
-        Arc::new(TrustSnapshot::load(&SystemTrustSource, 1).unwrap()),
-        hook,
-    )
-    .await
-    .unwrap();
+    let proxy = message_proxy(ProxyConfig::default(), hook).await;
     let mut session = fixture_session(&proxy);
     session.ingress_version = ingress;
     session.egress_version = Some(HttpLegVersion::Http1);
@@ -881,6 +1026,65 @@ impl ExchangeInterceptor for TerminalProbe {
     fn on_failed(&self, failure: ExchangeFailure) -> BoxHookFuture<'_, ()> {
         self.failures.lock().unwrap().push(failure);
         Box::pin(async {})
+    }
+}
+
+struct FailingUpstream(UpstreamError);
+
+impl UpstreamService for FailingUpstream {
+    fn execute(
+        &self,
+        _: StreamingRequest,
+        _: UpstreamPlan,
+        _: ExchangeCancellation,
+    ) -> transmog_core::upstream::BoxUpstreamFuture<'_> {
+        Box::pin(async { Err(self.0.clone()) })
+    }
+}
+
+#[tokio::test]
+async fn application_failure_preserves_commit_state_and_reports_the_original_message_once() {
+    for (request_committed, response_started) in [(false, false), (true, false), (true, true)] {
+        let hook = Arc::new(TerminalProbe::default());
+        let (proxy, chain, _, head) =
+            response_fixture(hook.clone(), HttpLegVersion::Http1, false).await;
+        let upstream = proxy.state.upstream.read().await.clone();
+        let plan = proxy
+            .state
+            .select_route(
+                &chain,
+                &head,
+                head.target.clone(),
+                None,
+                request_replayability(&head),
+                upstream.trust_generation,
+            )
+            .await
+            .unwrap();
+        let failure = UpstreamError {
+            request_committed,
+            response_started,
+            ..UpstreamError::application("application declined request")
+        };
+        let target = StreamingTarget::Application {
+            plan,
+            service: Arc::new(FailingUpstream(failure.clone())),
+        };
+        let (_, body) = BodyStream::channel(NonZeroUsize::MIN);
+        let result = proxy
+            .state
+            .execute_streaming_request(target, &head, body, &upstream, NonZeroUsize::MIN, &chain)
+            .await;
+        assert!(
+            matches!(result, Err(ProxyRuntimeError::ApplicationUpstream(error)) if error == failure)
+        );
+        let failures = hook.failures.lock().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].kind, ExchangeFailureKind::Upstream);
+        assert_eq!(failures[0].stage, ExchangeStage::Upstream);
+        assert_eq!(failures[0].request_committed, request_committed);
+        assert_eq!(failures[0].response_committed, response_started);
+        assert_eq!(failures[0].message, failure.message);
     }
 }
 

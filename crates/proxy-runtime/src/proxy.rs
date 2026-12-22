@@ -326,6 +326,16 @@ pub struct RouteAttemptEvidence {
     pub outcome: String,
 }
 
+/// Selected before request-body hooks. A buffered edit can still supply a local reply.
+enum StreamingTarget {
+    Application {
+        service: Arc<dyn UpstreamService>,
+        plan: UpstreamPlan,
+    },
+    Hyper(HyperEgressMode),
+    Http3,
+}
+
 enum StreamingRoute {
     Application,
     Hyper,
@@ -2110,38 +2120,23 @@ impl ProxyState {
             return Err(error);
         }
 
-        if let Some(service) = &self.application_upstream {
-            return self
-                .handle_application_upstream(
-                    request,
-                    session,
-                    request_head,
-                    plan,
-                    Arc::clone(service),
-                    chain,
-                )
-                .await;
-        }
-
-        if plan.pool_key.version_policy == RoutePolicy::Http3Only {
-            return self
-                .handle_streaming_h3(request, session, request_head, upstream, chain)
-                .await;
-        }
-
-        if let Some(mode) = self
-            .streaming_hyper_mode(
+        let streaming = if let Some(service) = &self.application_upstream {
+            Some(StreamingTarget::Application {
+                service: Arc::clone(service),
+                plan,
+            })
+        } else {
+            self.streaming_network_target(
                 &upstream,
                 &request_head,
                 plan.pool_key.version_policy,
-                request.body().size_hint().upper().is_none_or(|bytes| {
-                    bytes > self.config.limits.max_buffered_request_body_bytes as u64
-                }),
+                request.body().size_hint().upper(),
             )
             .await
-        {
+        };
+        if let Some(target) = streaming {
             return self
-                .handle_streaming_hyper(request, session, request_head, mode, upstream, chain)
+                .handle_streaming_request(request, session, request_head, target, &upstream, chain)
                 .await;
         }
 
@@ -2203,17 +2198,11 @@ impl ProxyState {
                 .await;
         }
 
-        let route = plan.pool_key.version_policy;
-        let (intended, hyper_mode) = match route {
-            RoutePolicy::Http1Only => (HttpLegVersion::Http1, Some(HyperEgressMode::Http1Only)),
-            RoutePolicy::Http2Only => (HttpLegVersion::Http2, None),
-            RoutePolicy::Auto => (HttpLegVersion::Http2, Some(HyperEgressMode::Auto)),
-            RoutePolicy::Http3Only => (HttpLegVersion::Http3, None),
-        };
+        // Only Auto buffers for a possible HTTP/3 attempt and fallback.
         let prepared_request_headers = prepare_headers(
             &request_head.headers,
             TranslationOptions {
-                destination: intended,
+                destination: HttpLegVersion::Http2,
                 kind: MessageKind::Request,
                 body_modified: request_body_modified,
                 force_identity_encoding: false,
@@ -2233,20 +2222,20 @@ impl ProxyState {
                 return Err(error.into());
             }
         };
-        let origin_host =
-            hyper_mode.and_then(|mode| upstream.observed_hyper_host(mode, &request_head, false));
         observe_request_head(
             &chain,
             ExchangeBoundary::UpstreamRequest,
             &request_head,
-            origin_host.as_deref(),
+            upstream
+                .observed_hyper_host(HyperEgressMode::Auto, &request_head, false)
+                .as_deref(),
         )
         .await;
         let request = CanonicalRequest {
             head: request_head.clone(),
             body: request_body,
         };
-        let routed = match self.route(request, &upstream, route).await {
+        let routed = match self.route_auto(request, &upstream).await {
             Ok(routed) => routed,
             Err(error) => {
                 self.fail_runtime_exchange(&chain, ExchangeStage::Upstream, &error, true, false)
@@ -2757,48 +2746,68 @@ impl ProxyState {
             .await
     }
 
-    async fn streaming_hyper_mode(
+    // Only an automatic route with an HTTP/3 alternative and a body
+    // that fits the buffer takes the non-streaming path.
+    async fn streaming_network_target(
         &self,
         upstream: &UpstreamGeneration,
         request: &RequestHead,
         route_policy: RoutePolicy,
-        requires_streaming: bool,
-    ) -> Option<HyperEgressMode> {
+        body_upper_bound: Option<u64>,
+    ) -> Option<StreamingTarget> {
         match route_policy {
-            RoutePolicy::Http1Only => Some(HyperEgressMode::Http1Only),
-            RoutePolicy::Http2Only => Some(HyperEgressMode::Http2Only),
-            RoutePolicy::Http3Only => None,
+            RoutePolicy::Http1Only => Some(StreamingTarget::Hyper(HyperEgressMode::Http1Only)),
+            RoutePolicy::Http2Only => Some(StreamingTarget::Hyper(HyperEgressMode::Http2Only)),
+            RoutePolicy::Http3Only => Some(StreamingTarget::Http3),
             RoutePolicy::Auto => {
-                if !upstream.partitions.protocols.snapshot().http3 {
-                    return Some(HyperEgressMode::Auto);
+                let has_alternative = self.h3_alternative(upstream, request).await.is_some();
+                let fits = body_upper_bound.is_some_and(|bytes| {
+                    bytes <= self.config.limits.max_buffered_request_body_bytes as u64
+                });
+                if has_alternative && fits {
+                    None
+                } else {
+                    Some(StreamingTarget::Hyper(HyperEgressMode::Auto))
                 }
-                let origin = Origin {
-                    host: request.target.host.clone(),
-                    port: request.target.port,
-                };
-                let has_h3_alternative = upstream
-                    .partitions
-                    .alt_svc
-                    .lock()
-                    .await
-                    .get(&origin, self.clock.instant())
-                    .is_some();
-                (!has_h3_alternative || requires_streaming).then_some(HyperEgressMode::Auto)
             }
         }
     }
 
-    async fn handle_application_upstream(
+    async fn handle_streaming_request(
         &self,
         mut request: Request<Incoming>,
-        mut session: SessionMetadata,
+        session: SessionMetadata,
         mut request_head: RequestHead,
-        plan: UpstreamPlan,
-        service: Arc<dyn UpstreamService>,
+        target: StreamingTarget,
+        upstream: &UpstreamGeneration,
         chain: Arc<ExchangeChain>,
     ) -> Result<Response<DownstreamBody>, ProxyRuntimeError> {
-        let destination = request_head.source_version;
-        let request_pipeline = self
+        let destination = match &target {
+            StreamingTarget::Application { .. } => request_head.source_version,
+            StreamingTarget::Hyper(HyperEgressMode::Http1Only) => HttpLegVersion::Http1,
+            StreamingTarget::Hyper(HyperEgressMode::Http2Only | HyperEgressMode::Auto) => {
+                HttpLegVersion::Http2
+            }
+            StreamingTarget::Http3 if request_head.target.scheme == "https" => {
+                HttpLegVersion::Http3
+            }
+            StreamingTarget::Http3 => {
+                self.fail_exchange(
+                    &chain,
+                    ExchangeStage::Upstream,
+                    "HTTP/3 requires HTTPS".to_owned(),
+                    false,
+                    false,
+                )
+                .await;
+                return Err(ProxyRuntimeError::Http3RequiresHttps);
+            }
+        };
+        // Buffering can consume the whole source. Only Hyper uses the original
+        // end-of-stream signal to choose framing for an unmodified request.
+        let ended_at_headers =
+            matches!(target, StreamingTarget::Hyper(_)) && request.body().is_end_stream();
+        let pipeline = self
             .prepare_streaming_request_pipeline(
                 &chain,
                 &mut request_head,
@@ -2816,281 +2825,131 @@ impl ProxyState {
             &chain,
             ExchangeBoundary::UpstreamRequest,
             &request_head,
-            None,
+            match target {
+                StreamingTarget::Hyper(mode) => {
+                    upstream.observed_hyper_host(mode, &request_head, true)
+                }
+                _ => None,
+            }
+            .as_deref(),
         )
         .await;
         let capacity = NonZeroUsize::new(self.config.limits.body_channel_capacity)
             .ok_or(ProxyRuntimeError::InvalidConfiguration)?;
-        let (request_sender, request_body) = BodyStream::channel(capacity);
-        let request_chain = Arc::clone(&chain);
-        let request_limit = self.config.limits.max_request_body_bytes;
-        let body_idle_timeout = self.config.limits.body_idle_timeout;
-        tokio::spawn(async move {
-            stream_incoming_through_hooks(
-                request.into_body(),
-                request_sender,
-                request_pipeline,
-                request_chain,
-                request_limit,
-                body_idle_timeout,
-            )
-            .await;
-        });
+        let (sender, mut body) = BodyStream::channel(capacity);
+        if ended_at_headers && !pipeline.modifies_body() {
+            body = body.with_end_at_headers();
+        }
+        tokio::spawn(stream_incoming_through_hooks(
+            request.into_body(),
+            sender,
+            pipeline,
+            Arc::clone(&chain),
+            self.config.limits.max_request_body_bytes,
+            self.config.limits.body_idle_timeout,
+        ));
 
-        let trust_generation = plan.pool_key.trust_generation;
-        let upstream =
-            UpstreamExecutor::new(service, self.config.limits.application_upstream_timeout)
-                .execute_debug(
-                    StreamingRequest {
-                        head: request_head.clone(),
-                        body: request_body,
-                    },
-                    plan,
-                    chain.context().cancellation(),
-                    &chain.debug_pause_clocks(),
-                )
-                .await;
-        let upstream = match upstream {
-            Ok(response) => response,
-            Err(error) => {
-                fail_chain(
-                    &chain,
-                    ExchangeStage::Upstream,
-                    ExchangeFailureKind::Upstream,
-                    error.message.clone(),
-                    error.request_committed,
-                    error.response_started,
-                )
-                .await;
-                return Err(error.into());
-            }
-        };
-        session.egress_version = Some(upstream.head.source_version);
-
+        let (response, route, trust_generation) = self
+            .execute_streaming_request(target, &request_head, body, upstream, capacity, &chain)
+            .await?;
         self.finish_streaming_upstream(
-            upstream,
+            response,
             session,
             request_head,
             chain,
-            StreamingRoute::Application,
+            route,
             trust_generation,
         )
         .await
     }
 
-    #[allow(clippy::too_many_lines)]
-    async fn handle_streaming_hyper(
+    async fn execute_streaming_request(
         &self,
-        mut request: Request<Incoming>,
-        mut session: SessionMetadata,
-        mut request_head: RequestHead,
-        mode: HyperEgressMode,
-        upstream_generation: Arc<UpstreamGeneration>,
-        chain: Arc<ExchangeChain>,
-    ) -> Result<Response<DownstreamBody>, ProxyRuntimeError> {
-        let destination = match mode {
-            HyperEgressMode::Http1Only => HttpLegVersion::Http1,
-            HyperEgressMode::Http2Only | HyperEgressMode::Auto => HttpLegVersion::Http2,
+        target: StreamingTarget,
+        head: &RequestHead,
+        body: BodyStream,
+        upstream: &UpstreamGeneration,
+        capacity: NonZeroUsize,
+        chain: &ExchangeChain,
+    ) -> Result<(StreamingResponse, StreamingRoute, u64), ProxyRuntimeError> {
+        let request = StreamingRequest {
+            head: head.clone(),
+            body,
         };
-        let source_ended_at_headers = request.body().is_end_stream();
-        let request_pipeline = self
-            .prepare_streaming_request_pipeline(
-                &chain,
-                &mut request_head,
-                destination,
-                request.body_mut(),
-            )
-            .await?;
-        if let Some(response) = chain.context().take_buffered_local_response() {
-            return self
-                .finish_local_response(response, &session, &request_head, chain)
-                .await;
-        }
-        observe_request_head(
-            &chain,
-            ExchangeBoundary::UpstreamRequest,
-            &request_head,
-            upstream_generation
-                .observed_hyper_host(mode, &request_head, true)
-                .as_deref(),
-        )
-        .await;
-        let capacity = NonZeroUsize::new(self.config.limits.body_channel_capacity)
-            .ok_or(ProxyRuntimeError::InvalidConfiguration)?;
-        let (request_sender, request_body) = BodyStream::channel(capacity);
-        let request_body = if source_ended_at_headers && !request_pipeline.modifies_body() {
-            request_body.with_end_at_headers()
-        } else {
-            request_body
+        let result = match target {
+            StreamingTarget::Application { service, plan } => {
+                let trust_generation = plan.pool_key.trust_generation;
+                let result =
+                    UpstreamExecutor::new(service, self.config.limits.application_upstream_timeout)
+                        .execute_debug(
+                            request,
+                            plan,
+                            chain.context().cancellation(),
+                            &chain.debug_pause_clocks(),
+                        )
+                        .await;
+                return match result {
+                    Ok(response) => Ok((response, StreamingRoute::Application, trust_generation)),
+                    Err(error) => {
+                        self.fail_exchange(
+                            chain,
+                            ExchangeStage::Upstream,
+                            error.message.clone(),
+                            error.request_committed,
+                            error.response_started,
+                        )
+                        .await;
+                        Err(error.into())
+                    }
+                };
+            }
+            StreamingTarget::Hyper(mode) => upstream
+                .hyper
+                .execute_streaming(
+                    request,
+                    mode,
+                    self.config.limits.max_response_body_bytes,
+                    capacity,
+                    self.config.limits.body_idle_timeout,
+                )
+                .await
+                .map(|response| (response, StreamingRoute::Hyper))
+                .map_err(ProxyRuntimeError::from),
+            StreamingTarget::Http3 => upstream
+                .h3
+                .execute_duplex_streaming(
+                    request,
+                    head.target.port,
+                    self.config.limits.max_response_body_bytes,
+                    capacity,
+                )
+                .await
+                .map(|result| (result.response, StreamingRoute::Http3(result.telemetry)))
+                .map_err(ProxyRuntimeError::from),
         };
-        let request_chain = Arc::clone(&chain);
-        let request_limit = self.config.limits.max_request_body_bytes;
-        let body_idle_timeout = self.config.limits.body_idle_timeout;
-        tokio::spawn(async move {
-            stream_incoming_through_hooks(
-                request.into_body(),
-                request_sender,
-                request_pipeline,
-                request_chain,
-                request_limit,
-                body_idle_timeout,
-            )
-            .await;
-        });
-
-        let origin = Origin {
-            host: request_head.target.host.clone(),
-            port: request_head.target.port,
-        };
-        let upstream = upstream_generation
-            .hyper
-            .execute_streaming(
-                StreamingRequest {
-                    head: request_head.clone(),
-                    body: request_body,
-                },
-                mode,
-                self.config.limits.max_response_body_bytes,
-                capacity,
-                self.config.limits.body_idle_timeout,
-            )
-            .await;
-        let upstream = match upstream {
-            Ok(response) => response,
+        let (response, route) = match result {
+            Ok(success) => success,
             Err(error) => {
                 self.fail_exchange(
-                    &chain,
+                    chain,
                     ExchangeStage::Upstream,
                     error.to_string(),
                     true,
                     false,
                 )
                 .await;
-                return Err(error.into());
+                return Err(error);
             }
         };
-        session.egress_version = Some(upstream.head.source_version);
-        self.learn_alt_svc_head(&upstream_generation, &origin, &upstream.head)
+        self.learn_alt_svc_head(upstream, &request_origin(head), &response.head)
             .await;
-
-        self.finish_streaming_upstream(
-            upstream,
-            session,
-            request_head,
-            chain,
-            StreamingRoute::Hyper,
-            upstream_generation.trust_generation,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_lines)]
-    async fn handle_streaming_h3(
-        &self,
-        mut request: Request<Incoming>,
-        mut session: SessionMetadata,
-        mut request_head: RequestHead,
-        upstream_generation: Arc<UpstreamGeneration>,
-        chain: Arc<ExchangeChain>,
-    ) -> Result<Response<DownstreamBody>, ProxyRuntimeError> {
-        if request_head.target.scheme != "https" {
-            self.fail_exchange(
-                &chain,
-                ExchangeStage::Upstream,
-                "HTTP/3 requires HTTPS".to_owned(),
-                false,
-                false,
-            )
-            .await;
-            return Err(ProxyRuntimeError::Http3RequiresHttps);
-        }
-        let request_pipeline = self
-            .prepare_streaming_request_pipeline(
-                &chain,
-                &mut request_head,
-                HttpLegVersion::Http3,
-                request.body_mut(),
-            )
-            .await?;
-        if let Some(response) = chain.context().take_buffered_local_response() {
-            return self
-                .finish_local_response(response, &session, &request_head, chain)
-                .await;
-        }
-        observe_request_head(
-            &chain,
-            ExchangeBoundary::UpstreamRequest,
-            &request_head,
-            None,
-        )
-        .await;
-        let capacity = NonZeroUsize::new(self.config.limits.body_channel_capacity)
-            .ok_or(ProxyRuntimeError::InvalidConfiguration)?;
-        let (request_sender, request_body) = BodyStream::channel(capacity);
-        let request_chain = Arc::clone(&chain);
-        let request_limit = self.config.limits.max_request_body_bytes;
-        let body_idle_timeout = self.config.limits.body_idle_timeout;
-        tokio::spawn(async move {
-            stream_incoming_through_hooks(
-                request.into_body(),
-                request_sender,
-                request_pipeline,
-                request_chain,
-                request_limit,
-                body_idle_timeout,
-            )
-            .await;
-        });
-
-        let origin = Origin {
-            host: request_head.target.host.clone(),
-            port: request_head.target.port,
-        };
-        let upstream = upstream_generation
-            .h3
-            .execute_duplex_streaming(
-                StreamingRequest {
-                    head: request_head.clone(),
-                    body: request_body,
-                },
-                request_head.target.port,
-                self.config.limits.max_response_body_bytes,
-                capacity,
-            )
-            .await;
-        let upstream = match upstream {
-            Ok(response) => response,
-            Err(error) => {
-                self.fail_exchange(
-                    &chain,
-                    ExchangeStage::Upstream,
-                    error.to_string(),
-                    true,
-                    false,
-                )
-                .await;
-                return Err(error.into());
-            }
-        };
-        session.egress_version = Some(HttpLegVersion::Http3);
-        self.learn_alt_svc_head(&upstream_generation, &origin, &upstream.response.head)
-            .await;
-
-        self.finish_streaming_upstream(
-            upstream.response,
-            session,
-            request_head,
-            chain,
-            StreamingRoute::Http3(upstream.telemetry),
-            upstream_generation.trust_generation,
-        )
-        .await
+        Ok((response, route, upstream.trust_generation))
     }
 
     async fn finish_streaming_upstream(
         &self,
         response: StreamingResponse,
-        session: SessionMetadata,
+        mut session: SessionMetadata,
         request_head: RequestHead,
         chain: Arc<ExchangeChain>,
         route: StreamingRoute,
@@ -3113,6 +2972,10 @@ impl ProxyState {
             StreamingRoute::Http3(telemetry) => (HttpLegVersion::Http3, "success", Some(telemetry)),
             StreamingRoute::RejectedWebSocket => (head.source_version, "websocket-rejected", None),
         };
+        // An upgrade already recorded the protocol of its actual outbound request.
+        if !rejected_websocket {
+            session.egress_version = Some(protocol);
+        }
         let upstream = CompletedUpstream {
             attempts: vec![RouteAttemptEvidence {
                 protocol,
@@ -4199,47 +4062,43 @@ impl ProxyState {
         }
     }
 
-    async fn route(
+    async fn h3_alternative(
         &self,
-        request: CanonicalRequest,
         upstream: &UpstreamGeneration,
-        route_policy: RoutePolicy,
-    ) -> Result<RoutedResponse, ProxyRuntimeError> {
-        match route_policy {
-            RoutePolicy::Http1Only => {
-                self.route_hyper(request, HyperEgressMode::Http1Only, upstream)
-                    .await
-            }
-            RoutePolicy::Http2Only => {
-                self.route_hyper(request, HyperEgressMode::Http2Only, upstream)
-                    .await
-            }
-            RoutePolicy::Http3Only => self.route_h3(request, None, upstream).await,
-            RoutePolicy::Auto => self.route_auto(request, upstream).await,
+        head: &RequestHead,
+    ) -> Option<(Origin, u16)> {
+        if !upstream.partitions.protocols.snapshot().http3 {
+            return None;
         }
+        let origin = request_origin(head);
+        let port = upstream
+            .partitions
+            .alt_svc
+            .lock()
+            .await
+            .get(&origin, self.clock.instant())?
+            .port;
+        Some((origin, port))
     }
 
     async fn route_hyper(
         &self,
         request: CanonicalRequest,
-        mode: HyperEgressMode,
         upstream: &UpstreamGeneration,
     ) -> Result<RoutedResponse, ProxyRuntimeError> {
-        let origin = Origin {
-            host: request.head.target.host.clone(),
-            port: request.head.target.port,
-        };
+        let origin = request_origin(&request.head);
         let (response, ended_at_headers) = upstream
             .hyper
             .execute_with_response_end(
                 request,
-                mode,
+                HyperEgressMode::Auto,
                 self.config.limits.max_response_body_bytes,
                 self.config.limits.body_idle_timeout,
             )
             .await?;
         let protocol = response.head.source_version;
-        self.learn_alt_svc(upstream, &origin, &response).await;
+        self.learn_alt_svc_head(upstream, &origin, &response.head)
+            .await;
         Ok(RoutedResponse {
             response,
             ended_at_headers,
@@ -4255,17 +4114,13 @@ impl ProxyState {
     async fn route_h3(
         &self,
         request: CanonicalRequest,
-        port: Option<u16>,
+        origin: &Origin,
+        peer_port: u16,
         upstream: &UpstreamGeneration,
     ) -> Result<RoutedResponse, ProxyRuntimeError> {
         if request.head.target.scheme != "https" {
             return Err(ProxyRuntimeError::Http3RequiresHttps);
         }
-        let peer_port = port.unwrap_or(request.head.target.port);
-        let origin = Origin {
-            host: request.head.target.host.clone(),
-            port: request.head.target.port,
-        };
         let (response, ended_at_headers) = upstream
             .h3
             .execute_with_response_end(
@@ -4274,7 +4129,7 @@ impl ProxyState {
                 self.config.limits.max_response_body_bytes,
             )
             .await?;
-        self.learn_alt_svc(upstream, &origin, &response.response)
+        self.learn_alt_svc_head(upstream, origin, &response.response.head)
             .await;
         Ok(RoutedResponse {
             response: response.response,
@@ -4293,30 +4148,13 @@ impl ProxyState {
         request: CanonicalRequest,
         upstream: &UpstreamGeneration,
     ) -> Result<RoutedResponse, ProxyRuntimeError> {
-        if !upstream.partitions.protocols.snapshot().http3 {
-            return self
-                .route_hyper(request, HyperEgressMode::Auto, upstream)
-                .await;
-        }
-        let origin = Origin {
-            host: request.head.target.host.clone(),
-            port: request.head.target.port,
-        };
-        let alternative = upstream
-            .partitions
-            .alt_svc
-            .lock()
-            .await
-            .get(&origin, self.clock.instant())
-            .cloned();
-        let Some(alternative) = alternative else {
-            return self
-                .route_hyper(request, HyperEgressMode::Auto, upstream)
-                .await;
+        // Recheck after buffering. The policy or alternative may have changed.
+        let Some((origin, port)) = self.h3_alternative(upstream, &request.head).await else {
+            return self.route_hyper(request, upstream).await;
         };
 
         match self
-            .route_h3(request.clone(), Some(alternative.port), upstream)
+            .route_h3(request.clone(), &origin, port, upstream)
             .await
         {
             Ok(response) => Ok(response),
@@ -4333,21 +4171,13 @@ impl ProxyState {
                     .lock()
                     .await
                     .mark_broken(&origin, self.clock.instant() + Duration::from_secs(30));
-                let replayability = if request.head.method.eq_ignore_ascii_case("GET")
-                    || request.head.method.eq_ignore_ascii_case("HEAD")
-                {
-                    Replayability::SafeMethod
-                } else {
-                    Replayability::NotReplayable
-                };
+                let replayability = request_replayability(&request.head);
                 if RoutePolicy::Auto.fallback_after(HttpLegVersion::Http3, replayability, false)
                     != FallbackDecision::Retry(HttpLegVersion::Http2)
                 {
                     return Err(h3_error);
                 }
-                let mut response = self
-                    .route_hyper(request, HyperEgressMode::Auto, upstream)
-                    .await?;
+                let mut response = self.route_hyper(request, upstream).await?;
                 response.attempts.insert(
                     0,
                     RouteAttemptEvidence {
@@ -4358,16 +4188,6 @@ impl ProxyState {
                 Ok(response)
             }
         }
-    }
-
-    async fn learn_alt_svc(
-        &self,
-        upstream: &UpstreamGeneration,
-        origin: &Origin,
-        response: &CanonicalResponse,
-    ) {
-        self.learn_alt_svc_head(upstream, origin, &response.head)
-            .await;
     }
 
     async fn learn_alt_svc_head(
@@ -5025,6 +4845,13 @@ fn normalized_authority(scheme: &str, host: &str, port: u16) -> String {
         host
     } else {
         format!("{host}:{port}")
+    }
+}
+
+fn request_origin(head: &RequestHead) -> Origin {
+    Origin {
+        host: head.target.host.clone(),
+        port: head.target.port,
     }
 }
 
@@ -6811,6 +6638,8 @@ mod tests {
         ) -> transmog_core::upstream::BoxUpstreamFuture<'_> {
             let observed = Arc::clone(&self.observed);
             Box::pin(async move {
+                assert_eq!(plan.pool_key.version_policy, RoutePolicy::Http3Only);
+                assert!(!request.body.ended_at_headers());
                 while let Some(frame) = request.body.recv().await {
                     frame.map_err(|error| UpstreamError::application(error.to_string()))?;
                 }
@@ -7061,7 +6890,9 @@ mod tests {
         let observed = Arc::new(StdMutex::new(Vec::new()));
         let selector = PolicyRouteSelector::new(
             Arc::new(AllowAllDestinations),
-            RoutePolicy::Http1Only,
+            // The application owns this route, including protocol selection.
+            // A network HTTP/3 dispatch would reject the plaintext target.
+            RoutePolicy::Http3Only,
             999,
             "application",
             "in-process",
@@ -7653,13 +7484,13 @@ mod tests {
             },
             body: Vec::new(),
         };
-        assert_eq!(
+        assert!(matches!(
             proxy
                 .state
-                .streaming_hyper_mode(&upstream, &request.head, RoutePolicy::Auto, false)
+                .streaming_network_target(&upstream, &request.head, RoutePolicy::Auto, Some(0))
                 .await,
-            Some(HyperEgressMode::Auto)
-        );
+            Some(StreamingTarget::Hyper(HyperEgressMode::Auto))
+        ));
         let response = proxy.state.route_auto(request, &upstream).await.unwrap();
         assert_eq!(response.response.head.status, 200);
         assert_eq!(response.attempts.len(), 1);
