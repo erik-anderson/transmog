@@ -9,7 +9,7 @@ repository.workspace = true
 
 [dependencies]
 image.workspace = true
-transmog-process-sandbox = { version = "=0.1.40", path = "../process-sandbox" }
+transmog-process-sandbox = { version = "=0.1.41", path = "../process-sandbox" }
 
 [lints]
 workspace = true
