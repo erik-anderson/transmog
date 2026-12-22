@@ -2,9 +2,9 @@
 use super::{
     BodyFrame, BodyStream, BodyStreamError, Bytes, ConnectionObservation, Context, Duration,
     HttpLegVersion, HyperEgressMode, HyperOriginClient, HyperOriginError, HyperUpgradeResponse,
-    MessageKind, Milestone, NonZeroUsize, Pin, Poll, ProtocolObservation, Request, RequestHead,
-    ResponseHead, ResponseObservation, StreamingResponse, TranslationOptions, Version, WebSocketIo,
-    append_headers, block_from_headers, prepare_headers, timeout,
+    Milestone, NonZeroUsize, Pin, Poll, ProtocolObservation, Request, RequestHead, ResponseHead,
+    ResponseObservation, StreamingResponse, Version, WebSocketIo, absolute_uri, append_headers,
+    block_from_headers, request_headers, request_wire_preferences, timeout,
 };
 use hyper_util::{client::legacy::connect::Connection, rt::TokioIo};
 use std::{
@@ -96,18 +96,7 @@ impl Pool {
         capacity: NonZeroUsize,
         idle: Duration,
     ) -> Result<HyperUpgradeResponse, HyperOriginError> {
-        let uri: http::Uri = format!(
-            "{}://{}{}{}",
-            request.target.scheme,
-            request.target.authority,
-            request.target.path,
-            request
-                .target
-                .query
-                .as_ref()
-                .map_or_default(|q| format!("?{q}"))
-        )
-        .parse()?;
+        let uri = absolute_uri(request)?;
         if uri.scheme_str() == Some("https") {
             client.factory.prepare_trust().await?;
         }
@@ -137,15 +126,7 @@ impl Pool {
         }
         let peer = locked.as_mut().expect("connected peer");
         std::future::poll_fn(|cx| peer.sender.poll_ready(cx)).await?;
-        let mut headers = prepare_headers(
-            &request.headers,
-            TranslationOptions {
-                destination: HttpLegVersion::Http2,
-                kind: MessageKind::Request,
-                body_modified: false,
-                force_identity_encoding: false,
-            },
-        )?;
+        let mut headers = request_headers(request, HttpLegVersion::Http2)?;
         for name in [
             "host",
             "sec-websocket-key",
@@ -160,13 +141,7 @@ impl Pool {
             .version(Version::HTTP_2)
             .body(())?;
         append_headers(outgoing.headers_mut(), &headers)?;
-        outgoing
-            .extensions_mut()
-            .insert(h2::ext::RequestWirePreferences {
-                authority_first: true,
-                huffman_only_if_smaller: true,
-                root_priority: Some((255, true)),
-            });
+        outgoing.extensions_mut().insert(request_wire_preferences());
         outgoing
             .extensions_mut()
             .insert(h2::ext::Protocol::from_static("websocket"));
@@ -218,15 +193,16 @@ impl Pool {
             _observation: observation,
             _slot: slot,
         };
+        let sent_request = RequestHead {
+            method: "CONNECT".into(),
+            target: request.target.clone(),
+            source_version: HttpLegVersion::Http2,
+            headers,
+        };
         if (200..300).contains(&head.status) {
             return Ok(HyperUpgradeResponse::Switched {
                 head,
-                request: RequestHead {
-                    method: "CONNECT".into(),
-                    source_version: HttpLegVersion::Http2,
-                    headers,
-                    ..request.clone()
-                },
+                request: sent_request,
                 upgraded: Box::pin(async { Ok(Box::new(stream) as Box<dyn WebSocketIo>) }),
             });
         }
@@ -234,12 +210,7 @@ impl Pool {
         tokio::spawn(relay_rejection(stream, sender, max_response_bytes, idle));
         Ok(HyperUpgradeResponse::Rejected(
             StreamingResponse { head, body },
-            RequestHead {
-                method: "CONNECT".into(),
-                source_version: HttpLegVersion::Http2,
-                headers,
-                ..request.clone()
-            },
+            sent_request,
         ))
     }
 }

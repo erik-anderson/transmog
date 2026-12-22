@@ -62,6 +62,36 @@ async fn h3_retirement_browser(
     .unwrap()
 }
 
+// An ephemeral TCP port may be busy or reserved for UDP. Hold both sockets
+// before starting either server so the two legs always share one authority.
+async fn bind_retirement_sockets(mut tcp: TcpListener) -> (TcpListener, UdpSocket) {
+    let mut retries = 8;
+    loop {
+        let address = tcp.local_addr().unwrap();
+        match UdpSocket::bind(address).await {
+            Ok(udp) => return (tcp, udp),
+            Err(error)
+                if retries > 0
+                    && (error.kind() == std::io::ErrorKind::AddrInUse
+                        || (cfg!(windows) && error.raw_os_error() == Some(10013))) =>
+            {
+                retries -= 1;
+                tcp = TcpListener::bind((address.ip(), 0)).await.unwrap();
+            }
+            Err(error) => panic!("cannot bind QUIC to TCP origin {address}: {error}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn retirement_origin_reselects_a_port_when_udp_is_busy() {
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (tcp, busy) = bind_retirement_sockets(tcp).await;
+    let (tcp, udp) = bind_retirement_sockets(tcp).await;
+    assert_ne!(tcp.local_addr().unwrap(), busy.local_addr().unwrap());
+    assert_eq!(tcp.local_addr().unwrap(), udp.local_addr().unwrap());
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // One real H3-to-opaque transition, including hook and observer evidence.
 async fn disabling_https_bypasses_cached_h3_without_caller_isolation() {
@@ -79,10 +109,9 @@ async fn disabling_https_bypasses_cached_h3_without_caller_isolation() {
         .next()
         .unwrap()
         .ip();
-    let (origin, h3_task) = spawn_h3_origin(origin_leaf, bind_ip).await;
-    // TCP and QUIC share one authority, so accidentally reusing the H3 route
-    // after disabling cannot succeed by connecting to a different destination.
-    let tcp_origin = TcpListener::bind(origin).await.unwrap();
+    let tcp_origin = TcpListener::bind((bind_ip, 0)).await.unwrap();
+    let (tcp_origin, udp) = bind_retirement_sockets(tcp_origin).await;
+    let (origin, h3_task) = start_h3_origin(&origin_leaf, udp, DEFAULT_H3_TEST_GROUPS, 1);
     let tcp_task = tokio::spawn(async move {
         let (socket, _) = tcp_origin.accept().await.unwrap();
         let mut tls = tokio_boring::accept(&tcp_acceptor, socket).await.unwrap();

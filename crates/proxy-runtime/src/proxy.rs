@@ -10537,16 +10537,28 @@ mod tests {
         }
     }
 
+    const DEFAULT_H3_TEST_GROUPS: &str = "X25519:P-256:P-384";
+
     async fn spawn_h3_origin(
         leaf: transmog_tls::IssuedLeaf,
         bind_ip: std::net::IpAddr,
     ) -> (SocketAddr, TestH3Origin) {
-        spawn_h3_origin_with_groups(leaf, bind_ip, "X25519:P-256:P-384", 1).await
+        spawn_h3_origin_with_groups(leaf, bind_ip, DEFAULT_H3_TEST_GROUPS, 1).await
     }
 
     async fn spawn_h3_origin_with_groups(
         leaf: transmog_tls::IssuedLeaf,
         bind_ip: std::net::IpAddr,
+        groups: &str,
+        responses: usize,
+    ) -> (SocketAddr, TestH3Origin) {
+        let socket = UdpSocket::bind((bind_ip, 0)).await.unwrap();
+        start_h3_origin(&leaf, socket, groups, responses)
+    }
+
+    fn start_h3_origin(
+        leaf: &transmog_tls::IssuedLeaf,
+        socket: UdpSocket,
         groups: &str,
         responses: usize,
     ) -> (SocketAddr, TestH3Origin) {
@@ -10570,7 +10582,7 @@ mod tests {
         config.set_initial_max_streams_bidi(16);
         config.set_initial_max_streams_uni(16);
         config.set_disable_active_migration(true);
-        let socket = Arc::new(UdpSocket::bind((bind_ip, 0)).await.unwrap());
+        let socket = Arc::new(socket);
         let local = socket.local_addr().unwrap();
         let task = tokio::spawn(run_h3_origin(Arc::clone(&socket), local, config, responses));
         (local, TestH3Origin { socket, task })
