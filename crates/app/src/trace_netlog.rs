@@ -90,7 +90,7 @@ fn number(value: &Value) -> Option<f64> {
     value
         .as_f64()
         .or_else(|| value.as_str()?.parse().ok())
-        .filter(|n| n.is_finite())
+        .filter(|&n| crate::netlog_evidence::usable_tick(n))
 }
 type NameTable<'a> = HashMap<i64, &'a str>;
 const NAME_TABLE_KEYS: [&str; 4] = [
@@ -932,7 +932,7 @@ pub(super) fn import(
         Some(super::netlog_events::normalize(
             &index,
             canceled,
-            |record, original, range, value, synthetic, complete| {
+            |record, original, range, value, synthetic, complete_end| {
                 evidence.record(
                     &mut writer,
                     &names,
@@ -941,7 +941,7 @@ pub(super) fn import(
                     range,
                     &value,
                     synthetic,
-                    complete,
+                    complete_end,
                 )
             },
         )?)
@@ -957,7 +957,7 @@ pub(super) fn import(
                     range,
                     &value,
                     false,
-                    false,
+                    None,
                 )
             })?;
         None
@@ -1094,6 +1094,7 @@ pub(super) fn import(
                 let mut bound_job = None;
                 let mut response_job = None;
                 let mut request_sent = None;
+                let mut sent_headers = None;
                 let mut body_recorded = true;
                 let mut filtered_seen = false;
                 let mut encoded_chunk_seen = false;
@@ -1178,8 +1179,15 @@ pub(super) fn import(
                             | "HTTP_TRANSACTION_RESTART_MISDIRECTED_REQUEST"
                     );
                     if transaction_restart && !request_cancelled {
-                        // The discarded transaction cannot supply bytes or cache
-                        // evidence for its replacement, including during spool replay.
+                        // The request method belongs to the hop. Sent headers,
+                        // protocol and upload counts belong to this attempt.
+                        request.headers = HeaderBlock::new();
+                        request_head_gaps.headers = true;
+                        sent_headers = None;
+                        request_protocol.clear();
+                        request.source_version = version(&request_protocol);
+                        request_bytes = 0;
+                        // Drop the discarded response even during spool replay.
                         body_start = stored.position;
                         decoded_bytes = 0;
                         response_bytes = 0;
@@ -1283,7 +1291,14 @@ pub(super) fn import(
                                 .is_some_and(|lines| lines.iter().all(Value::is_string))
                         {
                             (request.headers, _) = fields(headers, headers_may_be_redacted)?;
+                            sent_headers = event.index;
                             request_head_gaps.headers = false;
+                        } else {
+                            // A later send can omit the head even when there
+                            // was no explicit restart event.
+                            request.headers = HeaderBlock::new();
+                            request_head_gaps.headers = true;
+                            sent_headers = None;
                         }
                         if request_head_gaps.method
                             && let Some(method) = request_method(params)
@@ -2179,6 +2194,11 @@ pub(super) fn import(
                             .then_some(redirect_record)
                             .flatten()
                     }),
+                    // Navigate to the exact heads used by Traffic. A retry can
+                    // supersede either head, and a later read error can replace
+                    // the outcome without replacing the response headers.
+                    sent_headers,
+                    received_headers: response_end.map(|(_, record)| record),
                     response_read_error,
                     observations: saved_observations,
                     diagnostic_observations,
@@ -2271,10 +2291,10 @@ pub(super) fn import_fixture(
     trace_id: &str,
     canceled: &AtomicBool,
     progress: &dyn Fn(u64, u64),
-    _trace: bool,
+    disk: bool,
 ) -> Result<ImportData, AppError> {
     let bytes = serde_json::to_vec(document).unwrap();
-    let decoded = super::decode_netlog(bytes.as_slice(), canceled, Some(Records::memory()))?;
+    let decoded = super::decode_netlog(bytes.as_slice(), canceled, Some(Records::select(disk)?))?;
     import(
         decoded.records.unwrap(),
         &decoded.document,

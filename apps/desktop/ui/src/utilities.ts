@@ -47,6 +47,12 @@ export function lifecycleLabel(lifecycle: Lifecycle): string {
 }
 
 export function callerLabel(caller: ClientIdentity): string {
+  if (caller.kind === "netlog-exporter" || caller.kind === "netlog-browser") {
+    return (
+      caller.processName +
+      (caller.kind === "netlog-exporter" ? " · NetLog exporter" : " · Recorded browser")
+    );
+  }
   if (caller.kind === "remote") {
     return "Remote";
   }

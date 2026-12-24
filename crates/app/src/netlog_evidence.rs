@@ -7,6 +7,8 @@ use serde_json::Value;
 mod request_context;
 #[path = "netlog_sources.rs"]
 mod sources;
+#[path = "netlog_window.rs"]
+mod window;
 use crate::traces::json::netlog_store::{Event, Lease, Reader, Request, Requests};
 pub(crate) use request_context::has_context_event;
 pub use request_context::{NetlogFinding, NetlogRequestContext};
@@ -16,6 +18,7 @@ use std::sync::{
     Arc, Mutex, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
+pub use window::{EventWindow, WindowRequest};
 
 const MAX_EVENT_PAGE: usize = 50;
 const MAX_PAGE_BYTES: usize = 256 * 1024;
@@ -27,6 +30,15 @@ pub(crate) const CACHED_REDIRECT: &str = "Browser followed a cached redirect";
 pub(crate) const ENDED_WITHOUT_HEAD: &str = "Request ended. Response details unavailable.";
 pub(crate) const END_MISSING: &str = "Request end was not recorded";
 pub(crate) const FOLLOWED_BROWSER_REDIRECT: &str = "Browser followed the redirect";
+
+// Trace track IDs can be decimal or hexadecimal. Use the same interpretation
+// when assigning internal identities and ordering the visible source IDs.
+pub(crate) fn numeric_source_id(id: &str) -> Option<u64> {
+    id.strip_prefix("0x")
+        .or_else(|| id.strip_prefix("0X"))
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .or_else(|| id.parse().ok())
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(untagged)]
@@ -94,8 +106,9 @@ fn deserialize_source_ids<'de, D: Deserializer<'de>>(
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetlogSummary {
-    // Timed request, resolver, transport starts, bytes in/out, failures and all timed events.
-    pub(crate) activity: BTreeMap<i64, [u64; 7]>,
+    // Request, resolver and transport starts, socket bytes in/out, failures,
+    // timed events, cache bytes read/written and peak concurrent sockets.
+    pub(crate) activity: BTreeMap<i64, [u64; 10]>,
     pub(crate) interval_ms: i64,
     pub(crate) time_tick_offset: Option<f64>,
     pub(crate) earlier_event_count: usize,
@@ -175,6 +188,12 @@ pub struct NetlogSummarySource {
     pub original_request_ids: Vec<String>,
 }
 
+// The desktop must be able to distinguish adjacent whole milliseconds.
+// Use the same bounds for indexing, the capture origin and plotted bins.
+pub(crate) fn usable_tick(tick: f64) -> bool {
+    tick.abs() < 9_007_199_254_740_992.0
+}
+
 /// Coarsen the time axis to at most 48 equal intervals.
 #[derive(Default, Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -183,19 +202,19 @@ pub(crate) struct Activity {
     #[serde(skip)]
     origin: Option<i64>,
     pub(crate) width: i64,
-    pub(crate) bins: BTreeMap<i64, [u64; 7]>,
+    pub(crate) bins: BTreeMap<i64, [u64; 10]>,
 }
 
 impl Activity {
     #[allow(clippy::cast_possible_truncation)] // A bucket begins on a whole millisecond.
     fn set_origin(&mut self, time: f64) {
-        if time.abs() < 9_007_199_254_740_992.0 {
+        if usable_tick(time) {
             self.origin = Some(time.floor() as i64);
         }
     }
 
-    pub(crate) fn counts(event: &NetlogEvent, params: &Value) -> [u64; 7] {
-        let mut sample = [0; 7];
+    pub(crate) fn counts(event: &NetlogEvent, params: &Value) -> [u64; 10] {
+        let mut sample = [0; 10];
         if event.phase != "PHASE_END" {
             match event.event_type.as_str() {
                 "URL_REQUEST_START_JOB" => sample[0] = 1,
@@ -213,14 +232,28 @@ impl Activity {
                 _ => {}
             }
         }
+        // A begin can describe buffer capacity. Only completed or
+        // instantaneous transfers report measured cache I/O.
+        if event.phase != "PHASE_BEGIN"
+            && !event.failed
+            && let Some(bytes) = params["bytes_copied"]
+                .as_u64()
+                .or_else(|| params["byte_count"].as_u64())
+        {
+            match event.event_type.as_str() {
+                "HTTP_CACHE_READ_DATA" | "DISK_CACHE_ENTRY_READ_DATA" => sample[7] = bytes,
+                "HTTP_CACHE_WRITE_DATA" | "DISK_CACHE_ENTRY_WRITE_DATA" => sample[8] = bytes,
+                _ => {}
+            }
+        }
         sample[5] = u64::from(event.failed);
         sample[6] = 1;
         sample
     }
 
     #[allow(clippy::cast_possible_truncation)] // A bucket begins on a whole millisecond.
-    pub(crate) fn sample(&mut self, time: Option<f64>, sample: [u64; 7]) {
-        let Some(time) = time.filter(|t| t.abs() < 9_007_199_254_740_992.0) else {
+    pub(crate) fn sample(&mut self, time: Option<f64>, sample: [u64; 10]) {
+        let Some(time) = time.filter(|&t| usable_tick(t)) else {
             return;
         };
         self.last_tick = Some(self.last_tick.map_or(time, |last| last.max(time)));
@@ -238,7 +271,7 @@ impl Activity {
             }
         }
     }
-    fn include(&mut self, time: i64, values: [u64; 7]) {
+    fn include(&mut self, time: i64, values: [u64; 10]) {
         let slot = self
             .bins
             .entry({
@@ -255,6 +288,9 @@ impl Activity {
 /// A page of Chromium events from one loaded `NetLog`.
 #[derive(Clone, Debug, Serialize)]
 pub struct NetlogEventPage {
+    /// Position and group metadata for a virtualized result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<EventWindow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) activity: Option<Activity>,
     /// Number of rows returned in this page.
@@ -273,13 +309,15 @@ pub struct NetlogEventPage {
 }
 
 /// Filters for the local `NetLog` event index.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "Independent filter, grouping and count options"
 )]
 pub struct NetlogEventQuery {
+    /// Seek by visible position with optional folding and compound filters.
+    pub window: Option<WindowRequest>,
     /// Case-insensitive substring in projected event, source or request fields.
     pub search: Option<String>,
     /// Also search the original JSON bytes, including private parameters.
@@ -327,6 +365,9 @@ pub struct NetlogEventQuery {
     /// Match snapshots of existing requests and records before the timeline origin.
     #[serde(default)]
     pub earlier_only: bool,
+    /// Records without a plotted timestamp that aren't earlier observations.
+    #[serde(default)]
+    pub untimed_only: bool,
     /// Re-bin the selected interval using indexed timestamps and failure flags only.
     #[serde(default)]
     pub timeline_only: bool,
@@ -390,10 +431,17 @@ pub struct NetlogEvent {
     pub(crate) source_info: Option<sources::SourceInfo>,
     /// Recorded event phase.
     pub phase: String,
+    // Only known instantaneous events can fold when the exporter omits
+    // the phase. Keep an explicit but undecodable phase distinct.
+    #[serde(skip)]
+    pub(crate) phase_missing: bool,
     /// Event category used for filtering.
     pub category: String,
     /// The event contains a recorded failure.
     pub failed: bool,
+    // Keep the normalized ID for pairing without parsing display labels.
+    #[serde(skip)]
+    pub(crate) stream_id: Option<i64>,
     // Stream rows and reciprocal pool attachments cannot identify the owning request.
     #[serde(skip)]
     pub(crate) shared_attribution: SharedAttribution,
@@ -725,6 +773,7 @@ pub(crate) struct NetlogEvidence {
     body_memory_bytes: u64,
     source_memory_bytes: u64,
     searches: Mutex<Searches>,
+    windows: Mutex<window::Cache>,
     read_cancellations: tokio::sync::Notify,
     revision: AtomicU64,
 }
@@ -787,6 +836,7 @@ impl NetlogEvidence {
             sources,
             body_memory_bytes,
             searches: Mutex::default(),
+            windows: Mutex::default(),
             read_cancellations: tokio::sync::Notify::new(),
             revision: AtomicU64::new(0),
         }
@@ -827,6 +877,10 @@ impl NetlogEvidence {
             .ok();
         if suspended {
             self.cancel_search(None);
+            *self
+                .windows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = window::Cache::default();
         }
     }
 
@@ -841,6 +895,12 @@ impl NetlogEvidence {
             .retained_memory_bytes()
             .saturating_add(self.body_memory_bytes)
             .saturating_add(self.source_memory_bytes)
+            .saturating_add(
+                self.windows
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .bytes(),
+            )
     }
 
     pub(crate) fn active_revision(&self) -> Option<u64> {
@@ -904,7 +964,18 @@ impl NetlogEvidence {
         link_available: impl Fn(&str) -> bool,
     ) -> Result<NetlogEventPage, AppError> {
         self.lease.read(canceled, |reader, requests| {
-            search(reader, requests, &self.sources, query, link_available)
+            if let Some(options) = &query.window {
+                return window::read(self, reader, requests, query, options, &link_available);
+            }
+            search(
+                reader,
+                requests,
+                &self.sources,
+                query,
+                &link_available,
+                None,
+                None,
+            )
         })
     }
 
@@ -938,6 +1009,35 @@ fn netlog_cancellation_is_scoped_when_commands_arrive_out_of_order() {
     searches.cancel(None);
     assert!(current.load(Ordering::Acquire));
     assert!(preview.load(Ordering::Acquire));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestRelation {
+    Direct,
+    Related,
+}
+
+fn request_relation(
+    request: &Request,
+    requests: &Requests,
+    meta: Event,
+    record: usize,
+) -> Option<RequestRelation> {
+    // A response read error belongs exclusively to the request holding
+    // the socket lease, even if another request shares earlier setup.
+    if let Some(owner) = requests.read_error_owner(record) {
+        return (owner.original == request.original).then_some(RequestRelation::Direct);
+    }
+    if request.exact(meta, record)
+        || requests
+            .endpoint_link(record)
+            .is_some_and(|r| r.original == request.original)
+    {
+        return Some(RequestRelation::Direct);
+    }
+    request
+        .shared(meta, record)
+        .then_some(RequestRelation::Related)
 }
 
 // Recorded attribution is independent of which Traffic rows are still visible.
@@ -1004,6 +1104,20 @@ impl SetupWindows {
     }
 }
 
+// Request text is searchable independently of the shortened labels in
+// Sources. A path supplies context on its own step but never a shared socket.
+fn match_request(request: &Request, text: &str, available: &impl Fn(&str) -> bool) -> (bool, bool) {
+    let host = request
+        .host
+        .as_ref()
+        .is_some_and(|host| host.to_lowercase().contains(text));
+    let context = host || request.destination.to_lowercase().contains(text);
+    let linked = host
+        || request.original.contains(text)
+        || (request.exchange.contains(text) && available(&request.exchange));
+    (context, linked)
+}
+
 #[derive(Default)]
 struct RequestMatches<'a> {
     context: HashSet<&'a str>,
@@ -1024,18 +1138,10 @@ impl<'a> RequestMatches<'a> {
         }
         for request in requests.iter() {
             check()?;
-            // A path can be long and shared by thousands of transfer events.
-            // Match it once per step, without extending it to shared sockets.
-            let host_match = request
-                .host
-                .as_ref()
-                .is_some_and(|host| host.to_lowercase().contains(text));
-            if host_match || request.destination.to_lowercase().contains(text) {
+            let (context, matches) = match_request(request, text, link_available);
+            if context {
                 result.context.insert(&request.original);
             }
-            let matches = request.original.contains(text)
-                || host_match
-                || (request.exchange.contains(text) && link_available(&request.exchange));
             if !matches {
                 continue;
             }
@@ -1085,7 +1191,9 @@ fn search(
     requests: &Requests,
     sources: &SourceIndex,
     query: &NetlogEventQuery,
-    link_available: impl Fn(&str) -> bool,
+    link_available: &impl Fn(&str) -> bool,
+    mut collect: Option<&mut Vec<usize>>,
+    ordered: Option<&[usize]>,
 ) -> Result<NetlogEventPage, AppError> {
     if query.timeline_only {
         let (Some(start), Some(end)) = (query.start_ms, query.end_ms) else {
@@ -1096,8 +1204,9 @@ fn search(
         // "View events in range" can pick up records outside this zoom.
         let mut activity = Activity::default();
         activity.set_origin(start);
-        for index in 0..reader.len() {
+        for index in reader.chronological_records(None, None, Some(start), Some(end))? {
             reader.check()?;
+            let index = index?;
             let meta = reader.meta(index)?;
             if !meta.earlier()
                 && let Some(tick) = meta.time()
@@ -1106,7 +1215,9 @@ fn search(
                 activity.sample(Some(tick), reader.activity_sample(index, meta)?);
             }
         }
+        sources.socket_counts(&mut activity, start..end, || reader.check())?;
         return Ok(NetlogEventPage {
+            window: None,
             activity: Some(activity),
             total: 0,
             matched: None,
@@ -1141,6 +1252,7 @@ fn search(
                 .any(|i| i >= reader.len()))
     {
         return Ok(NetlogEventPage {
+            window: None,
             activity: None,
             total: 0,
             matched: Some(0),
@@ -1164,6 +1276,7 @@ fn search(
     let structured = !query.source_ids.is_empty() || !query.source_types.is_empty();
     let event_filters = structured
         || query.request_outcome.is_some()
+        || query.untimed_only
         || query.earlier_only
         || has_interval
         || !text.is_empty()
@@ -1181,7 +1294,9 @@ fn search(
     // A focused history or a full match count would otherwise scan the entire
     // capture, even when the selected sources only contain a handful of rows.
     let mut anchor = None;
-    let indexed = if comparing {
+    let indexed = if ordered.is_some() || collect.is_some() {
+        None
+    } else if comparing {
         if query.compare_sources.len() > MAX_EVENT_PAGE
             || query.group_sources
             || filtered
@@ -1231,8 +1346,22 @@ fn search(
         .as_ref()
         .map_or(query.after.is_some(), |page| page.has_previous);
     let indexed_count = indexed.as_ref().map(|page| page.total);
-    let explicit = indexed.is_some() || !query.records.is_empty();
-    let selected = if let Some(page) = indexed {
+    // A small source history is cheaper to merge than a full scan. Dense
+    // histories and time selections already have the chronological index.
+    let sparse = collect.is_some()
+        && chronological
+        && !history.is_empty()
+        && query.records.is_empty()
+        && !has_interval
+        && query.after.is_none()
+        && !reverse
+        && sources.history_size(&history) <= reader.len() / 4;
+    let explicit = sparse || indexed.is_some() || !query.records.is_empty() || ordered.is_some();
+    let selected = if sparse {
+        reader.history_records(&history)?
+    } else if let Some(slice) = ordered {
+        slice.to_vec()
+    } else if let Some(page) = indexed {
         page.records
     } else if chronological && explicit {
         reader.chronological_selection(&query.records, query.after, query.before)?
@@ -1264,22 +1393,32 @@ fn search(
     let mut bytes = 128_usize;
     let mut more = false;
     let grouped = query.group_sources && query.records.is_empty();
-    let mut sorted = if let Some(sort) = query.source_sort.as_deref().filter(|_| grouped) {
-        let cursor = query
-            .after
-            .or(query.before)
-            .map(|index| reader.meta(index))
-            .transpose()?
-            .and_then(Event::source);
-        Some(reader.ranked_records(sources.sorted(sort, cursor, reverse)?)?)
+    let list_sources = grouped && ordered.is_none();
+    // A socket can have shared setup before a direct failure. Filter
+    // before choosing a source's first matching record. The chronological
+    // list needs both kinds here for its direct and related totals.
+    let direct_only = query
+        .window
+        .as_ref()
+        .is_some_and(|window| window.direct && (grouped || window.source_matches));
+    // Seekable lists collect one record per matching source and sort that
+    // smaller set after all terms. Cursor reads need the order up front.
+    let mut sorted = if list_sources
+        && query.source_sort.is_some()
+        && (collect.is_none() || query.after.is_some() || reverse)
+    {
+        let ids = sources.sorted(reader, requests, query, link_available)?;
+        Some(reader.ranked_records(ids)?)
     } else {
         None
     };
-    let mut order = (grouped && sorted.is_none())
+    let mut order = (list_sources && sorted.is_none())
         .then(|| reader.grouped_records(query.after, query.before))
         .transpose()?;
     let mut timeline = (chronological && !explicit)
-        .then(|| reader.chronological_records(query.after, query.before))
+        .then(|| {
+            reader.chronological_records(query.after, query.before, query.start_ms, query.end_ms)
+        })
         .transpose()?;
     let mut awaiting_anchor = anchor;
     let count_filtered = count_matches && filtered && indexed_count.is_none();
@@ -1303,6 +1442,11 @@ fn search(
                 ))
     };
     let mut previous = None;
+    // A source with missing timestamps is indexed in recording order for
+    // request reconstruction. The viewer opens its first chronological hit.
+    // Keep checking earlier candidates in this group, replacing the one
+    // result in place. All other groups can skip straight to the next ID.
+    let mut mixed_hit: Option<(u64, f64)> = None;
     let mut ordinal = 0;
     loop {
         reader.check()?;
@@ -1326,11 +1470,11 @@ fn search(
                 order.next()
             };
             let Some(item) = item else { break };
-            let Some((id, index)) = item? else { continue };
-            if previous == Some(id) {
+            let Some(event) = item? else { continue };
+            if previous == Some(event.source) {
                 continue;
             }
-            index
+            event.record()
         } else {
             if ordinal >= count {
                 break;
@@ -1353,7 +1497,14 @@ fn search(
             None => true,
         };
         let meta = reader.meta(record)?;
-        if query.earlier_only && !meta.earlier()
+        if let Some((source, best)) = mixed_hit
+            && meta.source() == Some(source)
+            && meta.time().unwrap_or(f64::INFINITY) >= best
+        {
+            continue;
+        }
+        if query.untimed_only && (meta.time().is_some() || meta.earlier())
+            || query.earlier_only && !meta.earlier()
             || query.source_id.is_some_and(|id| meta.source() != Some(id))
             || (!linked.is_empty() && meta.source().is_none_or(|id| !linked.contains(&id)))
         {
@@ -1412,18 +1563,33 @@ fn search(
             .is_some_and(|category| meta.category() != category)
             || (query.failures_only && !meta.failed())
             || exact.is_some_and(|request| {
-                requests.read_error_owner(record).map_or_else(
-                    || {
-                        !request.exact(meta, record)
-                            && !request.shared(meta, record)
-                            && requests
-                                .endpoint_link(record)
-                                .is_none_or(|owner| owner.original != request.original)
-                    },
-                    |owner| owner.original != request.original,
-                )
+                request_relation(request, requests, meta, record)
+                    .is_none_or(|kind| direct_only && kind == RequestRelation::Related)
             })
         {
+            continue;
+        }
+        let mut collect_hit = |ids: &mut Vec<usize>| {
+            if list_sources
+                && let Some(id) = meta.source()
+                && sources.mixed_clock(id)
+            {
+                if mixed_hit.is_some_and(|(prior, _)| prior == id) {
+                    ids.pop();
+                }
+                mixed_hit = Some((id, meta.time().unwrap_or(f64::INFINITY)));
+                previous = None;
+            } else {
+                previous = meta.source();
+            }
+            ids.push(record);
+        };
+        if let Some(ids) = &mut collect
+            && text.is_empty()
+            && (!structured || identity.is_some())
+            && (exact.is_none() || !meta.has_details())
+        {
+            collect_hit(ids);
             continue;
         }
         // Count metadata-only matches outside the page without reading their JSON.
@@ -1467,6 +1633,10 @@ fn search(
             continue;
         }
         matches += 1;
+        if let Some(ids) = &mut collect {
+            collect_hit(ids);
+            continue;
+        }
         previous = event.source_id;
         if more {
             continue;
@@ -1552,6 +1722,7 @@ fn search(
         .then(|| events.first().map(|event| event.index))
         .flatten();
     Ok(NetlogEventPage {
+        window: None,
         activity: None,
         total: events.len(),
         matched: count_matches.then(|| {

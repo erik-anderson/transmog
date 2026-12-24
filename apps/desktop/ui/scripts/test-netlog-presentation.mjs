@@ -26,6 +26,8 @@ const {
   recordLine,
   activitySeries,
   parseSearch,
+  withoutSourceSort,
+  snapshots,
 } = await import(
   "data:text/javascript;base64," + Buffer.from(output.outputFiles[0].text).toString("base64")
 );
@@ -234,4 +236,69 @@ test("request counts stay separate from diagnostic events and zoom retains empty
     original.map((row) => row.label),
   );
   assert.equal(zoom[0].total, "0");
+});
+
+test("Compound searches preserve quoted phrases, source IDs, direction and exclusions", () => {
+  assert.deepEqual(
+    parseSearch('type:URL_REQUEST id:0xf "GET /a b" cookie -WARN_ -"a phrase" is:active sort:desc'),
+    {
+      sourceTypes: ["URL_REQUEST"],
+      sourceIds: ["0xf"],
+      search: "GET /a b",
+      terms: ["cookie"],
+      exclude: ["WARN_", '"a phrase"'],
+      active: true,
+      failuresOnly: false,
+      sourceSort: "desc",
+      sortError: "",
+    },
+  );
+  assert.deepEqual(parseSearch('-"" -"is:error" -"two \\"words\\""').exclude, [
+    '"is:error"',
+    '"two "words""',
+  ]);
+  assert.equal(
+    withoutSourceSort('sort:duration "GET sort:id /a" -sort:start cookie'),
+    '"GET sort:id /a" cookie',
+  );
+  assert.equal(parseSearch("sort:active").sourceSort, "-active");
+  assert.equal(parseSearch("-sort:type").sourceSort, "-type");
+});
+
+test("Export snapshots show session state and counts without reporting URLs", () => {
+  const sections = snapshots(
+    {
+      spdySessionInfo: [
+        {
+          source_id: 42,
+          host_port_pair: "site.example:443",
+          aliases: ["cdn.example"],
+          received_settings: { MAX_CONCURRENT_STREAMS: 100 },
+          send_window_size: 65535,
+        },
+      ],
+      altSvcMappings: [{ server: "site.example", alternative_service: ["h3 alt.example:443"] }],
+      httpCacheInfo: { stats: { entries: "29", private: "https://sensitive.example/" } },
+      reportingInfo: { reports: [{ url: "https://sensitive.example/" }], clients: [] },
+    },
+    false,
+  );
+  const session = sections.find((section) => section.title === "HTTP/2").rows[0];
+  assert.equal(session.sourceId, 42);
+  assert.match(session.detail, /cdn\.example.*MAX_CONCURRENT_STREAMS 100.*65535/u);
+  const all = JSON.stringify(sections);
+  assert.match(all, /h3 alt\.example/u);
+  assert.match(all, /29/u);
+  assert.match(all, /1 report/u);
+  assert.doesNotMatch(all, /sensitive/u);
+});
+
+test("Open sockets use peak concurrency while cache transfers are summed", () => {
+  const rows = activitySeries(
+    { 0: [0, 0, 0, 0, 0, 0, 1, 30, 90, 2], 1: [0, 0, 0, 0, 0, 0, 1, 60, 90, 3] },
+    1,
+  );
+  assert.equal(rows.find((r) => r.label === "Open sockets (peak)").total, "3");
+  assert.equal(rows.find((r) => r.label === "Cache bytes read").total, "90");
+  assert.equal(rows.find((r) => r.label === "Cache bytes written").total, "180");
 });

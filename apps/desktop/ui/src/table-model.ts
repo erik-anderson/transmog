@@ -309,7 +309,8 @@ export function cellText(row: SessionSummary, column: ColumnId): string {
     case "process":
       return row.caller.kind === "remote"
         ? "Remote"
-        : (row.caller.processName ?? "Unknown process") +
+        : (row.caller.kind === "netlog-browser" ? "Browser · " : "") +
+            (row.caller.processName ?? "Unknown process") +
             (row.caller.processId === null ? "" : " (" + row.caller.processId + ")");
     case "pid":
       return row.caller.processId?.toString() ?? "—";

@@ -344,7 +344,7 @@ try {
   await workspace.evaluate((traffic, path) => traffic.importTrace(path), capture);
   await receipt.getByRole("button", { name: "View capture details", exact: true }).click();
   await details.getByRole("button", { name: "View timeline" }).click();
-  await details.getByText("Resolver starts", { exact: true }).waitFor();
+  await details.locator(".time-grid").getByText("Resolver starts", { exact: true }).waitFor();
   await details.getByRole("tab", { name: "Overview" }).click();
   await details.locator(".diagnostics summary").click();
   await details.getByRole("button", { name: "1 DNS failure event", exact: true }).click();
@@ -364,7 +364,7 @@ try {
   await details.getByRole("button", { name: "Sources", exact: true }).click();
   const sources = details.getByRole("group", { name: "Recorded sources" });
   const last = sources.getByRole("button", { name: /TCP_CONNECT_JOB 131/u });
-  await last.waitFor();
+  await sources.locator(".source-row").first().waitFor();
   const visibleSources = () =>
     sources.evaluate((list) => {
       const top = list.querySelector(".source-columns").getBoundingClientRect().bottom;
@@ -382,19 +382,28 @@ try {
   await page.screenshot({ path: join(values.output, "netlog-source-list.png") });
   const visible = await visibleSources();
   assert.ok(visible.length >= 20, "Expected 20 sources at 1280 × 820, saw " + visible.length);
+  await sources.locator(".source-row").first().press("End");
   await last.press("Enter");
   await details.getByRole("button", { name: "Expand events", exact: true }).waitFor();
+  await sources.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
   assert.ok((await visibleSources()).some((label) => label.includes("TCP_CONNECT_JOB 131")));
   await details.getByRole("button", { name: "Back to sources", exact: true }).press("Enter");
   await last.and(details.locator("button:focus")).waitFor();
+  await sources.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
   assert.ok((await visibleSources()).some((label) => label.includes("TCP_CONNECT_JOB 131")));
   const button = (name, scope = details) => scope.getByRole("button", { name, exact: true });
   const goToTab = (name) => details.getByRole("tab", { name, exact: true }).click();
   const selectForComparison = (name, scope = details) =>
     scope.getByRole("checkbox", { name: "Compare " + name, exact: true }).check();
   const pendingSocket = sources.getByRole("button", { name: /SOCKET 34/u });
+  await last.press("Home");
   const pendingResult = await pendingSocket.locator(".source-result").textContent();
   await pendingSocket.click();
+  await details.getByRole("checkbox", { name: "Group repeats" }).uncheck();
   const candidates = details.locator(".record-toggle").filter({ hasText: /Start TCP connection/u });
   assert.match(await candidates.innerText(), /192\.0\.2\.99:443, 192\.0\.2\.34:443 \+1/u);
   const pendingEnd = await details
@@ -446,17 +455,23 @@ try {
   await page.screenshot({ path: join(values.output, "netlog-comparison.png") });
   await button("UTC times").click();
   await button("Clear source selection").click();
+  await search.fill("");
+  await search.press("Enter");
   await goToTab("Timeline");
   const bins = details.locator(".bin-strip button");
   await bins.first().click();
   await bins.first().press("Shift+ArrowRight");
   assert.equal(await details.locator('.bin-strip button[aria-pressed="true"]').count(), 2);
+  await details.getByText(/4 matches · 4 events in this interval/u).waitFor();
+  await details.locator(".record-toggle").first().click();
+  await details.locator(".bin-strip button[data-marked]").waitFor();
   await button("View events in range").click();
   await details.locator(".range-filter").waitFor();
   await details.locator(".record-toggle").first().waitFor();
   await button("Sources").click();
   await details.getByText("2 sources", { exact: true }).waitFor();
   await button("Clear range").click();
+  await sources.locator(".source-row").first().press("End");
   await last.waitFor();
   await goToTab("DNS");
   const resolver = details.getByRole("region", { name: "Host resolver cache" });
@@ -501,9 +516,7 @@ try {
     await page.screenshot({ path: join(values.output, "netlog-sources-" + width + ".png") });
     await failed.press("Enter");
     await details.getByText("Attempt address", { exact: true }).waitFor();
-    const raw = details
-      .locator(".source-history")
-      .getByRole("button", { name: "Original JSON", exact: true });
+    const raw = failed.locator("..").getByRole("button", { name: "Original JSON", exact: true });
     await raw.click();
     await details.locator(".source-history pre").filter({ hasText: "-118" }).waitFor();
     await details.getByRole("button", { name: "Expand events", exact: true }).click();
@@ -547,7 +560,16 @@ try {
   await logo.waitFor();
   await workspace.locator("tr[data-session-id]").filter({ hasText: "/image.png" }).click();
   await workspace.getByRole("button", { name: "View NetLog events", exact: true }).click();
-  await details.getByText("This request and related sources", { exact: true }).waitFor();
+  const relatedActivity = details.getByRole("checkbox", { name: /Include related activity/u });
+  await relatedActivity.waitFor();
+  assert.equal(await relatedActivity.isChecked(), false);
+  await details.getByText("This request (4)", { exact: true }).waitFor();
+  await button("Response headers").click();
+  await details
+    .locator('.record-toggle[aria-expanded="true"]')
+    .filter({ hasText: /HTTP 200/u })
+    .waitFor();
+  await details.locator(".record-toggle").filter({ hasText: "→ SOCKET 31" }).click();
   await details.getByRole("button", { name: "Request 28:2", exact: true }).first().waitFor();
   assert.equal(await details.getByRole("button", { name: "Request 28:1", exact: true }).count(), 0);
   const socketLink = button("Related source SOCKET 31");
@@ -572,7 +594,7 @@ try {
   await socketLink.and(details.locator("button:focus")).waitFor();
   await button("Request 28:2").first().waitFor();
   assert.equal(await button("Request 28:1").count(), 0, "Back lost the redirect hop filter");
-  await button("Search all events").click();
+  await details.getByRole("button", { name: /Entire capture/u }).click();
   await details.getByRole("button", { name: "Sources", exact: true }).click();
   await details
     .getByRole("group", { name: "Recorded sources" })
@@ -632,6 +654,7 @@ try {
   await detached.screenshot({ path: join(values.output, "netlog-detached.png") });
   await selectForComparison("SOCKET 31", host);
   await button("Compare (2)", host).click();
+  await host.getByRole("checkbox", { name: "Group repeats" }).uncheck();
   await host.locator(".record-toggle").nth(11).waitFor();
   const comparedRequest = button("URL_REQUEST 28", host.locator(".comparison-key"));
   await host.locator(".record-toggle").nth(4).press("Enter");
@@ -774,6 +797,95 @@ try {
   await metadata.waitFor();
   assert.equal(JSON.parse(await metadata.innerText()).availability, "Not recorded");
   await checkImportedAlgorithms(workspace);
+
+  // Repeated decisions cross the native read limit. Exercise the full typed
+  // JSONL import and a match inside the collapsed run in a real WebView.
+  const cookies = join(values.output, "decisions.jsonl");
+  events.length = 0;
+  add(27, "URL_REQUEST", "URL_REQUEST_START_JOB", "BEGIN", {
+    method: "GET",
+    url: "https://cookie-test.example/style.css",
+  });
+  for (let i = 0; i < 60; i++) {
+    const status =
+      i < 55
+        ? "INCLUDE"
+        : i === 59
+          ? "INCLUDE, WARN_SAMESITE_UNSPECIFIED_CROSS_SITE_CONTEXT"
+          : "EXCLUDE_SAMESITE_LAX";
+    add(27, "URL_REQUEST", "COOKIE_INCLUSION_STATUS", "NONE", { operation: "send", status });
+  }
+  add(27, "URL_REQUEST", "HTTP_TRANSACTION_READ_RESPONSE_HEADERS", "NONE", {
+    headers: ["HTTP/1.1 200 OK"],
+  });
+  add(27, "URL_REQUEST", "SOCKET_POOL_BOUND_TO_SOCKET", "NONE", {
+    source_dependency: { id: 123, type: "SOCKET" },
+  });
+  add(123, "SOCKET", "SOCKET_ALIVE", "BEGIN");
+  add(27, "URL_REQUEST", "REQUEST_ALIVE", "END");
+  const constants = {
+    clientInfo: {
+      name: "Example Browser",
+      os_type: "Windows",
+      command_line: '"C:\\Program Files\\Example Browser\\example.exe" --profile-directory=Private',
+    },
+  };
+  await writeFile(
+    cookies,
+    [
+      { type: "constants", constants },
+      ...events.map((event) => ({ type: "event", event })),
+      { type: "end" },
+    ]
+      .map((r) => JSON.stringify(r))
+      .join("\n"),
+  );
+  await workspace.evaluate((traffic, path) => traffic.importTrace(path), cookies);
+  const stylesheet = workspace
+    .locator("tr[data-session-id]")
+    .filter({ hasText: "cookie-test.example" });
+  await stylesheet.filter({ hasText: "example.exe" }).click();
+  await button("View NetLog events", workspace).click();
+  const decisions = details
+    .locator(".event-group")
+    .filter({ hasText: /60 decisions · 56 included · 4 excluded · 1 warning/u });
+  await decisions.waitFor();
+  await decisions.click();
+  await details.locator('[data-record="1"]').waitFor();
+  await decisions.click();
+  await details.locator('[data-group="1"][aria-expanded="false"]').waitFor();
+  await decisions.click();
+  await details.getByRole("button", { name: "EXCLUDE_SAMESITE_LAX", exact: true }).click();
+  await details.locator('[data-record="56"][aria-expanded="true"]').press("Home");
+  await decisions.click();
+  await details.locator('[data-group="1"][aria-expanded="false"]').waitFor();
+  await search.fill("COOKIE_INCLUSION_STATUS");
+  await search.press("Enter");
+  await button("Sources").click();
+  await sources.locator(".source-row").first().click();
+  await details.locator('[data-record="1"][aria-expanded="true"]').waitFor();
+  await search.fill("EXCLUDE_SAMESITE");
+  await search.press("Enter");
+  await sources.locator(".source-row").first().click();
+  await details.locator('[data-record="56"][aria-expanded="true"]').waitFor();
+  await button("Next match").click();
+  await details.locator('[data-record="57"][aria-expanded="true"]').waitFor();
+  await details.locator('[data-source-link="related-123"]').click();
+  await button("Back to previous source").click();
+  await details.getByText("Match 2 of 4", { exact: true }).waitFor();
+  await button("Previous match").click();
+  await details.locator('[data-record="56"][aria-expanded="true"]').waitFor();
+  // The first search term occurs later, inside the folded cookie group.
+  await search.fill("WARN_SAMESITE URL_REQUEST_START_JOB");
+  await search.press("Enter");
+  await sources.locator(".source-row").first().click();
+  await details.locator('[data-record="0"][aria-expanded="true"]').waitFor();
+  await button("Next match").press("Enter");
+  await details.locator('[data-record="60"][aria-expanded="true"]').waitFor();
+  await details.getByText("Match 2 of 2", { exact: true }).waitFor();
+  await button("Previous match").click();
+  await details.locator('[data-record="0"][aria-expanded="true"]').waitFor();
+  await button("Close").click();
   async function filterSelect(value) {
     await details.getByRole("combobox", { name: "Event type" }).selectOption(value);
   }

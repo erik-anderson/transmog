@@ -2773,6 +2773,8 @@ impl Application {
         let mut detail = inspector::session_detail(&self.service, self.body_store.as_ref(), id)?;
         if let Some(entry) = self.traces.entry(id) {
             let native = entry.raw_headers.is_none();
+            self.traces
+                .apply_exporter(&entry.trace_id, &mut detail.caller);
             detail.trace_id = Some(entry.trace_id);
             detail.original_id = Some(entry.original_id);
             if let Some(number) = entry.original_number {

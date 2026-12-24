@@ -1176,6 +1176,70 @@ async fn netlog_checkpoint_respects_clear_and_unrelated_undo_expiry() {
 }
 
 #[tokio::test]
+async fn netlog_exporter_follows_capture_details_and_process_filters() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = app(root.path());
+    let file = root.path().join("browser.netlog");
+    let log = serde_json::json!({
+        "constants":{"clientInfo":{"name":"Browser","command_line":"/opt/private/example --profile=hidden"}},
+        "events":[{"source":{"type":"URL_REQUEST","id":7}, "type":"URL_REQUEST_START_JOB",
+            "phase":"PHASE_BEGIN","time":"1","params":{"method":"GET","url":"https://site.invalid/"}}]
+    });
+    std::fs::write(&file, log.to_string()).unwrap();
+    workspace
+        .import_trace(request(&file), Arc::new(|_| {}))
+        .await
+        .unwrap();
+    let check = |workspace: &crate::Application, included: bool| {
+        let page = workspace
+            .query_sessions(crate::SessionQueryInput {
+                filters: vec![crate::SessionColumnFilter {
+                    column: crate::workspace::TrafficColumn::Process,
+                    operator: crate::FilterOperator::Equals,
+                    value: "example".into(),
+                }],
+                search: Some("example".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.sessions.len(), usize::from(included));
+        let all = workspace
+            .query_sessions(crate::SessionQueryInput::default())
+            .unwrap();
+        let row = &all.sessions[0];
+        assert_eq!(
+            row.caller.process_name.as_deref(),
+            included.then_some("example")
+        );
+        assert_eq!(row.caller.process_id, None);
+        assert_eq!(
+            row.caller,
+            workspace.session_detail(&row.id).unwrap().caller
+        );
+    };
+    check(&workspace, true);
+    for include in [true, false] {
+        let file = root.path().join(format!("browser-{include}.tmcap"));
+        workspace
+            .save_traffic_trace(
+                file.clone(),
+                crate::TraceSaveOptions {
+                    include_original_context: include,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let restored = app(&root.path().join(format!("restored-{include}")));
+        restored
+            .import_trace(request(&file), Arc::new(|_| {}))
+            .await
+            .unwrap();
+        check(&restored, include);
+    }
+}
+
+#[tokio::test]
 async fn netlog_request_links_remain_scoped_after_native_save_and_reopen() {
     let root = tempfile::tempdir().unwrap();
     let workspace = app(root.path());
@@ -1280,6 +1344,20 @@ async fn netlog_request_links_follow_traffic_removal_and_undo() {
             )
             .unwrap()
     };
+    let window = || {
+        workspace
+            .netlog_events(
+                &trace.id,
+                &NetlogEventQuery {
+                    window: Some(crate::netlog_evidence::WindowRequest::default()),
+                    search: Some(removed.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .matched
+    };
+    assert_eq!(window(), Some(1));
     assert_eq!(search(&removed).events[0].requests[0].id, removed);
 
     workspace
@@ -1290,6 +1368,7 @@ async fn netlog_request_links_follow_traffic_removal_and_undo() {
     assert_eq!(workspace.netlog_request_link(&trace.id, "7:1"), None);
     assert_eq!(available(), ["8:1"]);
     assert_eq!(search(&removed).total, 0);
+    assert_eq!(window(), Some(0));
     let original = search("7:1");
     assert_eq!(original.total, 1);
     assert!(original.events[0].requests.is_empty());
@@ -1325,6 +1404,7 @@ async fn netlog_request_links_follow_traffic_removal_and_undo() {
         .await
         .unwrap();
     assert_eq!(search(&removed).events[0].requests[0].id, removed);
+    assert_eq!(window(), Some(1));
 }
 
 #[tokio::test]

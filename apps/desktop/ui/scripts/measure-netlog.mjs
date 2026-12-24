@@ -212,6 +212,76 @@ try {
       evidence.coverage.eventCount = trace.context?.netlog?.eventCount ?? null;
       evidence.coverage.indexedEventCount = trace.context?.netlog?.indexedEventCount ?? null;
     }
+    if (trace.context?.netlog?.indexedEventCount >= 100000) {
+      await setPhase("windows-" + cycle);
+      await workspace.evaluate((traffic, id) => traffic.showTraceMetadata(id), trace.id);
+      const dialog = page.getByRole("dialog", { name: "Capture details", exact: true });
+      await dialog.getByRole("tab", { name: "Events", exact: true }).click();
+      const history = dialog.locator(".source-history");
+      await history.locator("[data-position]").first().waitFor({ timeout: 120000 });
+      const count = await history.evaluate((el) => el.closest("netlog-diagnostics").eventCount);
+      const samples = [];
+      for (const index of [Math.floor(count / 2), 0, count - 1, Math.floor(count * 0.37)]) {
+        const start = performance.now();
+        const sample = await history.evaluate(async (pane, index) => {
+          const viewer = pane.closest("netlog-diagnostics");
+          await viewer.seek(index);
+          const deadline = performance.now() + 30000;
+          while (
+            !pane.querySelector('[data-position="' + index + '"]') &&
+            performance.now() < deadline
+          ) {
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          const positions = [...pane.querySelectorAll("li [data-position]")].map((row) =>
+            Number(row.dataset.position),
+          );
+          return {
+            index,
+            first: positions[0],
+            last: positions.at(-1),
+            mounted: positions.length,
+            found: positions.includes(index),
+            continuous: positions.every((n, i) => i === 0 || n === positions[i - 1] + 1),
+          };
+        }, index);
+        samples.push({ ...sample, ms: performance.now() - start });
+        assert.ok(
+          sample.found && sample.continuous && sample.mounted < 150,
+          JSON.stringify(sample),
+        );
+      }
+      const rangeMs = await workspace.evaluate(async (traffic, n) => {
+        const view = traffic.metadataEventBrowser;
+        const timings = [];
+        for (const startMs of [0, Math.floor(n / 2), n - 30]) {
+          const start = performance.now();
+          const result = await window.__TAURI_INTERNALS__.invoke("netlog_events", {
+            traceId: view.traceId,
+            query: { window: { fold: true }, startMs, endMs: startMs + 30, chronological: true },
+          });
+          if (result.matched !== 30) throw new Error("Range count mismatch");
+          timings.push(performance.now() - start);
+        }
+        return timings;
+      }, trace.context.netlog.indexedEventCount);
+      let expandMs = null;
+      if (count < trace.context.netlog.indexedEventCount) {
+        // The large-body fixture ends with consecutive measured reads.
+        await history.evaluate((h) => {
+          const view = h.closest("netlog-diagnostics");
+          return view.seek(view.eventCount - 1).then(() => undefined);
+        });
+        const group = history.locator(".event-group").last();
+        await group.waitFor();
+        const start = performance.now();
+        await group.click();
+        await history.locator('.event-group[aria-expanded="true"]').waitFor({ timeout: 60000 });
+        expandMs = performance.now() - start;
+      }
+      evidence.windows = { count, samples, rangeMs, expandMs, heapBytes: await heap() };
+      await dialog.getByRole("button", { name: "Close", exact: true }).click();
+    }
     await setPhase(`clearing-${cycle}`);
     await workspace.getByRole("button", { name: "Clear all", exact: true }).click();
     await page.waitForFunction(() => {

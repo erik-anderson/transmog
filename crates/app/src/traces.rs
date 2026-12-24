@@ -922,6 +922,47 @@ impl TraceRegistry {
     pub(crate) fn entry(&self, id: &str) -> Option<TraceEntry> {
         self.lock().entries.get(id).cloned()
     }
+    // The capture summary also survives TMCap copies with capture details.
+    pub(crate) fn apply_exporter(
+        &self,
+        trace: &str,
+        caller: &mut crate::sessions::ClientIdentityView,
+    ) {
+        if caller.kind != "local-unknown"
+            || caller.process_id.is_some()
+            || caller.process_name.is_some()
+        {
+            return;
+        }
+        let state = self.lock();
+        let Some(source) = state.metadata.get(trace) else {
+            return;
+        };
+        let Some(fields) = source.context["netlog"]["browser"].as_array() else {
+            return;
+        };
+        for (label, kind) in [
+            ("NetLog exporter", "netlog-exporter"),
+            ("Browser", "netlog-browser"),
+            ("Product", "netlog-browser"),
+        ] {
+            if let Some(name) = fields
+                .iter()
+                .find(|field| field["label"] == label)
+                .and_then(|field| field["value"].as_str())
+                .filter(|name| {
+                    !name.is_empty()
+                        && name.len() <= 255
+                        && !name.contains(['/', '\\', ':'])
+                        && !name.contains(char::is_control)
+                })
+            {
+                caller.kind = kind;
+                caller.process_name = Some(name.to_owned());
+                return;
+            }
+        }
+    }
     pub(crate) fn target_missing(&self, id: ExchangeId) -> bool {
         self.lock()
             .entries
@@ -4714,6 +4755,44 @@ fn netlog_preview_clock(constants: &Value) -> Option<Value> {
         .then(|| serde_json::json!({"clientInfo":{"numericDate":date},"timeTickOffset":offset}))
 }
 
+// Limit each variable-size diagnostic collection independently. The full
+// summary stays in the capture and the event index can still find all sources.
+fn netlog_summary_preview(summary: &Value) -> Option<Value> {
+    let summary = summary.as_object()?;
+    let mut preview = serde_json::Map::new();
+    let mut shortened = false;
+    for (name, value) in summary {
+        if name == "requests"
+            && serde_json::to_writer(
+                &mut PreviewAllowance(crate::netlog_evidence::MAX_REQUEST_EVIDENCE_BYTES),
+                value,
+            )
+            .is_err()
+        {
+            shortened = true;
+            preview.insert("requestEvidencePaged".into(), true.into());
+            continue;
+        }
+        if matches!(name.as_str(), "dns" | "connections")
+            && let Some(rows) = value.as_array()
+        {
+            let mut allowance = PreviewAllowance(TEXT_PAGE_BYTES);
+            let count = rows
+                .iter()
+                .take_while(|row| serde_json::to_writer(&mut allowance, row).is_ok())
+                .count();
+            if count < rows.len() {
+                shortened = true;
+                preview.insert(format!("{name}Total"), rows.len().into());
+                preview.insert(name.clone(), Value::Array(rows[..count].to_vec()));
+                continue;
+            }
+        }
+        preview.insert(name.clone(), value.clone());
+    }
+    shortened.then_some(Value::Object(preview))
+}
+
 fn metadata_preview(context: &Value, notes: &mut Vec<String>) -> Option<Value> {
     let shortened = "Capture information is shortened in the preview.";
     let Some(source) = context.as_object() else {
@@ -4739,25 +4818,11 @@ fn metadata_preview(context: &Value, notes: &mut Vec<String>) -> Option<Value> {
                 .filter(|(key, _)| state.is_none() || key.as_str() != "polledData"),
         )
         .filter_map(|(key, value)| {
-            // Saved traces can retain observations for every request. Fetch
-            // those individually instead of putting the entire map in each IPC reply.
             if key == "netlog"
-                && let Some(summary) = value.as_object()
-                && let Some(requests) = summary.get("requests")
-                && serde_json::to_writer(
-                    &mut PreviewAllowance(crate::netlog_evidence::MAX_REQUEST_EVIDENCE_BYTES),
-                    requests,
-                )
-                .is_err()
+                && let Some(preview) = netlog_summary_preview(value)
             {
-                let mut preview: serde_json::Map<_, _> = summary
-                    .iter()
-                    .filter(|(name, _)| name.as_str() != "requests")
-                    .map(|(name, value)| (name.clone(), value.clone()))
-                    .collect();
-                preview.insert("requestEvidencePaged".into(), true.into());
                 omitted = true;
-                return Some((key.clone(), Value::Object(preview)));
+                return Some((key.clone(), preview));
             }
             if !matches!(
                 key.as_str(),
@@ -5341,6 +5406,27 @@ mod tests {
             Value::String("x".repeat(TEXT_PAGE_BYTES));
         let preview = metadata_preview(&context, &mut Vec::new()).unwrap();
         assert!(preview.get("constants").is_none());
+    }
+
+    #[test]
+    fn netlog_preview_bounds_source_collections_without_losing_counts() {
+        let row = serde_json::json!({"sourceId":3,"fields":["x".repeat(1024)]});
+        let context = serde_json::json!({"netlog":{
+            "connections":vec![row.clone();512],
+            "dns":vec![row;512],
+            "indexedEventCount":1024,
+            "requests": {"7:1":{"status":200}},
+        }});
+        let preview = metadata_preview(&context, &mut vec![]).unwrap();
+        let summary = &preview["netlog"];
+        for key in ["dns", "connections"] {
+            let count = summary[key].as_array().unwrap().len();
+            assert!((1..512).contains(&count));
+            assert_eq!(summary[format!("{key}Total")], 512);
+            assert_eq!(context["netlog"][key].as_array().unwrap().len(), 512);
+        }
+        assert_eq!(summary["indexedEventCount"], 1024);
+        assert_eq!(summary["requests"]["7:1"]["status"], 200);
     }
 
     #[test]

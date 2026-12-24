@@ -279,10 +279,27 @@ It verifies that each temporary-mode import uses NetLog storage files and saves
 the measurements before reporting a build that did not use them.
 Separate cases recover a 48 MiB body and retain
 8,000 requests. The probe samples native private bytes and temporary disk usage,
-then records post-import memory, WebView heap after collection, and first-page,
+then records post-import memory, WebView heap after collection, and initial,
 rare-term, absent-term and scoped-search latency. It opens the late event from
 search and from the associated request finding. The disk samples include temporary
 record, body and index files, including intermediate runs used to order sources.
+
+The `windows` measurements exercise the same virtual list as the desktop.
+Check `samples` for seek latency, consecutive positions and mounted row
+counts, `rangeMs` for changes of time range and `expandMs` for expansion
+of repeated transfers in the large-body case. `heapBytes` records the
+WebView heap. Compare native memory for these phases separately from import.
+The first query builds an ordered list of record numbers in Rust. Seeking
+reuses that order and projects at most 50 records per read. Each capture
+keeps the current order and up to two older orders, dropping older ones
+when their combined estimate with the current order exceeds 32 MiB.
+A single large result can exceed that estimate. The viewer's retained memory
+estimate includes the cached record numbers, search terms, grouping data and
+request summaries. Clear releases these results even when Undo is available.
+
+For the timeline, import pairs socket lifetimes and sorts the start and end
+times separately. Zoom uses binary searches to find sockets already open at
+the start of each column and scans only changes within the selection.
 
 Plain imports keep 34 bytes of event metadata and reserve up to eight bytes
 per record for source order, plus one byte per record for the substring prefilter.
@@ -297,6 +314,37 @@ Use `--viewer` to exercise file release when the capture viewer closes.
 capture, rare and absent search results, request and source filters, and
 temporary-file release. It checks the proposed 32 MiB peak-memory delta for
 the plain NetLog pairs. Compare the memory and temporary-file modes separately.
+
+### Virtual history measurements
+
+A Windows 11 WebView2 run using a local unoptimized desktop build and
+memory storage measured four seeks per log, to the middle, beginning,
+end and 37% of the result. Each sample reached the target and mounted
+consecutive rows. Range timings measure three native interval queries. These use binary
+search on the chronological index. Short source histories use the source
+index and merge records by timestamp, with untimed events last.
+Native memory here is peak private memory during navigation.
+
+| Source layout | Events | Mounted rows | Seek (ms) | Range (ms) | WebView heap (MiB) | Native (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| One heavily used source | 100,000 | 22–29 | 33–36 | 4–8 | 9.26 | 33.6 |
+| One heavily used source | 1,000,000 | 18–29 | 35–62 | 6–7 | 9.31 | 85.0 |
+| Many sources | 100,000 | 22–29 | 34–43 | 5–6 | 9.25 | 55.6 |
+| Many sources | 1,000,000 | 18–29 | 26–64 | 4–6 | 9.29 | 299.4 |
+
+In the 48 MiB body fixture, 768 consecutive reads occupied one row.
+Opening it took 875 ms. Group expansion reuses the query's order and
+requests original records only around the current position.
+
+The native source index grows with the number of distinct sources.
+Import peaked at 83.9 MiB for one heavily used source and 306.9 MiB
+for the million-event case with nearly one source per event. Deferring
+empty socket summaries, sharing type names and allocating source details
+on demand reduced the latter peak from 915.4 MiB on the same fixture. Both
+debug runs exceeded the proposed 32 MiB growth target for import.
+Use a release build to qualify changes against that target.
+
+### Historical import comparison
 
 The Windows 11 reference run below used the same fixture files with eight
 retained requests and compared the bundled SQLite build with the Rust index.

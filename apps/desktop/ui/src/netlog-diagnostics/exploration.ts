@@ -14,46 +14,67 @@ const numeric = (value: unknown): number | null => {
 };
 const text = (v: unknown) => (typeof v === "string" || typeof v === "number" ? String(v) : "");
 
+function searchTokens(input: string) {
+  return input.match(/-?"(?:[^"\\]|\\.)*"|\S+/gu) ?? [];
+}
+
+export function withoutSourceSort(input: string) {
+  return searchTokens(input)
+    .filter((token) => !/^-?sort:\S+/iu.test(token))
+    .join(" ");
+}
+
 export function parseSearch(input: string) {
   const sourceTypes: string[] = [],
-    sourceIds: string[] = [];
-  let failuresOnly = false;
-  let sourceSort = "";
-  let sortError = "";
-  const search = input
-    .replace(
-      /(^|\s)(-?)sort:(\S+)/giu,
-      (_original: string, _prefix: string, inverse: string, value: string) => {
-        const key = value.toLowerCase();
-        if (!["duration", "start", "records"].includes(key)) {
-          sortError = "Sort sources by duration, start or records.";
-        } else {
-          sourceSort = (inverse ? "" : "-") + key;
-        }
-        return "";
-      },
-    )
-    .replace(
-      /(^|\s)(type|id|is):(\S+)/giu,
-      (original: string, _prefix: string, key: string, value: string) => {
-        const field = key.toLowerCase();
-        if (field === "is") {
-          if (value.toLowerCase() !== "error") {
-            return original;
-          }
-          failuresOnly = true;
-        } else {
-          const parts = value.split(",");
-          if (parts.some((item) => !item)) {
-            return original;
-          }
-          (field === "type" ? sourceTypes : sourceIds).push(...parts);
-        }
-        return "";
-      },
-    )
-    .trim();
-  return { sourceTypes, sourceIds, failuresOnly, search, sourceSort, sortError };
+    sourceIds: string[] = [],
+    words: string[] = [],
+    exclude: string[] = [];
+  let failuresOnly = false,
+    active = false,
+    sourceSort = "",
+    sortError = "";
+  for (const token of searchTokens(input)) {
+    const negative = token.startsWith("-") && token.length > 1;
+    const value = negative ? token.slice(1) : token;
+    const quoted = value.startsWith('"') && value.endsWith('"');
+    const word = value.replace(/^"|"$/gu, "").replace(/\\(["\\])/gu, "$1");
+    if (!word.trim()) {
+      continue;
+    }
+    const [key = "", ...rest] = value.toLowerCase().split(":");
+    const arg = rest.join(":");
+    if (key === "sort" && arg) {
+      if (["duration", "start", "records", "desc", "type", "active", "id"].includes(arg)) {
+        const descending = ["duration", "records", "active"].includes(arg);
+        sourceSort = (descending !== negative ? "-" : "") + arg;
+      } else {
+        sortError = "Sort sources by id, type, desc, active, duration, start or records.";
+      }
+    } else if (negative) {
+      // Preserve literal exclusions for the native filter parser. In
+      // particular, -"is:error" searches the text of the record.
+      exclude.push(quoted ? '"' + word + '"' : word);
+    } else if (key === "is" && arg === "error") {
+      failuresOnly = true;
+    } else if (key === "is" && arg === "active") {
+      active = true;
+    } else if ((key === "id" || key === "type") && arg.split(",").every(Boolean)) {
+      (key === "id" ? sourceIds : sourceTypes).push(...value.slice(key.length + 1).split(","));
+    } else {
+      words.push(word);
+    }
+  }
+  return {
+    sourceTypes,
+    sourceIds,
+    failuresOnly,
+    active,
+    search: words.shift() ?? "",
+    terms: words,
+    exclude,
+    sourceSort,
+    sortError,
+  };
 }
 
 export function clockOffset(constants: unknown) {
@@ -246,6 +267,7 @@ export interface Interval {
   startMs?: number;
   endMs?: number;
   earlierOnly?: boolean;
+  untimedOnly?: boolean;
   label: string;
 }
 export function timeBins(
@@ -271,6 +293,7 @@ export function timeBins(
       clock,
       description: [label, clock, ...counts].filter(Boolean).join(" · "),
       selected: false,
+      marked: false,
       tabIndex: index === 0 ? 0 : -1,
     };
   });

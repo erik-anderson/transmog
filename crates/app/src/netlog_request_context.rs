@@ -259,7 +259,12 @@ fn attempt_start(
             _ => {}
         }
     }
-    Ok(single)
+    Ok(single.filter(|begin| {
+        begin
+            .timestamp_ms
+            .zip(end.timestamp_ms)
+            .is_none_or(|(start, stop)| start <= stop)
+    }))
 }
 
 fn append_attempt_start(finding: &mut NetlogFinding, start: Option<NetlogEvent>) {

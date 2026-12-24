@@ -941,6 +941,7 @@ pub(crate) fn summarize_with_trace(
                 Some(blind),
             );
         }
+        traces.apply_exporter(&entry.trace_id, &mut row.caller);
         row.trace_id = Some(entry.trace_id);
         if !entry.protocol_known {
             row.protocol = "Unavailable".into();

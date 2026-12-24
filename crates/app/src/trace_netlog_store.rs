@@ -563,6 +563,7 @@ const SYNTHETIC: u64 = 1 << 63;
 const SEARCH_BLOCK_ROWS: usize = 256;
 const SEARCH_BLOCK_BYTES: usize = 256;
 const ORDER_BLOCK_ROWS: usize = 256;
+pub(super) const HAS_DETAILS: u16 = 1 << 15;
 const HAS_SOURCE: u16 = 1 << 0;
 pub(super) const IS_REQUEST: u16 = 1 << 1;
 pub(super) const IS_SOCKET: u16 = 1 << 2;
@@ -608,6 +609,10 @@ impl Event {
 
     pub(crate) fn category(self) -> &'static str {
         CATEGORIES[usize::from((self.flags() >> 8) & 7)]
+    }
+
+    pub(crate) fn has_details(self) -> bool {
+        self.flags() & HAS_DETAILS != 0
     }
 
     pub(crate) fn earlier(self) -> bool {
@@ -677,6 +682,8 @@ pub(crate) struct Request {
     pub(crate) status: Option<u16>,
     pub(crate) cached: bool,
     pub(crate) outcome: Option<usize>,
+    pub(crate) sent_headers: Option<usize>,
+    pub(crate) received_headers: Option<usize>,
     pub(crate) response_read_error: Option<usize>,
     pub(crate) observations: String,
     pub(crate) diagnostic_observations: bool,
@@ -864,7 +871,7 @@ enum SourceOrder {
 #[derive(Clone, Copy)]
 pub(crate) struct OrderedEvent {
     id: u64,
-    source: u64,
+    pub(crate) source: u64,
     time: f64,
     flags: u16,
 }
@@ -905,6 +912,14 @@ impl OrderedEvent {
         self.id & SYNTHETIC != 0
     }
 
+    pub(crate) fn chronological_time(self) -> f64 {
+        if self.time.is_finite() {
+            self.time
+        } else {
+            f64::INFINITY
+        }
+    }
+
     pub(crate) fn position(self, ordered_by_time: bool) -> Position {
         event_position(
             ordered_by_time,
@@ -938,9 +953,9 @@ impl Source {
     }
 
     fn include(&mut self, event: OrderedEvent) {
+        self.timed &= event.time.is_finite();
         if !event.synthetic() {
             self.first = self.first.min(event.record());
-            self.timed &= event.time.is_finite();
             self.flags |= event.flags;
         }
     }
@@ -1028,9 +1043,9 @@ fn summarize_order(
         for index in start..count.min(start + ORDER_BLOCK_ROWS) {
             let event = rows.get(index)?;
             flags |= event.flags;
+            timed &= event.time.is_finite();
             if !event.synthetic() {
                 first = first.min(event.record());
-                timed &= event.time.is_finite();
             }
         }
         let mut row = [0; ORDER_BLOCK_BYTES];
@@ -1377,6 +1392,14 @@ impl<'a> Reader<'a> {
         check(self.canceled)
     }
 
+    pub(crate) fn sort_rows<T: Copy>(
+        &self,
+        rows: &mut [T],
+        compare: impl Fn(&T, &T) -> std::cmp::Ordering,
+    ) -> Result<(), AppError> {
+        sort_memory(rows, self.canceled, compare)
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.data.events.len()
     }
@@ -1409,8 +1432,24 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        keys.sort_unstable_by(|&a, &b| compare_position(a, b));
+        self.sort_rows(&mut keys, |&a, &b| compare_position(a, b))?;
         keys.dedup_by_key(|key| key.1);
+        Ok(keys.into_iter().map(|(_, record)| record).collect())
+    }
+
+    // Use the source index for sparse histories. Mixed timed and untimed
+    // sources can be in recording order, so merge on the capture clock.
+    pub(crate) fn history_records(&self, sources: &[u64]) -> Result<Vec<usize>, AppError> {
+        let mut keys = Vec::new();
+        for &id in sources {
+            let mut rows = self.ordered(id, false, None, OrderFilter::All)?;
+            while let Some(row) = rows.next()? {
+                if !row.synthetic() && row.flags & HAS_SOURCE != 0 {
+                    keys.push((row.chronological_time(), row.record()));
+                }
+            }
+        }
+        keys.sort_unstable_by(|&a, &b| compare_position(a, b));
         Ok(keys.into_iter().map(|(_, record)| record).collect())
     }
 
@@ -1420,6 +1459,8 @@ impl<'a> Reader<'a> {
         &mut self,
         after: Option<usize>,
         before: Option<usize>,
+        start_ms: Option<f64>,
+        end_ms: Option<f64>,
     ) -> Result<impl DoubleEndedIterator<Item = Result<usize, AppError>> + 'a, AppError> {
         let mut order = self
             .data
@@ -1434,8 +1475,23 @@ impl<'a> Reader<'a> {
             let key = self.timestamp_key(record)?;
             lower_bound(0..self.len(), |i| Ok(time_key(&rows.get(i)?) < key))
         };
-        let start = after.map(&mut locate).transpose()?.map_or(0, |i| i + 1);
-        let stop = before.map(locate).transpose()?.unwrap_or(self.len());
+        let mut start = after.map(&mut locate).transpose()?.map_or(0, |i| i + 1);
+        let mut stop = before.map(locate).transpose()?.unwrap_or(self.len());
+        // Both index layouts put untimed records last. Bisect on time only
+        // so ties at the start are included and ties at the end are excluded.
+        let mut earlier = |i, tick| {
+            let time = match &mut order {
+                Some(rows) => time_key(&rows.get(i)?).0,
+                None => self.timestamp_key(i)?.0,
+            };
+            Ok(time < tick)
+        };
+        if let Some(tick) = start_ms {
+            start = lower_bound(start..stop.max(start), |i| earlier(i, tick))?;
+        }
+        if let Some(tick) = end_ms {
+            stop = lower_bound(start..stop.max(start), |i| earlier(i, tick))?;
+        }
         Ok((start..stop).map(move |i| match &mut order {
             Some(rows) => Ok(usize_at(&rows.get(i)?, 8)),
             None => Ok(i),
@@ -1450,7 +1506,7 @@ impl<'a> Reader<'a> {
         after: Option<usize>,
         before: Option<usize>,
     ) -> Result<
-        impl DoubleEndedIterator<Item = Result<Option<(u64, usize)>, AppError>> + use<'a>,
+        impl DoubleEndedIterator<Item = Result<Option<OrderedEvent>, AppError>> + use<'a>,
         AppError,
     > {
         let mut rows = self.data.order.reader(&self.data.events, &self.data.ends)?;
@@ -1469,7 +1525,7 @@ impl<'a> Reader<'a> {
         };
         Ok((first..stop).map(move |i| {
             let event = rows.get(i)?;
-            Ok((!event.synthetic()).then(|| (event.source, event.record())))
+            Ok((!event.synthetic()).then_some(event))
         }))
     }
 
@@ -1540,11 +1596,7 @@ impl<'a> Reader<'a> {
                     continue;
                 }
                 total += 1;
-                let time = if row.time.is_finite() {
-                    row.time
-                } else {
-                    f64::INFINITY
-                };
+                let time = row.chronological_time();
                 let key = (time, row.record());
                 if cursor.is_some_and(|c| if reverse { key >= c } else { key <= c }) {
                     continue;
@@ -1608,9 +1660,9 @@ impl<'a> Reader<'a> {
         &mut self,
         record: usize,
         meta: Event,
-    ) -> Result<[u64; 7], AppError> {
+    ) -> Result<[u64; 10], AppError> {
         if meta.flags() & HAS_ACTIVITY == 0 {
-            return Ok([0, 0, 0, 0, 0, u64::from(meta.failed()), 1]);
+            return Ok([0, 0, 0, 0, 0, u64::from(meta.failed()), 1, 0, 0, 0]);
         }
         let (value, original) = self.value(record, meta.range(), false)?;
         let event = super::netlog::project_record(&self.names, record, original, &value);
@@ -1625,13 +1677,17 @@ impl<'a> Reader<'a> {
         record: usize,
         meta: Event,
     ) -> Result<NetlogEvent, AppError> {
+        self.projected_value(record, meta).map(|(event, _)| event)
+    }
+
+    pub(super) fn projected_value(
+        &mut self,
+        record: usize,
+        meta: Event,
+    ) -> Result<(NetlogEvent, Value), AppError> {
         let (value, original) = self.value(record, meta.range(), false)?;
-        Ok(super::netlog::project_record(
-            &self.names,
-            record,
-            original,
-            &value,
-        ))
+        let event = super::netlog::project_record(&self.names, record, original, &value);
+        Ok((event, value))
     }
 
     pub(super) fn value(
@@ -1658,7 +1714,9 @@ impl<'a> Reader<'a> {
             return Ok(None);
         }
         let row = self.ends.get(index)?;
-        Ok((usize_at(&row, 0) == record).then(|| f64_at(&row, 8)))
+        Ok((usize_at(&row, 0) == record)
+            .then(|| f64_at(&row, 8))
+            .filter(|time| time.is_finite()))
     }
 
     pub(crate) fn ordered(

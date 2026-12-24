@@ -65,6 +65,8 @@ export interface NetlogSummary {
   tlsFailures: number;
   browser: NetlogField[];
   extensions: NetlogField[];
+  dnsTotal: number;
+  connectionsTotal: number;
   dns: NetlogSummarySource[];
   connections: NetlogSummarySource[];
   requests: Record<string, unknown>;
@@ -86,6 +88,7 @@ export interface SnapshotSection {
 }
 
 export interface SourceInfo {
+  active?: boolean;
   matchingRequestIds?: string[];
   hops: Array<{
     originalId: string;
@@ -142,7 +145,33 @@ export interface NetlogEvent {
   rawAvailable: boolean;
 }
 
+export interface RequestScope {
+  destination: string;
+  host: string | null;
+  status: number | null;
+  previous: string | null;
+  next: string | null;
+  direct: number;
+  related: number;
+  jumps: Array<[string, number]>;
+}
+export interface RowDetail {
+  group: string | null;
+  shared: boolean;
+  reasons: Array<[string, number]>;
+  expanded: boolean;
+  depth: number;
+  related: boolean;
+}
 export interface NetlogEventPage {
+  window?: {
+    start: number;
+    rows: number;
+    focus: number | null;
+    revealed: number | null;
+    request: RequestScope | null;
+    details: RowDetail[];
+  };
   activity?: { bins: unknown; width: number; lastTick: number | null };
   matched?: number;
   nextCursor: number | null;
@@ -182,6 +211,7 @@ export interface NetlogRequestContext {
 }
 
 export interface NetlogNavigation {
+  related?: boolean;
   originalRequestId?: string;
   sourceId?: NetlogSourceId;
   records?: number[];

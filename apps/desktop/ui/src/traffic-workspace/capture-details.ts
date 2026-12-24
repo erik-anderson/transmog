@@ -289,6 +289,8 @@ function normalizeNetlog(
     tlsFailures: count(raw.tlsFailures),
     browser: fields(raw.browser),
     extensions: fields(raw.extensions),
+    dnsTotal: count(raw.dnsTotal),
+    connectionsTotal: count(raw.connectionsTotal),
     dns: sources(raw.dns),
     connections: sources(raw.connections),
     requests: record(raw.requests) ?? {},

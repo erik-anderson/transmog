@@ -2634,6 +2634,7 @@ await page.addInitScript(
                   JSON.stringify(event).toLowerCase().includes(query.search.toLowerCase())),
             );
             if (
+              (state.deferNetlogMore && query.requestOffset > 0) ||
               state.deferNetlogSearch === query.search ||
               (query.sourceId != null && state.deferNetlogSource === query.sourceId) ||
               (query.failuresOnly && state.deferNetlogFailures === query.category)
@@ -2641,22 +2642,12 @@ await page.addInitScript(
               await new Promise((resolve) => (state.releaseNetlogSearch = resolve));
               state.netlogSearchReturned = true;
             }
-            const start =
-              query.focusRecord != null
-                ? events.findIndex((event) => event.index === query.focusRecord)
-                : query.before != null
-                  ? Math.max(
-                      0,
-                      events.findIndex((event) => event.index >= query.before) - query.limit,
-                    )
-                  : Math.max(
-                      0,
-                      events.findIndex((event) => event.index > (query.after ?? -1)),
-                    );
-            const limit =
-              state.netlogShortPageAfter != null && query.after === state.netlogShortPageAfter
-                ? 23
-                : query.limit;
+            const focus =
+              query.focusRecord == null
+                ? -1
+                : events.findIndex((event) => event.index === query.focusRecord);
+            const start = focus < 0 ? (query.window?.start ?? 0) : Math.max(0, focus - 15);
+            const limit = state.netlogShortRead ? 23 : query.limit;
             const page = events.slice(start, start + limit).map((event) => {
               const offset = query.requestOffset ?? 0;
               return {
@@ -2666,6 +2657,15 @@ await page.addInitScript(
               };
             });
             return {
+              window: query.window && {
+                rows: events.length,
+                start,
+                focus: focus < 0 ? null : focus,
+                details: page.map(() => ({ depth: 0 })),
+                request: query.originalRequestId
+                  ? { destination: "GET /", direct: events.length, related: 0, jumps: [] }
+                  : null,
+              },
               matched: query.countMatches ? events.length : undefined,
               nextCursor: start + page.length < events.length ? page.at(-1).index : null,
               previousCursor: start > 0 ? page[0].index : null,

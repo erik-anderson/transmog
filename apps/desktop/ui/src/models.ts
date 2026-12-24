@@ -38,7 +38,7 @@ export interface DesktopBootstrap {
 }
 
 export interface ClientIdentity {
-  kind: "local-process" | "local-unknown" | "remote";
+  kind: "local-process" | "local-unknown" | "remote" | "netlog-exporter" | "netlog-browser";
   processName: string | null;
   processId: number | null;
 }

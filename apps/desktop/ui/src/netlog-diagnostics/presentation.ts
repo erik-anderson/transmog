@@ -144,6 +144,15 @@ export function recordLine(event: NetlogEvent, source?: SourceInfo | null) {
     address,
     status ? "HTTP " + status : "",
     lookup("ALPN"),
+    lookup("Bytes") != null ? lookup("Bytes") + " B" : "",
+    lookup("Cookie operation"),
+    lookup("Cookie decision"),
+    ...event.fields
+      .filter((f) => f.label === "Cookie exclusion" || f.label === "Cookie warning")
+      .map((f) => f.value),
+    ...(event.dependencies ?? []).map(
+      (d) => "→ " + d.sourceType + " " + (d.sourceDisplayId ?? d.sourceId),
+    ),
     error,
   ]
     .filter(Boolean)
@@ -299,10 +308,21 @@ function value(input: unknown): string {
   }
   return "";
 }
+function httpSettings(input: unknown) {
+  return Object.entries(record(input))
+    .flatMap(([key, n]) =>
+      /^[A-Z0-9_]+$/u.test(key) && (typeof n === "number" || typeof n === "boolean")
+        ? [key + " " + n]
+        : [],
+    )
+    .join(", ");
+}
 function facts(entry: Dict, fields: Record<string, string>): string {
   return Object.entries(fields)
     .flatMap(([key, label]) => {
-      const v = value(entry[key]);
+      const v = key.endsWith("_settings")
+        ? httpSettings(entry[key]) || value(entry[key])
+        : value(entry[key]);
       return v ? [label + " " + v] : [];
     })
     .join(" · ");
@@ -395,6 +415,17 @@ export function snapshots(input: unknown, truncated: boolean): SnapshotSection[]
         return {
           name: value(s.host_port_pair ?? s.host ?? s.aliases ?? s.origin) || "Session",
           detail: facts(s, {
+            aliases: "Aliases",
+            sent_settings: "Sent settings",
+            received_settings: "Received settings",
+            send_window_size: "Send window",
+            recv_window_size: "Receive window",
+            session_send_window_size: "Session send window",
+            session_recv_window_size: "Session receive window",
+            initial_send_window_size: "Initial send window",
+            initial_recv_window_size: "Initial receive window",
+            unacked_recv_window_bytes: "Unacknowledged bytes",
+            frames_received: "Frames received",
             proxy: "Proxy",
             negotiated_protocol: "Protocol",
             version: "Version",
@@ -412,6 +443,80 @@ export function snapshots(input: unknown, truncated: boolean): SnapshotSection[]
       }),
     ]);
   }
+  // Only project selected fields. Reporting endpoints and cached URLs can
+  // contain credentials, paths and private request parameters.
+  add(
+    "Connections",
+    "Alternative services",
+    array(data.altSvcMappings ?? data.alternativeServiceInfo).map((entry) => {
+      const mappings =
+        entry.alternative_service ?? entry.alternative_services ?? entry.alternatives;
+      const alternatives = array(mappings);
+      return {
+        name: value(entry.server ?? entry.origin ?? entry.host) || "Origin",
+        detail:
+          [
+            value(mappings),
+            ...alternatives.map((s) =>
+              facts(s, { protocol: "Protocol", host: "Host", port: "Port", expiration: "Expires" }),
+            ),
+            facts(entry, { protocol: "Protocol", port: "Port", broken: "Broken" }),
+          ]
+            .filter(Boolean)
+            .join(" · ") || "Recorded mapping",
+      };
+    }),
+  );
+  const cache = record(data.httpCacheInfo);
+  const stats = record(cache.stats ?? cache);
+  add(
+    "Browser",
+    "HTTP cache",
+    Object.entries(stats).flatMap(([key, item]) =>
+      typeof item === "number" ||
+      (typeof item === "string" && /^[0-9 .]+(?:[KMGT]?B)?$/iu.test(item))
+        ? [{ name: key.replaceAll("_", " "), detail: String(item) }]
+        : [],
+    ),
+  );
+  const reporting = record(data.reportingInfo);
+  const networkErrors = record(reporting.networkErrorLogging ?? data.networkErrorLoggingInfo);
+  add(
+    "Browser",
+    "Reporting",
+    Object.keys(reporting).length || Object.keys(networkErrors).length
+      ? [
+          {
+            name: "State at export",
+            detail:
+              [
+                Array.isArray(networkErrors.policies)
+                  ? networkErrors.policies.length + " error logging policies"
+                  : "",
+                facts(reporting, {
+                  reportingEnabled: "Enabled",
+                  networkErrorLoggingEnabled: "Network error logging",
+                }),
+                ...["reports", "clients", "networkErrorLoggingPolicies"].flatMap((key) =>
+                  Array.isArray(reporting[key])
+                    ? [
+                        String(reporting[key].length) +
+                          " " +
+                          (key === "networkErrorLoggingPolicies"
+                            ? "error logging policies"
+                            : reporting[key].length === 1
+                              ? key.slice(0, -1)
+                              : key),
+                      ]
+                    : [],
+                ),
+              ]
+                .filter(Boolean)
+                .join(" · ") || "Recorded",
+          },
+        ]
+      : [],
+  );
   const proxy = record(data.proxySettings);
   add(
     "Browser",
@@ -501,6 +606,9 @@ export function activitySeries(
     "Bytes sent",
     "Failure events",
     "Timed events",
+    "Cache bytes read",
+    "Cache bytes written",
+    "Open sockets (peak)",
   ]
     .map((label, index) => {
       const points = Array.from({ length }, (_, i) => {
@@ -510,7 +618,10 @@ export function activitySeries(
         return { tick, n: typeof n === "number" && Number.isFinite(n) && n > 0 ? n : 0 };
       });
       const largest = Math.max(1, ...points.map((point) => point.n));
-      const total = points.reduce((sum, point) => sum + point.n, 0);
+      const total = points.reduce(
+        (sum, point) => (index === 9 ? Math.max(sum, point.n) : sum + point.n),
+        0,
+      );
       return {
         label,
         total: total.toLocaleString(),

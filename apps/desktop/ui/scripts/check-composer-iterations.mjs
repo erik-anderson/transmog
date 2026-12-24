@@ -38,6 +38,8 @@ export async function checkComposerTraffic(page, root) {
   assert.equal(await search.inputValue(), "first");
   assert.equal(await traffic.getByRole("grid").evaluate((grid) => grid.matches(":focus")), true);
   await rail.click();
+  // The mounted input still has its value while Composer is hidden.
+  await url.waitFor();
   assert.equal(await url.inputValue(), target);
   await url.press("Alt+ArrowLeft");
   await traffic.waitFor();

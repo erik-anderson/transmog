@@ -96,10 +96,7 @@ fn identifier(value: &Value) -> Option<String> {
 }
 
 fn canonical_id(id: &str) -> String {
-    id.strip_prefix("0x")
-        .or_else(|| id.strip_prefix("0X"))
-        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-        .or_else(|| id.parse().ok())
+    crate::netlog_evidence::numeric_source_id(id)
         .map_or_else(|| id.to_owned(), |number| number.to_string())
 }
 
@@ -637,7 +634,7 @@ fn pair(
 pub(super) fn normalize(
     index: &Index,
     canceled: &AtomicBool,
-    mut emit: impl FnMut(usize, usize, Range, Value, bool, bool) -> Result<(), AppError>,
+    mut emit: impl FnMut(usize, usize, Range, Value, bool, Option<f64>) -> Result<(), AppError>,
 ) -> Result<Trace, AppError> {
     let tracks = scan_tracks(index, canceled)?;
     let paired = pair(index, &tracks, canceled)?;
@@ -671,9 +668,13 @@ pub(super) fn normalize(
             .then(|| decoder.event(&mut input, &mut raw, id, name, true))
             .transpose()?;
         let event = decoder.event(&mut input, &mut raw, id, name, false)?;
-        emit(record, original, range, event, false, complete)?;
+        let complete_end = tail
+            .as_ref()
+            .and_then(|end| number(&end["time"]))
+            .filter(|&tick| crate::netlog_evidence::usable_tick(tick));
+        emit(record, original, range, event, false, complete_end)?;
         if let Some(end) = tail {
-            emit(record, original, range, end, true, false)?;
+            emit(record, original, range, end, true, None)?;
         }
         let mut meta = [0; RECORD_BYTES];
         meta[..8].copy_from_slice(&row[8..16]);
