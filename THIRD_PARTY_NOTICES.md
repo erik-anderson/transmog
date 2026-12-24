@@ -25,7 +25,7 @@ Transmog includes the following third-party software.
 | async-channel | 2.5.0 | Apache-2.0 OR MIT | https://github.com/smol-rs/async-channel |
 | async-compression | 0.4.54 | MIT OR Apache-2.0 | https://github.com/Nullus157/async-compression |
 | async-executor | 1.14.1 | Apache-2.0 OR MIT | https://github.com/smol-rs/async-executor |
-| async-io | 2.6.0 | Apache-2.0 OR MIT | https://github.com/smol-rs/async-io |
+| async-io | 2.7.0 | Apache-2.0 OR MIT | https://github.com/smol-rs/async-io |
 | async-lock | 3.5.0 | Apache-2.0 OR MIT | https://github.com/smol-rs/async-lock |
 | async-process | 2.6.0 | Apache-2.0 OR MIT | https://github.com/smol-rs/async-process |
 | async-recursion | 1.2.0 | MIT OR Apache-2.0 | https://github.com/dcchut/async-recursion |
@@ -35,7 +35,7 @@ Transmog includes the following third-party software.
 | atk | 0.19.0 | MIT | https://github.com/gtk-rs/gtk3-rs |
 | atk-sys | 0.19.0 | MIT | https://github.com/gtk-rs/gtk3-rs |
 | atomic-waker | 1.1.2 | Apache-2.0 OR MIT | https://github.com/smol-rs/atomic-waker |
-| autocfg | 1.5.1 | Apache-2.0 OR MIT | https://github.com/cuviper/autocfg |
+| autocfg | 1.5.2 | Apache-2.0 OR MIT | https://github.com/cuviper/autocfg |
 | base64 | 0.21.7 | MIT OR Apache-2.0 | https://github.com/marshallpierce/rust-base64 |
 | base64 | 0.22.1 | MIT OR Apache-2.0 | https://github.com/marshallpierce/rust-base64 |
 | base64 | 0.23.1 | MIT OR Apache-2.0 | https://github.com/marshallpierce/rust-base64 |
@@ -43,21 +43,21 @@ Transmog includes the following third-party software.
 | base64ct | 1.8.3 | Apache-2.0 OR MIT | https://github.com/RustCrypto/formats |
 | better_scoped_tls | 2.0.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
 | bindgen | 0.72.1 | BSD-3-Clause | https://github.com/rust-lang/rust-bindgen |
+| bindgen | 0.73.2 | BSD-3-Clause | https://github.com/rust-lang/rust-bindgen |
 | bit-set | 0.11.1 | Apache-2.0 OR MIT | https://github.com/contain-rs/bit-vec |
 | bit-vec | 0.10.2 | Apache-2.0 OR MIT | https://github.com/contain-rs/bit-vec |
 | bitflags | 2.13.2 | MIT OR Apache-2.0 | https://github.com/bitflags/bitflags |
 | bitvec | 1.1.1 | MIT | https://github.com/bitvecto-rs/bitvec |
 | blake2 | 0.11.0 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes |
 | block-buffer | 0.10.4 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils |
-| block-buffer | 0.12.2 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils |
+| block-buffer | 0.12.3 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils |
 | block-padding | 0.3.3 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils |
 | block2 | 0.6.2 | MIT | https://github.com/madsmtm/objc2 |
 | blocking | 1.7.0 | Apache-2.0 OR MIT | https://github.com/smol-rs/blocking |
-| boring | 5.6.1 | Apache-2.0 | https://github.com/cloudflare/boring/tree/bc01bd8249003637bbe5d7745fcb8502467f3a0b |
-| boring-sys | 5.6.1 | MIT | https://github.com/cloudflare/boring/tree/bc01bd8249003637bbe5d7745fcb8502467f3a0b |
-| brotli | 9.1.5 | BSD-3-Clause AND MIT | https://github.com/dropbox/rust-brotli |
+| boring | 5.7.2 | Apache-2.0 | https://github.com/cloudflare/boring/tree/4f0afb6111c5763c041156b6695165aefd254a63 |
+| boring-sys | 5.7.2 | MIT | https://github.com/cloudflare/boring/tree/4f0afb6111c5763c041156b6695165aefd254a63 |
+| brotli | 9.1.6 | BSD-3-Clause AND MIT | https://github.com/dropbox/rust-brotli |
 | brotli-decompressor | 6.4.2 | BSD-3-Clause/MIT | https://github.com/dropbox/rust-brotli-decompressor |
-| bs58 | 0.5.1 | MIT/Apache-2.0 | https://github.com/Nullus157/bs58-rs |
 | bumpalo | 3.20.4 | MIT OR Apache-2.0 | https://github.com/fitzgen/bumpalo |
 | bytecount | 0.6.9 | Apache-2.0/MIT | https://github.com/llogiq/bytecount |
 | bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT | https://github.com/Lokathor/bytemuck |
@@ -73,7 +73,7 @@ Transmog includes the following third-party software.
 | cargo-platform | 0.3.3 | MIT OR Apache-2.0 | https://github.com/rust-lang/cargo |
 | castaway | 0.2.4 | MIT | https://github.com/sagebind/castaway |
 | cbc | 0.1.2 | MIT OR Apache-2.0 | https://github.com/RustCrypto/block-modes |
-| cc | 1.14.0 | MIT OR Apache-2.0 | https://github.com/rust-lang/cc-rs |
+| cc | 1.15.0 | MIT OR Apache-2.0 | https://github.com/rust-lang/cc-rs |
 | cesu8 | 1.1.0 | Apache-2.0/MIT | https://github.com/emk/cesu8-rs |
 | cexpr | 0.6.0 | Apache-2.0/MIT | https://github.com/jethrogb/rust-cexpr |
 | cfb | 0.14.0 | MIT | https://github.com/mdsteele/rust-cfb |
@@ -81,7 +81,6 @@ Transmog includes the following third-party software.
 | cfg-expr | 0.20.11 | MIT OR Apache-2.0 | https://github.com/EmbarkStudios/cfg-expr |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 | https://github.com/rust-lang/cfg-if |
 | chacha20 | 0.10.2 | MIT OR Apache-2.0 | https://github.com/RustCrypto/stream-ciphers |
-| chrono | 0.4.46 | MIT OR Apache-2.0 | https://github.com/chronotope/chrono |
 | cipher | 0.4.4 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |
 | cipher | 0.5.2 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |
 | clang-sys | 1.9.1 | Apache-2.0 | https://github.com/KyleMayes/clang-sys |
@@ -95,7 +94,7 @@ Transmog includes the following third-party software.
 | concurrent-queue | 2.5.0 | Apache-2.0 OR MIT | https://github.com/smol-rs/concurrent-queue |
 | const-oid | 0.10.3 | Apache-2.0 OR MIT | https://github.com/RustCrypto/formats |
 | constant_time_eq | 0.6.2 | CC0-1.0 OR MIT-0 OR Apache-2.0 | https://codeberg.org/cesarb/constant_time_eq |
-| cookie | 0.18.3 | MIT OR Apache-2.0 | https://github.com/SergioBenitez/cookie-rs |
+| cookie | 0.18.4 | MIT OR Apache-2.0 | https://github.com/SergioBenitez/cookie-rs |
 | core-foundation | 0.10.1 | MIT OR Apache-2.0 | https://github.com/servo/core-foundation-rs |
 | core-foundation | 0.9.4 | MIT OR Apache-2.0 | https://github.com/servo/core-foundation-rs |
 | core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 | https://github.com/servo/core-foundation-rs |
@@ -116,7 +115,7 @@ Transmog includes the following third-party software.
 | crypto-common | 0.2.2 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |
 | cssparser | 0.38.0 | MPL-2.0 | https://github.com/servo/rust-cssparser |
 | cssparser-macros | 0.7.1 | MPL-2.0 | https://github.com/servo/rust-cssparser |
-| ctor | 1.0.14 | Apache-2.0 OR MIT | https://github.com/mmastrac/linktime |
+| ctor | 1.0.15 | Apache-2.0 OR MIT | https://github.com/mmastrac/linktime |
 | ctr | 0.10.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/block-modes |
 | ctutils | 0.4.9 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils |
 | darling | 0.24.1 | MIT | https://github.com/TedDriggs/darling |
@@ -124,7 +123,7 @@ Transmog includes the following third-party software.
 | darling_macro | 0.24.1 | MIT | https://github.com/TedDriggs/darling |
 | data-encoding | 2.11.1 | MIT | https://github.com/ia0/data-encoding |
 | dbus | 0.9.12 | Apache-2.0/MIT | https://github.com/diwic/dbus-rs |
-| dbus-secret-service | 4.2.0 | MIT OR Apache-2.0 | https://github.com/open-source-cooperative/dbus-secret-service.git |
+| dbus-secret-service | 4.2.1 | MIT OR Apache-2.0 | https://github.com/open-source-cooperative/dbus-secret-service.git |
 | debug_panic | 0.2.1 | MIT | https://github.com/kellytk/debug_panic |
 | debugid | 0.8.0 | Apache-2.0 | https://github.com/getsentry/rust-debugid |
 | deranged | 0.5.9 | MIT OR Apache-2.0 | https://github.com/jhpratt/deranged |
@@ -138,7 +137,7 @@ Transmog includes the following third-party software.
 | displaydoc | 0.2.7 | MIT OR Apache-2.0 | https://github.com/yaahc/displaydoc |
 | dlopen2 | 0.8.2 | MIT | https://github.com/OpenByteDev/dlopen2 |
 | dlopen2_derive | 0.4.3 | MIT | https://github.com/OpenByteDev/dlopen2 |
-| dom_query | 0.30.0 | MIT | https://github.com/niklak/dom_query |
+| dom_query | 0.30.1 | MIT | https://github.com/niklak/dom_query |
 | dpi | 0.1.2 | Apache-2.0 AND MIT | https://github.com/rust-windowing/winit |
 | dragonbox_ecma | 0.1.12 | Apache-2.0 WITH LLVM-exception OR BSL-1.0 | https://github.com/magic-akari/dragonbox |
 | dtoa | 1.0.11 | MIT OR Apache-2.0 | https://github.com/dtolnay/dtoa |
@@ -153,14 +152,14 @@ Transmog includes the following third-party software.
 | enumflags2 | 0.7.12 | MIT OR Apache-2.0 | https://github.com/meithecatte/enumflags2 |
 | enumflags2_derive | 0.7.12 | MIT OR Apache-2.0 | https://github.com/meithecatte/enumflags2 |
 | equivalent | 1.0.3 | Apache-2.0 OR MIT | https://github.com/indexmap-rs/equivalent |
-| erased-serde | 0.4.11 | MIT OR Apache-2.0 | https://github.com/dtolnay/erased-serde |
+| erased-serde | 0.4.12 | MIT OR Apache-2.0 | https://github.com/dtolnay/erased-serde |
 | errno | 0.3.15 | MIT OR Apache-2.0 | https://github.com/lambda-fairy/rust-errno |
 | event-listener | 5.4.2 | Apache-2.0 OR MIT | https://github.com/smol-rs/event-listener |
 | event-listener-strategy | 0.5.4 | Apache-2.0 OR MIT | https://github.com/smol-rs/event-listener-strategy |
 | expand-tilde | 0.6.1 | MIT | https://github.com/nekitdev/expand-tilde |
 | fastrand | 2.5.0 | Apache-2.0 OR MIT | https://github.com/smol-rs/fastrand |
 | fdeflate | 0.3.7 | MIT OR Apache-2.0 | https://github.com/image-rs/fdeflate |
-| field-offset | 0.3.6 | MIT OR Apache-2.0 | https://github.com/Diggsey/rust-field-offset |
+| field-offset | 0.3.7 | MIT OR Apache-2.0 | https://github.com/Diggsey/rust-field-offset |
 | filetime | 0.2.30 | MIT/Apache-2.0 | https://github.com/alexcrichton/filetime |
 | find-msvc-tools | 0.1.18 | MIT OR Apache-2.0 | https://github.com/rust-lang/cc-rs |
 | flate2 | 1.1.11 | MIT OR Apache-2.0 | https://github.com/rust-lang/flate2-rs |
@@ -228,14 +227,12 @@ Transmog includes the following third-party software.
 | http-body | 1.1.0 | MIT | https://github.com/hyperium/http-body |
 | http-body-util | 0.1.5 | MIT | https://github.com/hyperium/http-body |
 | httparse | 1.10.1 | MIT OR Apache-2.0 | https://github.com/seanmonstar/httparse |
-| httpdate | 1.0.3 | MIT OR Apache-2.0 | https://github.com/pyfisch/httpdate |
+| httpdate | 1.0.4 | MIT OR Apache-2.0 | https://github.com/pyfisch/httpdate |
 | hybrid-array | 0.4.16 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hybrid-array |
 | hyper | 1.13.1 | MIT | https://static.crates.io/crates/hyper/hyper-1.13.1.crate |
-| hyper-boring | 5.6.1 | MIT OR Apache-2.0 | https://github.com/cloudflare/boring/tree/bc01bd8249003637bbe5d7745fcb8502467f3a0b |
-| hyper-rustls | 0.27.10 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/hyper-rustls |
+| hyper-boring | 5.7.2 | MIT OR Apache-2.0 | https://github.com/cloudflare/boring/tree/4f0afb6111c5763c041156b6695165aefd254a63 |
+| hyper-rustls | 0.27.11 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/hyper-rustls |
 | hyper-util | 0.1.22 | MIT | https://github.com/hyperium/hyper-util |
-| iana-time-zone | 0.1.65 | MIT OR Apache-2.0 | https://github.com/strawlab/iana-time-zone |
-| iana-time-zone-haiku | 0.1.2 | MIT OR Apache-2.0 | https://github.com/strawlab/iana-time-zone |
 | ico | 0.6.0 | MIT | https://github.com/mdsteele/rust-ico |
 | icu_collections | 2.4.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | icu_locale_core | 2.4.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
@@ -255,7 +252,7 @@ Transmog includes the following third-party software.
 | image | 0.25.10 | MIT OR Apache-2.0 | https://github.com/image-rs/image |
 | image-webp | 0.2.5 | MIT OR Apache-2.0 | https://github.com/image-rs/image-webp |
 | indexmap | 1.9.3 | Apache-2.0 OR MIT | https://github.com/bluss/indexmap |
-| indexmap | 2.14.2 | Apache-2.0 OR MIT | https://github.com/indexmap-rs/indexmap |
+| indexmap | 2.15.0 | Apache-2.0 OR MIT | https://github.com/indexmap-rs/indexmap |
 | infer | 0.22.0 | MIT | https://github.com/bojand/infer |
 | inout | 0.1.4 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils |
 | inout | 0.2.6 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils |
@@ -268,35 +265,28 @@ Transmog includes the following third-party software.
 | itoa | 1.0.19 | MIT OR Apache-2.0 | https://github.com/dtolnay/itoa |
 | javascriptcore-rs | 2.1.0 | MIT | https://github.com/tauri-apps/javascriptcore-rs |
 | javascriptcore-rs-sys | 2.1.0 | MIT | https://github.com/tauri-apps/javascriptcore-rs |
-| jiff | 0.2.46 | Unlicense OR MIT | https://github.com/BurntSushi/jiff |
 | jiff | 1.1.1 | Unlicense OR MIT | https://github.com/BurntSushi/jiff |
-| jiff-core | 0.1.8 | Unlicense OR MIT | https://github.com/BurntSushi/jiff |
 | jiff-core | 1.1.1 | Unlicense OR MIT | https://github.com/BurntSushi/jiff |
-| jiff-static | 0.2.46 | Unlicense OR MIT | https://github.com/BurntSushi/jiff |
 | jiff-static | 1.1.1 | Unlicense OR MIT | https://github.com/BurntSushi/jiff |
-| jiff-tzdb | 0.1.10 | Unlicense OR MIT | https://github.com/BurntSushi/jiff |
-| jiff-tzdb | 1.0.0 | Unlicense OR MIT | https://github.com/BurntSushi/jiff |
-| jiff-tzdb-platform | 0.1.3 | Unlicense OR MIT | https://github.com/BurntSushi/jiff |
-| jiff-tzdb-platform | 1.0.0 | Unlicense OR MIT | https://github.com/BurntSushi/jiff |
 | jni | 0.21.1 | MIT/Apache-2.0 | https://github.com/jni-rs/jni-rs |
-| jni | 0.22.4 | MIT OR Apache-2.0 | https://github.com/jni-rs/jni-rs |
-| jni-macros | 0.22.4 | MIT OR Apache-2.0 | https://github.com/jni-rs/jni-rs |
+| jni | 0.22.5 | MIT OR Apache-2.0 | https://github.com/jni-rs/jni-rs |
+| jni-macros | 0.22.5 | MIT OR Apache-2.0 | https://github.com/jni-rs/jni-rs |
 | jni-sys | 0.3.1 | MIT OR Apache-2.0 | https://github.com/jni-rs/jni-sys |
 | jni-sys | 0.4.1 | MIT OR Apache-2.0 | https://github.com/jni-rs/jni-sys |
 | jni-sys-macros | 0.4.1 | MIT OR Apache-2.0 | https://github.com/jni-rs/jni-sys |
-| jobserver | 0.1.35 | MIT OR Apache-2.0 | https://github.com/rust-lang/jobserver-rs |
+| jobserver | 0.1.36 | MIT OR Apache-2.0 | https://github.com/rust-lang/jobserver-rs |
 | js-sys | 0.3.107 | MIT OR Apache-2.0 | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys |
 | json-patch | 5.0.0 | MIT/Apache-2.0 | https://github.com/idubrov/json-patch |
 | jsonptr | 0.8.2 | MIT OR Apache-2.0 | https://github.com/chanced/jsonptr |
 | keyboard-types | 0.8.3 | MIT OR Apache-2.0 | https://github.com/rust-windowing/keyboard-types |
 | keyring | 3.6.3 | MIT OR Apache-2.0 | https://github.com/hwchen/keyring-rs.git |
 | lazy_static | 1.5.1 | MIT OR Apache-2.0 | https://github.com/rust-lang-nursery/lazy-static.rs |
-| libc | 0.2.191 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
+| libc | 0.2.192 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
 | libdbus-sys | 0.2.7 | Apache-2.0/MIT | https://github.com/diwic/dbus-rs |
 | libloading | 0.8.9 | ISC | https://github.com/nagisa/rust_libloading/ |
 | libm | 0.2.16 | MIT | https://github.com/rust-lang/compiler-builtins |
 | libredox | 0.1.25 | MIT | https://gitlab.redox-os.org/redox-os/libredox.git |
-| link-section | 0.19.4 | Apache-2.0 OR MIT | https://github.com/mmastrac/linktime |
+| link-section | 0.19.5 | Apache-2.0 OR MIT | https://github.com/mmastrac/linktime |
 | linked_hash_set | 0.1.6 | Apache-2.0 | https://github.com/alexheretic/linked-hash-set |
 | linked-hash-map | 0.5.6 | MIT/Apache-2.0 | https://github.com/contain-rs/linked-hash-map |
 | linux-raw-sys | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/sunfishcode/linux-raw-sys |
@@ -325,10 +315,10 @@ Transmog includes the following third-party software.
 | minisign-verify | 0.3.2 | MIT | https://github.com/jedisct1/rust-minisign-verify |
 | miniz_oxide | 0.8.9 | MIT OR Zlib OR Apache-2.0 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 | miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
-| mio | 1.2.5 | MIT | https://github.com/tokio-rs/mio |
+| mio | 1.2.6 | MIT | https://github.com/tokio-rs/mio |
 | moka | 0.12.16 | (MIT OR Apache-2.0) AND Apache-2.0 | https://github.com/moka-rs/moka |
-| moxcms | 0.8.1 | BSD-3-Clause OR Apache-2.0 | https://github.com/awxkee/moxcms.git |
-| muda | 0.22.2 | Apache-2.0 OR MIT | https://github.com/tauri-apps/muda |
+| moxcms | 0.8.2 | BSD-3-Clause OR Apache-2.0 | https://github.com/awxkee/moxcms.git |
+| muda | 0.22.3 | Apache-2.0 OR MIT | https://github.com/tauri-apps/muda |
 | ndk | 0.9.0 | MIT OR Apache-2.0 | https://github.com/rust-mobile/ndk |
 | ndk-context | 0.1.1 | MIT OR Apache-2.0 | https://github.com/rust-windowing/android-ndk-rs |
 | ndk-sys | 0.6.0+11769913 | MIT OR Apache-2.0 | https://github.com/rust-mobile/ndk |
@@ -373,10 +363,10 @@ Transmog includes the following third-party software.
 | object | 0.39.1 | Apache-2.0 OR MIT | https://github.com/gimli-rs/object |
 | octets | 0.3.7 | BSD-2-Clause | https://github.com/cloudflare/quiche |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 | https://github.com/matklad/once_cell |
-| openssl-macros | 0.1.1 | MIT/Apache-2.0 | registry+https://github.com/rust-lang/crates.io-index |
+| openssl-macros | 0.1.2 | MIT OR Apache-2.0 | https://github.com/rust-openssl/rust-openssl |
 | openssl-probe | 0.2.2 | MIT OR Apache-2.0 | https://github.com/rustls/openssl-probe |
 | option-ext | 0.2.0 | MPL-2.0 | https://github.com/soc/option-ext.git |
-| ordered-stream | 0.2.0 | MIT OR Apache-2.0 | https://github.com/danieldg/ordered-stream |
+| ordered-stream | 0.2.1 | MIT OR Apache-2.0 | https://github.com/z-galaxy/ordered-stream |
 | osakit | 0.3.1 | MIT OR Apache-2.0 | https://github.com/mdevils/rust-osakit |
 | outref | 0.5.2 | MIT | https://github.com/Nugine/outref |
 | oxc | 0.158.0 | MIT | https://github.com/oxc-project/oxc |
@@ -419,7 +409,7 @@ Transmog includes the following third-party software.
 | pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | https://github.com/taiki-e/pin-project-lite |
 | piper | 0.2.5 | MIT OR Apache-2.0 | https://github.com/smol-rs/piper |
 | pkg-config | 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/pkg-config-rs |
-| plist | 1.10.5 | MIT | https://github.com/ebarnard/rust-plist/ |
+| plist | 1.11.0 | MIT | https://github.com/ebarnard/rust-plist/ |
 | png | 0.18.1 | MIT OR Apache-2.0 | https://github.com/image-rs/image-png |
 | polling | 3.12.0 | Apache-2.0 OR MIT | https://github.com/smol-rs/polling |
 | polyval | 0.7.3 | Apache-2.0 OR MIT | https://github.com/RustCrypto/universal-hashes |
@@ -436,8 +426,8 @@ Transmog includes the following third-party software.
 | prost | 0.14.6 | Apache-2.0 | https://github.com/tokio-rs/prost |
 | prost-derive | 0.14.6 | Apache-2.0 | https://github.com/tokio-rs/prost |
 | psm | 0.1.32 | MIT OR Apache-2.0 | https://github.com/rust-lang/stacker/ |
-| pxfm | 0.1.30 | BSD-3-Clause OR Apache-2.0 | https://github.com/awxkee/pxfm |
-| quiche | 0.30.1 | BSD-2-Clause | https://static.crates.io/crates/quiche/quiche-0.30.1.crate |
+| pxfm | 0.2.2 | BSD-3-Clause OR Apache-2.0 | https://github.com/awxkee/pxfm |
+| quiche | 0.30.2 | BSD-2-Clause | https://static.crates.io/crates/quiche/quiche-0.30.2.crate |
 | quick-error | 2.0.1 | MIT/Apache-2.0 | http://github.com/tailhook/quick-error |
 | quick-xml | 0.42.0 | MIT | https://github.com/tafia/quick-xml |
 | quote | 1.0.47 | MIT OR Apache-2.0 | https://github.com/dtolnay/quote |
@@ -463,14 +453,14 @@ Transmog includes the following third-party software.
 | resolv-conf | 0.7.6 | MIT OR Apache-2.0 | https://github.com/hickory-dns/resolv-conf |
 | rfd | 0.17.2 | MIT | https://github.com/PolyMeilex/rfd |
 | ring | 0.17.14 | Apache-2.0 AND ISC | https://github.com/briansmith/ring |
-| rmcp | 3.13.0 | Apache-2.0 | https://github.com/modelcontextprotocol/rust-sdk/ |
+| rmcp | 3.16.0 | Apache-2.0 | https://github.com/modelcontextprotocol/rust-sdk/ |
 | rpassword | 7.5.5 | Apache-2.0 | https://github.com/conradkleinespel/rpassword |
 | rtoolbox | 0.0.6 | Apache-2.0 | https://github.com/conradkleinespel/rtoolbox |
 | rustc_version | 0.4.1 | MIT OR Apache-2.0 | https://github.com/djc/rustc-version-rs |
-| rustc-hash | 2.1.4 | Apache-2.0 OR MIT | https://github.com/rust-lang/rustc-hash |
+| rustc-hash | 2.1.5 | Apache-2.0 OR MIT | https://github.com/rust-lang/rustc-hash |
 | rustix | 0.38.44 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/rustix |
 | rustix | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/rustix |
-| rustls | 0.23.48 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls |
+| rustls | 0.23.49 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls |
 | rustls-native-certs | 0.8.5 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls-native-certs |
 | rustls-pki-types | 1.16.0 | MIT OR Apache-2.0 | https://github.com/rustls/pki-types |
 | rustls-platform-verifier | 0.7.1 | MIT OR Apache-2.0 | https://github.com/rustls/rustls-platform-verifier |
@@ -480,7 +470,6 @@ Transmog includes the following third-party software.
 | same-file | 1.0.6 | Unlicense/MIT | https://github.com/BurntSushi/same-file |
 | schannel | 0.1.31 | MIT | https://github.com/steffengy/schannel-rs |
 | schemars | 0.8.22 | MIT | https://github.com/GREsau/schemars |
-| schemars | 0.9.0 | MIT | https://github.com/GREsau/schemars |
 | schemars | 1.2.3 | MIT | https://github.com/GREsau/schemars |
 | schemars_derive | 0.8.22 | MIT | https://github.com/GREsau/schemars |
 | schemars_derive | 1.2.3 | MIT | https://github.com/GREsau/schemars |
@@ -500,6 +489,7 @@ Transmog includes the following third-party software.
 | serde_derive_internals | 0.29.1 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
 | serde_derive_internals | 0.30.0 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
 | serde_json | 1.0.157 | MIT OR Apache-2.0 | https://github.com/serde-rs/json |
+| serde_path_to_error | 0.1.20 | MIT OR Apache-2.0 | https://github.com/dtolnay/path-to-error |
 | serde_repr | 0.1.21 | MIT OR Apache-2.0 | https://github.com/dtolnay/serde-repr |
 | serde_spanned | 1.1.3 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml |
 | serde_with | 3.25.0 | MIT OR Apache-2.0 | https://github.com/jonasbb/serde_with/ |
@@ -521,10 +511,9 @@ Transmog includes the following third-party software.
 | simdutf8 | 0.1.5 | MIT OR Apache-2.0 | https://github.com/rusticstuff/simdutf8 |
 | siphasher | 1.0.5 | MIT OR Apache-2.0 | https://github.com/jedisct1/rust-siphash |
 | slab | 0.4.12 | MIT | https://github.com/tokio-rs/slab |
-| smallvec | 1.16.6 | MIT OR Apache-2.0 | https://github.com/smallvec/smallvec |
+| smallvec | 1.16.7 | MIT OR Apache-2.0 | https://github.com/smallvec/smallvec |
 | smawk | 0.3.3 | MIT | https://github.com/mgeisler/smawk |
-| socket2 | 0.6.5 | MIT OR Apache-2.0 | https://github.com/rust-lang/socket2 |
-| softbuffer | 0.4.8 | MIT OR Apache-2.0 | https://github.com/rust-windowing/softbuffer |
+| socket2 | 0.6.7 | MIT OR Apache-2.0 | https://github.com/rust-lang/socket2 |
 | soup3 | 0.9.0 | MIT | https://gitlab.gnome.org/World/Rust/soup3-rs |
 | soup3-sys | 0.9.0 | MIT | https://gitlab.gnome.org/World/Rust/soup3-rs |
 | sourcemap | 9.3.2 | BSD-3-Clause | https://github.com/getsentry/rust-sourcemap |
@@ -548,7 +537,7 @@ Transmog includes the following third-party software.
 | swc_ecma_codegen_macros | 3.0.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
 | swc_ecma_hooks | 3.0.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
 | swc_ecma_parser | 48.1.1 | Apache-2.0 | https://static.crates.io/crates/swc_ecma_parser/swc_ecma_parser-48.1.1.crate |
-| swc_ecma_transforms_base | 52.0.4 | Apache-2.0 | https://github.com/swc-project/swc.git |
+| swc_ecma_transforms_base | 52.0.5 | Apache-2.0 | https://github.com/swc-project/swc.git |
 | swc_ecma_transforms_react | 58.0.1 | Apache-2.0 | https://github.com/swc-project/swc.git |
 | swc_ecma_transforms_typescript | 58.0.0 | Apache-2.0 | https://github.com/swc-project/swc.git |
 | swc_ecma_utils | 37.1.2 | Apache-2.0 | https://github.com/swc-project/swc.git |
@@ -571,18 +560,18 @@ Transmog includes the following third-party software.
 | tao | 0.38.0 | Apache-2.0 | https://github.com/tauri-apps/tao |
 | tao-macros | 0.1.4 | MIT OR Apache-2.0 | https://github.com/tauri-apps/tao |
 | tap | 1.0.1 | MIT | https://github.com/myrrlyn/tap |
-| tar | 0.4.46 | MIT OR Apache-2.0 | https://github.com/composefs/tar-rs |
+| tar | 0.4.47 | MIT OR Apache-2.0 | https://github.com/composefs/tar-rs |
 | target-lexicon | 0.13.5 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/target-lexicon |
-| tauri | 2.13.0 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
-| tauri-build | 2.8.0 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
-| tauri-codegen | 2.8.0 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
-| tauri-macros | 2.8.0 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
-| tauri-plugin | 2.8.0 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
+| tauri | 2.13.1 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
+| tauri-build | 2.8.1 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
+| tauri-codegen | 2.8.1 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
+| tauri-macros | 2.8.1 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
+| tauri-plugin | 2.8.1 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
 | tauri-plugin-single-instance | 2.5.5 | Apache-2.0 OR MIT | https://github.com/tauri-apps/plugins-workspace |
 | tauri-plugin-updater | 2.14.1 | Apache-2.0 OR MIT | https://github.com/tauri-apps/plugins-workspace |
-| tauri-runtime | 2.13.0 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
-| tauri-runtime-wry | 2.13.0 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
-| tauri-utils | 2.11.0 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
+| tauri-runtime | 2.13.1 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
+| tauri-runtime-wry | 2.14.0 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
+| tauri-utils | 2.11.1 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
 | tauri-winres | 0.3.7 | MIT | https://github.com/tauri-apps/winres |
 | tempfile | 3.27.0 | MIT OR Apache-2.0 | https://github.com/Stebalien/tempfile |
 | tendril | 0.5.1 | MIT OR Apache-2.0 | https://github.com/servo/html5ever |
@@ -597,27 +586,27 @@ Transmog includes the following third-party software.
 | time-macros | 0.2.32 | MIT OR Apache-2.0 | https://github.com/time-rs/time |
 | tinystr | 0.8.5 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | tinyvec | 1.13.3 | Zlib OR Apache-2.0 OR MIT | https://github.com/Lokathor/tinyvec |
-| tokio | 1.54.1 | MIT | https://github.com/tokio-rs/tokio |
-| tokio-boring | 5.6.1 | MIT OR Apache-2.0 | https://github.com/cloudflare/boring/tree/bc01bd8249003637bbe5d7745fcb8502467f3a0b |
+| tokio | 1.55.0 | MIT | https://github.com/tokio-rs/tokio |
+| tokio-boring | 5.7.2 | MIT OR Apache-2.0 | https://github.com/cloudflare/boring/tree/4f0afb6111c5763c041156b6695165aefd254a63 |
 | tokio-macros | 2.7.2 | MIT | https://github.com/tokio-rs/tokio |
 | tokio-rustls | 0.26.6 | MIT OR Apache-2.0 | https://github.com/rustls/tokio-rustls |
 | tokio-stream | 0.1.19 | MIT | https://github.com/tokio-rs/tokio |
 | tokio-util | 0.7.20 | MIT | https://github.com/tokio-rs/tokio |
-| toml | 1.1.6+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml |
+| toml | 1.2.3+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml |
 | toml_datetime | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml |
-| toml_edit | 0.25.21+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml |
+| toml_edit | 0.25.22+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml |
 | toml_parser | 1.1.7+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml |
 | toml_writer | 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml |
 | tower | 0.5.3 | MIT | https://github.com/tower-rs/tower |
 | tower-http | 0.6.11 | MIT | https://github.com/tower-rs/tower-http |
 | tower-layer | 0.3.3 | MIT | https://github.com/tower-rs/tower |
 | tower-service | 0.3.3 | MIT | https://github.com/tower-rs/tower |
-| tracing | 0.1.44 | MIT | https://github.com/tokio-rs/tracing |
-| tracing-attributes | 0.1.31 | MIT | https://github.com/tokio-rs/tracing |
-| tracing-core | 0.1.36 | MIT | https://github.com/tokio-rs/tracing |
+| tracing | 0.1.45 | MIT | https://github.com/tokio-rs/tracing |
+| tracing-attributes | 0.1.32 | MIT | https://github.com/tokio-rs/tracing |
+| tracing-core | 0.1.37 | MIT | https://github.com/tokio-rs/tracing |
 | tracing-log | 0.2.0 | MIT | https://github.com/tokio-rs/tracing |
-| tracing-serde | 0.2.0 | MIT | https://github.com/tokio-rs/tracing |
-| tracing-subscriber | 0.3.23 | MIT | https://github.com/tokio-rs/tracing |
+| tracing-serde | 0.2.1 | MIT | https://github.com/tokio-rs/tracing |
+| tracing-subscriber | 0.3.24 | MIT | https://github.com/tokio-rs/tracing |
 | triomphe | 0.1.17 | MIT OR Apache-2.0 | https://github.com/Manishearth/triomphe |
 | try-lock | 0.2.5 | MIT | https://github.com/seanmonstar/try-lock |
 | typed-path | 0.13.0 | MIT OR Apache-2.0 | https://github.com/chipsenkbeil/typed-path |
@@ -640,7 +629,7 @@ Transmog includes the following third-party software.
 | v8 | 158.1.0 | MIT AND BSD-3-Clause AND Unicode-3.0 | https://static.crates.io/crates/v8/v8-158.1.0.crate |
 | valuable | 0.1.1 | MIT | https://github.com/tokio-rs/valuable |
 | version_check | 0.9.5 | MIT/Apache-2.0 | https://github.com/SergioBenitez/version_check |
-| version-compare | 0.2.1 | MIT | https://gitlab.com/timvisee/version-compare |
+| version-compare | 0.2.2 | MIT | https://gitlab.com/timvisee/version-compare |
 | vsimd | 0.8.0 | MIT | https://github.com/Nugine/simd |
 | vswhom | 0.1.0 | MIT | https://github.com/nabijaczleweli/vswhom.rs |
 | vswhom-sys | 0.1.3 | MIT | https://github.com/nabijaczleweli/vswhom-sys.rs |
@@ -693,6 +682,7 @@ Transmog includes the following third-party software.
 | windows-future | 0.3.2 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-implement | 0.60.2 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-interface | 0.59.3 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-link | 0.100.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-link | 0.101.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-link | 0.2.1 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-numerics | 0.3.1 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
@@ -738,15 +728,15 @@ Transmog includes the following third-party software.
 | zerotrie | 0.2.5 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | zerovec | 0.11.9 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | zerovec-derive | 0.11.7 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
-| zip | 9.9.0 | MIT | https://github.com/zip-rs/zip2 |
-| zlib-rs | 0.6.9 | Zlib | https://github.com/trifectatechfoundation/zlib-rs |
+| zip | 9.10.0 | MIT | https://github.com/zip-rs/zip2 |
+| zlib-rs | 0.6.10 | Zlib | https://github.com/trifectatechfoundation/zlib-rs |
 | zmij | 1.0.23 | MIT | https://github.com/dtolnay/zmij |
 | zmij_ecma | 1.0.23 | MIT | https://github.com/magic-akari/zmij_ecma |
 | zstd | 0.14.5 | BSD-3-Clause | https://github.com/gyscos/zstd-rs |
 | zstd-safe | 8.4.0 | BSD-3-Clause | https://github.com/gyscos/zstd-rs |
 | zstd-sys | 2.2.0+zstd.1.6.0 | BSD-3-Clause AND BSD-2-Clause | https://github.com/gyscos/zstd-rs |
-| zune-core | 0.5.4 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image |
-| zune-jpeg | 0.5.15 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg |
+| zune-core | 0.5.5 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image |
+| zune-jpeg | 0.5.17 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg |
 | zvariant | 4.2.0 | MIT | https://github.com/dbus2/zbus/ |
 | zvariant | 5.15.1 | MIT | https://github.com/z-galaxy/zbus/ |
 | zvariant_derive | 4.2.0 | MIT | https://github.com/dbus2/zbus/ |
@@ -762,7 +752,7 @@ The registry archives below are vendored with local patches. Original license an
 |---|---|---|---|
 | h2 | b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8 | [third_party/rust-transport/patches/h2.patch](third_party/rust-transport/patches/h2.patch) | 5a3e8c4442eaadb2d7af0e5621fef6d86de754620c1086c8b6284f34241fae23 |
 | hyper | 0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c | [third_party/rust-transport/patches/hyper.patch](third_party/rust-transport/patches/hyper.patch) | 62b25a3371e409bc5fedb9a4a19f41b7dbde7459708d6b18dad61da5cf7ac395 |
-| quiche | 8ba5af7b73277657f07f47615a3440f6920bf1b747fecd7ca5e9957ff77c5b98 | [third_party/rust-transport/patches/quiche.patch](third_party/rust-transport/patches/quiche.patch) | 62fe147d31595b9d71359439c400487e2d126674c99a32c70ec66bfa8939cb83 |
+| quiche | 33a0ad317bb10dfd300574a429f47c9b8e887fe26912721d86b0e0affe31b488 | [third_party/rust-transport/patches/quiche.patch](third_party/rust-transport/patches/quiche.patch) | 62fe147d31595b9d71359439c400487e2d126674c99a32c70ec66bfa8939cb83 |
 | swc_ecma_parser | 2b352190f9cd75f6b7fb4eeb3db97d820961f2a7b40390e07080ba6af3dfa87e | [third_party/swc-ecma-parser/parser.patch](third_party/swc-ecma-parser/parser.patch) | 0bb32bc50b59ac911406a46e6ce362b34eb1cb4ebe1fd08c96fa3b16382f1e30 |
 | v8 | 9d75077d9df3edb43e4826380649c15c228af8f3d4b4fa1f9565341e8bff6d0f | [third_party/rusty-v8/bindings.patch](third_party/rusty-v8/bindings.patch) | d7ef3c6613e265fdc03bf5e23d29a143089981132472a8ca1fc5b931cc67f6fa |
 
@@ -774,7 +764,7 @@ The registry archives below are vendored with local patches. Original license an
 | @tauri-apps/api | 2.13.0 | Apache-2.0 OR MIT | https://registry.npmjs.org/@tauri-apps/api/-/api-2.13.0.tgz |
 | @types/trusted-types | 2.0.7 | MIT | https://registry.npmjs.org/@types/trusted-types/-/trusted-types-2.0.7.tgz |
 | @vscode/diff | 0.0.2-145 | MIT | https://registry.npmjs.org/@vscode/diff/-/diff-0.0.2-145.tgz |
-| dompurify | 3.5.1 | (MPL-2.0 OR Apache-2.0) | https://registry.npmjs.org/dompurify/-/dompurify-3.5.1.tgz |
+| dompurify | 3.5.2 | (MPL-2.0 OR Apache-2.0) | https://registry.npmjs.org/dompurify/-/dompurify-3.5.2.tgz |
 | marked | 14.0.0 | MIT | https://registry.npmjs.org/marked/-/marked-14.0.0.tgz |
 | monaco-editor | 0.58.0 | MIT | https://registry.npmjs.org/monaco-editor/-/monaco-editor-0.58.0.tgz |
 
@@ -2607,7 +2597,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## Chromium Public Suffix List
 
-Chromium 159.0.8154.59's Public Suffix List is used for ICANN wildcard boundaries and fixed CA domain restrictions. Original source, generated ICANN and full rules, hashes and the MPL-2.0 license are in `third_party/chromium-suffix-list`.
+Chromium 159.0.8154.113's Public Suffix List is used for ICANN wildcard boundaries and fixed CA domain restrictions. Original source, generated ICANN and full rules, hashes and the MPL-2.0 license are in `third_party/chromium-suffix-list`.
 
 Mozilla Public License Version 2.0
 ==================================
@@ -2985,7 +2975,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 
 ## Chromium certificate policy data
 
-Chromium 159.0.8154.59 certificate blocklist, public CT log list and wire schemas are in `third_party/chromium-certificate-policy`. The generated ct_config.pb supplies the shared verifier's CT baseline; installed browser component packages are not bundled.
+Chromium 159.0.8154.113 certificate blocklist, public CT log list and wire schemas are in `third_party/chromium-certificate-policy`. The generated ct_config.pb supplies the shared verifier's CT baseline; installed browser component packages are not bundled.
 
 // Copyright 2015 The Chromium Authors
 //
@@ -3017,7 +3007,7 @@ Chromium 159.0.8154.59 certificate blocklist, public CT log list and wire schema
 
 ## Chromium root-store data
 
-The bundled crs.pb is generated from public Chromium source revision feb46ee808abee961e9321277b70b55697d3f8ad (root-store version 45). It supplies certificate-based Trust Anchor IDs and public certificates. Network profiles can select these public TLS anchors for verification; OS mode uses them as untrusted chain-building helpers.
+The bundled crs.pb is generated from public Chromium source revision d5259508ce2741a8a95a777bc5322901f84ffbf2 (root-store version 45). It supplies certificate-based Trust Anchor IDs and public certificates. Network profiles can select these public TLS anchors for verification; OS mode uses them as untrusted chain-building helpers.
 
 Source and reproducible generator: `third_party/chromium-root-store` and `scripts/generate-chromium-root-store.py`. Google’s PKIMetadata CRX package is not redistributed.
 
@@ -3077,14 +3067,14 @@ SOFTWARE.
 
 ## Qualified BoringSSL native source and patches
 
-SSL/crypto source: https://boringssl.googlesource.com/boringssl/+/d3bf4795ad5b79d646cddf2fec687da5b9b502db. Rust bindings: https://github.com/cloudflare/boring/tree/bc01bd8249003637bbe5d7745fcb8502467f3a0b.
+SSL/crypto source: https://boringssl.googlesource.com/boringssl/+/d3bf4795ad5b79d646cddf2fec687da5b9b502db. Rust bindings: https://github.com/cloudflare/boring/tree/4f0afb6111c5763c041156b6695165aefd254a63.
 
 Only the patches marked applied below are included in this qualified native build.
 
 | Upstream patch | Applied | SHA-256 |
 |---|---|---|
-| [bad-cert-verification.patch](https://github.com/cloudflare/boring/blob/bc01bd8249003637bbe5d7745fcb8502467f3a0b/boring-sys/patches/bad-cert-verification.patch) | No | 1e5c0e034f8ba5bc6699fcfb7cf1768fa8ad162be513061d09285b5285fc8113 |
-| [boring-pq.patch](https://github.com/cloudflare/boring/blob/bc01bd8249003637bbe5d7745fcb8502467f3a0b/boring-sys/patches/boring-pq.patch) | Yes | 929a05fa68073cacc39ffdd91895b7f3bb33ef4928301a2d649be680efa098fa |
-| [relax-cert-validation.patch](https://github.com/cloudflare/boring/blob/bc01bd8249003637bbe5d7745fcb8502467f3a0b/boring-sys/patches/relax-cert-validation.patch) | No | ae2b951654f6b79590af47ee9e3c263f5fe4d36f57428c4aeb7307e8d580ebe0 |
-| [rpk.patch](https://github.com/cloudflare/boring/blob/bc01bd8249003637bbe5d7745fcb8502467f3a0b/boring-sys/patches/rpk.patch) | No | 6051949fe7cb5cbb290b41830b1d8b0714d4eeb2d25a306f76716087a9caba0a |
-| [underscore-wildcards.patch](https://github.com/cloudflare/boring/blob/bc01bd8249003637bbe5d7745fcb8502467f3a0b/boring-sys/patches/underscore-wildcards.patch) | No | 6a410a73a6d5eb83f0d10305217089444a7ead52f386b6c8b9611347796a7385 |
+| [bad-cert-verification.patch](https://github.com/cloudflare/boring/blob/4f0afb6111c5763c041156b6695165aefd254a63/boring-sys/patches/bad-cert-verification.patch) | No | 1e5c0e034f8ba5bc6699fcfb7cf1768fa8ad162be513061d09285b5285fc8113 |
+| [boring-pq.patch](https://github.com/cloudflare/boring/blob/4f0afb6111c5763c041156b6695165aefd254a63/boring-sys/patches/boring-pq.patch) | Yes | 929a05fa68073cacc39ffdd91895b7f3bb33ef4928301a2d649be680efa098fa |
+| [relax-cert-validation.patch](https://github.com/cloudflare/boring/blob/4f0afb6111c5763c041156b6695165aefd254a63/boring-sys/patches/relax-cert-validation.patch) | No | ae2b951654f6b79590af47ee9e3c263f5fe4d36f57428c4aeb7307e8d580ebe0 |
+| [rpk.patch](https://github.com/cloudflare/boring/blob/4f0afb6111c5763c041156b6695165aefd254a63/boring-sys/patches/rpk.patch) | No | 6051949fe7cb5cbb290b41830b1d8b0714d4eeb2d25a306f76716087a9caba0a |
+| [underscore-wildcards.patch](https://github.com/cloudflare/boring/blob/4f0afb6111c5763c041156b6695165aefd254a63/boring-sys/patches/underscore-wildcards.patch) | No | 6a410a73a6d5eb83f0d10305217089444a7ead52f386b6c8b9611347796a7385 |

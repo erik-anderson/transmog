@@ -3,8 +3,14 @@
 mod build_support;
 
 #[test]
-fn source_and_archive_overrides_are_rejected_in_every_supported_env_spelling() {
-    for option in ["PATH", "INCLUDE_PATH", "SOURCE_PATH", "ASSUME_PATCHED"] {
+fn native_build_overrides_are_rejected_in_every_supported_env_spelling() {
+    for option in [
+        "PATH",
+        "INCLUDE_PATH",
+        "SOURCE_PATH",
+        "ASSUME_PATCHED",
+        "NO_LINK",
+    ] {
         for prefix in ["BORING_BSSL_", "BORING_BSSL_FIPS_"] {
             let name = format!("{prefix}{option}");
             for key in [

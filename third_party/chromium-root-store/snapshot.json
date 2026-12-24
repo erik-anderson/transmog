@@ -1,7 +1,7 @@
 {
-  "sourceRevision": "feb46ee808abee961e9321277b70b55697d3f8ad",
+  "sourceRevision": "d5259508ce2741a8a95a777bc5322901f84ffbf2",
   "rootStoreVersion": 45,
-  "source": "https://chromium.googlesource.com/chromium/src/+/feb46ee808abee961e9321277b70b55697d3f8ad/",
+  "source": "https://chromium.googlesource.com/chromium/src/+/d5259508ce2741a8a95a777bc5322901f84ffbf2/",
   "inputSha256": {
     "root_store.proto": "1ac767106082670f11439f6a9a82a7fa6d628e67807636f5d44f975114989c9f",
     "root_store.textproto": "4a9d68df095a0a079bf9636fa9b1a3a736b74bd57f98139d2a56aa484e231934",

@@ -2,7 +2,7 @@
 
 The unmodified PKI target from BoringSSL commit
 `d3bf4795ad5b79d646cddf2fec687da5b9b502db`, the submodule used by our
-`cloudflare/boring` revision `bc01bd8249003637bbe5d7745fcb8502467f3a0b`.
+`cloudflare/boring` revision `4f0afb6111c5763c041156b6695165aefd254a63`.
 Chromium uses this PKI implementation for certificate path building and RFC 5280
 verification. The Rust binding currently builds SSL and crypto but does not
 expose this separate target. We compile PKI only and link it to that same crypto

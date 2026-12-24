@@ -13,12 +13,13 @@ from urllib.parse import parse_qs, urlsplit
 REPOSITORY = "https://github.com/cloudflare/boring"
 FAMILY = ("boring", "boring-sys", "hyper-boring", "tokio-boring")
 UNSUPPORTED_FEATURES = {"fips", "rpk", "underscore-wildcards", "allow-crl-extensions-bad-version", "relax-cert-validation"}
-OVERRIDES = ("PATH", "INCLUDE_PATH", "SOURCE_PATH", "ASSUME_PATCHED")
+OVERRIDES = ("PATH", "INCLUDE_PATH", "SOURCE_PATH", "ASSUME_PATCHED", "NO_LINK")
 # Fingerprint the reviewed selection logic, rather than guessing which patches
 # apply from filenames. A roll that changes this function needs a fresh review;
 # this is qualification metadata, not a second source revision pin.
 REVIEWED_PATCH_PROFILES = {
     "12eb60e40f5bb9205474638f583078f577538bf398a5b059c3aadfcb78f548ac": ["boring-pq.patch"],
+    "25968dcb61624e3976a0487fef891e1fcc8c1e0a876b458d6e13ef18aa9d1c5d": ["boring-pq.patch"],
 }
 
 

@@ -8,7 +8,7 @@
     "archiveSha256": "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
   },
   "quiche": {
-    "version": "0.30.1",
-    "archiveSha256": "8ba5af7b73277657f07f47615a3440f6920bf1b747fecd7ca5e9957ff77c5b98"
+    "version": "0.30.2",
+    "archiveSha256": "33a0ad317bb10dfd300574a429f47c9b8e887fe26912721d86b0e0affe31b488"
   }
 }

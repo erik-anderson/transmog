@@ -12,7 +12,7 @@ connector = ["dep:rmcp"]
 desktop = ["dep:transmog-app", "dep:transmog-automation", "dep:transmog-core"]
 
 [dependencies]
-rmcp = { version = "=3.13.0", default-features = false, features = ["server", "transport-io"], optional = true }
+rmcp = { version = "=3.16.0", default-features = false, features = ["server", "transport-io"], optional = true }
 base64.workspace = true
 boring.workspace = true
 bytes.workspace = true
@@ -45,4 +45,4 @@ workspace = true
 [dev-dependencies]
 zip.workspace = true
 transmog-session = { version = "=0.1.41", path = "../proxy-session" }
-rmcp = { version = "=3.13.0", default-features = false, features = ["client", "server", "transport-io"] }
+rmcp = { version = "=3.16.0", default-features = false, features = ["client", "server", "transport-io"] }

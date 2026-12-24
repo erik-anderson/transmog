@@ -1,6 +1,6 @@
 """Update or verify the PSL snapshot and certificate policy rules for a Chromium release.
 
-Update: python scripts/update-chromium-psl.py --chromium-version 159.0.8154.59
+Update: python scripts/update-chromium-psl.py --chromium-version 159.0.8154.113
 Offline: python scripts/update-chromium-psl.py --check
 """
 from __future__ import annotations

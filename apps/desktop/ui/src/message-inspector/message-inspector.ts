@@ -430,7 +430,6 @@ export class MessageInspector extends WebUIElement {
   @observable headerNextOffset: number | null = null;
   @observable headersBusy = false;
   private headerGeneration = 0;
-  private headerContextGeneration = 0;
   @observable sourceIp = "";
   @observable headSummary = "Select an exchange";
   @observable requestFields: CaptureTextSource[] = [];

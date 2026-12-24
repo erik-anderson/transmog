@@ -21,13 +21,13 @@
     "@tauri-apps/cli": "2.13.1",
     "@types/trusted-types": "2.0.7",
     "esbuild": "0.28.2",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   },
   "engines": {
     "node": ">=24"
   },
   "overrides": {
-    "dompurify": "3.5.1"
+    "dompurify": "3.5.2"
   },
   "allowScripts": {
     "@microsoft/webui@3.6.1": true,

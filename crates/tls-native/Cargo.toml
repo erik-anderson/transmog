@@ -16,7 +16,7 @@ percent-encoding.workspace = true
 url = "=2.5.9"
 
 [build-dependencies]
-cc = "=1.14.0"
+cc = "=1.15.0"
 serde_json.workspace = true
 
 [lints.cargo]

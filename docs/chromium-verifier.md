@@ -207,7 +207,7 @@ pool-refresh, saved-capture, Google interoperability and UI checks.
 ## Rolling the Public Suffix List
 
 The bundled certificate-policy and PSL data currently come from Chromium
-159.0.8154.59, which includes the eight compromised eMudhra intermediate-key
+159.0.8154.113, which includes the eight compromised eMudhra intermediate-key
 blocks added on October 20, 2026. These policy data are maintained independently
 of the measured Chromium 154 transport profiles and the PKI source comparison.
 
@@ -217,7 +217,7 @@ private registries to the fixed CA domain restriction. To update to an exact
 Chromium release:
 
 ```powershell
-python scripts/update-chromium-psl.py --chromium-version 159.0.8154.59
+python scripts/update-chromium-psl.py --chromium-version 159.0.8154.113
 python scripts/update-chromium-psl.py --check
 python scripts/test-chromium-psl.py
 python scripts/dev-env.py --run cargo test -p transmog-tls-native hostname

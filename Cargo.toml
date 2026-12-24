@@ -65,17 +65,17 @@ sysinfo = { version = "=0.39.6", default-features = false, features = ["system"]
 async-compression = { version = "=0.4.54", default-features = false, features = ["brotli", "deflate", "gzip", "tokio", "zlib", "zstd"] }
 base64 = "0.22.1"
 dirs = "=7.0.0"
-boring = { version = "=5.6.1", features = ["credential"] }
-boring-sys = "=5.6.1"
+boring = { version = "=5.7.2", features = ["credential"] }
+boring-sys = "=5.7.2"
 foreign-types = "=0.5.0"
-brotli = "=9.1.5"
+brotli = "=9.1.6"
 bytes = { version = "1.11.1", features = ["serde"] }
 stacker = "=0.1.25"
 swc_common = { version = "=28.0.0", features = ["sourcemap"] }
 swc_ecma_ast = "=31.0.1"
 swc_ecma_parser = "=48.1.1"
 swc_ecma_codegen = "=34.0.2"
-swc_ecma_transforms_base = { version = "=52.0.4", features = ["inline-helpers"] }
+swc_ecma_transforms_base = { version = "=52.0.5", features = ["inline-helpers"] }
 swc_ecma_transforms_typescript = "=58.0.0"
 swc_ecma_visit = "=31.0.0"
 url = "=2.5.9"
@@ -90,15 +90,15 @@ http-body = "1.0.1"
 http-body-util = "0.1.3"
 httparse = "=1.10.1"
 image = { version = "=0.25.10", default-features = false, features = ["gif", "ico", "jpeg", "png", "webp"] }
-libc = "=0.2.191"
+libc = "=0.2.192"
 percent-encoding = "2.3.2"
 prost = "=0.14.6"
 hyper = { version = "=1.13.1", features = ["client", "http1", "http2", "server"] }
 h2 = "=0.4.21"
-hyper-boring = "=5.6.1"
+hyper-boring = "=5.7.2"
 hickory-resolver = { version = "=0.26.4", default-features = false, features = ["tokio", "system-config"] }
 hyper-util = { version = "0.1.21", features = ["client", "client-legacy", "http1", "http2", "server", "service", "tokio"] }
-quiche = { version = "=0.30.1", default-features = false, features = ["boringssl-boring-crate", "custom-client-dcid"] }
+quiche = { version = "=0.30.2", default-features = false, features = ["boringssl-boring-crate", "custom-client-dcid"] }
 rustls-native-certs = "0.8.5"
 serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = "1.0.157"
@@ -110,17 +110,17 @@ sha1 = "0.11.0"
 sha2 = "0.11.1"
 sourcemap = "=9.3.2"
 thiserror = "2.0.17"
-toml = "=1.1.6"
+toml = "=1.2.3"
 tempfile = "=3.27.0"
 time = { version = "=0.3.55", features = ["parsing", "formatting"] }
 tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-boring = "=5.6.1"
+tokio-boring = "=5.7.2"
 tower-service = "0.3.3"
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt", "json"] }
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Isolation", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_IO", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 # Standalone ZIP tests need a backend even without the WebSocket crate enabling it.
-zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs", "aes-crypto"] }
+zip = { version = "=9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs", "aes-crypto"] }
 zstd = { version = "=0.14.5", default-features = false }
 
 [patch.crates-io]
@@ -131,10 +131,10 @@ hyper = { path = "third_party/rust-transport/vendor/hyper" }
 quiche = { path = "third_party/rust-transport/vendor/quiche" }
 # Keep the Boring release on one immutable revision so native source
 # verification and quiche use the same qualified TLS provider.
-boring = { git = "https://github.com/cloudflare/boring", rev = "bc01bd8249003637bbe5d7745fcb8502467f3a0b" }
-boring-sys = { git = "https://github.com/cloudflare/boring", rev = "bc01bd8249003637bbe5d7745fcb8502467f3a0b" }
-hyper-boring = { git = "https://github.com/cloudflare/boring", rev = "bc01bd8249003637bbe5d7745fcb8502467f3a0b" }
-tokio-boring = { git = "https://github.com/cloudflare/boring", rev = "bc01bd8249003637bbe5d7745fcb8502467f3a0b" }
+boring = { git = "https://github.com/cloudflare/boring", rev = "4f0afb6111c5763c041156b6695165aefd254a63" }
+boring-sys = { git = "https://github.com/cloudflare/boring", rev = "4f0afb6111c5763c041156b6695165aefd254a63" }
+hyper-boring = { git = "https://github.com/cloudflare/boring", rev = "4f0afb6111c5763c041156b6695165aefd254a63" }
+tokio-boring = { git = "https://github.com/cloudflare/boring", rev = "4f0afb6111c5763c041156b6695165aefd254a63" }
 
 [workspace.lints.cargo]
 unused_dependencies = "deny"

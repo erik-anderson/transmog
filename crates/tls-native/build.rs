@@ -9,11 +9,11 @@ fn main() {
         let name = name.to_string_lossy();
         assert!(
             !build_support::replaces_native_library(&name),
-            "Remove {name}: native TLS source/header/archive overrides are incompatible with the qualified PKI snapshot"
+            "Remove {name}: native TLS build overrides are incompatible with the qualified PKI snapshot"
         );
     }
     let target = env::var("TARGET").unwrap();
-    for option in ["PATH", "INCLUDE_PATH", "SOURCE_PATH", "ASSUME_PATCHED"] {
+    for option in build_support::NATIVE_OVERRIDES {
         for prefix in ["BORING_BSSL_", "BORING_BSSL_FIPS_"] {
             let name = format!("{prefix}{option}");
             for key in [
