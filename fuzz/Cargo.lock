@@ -2063,7 +2063,7 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "transmog-auth"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -2076,7 +2076,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-capture"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -2098,7 +2098,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-content"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "async-compression",
  "bytes",
@@ -2134,7 +2134,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-core"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "bytes",
  "http",
@@ -2146,7 +2146,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-extensions"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "base64 0.22.1",
  "crc32fast",
@@ -2161,7 +2161,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-package-zip"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "crc32fast",
  "thiserror",
@@ -2170,7 +2170,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-script"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "bytes",
  "serde",
@@ -2186,7 +2186,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-script-compiler"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "stacker",
  "swc_common",
@@ -2202,7 +2202,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-script-diagnostics"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "futures-util",
  "serde",
@@ -2212,7 +2212,7 @@ dependencies = [
 
 [[package]]
 name = "transmog-websocket"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "base64 0.22.1",
  "bytes",
